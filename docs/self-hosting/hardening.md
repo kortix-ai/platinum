@@ -27,6 +27,7 @@ Deny inbound traffic by default, and open only these ports.
 | Control plane | 80, 443 | Anywhere | Caddy: the API, previews and the console |
 | Control plane | 5432 | Each sandbox host | Postgres, for the edge proxies |
 | Control plane | 9000 | Each sandbox host | The bundled object store, if you run it |
+| Control plane | 7600, 7601 | Each sandbox host | Drives. File contents cross in plain text, so use a private network. |
 | Sandbox host | 80 | The control plane | The edge proxy |
 | Sandbox host | 18048 | The control plane | The control channel |
 | Sandbox host | 20000–29999 | Anywhere | Direct TCP exposures, only if you use them |

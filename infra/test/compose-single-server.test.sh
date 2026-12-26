@@ -36,7 +36,7 @@ sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; OUT=$(setup --build --source-version git
 if docker compose version >/dev/null 2>&1; then
   sed -i.bak '/^COMPOSE_FILE=/d' "$ENVF"; echo "COMPOSE_FILE=$SS" >> "$ENVF"
   # Warnings (unset optional variables) go to stderr, apart from the JSON.
-  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 config --format json 2>"$T/config.err")
+  CFG=$(cd "$D" && docker compose --env-file "$ENVF" --profile s3 --profile drives config --format json 2>"$T/config.err")
   if ! printf '%s' "$CFG" | jq -e . >/dev/null 2>&1; then
     fail "docker compose config: $(head -c 400 "$T/config.err")"
   else
@@ -51,6 +51,9 @@ if docker compose version >/dev/null 2>&1; then
       && pass "Postgres is published on loopback only, the store not at all" || fail "postgres $(q '.services.postgres.ports') s3 $(q '.services.s3.ports')"
     [ "$(q '.services.s3.networks.default.ipv4_address')" = 172.31.250.9 ] && [ "$(q '.services.server.environment.PT_S3_ENDPOINT')" = http://172.31.250.9:9000 ] \
       && pass "the server and the host agent reach the store at its fixed address" || fail "s3 $(q '.services.s3.networks.default.ipv4_address') $(q '.services.server.environment.PT_S3_ENDPOINT')"
+    [ "$(q '.services.metad.networks.default.ipv4_address')" = 172.31.250.8 ] && [ "$(q '.services.metad.ports // [] | length')" = 0 ] \
+      && [ "$(q '.services.server.environment.PT_SHAREDFS_METAD')" = 172.31.250.8:7600 ] && [ "$(q '.services.server.environment.PT_SHAREDFS_FILES_URL')" = http://metad:7602 ] \
+      && pass "the host agent reaches the Drive service at its fixed address; it is not published" || fail "metad $(q '.services.metad.ports') $(q '.services.server.environment.PT_SHAREDFS_METAD')"
     [ "$(q '.networks.default.ipam.config[0].subnet')" = 172.31.250.0/24 ] && pass "on the fixed subnet" || fail "subnet $(q '.networks.default.ipam.config[0].subnet')"
   fi
 else

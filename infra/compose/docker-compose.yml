@@ -15,7 +15,7 @@
 # .env stays short: the API URLs default to https://$PT_DOMAIN, and the addresses
 # sandbox hosts use (Postgres, the bundled S3 store, the control-channel allowlist)
 # default to $PT_PRIVATE_IP. Setting any of them in .env still wins.
-# COMPOSE_PROFILES in .env picks the optional services (s3, console).
+# COMPOSE_PROFILES in .env picks the optional services (s3, drives, console).
 #
 # Start order is enforced: postgres (healthy) -> migrate (exits 0) -> server -> caddy.
 # A failed migration stops the rollout: the server never starts against a schema
@@ -91,6 +91,10 @@ services:
       PT_CAS_GC_IN_PROCESS: ${PT_CAS_GC_IN_PROCESS:-1}
       # Endpoint presigned upload URLs for API clients are signed for. Empty: PT_S3_ENDPOINT.
       PT_S3_PUBLIC_ENDPOINT: ${PT_S3_PUBLIC_ENDPOINT:-}
+      # Drives (the metad service below), on once setup.sh has made the token. The
+      # server uses metad's file API; each enrolled host is given its address.
+      PT_SHAREDFS_FILES_URL: ${PT_SHAREDFS_FILES_URL:-${PT_SHAREDFS_FILES_TOKEN:+http://metad:7602}}
+      PT_SHAREDFS_METAD: ${PT_SHAREDFS_METAD:-${PT_SHAREDFS_FILES_TOKEN:+${PT_PRIVATE_IP:-127.0.0.1}:7600}}
     volumes:
       # Pinned sandbox-host TLS certificates (PT_VSOCK_PROXY_CA). Losing this
       # volume makes every enrolled host unschedulable until it re-registers.
@@ -134,6 +138,44 @@ services:
       server:
         condition: service_healthy
 
+  # Drives' metadata service, with the `drives` profile (setup.sh turns it on when
+  # the control plane has object storage). File names and attributes live in the
+  # Postgres above, file contents in the bucket; `metad` holds only a cache. Sandbox
+  # hosts connect to :7600 and :7601, so both are published on PT_PRIVATE_IP: firewall
+  # them to your hosts, as Postgres. :7602 (the server's file API) is not published.
+  metad:
+    <<: *server-image
+    profiles: ["drives"]
+    restart: unless-stopped
+    init: true
+    command: ["bash", "/app/infra/scripts/compose-metad.sh"]
+    environment:
+      SFS_PG_DSN: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-platinum}
+      # It shares Postgres (100 connections) with the server.
+      SFS_PG_CONNS: "6"
+      SFS_PG_HICONNS: "2"
+      SFS_PG_POLL: 20ms
+      SFS_FILES_TOKEN: ${PT_SHAREDFS_FILES_TOKEN:-}
+      PT_S3_ENDPOINT: ${PT_S3_ENDPOINT:-${PT_S3_BUCKET:+http://${PT_PRIVATE_IP:-s3}:${PT_S3_PORT:-9000}}}
+      PT_S3_REGION: ${PT_S3_REGION:-us-east-1}
+      PT_S3_BUCKET: ${PT_S3_BUCKET:-}
+      PT_S3_PREFIX: ${PT_S3_PREFIX:-}
+      PT_S3_ACCESS_KEY: ${PT_S3_ACCESS_KEY:-}
+      PT_S3_SECRET_KEY: ${PT_S3_SECRET_KEY:-}
+      PT_SHAREDFS_CACHE_MAX: ${PT_SHAREDFS_CACHE_MAX:-20G}
+    volumes:
+      - metadcache:/var/lib/platinum
+    ports:
+      - "${PT_PRIVATE_IP:-127.0.0.1}:7600:7600"
+      - "${PT_PRIVATE_IP:-127.0.0.1}:7601:7601"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:7601/stats').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   # Optional S3-compatible object storage (SeaweedFS), with the `s3` profile
   # (COMPOSE_PROFILES=s3 in .env). Any S3-compatible store works; this one runs
   # here with no account. Sandbox hosts read and write it too, so it is
@@ -176,3 +218,4 @@ volumes:
   caddy_data:
   caddy_config:
   s3data:
+  metadcache:

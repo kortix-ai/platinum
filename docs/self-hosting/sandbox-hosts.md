@@ -23,6 +23,7 @@ Open these paths between the machines:
 | Host | Control plane | 443 | Install, registration and heartbeats |
 | Host | Control plane | 5432 | Postgres, read by the edge proxy |
 | Host | Control plane | 9000 | The bundled object store, if you run it |
+| Host | Control plane | 7600, 7601 | [Drives](object-storage.md#run-drives) |
 | Control plane | Host | 18048 | Exec, files and terminals |
 | Control plane | Host | 80 | Preview traffic, through the edge proxy |
 
