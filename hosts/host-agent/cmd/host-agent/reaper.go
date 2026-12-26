@@ -125,35 +125,9 @@ func sweepOrphanCH() {
 // Race guard: a freshly-created tap exists for ~200ms before CH opens it.
 // Skip taps younger than 60s by checking /sys/class/net/<name> mtime.
 func sweepOrphanTaps() {
-	inUse := map[string]bool{}
-	procs, err := os.ReadDir("/proc")
-	if err != nil {
+	inUse, ok := tapsInUse()
+	if !ok {
 		return
-	}
-	for _, p := range procs {
-		if _, err := strconv.Atoi(p.Name()); err != nil {
-			continue
-		}
-		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
-		fds, err := os.ReadDir(fdinfoDir)
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
-			if err != nil {
-				continue
-			}
-			for _, line := range strings.Split(string(data), "\n") {
-				if !strings.HasPrefix(line, "iff:") {
-					continue
-				}
-				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
-				if name != "" {
-					inUse[name] = true
-				}
-			}
-		}
 	}
 	out, err := exec.Command("ip", "tuntap", "show").Output()
 	if err != nil {
@@ -688,4 +662,40 @@ func killCHForJailPids(jailDir string) []int {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// tapsInUse is every TAP name some process holds open (its fdinfo's iff: line),
+// and false when /proc cannot be read.
+func tapsInUse() (map[string]bool, bool) {
+	inUse := map[string]bool{}
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, false
+	}
+	for _, p := range procs {
+		if _, err := strconv.Atoi(p.Name()); err != nil {
+			continue
+		}
+		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
+		fds, err := os.ReadDir(fdinfoDir)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				if !strings.HasPrefix(line, "iff:") {
+					continue
+				}
+				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
+				if name != "" {
+					inUse[name] = true
+				}
+			}
+		}
+	}
+	return inUse, true
 }

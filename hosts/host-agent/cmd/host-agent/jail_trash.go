@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -178,6 +179,19 @@ func sweepJailTrash() (deleted int) {
 			log.Printf("[jail-trash] read %s: %v", trash, err)
 		}
 		return 0
+	}
+	// Under PT_TEARDOWN_YIELD a sandbox tombstone may wait (below), so the ones
+	// that never wait go first and the rest oldest first: a template's eviction
+	// is never held behind a burst's deletes, and each wait is the oldest's.
+	if teardownYieldOn() {
+		sort.SliceStable(entries, func(a, b int) bool {
+			ta, oka := tombstoneTrashedAt(entries[a].Name())
+			tb, okb := tombstoneTrashedAt(entries[b].Name())
+			if oka != okb {
+				return !oka
+			}
+			return oka && ta.Before(tb)
+		})
 	}
 	for _, e := range entries {
 		name := e.Name()

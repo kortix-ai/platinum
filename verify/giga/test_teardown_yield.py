@@ -34,6 +34,7 @@ def test_default_bound_and_off():
 def test_bound_is_clamped_like_the_agent():
     assert parse_host(f"{HOST_OK}\nMAXMS=10\n")["max_ms"] == 250
     assert parse_host(f"{HOST_OK}\nMAXMS=999999\n")["max_ms"] == 60000
+    assert parse_host(f"{HOST_OK}\nMAXMS=0\n")["max_ms"] == 5000  # <= 0 is the default, as in the agent
 
 
 def test_unread_host_is_none():

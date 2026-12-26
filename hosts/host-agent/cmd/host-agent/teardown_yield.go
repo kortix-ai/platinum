@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,10 +38,10 @@ import (
 // extents is XFS refcount and log work next to the restores' own clones.
 //
 // With the flag, a delete that arrives while a VM is coming up on this host
-// (a create, restore_clone, start, clone, restore, restore_from_backup or
-// unarchive in flight, or one finished less than teardownYieldSettle ago, which
-// is when its first command arrives) does at once only what must be done at
-// once, and defers the rest:
+// (a create, restore_clone, start, clone, restore or resize_boot in flight, or
+// one finished less than teardownYieldSettle ago, which is when its first
+// command arrives) does at once only what must be done at once, and defers the
+// rest:
 //
 //   - AT ONCE, unchanged: the credential revocations, the volume final commit,
 //     the hypervisor's kill and wait (its exit's CPU is PT_TEARDOWN_IDLE_WEIGHT's
@@ -78,9 +79,11 @@ import (
 //     it wrote (its rootfs shares the template's extents).
 //
 // The agent's shutdown runs every pending teardown before it exits
-// (flushDeferredTeardowns). After a crash the next agent finds what is left
-// the way it finds any orphan: the TAP sweep deletes dead TAPs, the meter and
-// L2 reconciles finalize their state, the pool is rebuilt from live
+// (flushDeferredTeardowns). Each pending TAP also has a record on disk
+// (teardown-held/<tap>): after a crash, or a shutdown cut short, the next agent
+// tears every recorded TAP down before its poll loop starts
+// (recoverHeldTeardowns), so no address it hands out can meet a dead TAP's
+// address-keyed peer elements or egress rules; its pool is rebuilt from live
 // hypervisors, and the boot sweep empties vms-trash.
 const (
 	envTeardownYield      = "PT_TEARDOWN_YIELD"
@@ -130,11 +133,13 @@ func teardownYieldMaxDelay() time.Duration {
 
 // ── VMs coming up ────────────────────────────────────────────────────────────
 
-// bringUpOps are the commands that bring a VM up for a caller who waits on it.
+// bringUpOps are the commands that bring a VM up for a caller who waits on it,
+// counted for their whole run. restore_from_backup and unarchive are left out:
+// each spends tens of seconds to minutes fetching before its VM starts, and
+// would hold every delete on the host to the full bound for none of it.
 var bringUpOps = map[string]bool{
 	"sandbox.create": true, "sandbox.restore_clone": true, "sandbox.start": true,
-	"sandbox.clone": true, "sandbox.restore": true, "sandbox.restore_from_backup": true,
-	"sandbox.unarchive": true,
+	"sandbox.clone": true, "sandbox.restore": true, "sandbox.resize_boot": true,
 }
 
 var bringUps struct {
@@ -271,6 +276,9 @@ func deferTeardown(sandboxID, tap, ip string) {
 		tdy.mu.Unlock()
 		go func() { defer guard("teardownYield"); teardownYieldWorker() }()
 	})
+	if tap != "" {
+		writeHeldTeardown(j)
+	}
 	tdy.mu.Lock()
 	if tdy.byTap == nil {
 		tdy.byTap, tdy.byIP = map[string]*deferredTeardown{}, map[int]*deferredTeardown{}
@@ -299,11 +307,16 @@ func (j *deferredTeardown) takeLocked() {
 
 // runDeferredTeardown does what teardownVM would have: the TAP, then the address.
 // The job leaves the registry and wakes its claimers however the TAP's teardown
-// ends: a start waiting on it in claim must never wait for ever.
-func runDeferredTeardown(j *deferredTeardown, why string) {
+// ends: a start waiting on it in claim must never wait for ever. behindStarts:
+// the queue's own run lets queued starts go first on the network locks; a start
+// that claimed it (claim) is the start, and takes them in the plain order.
+func runDeferredTeardown(j *deferredTeardown, why string, behindStarts bool) {
 	t0 := time.Now()
 	var tNet time.Duration
 	defer func() {
+		if j.tap != "" {
+			removeHeldTeardown(j.tap)
+		}
 		tdy.mu.Lock()
 		if tdy.byTap[j.tap] == j {
 			delete(tdy.byTap, j.tap)
@@ -323,8 +336,12 @@ func runDeferredTeardown(j *deferredTeardown, why string) {
 		log.Printf("[perf] %s teardown-deferred waited=%dms net=%dms why=%s bringups=%d (released ip=%s tap=%s)",
 			j.sandboxID, t0.Sub(j.queued).Milliseconds(), tNet.Milliseconds(), why, inFlight, j.ip, j.tap)
 	}()
-	if j.tap != "" {
+	switch {
+	case j.tap == "":
+	case behindStarts:
 		teardownTAPBehindStarts(j.tap)
+	default:
+		teardownTAP(j.tap)
 	}
 	tNet = time.Since(t0)
 }
@@ -339,7 +356,7 @@ func (j *deferredTeardown) claim(why string) {
 	}
 	j.takeLocked()
 	tdy.mu.Unlock()
-	runDeferredTeardown(j, why)
+	runDeferredTeardown(j, why, false)
 }
 
 // claimDeferredTeardown runs the pending teardown of tap, if any, before a VM
@@ -412,8 +429,13 @@ func nextDeferredTeardown(now time.Time) (j *deferredTeardown, why string, wait 
 func teardownYieldWorker() {
 	sem := make(chan struct{}, teardownYieldWorkers)
 	for {
+		// A slot first, then a job: a job is taken (started) only when it runs,
+		// so a start that needs it meanwhile runs it itself (claim) instead of
+		// waiting for a slot behind other teardowns.
+		sem <- struct{}{}
 		j, why, wait := nextDeferredTeardown(time.Now())
 		if j == nil {
+			<-sem
 			tdy.mu.Lock()
 			k := tdy.kick
 			tdy.mu.Unlock()
@@ -427,11 +449,10 @@ func teardownYieldWorker() {
 			}
 			continue
 		}
-		sem <- struct{}{}
 		go func(j *deferredTeardown, why string) {
 			defer func() { <-sem }()
 			defer guard("teardownYieldRun")
-			runDeferredTeardown(j, why)
+			runDeferredTeardown(j, why, true)
 		}(j, why)
 	}
 }
@@ -474,6 +495,66 @@ func flushDeferredTeardowns(why string, timeout time.Duration) int {
 		log.Printf("[host-agent] %s: deferred teardowns still running after %s; the next agent's TAP sweep and reconciles finish them", why, timeout)
 	}
 	return len(all)
+}
+
+// ── the held TAPs on disk ────────────────────────────────────────────────────
+
+func heldTeardownDir() string { return filepath.Join(dataRoot, "teardown-held") }
+
+// heldTapRe is a TAP name this agent makes (and a safe file name).
+var heldTapRe = regexp.MustCompile(`^pt-(tap|clo|fork)-[0-9]+$`)
+
+// writeHeldTeardown records a pending TAP teardown on disk, for the next agent
+// if this one goes before the queue runs it. Best effort: without the record a
+// crash leaves the TAP to the orphan sweep, as before.
+func writeHeldTeardown(j *deferredTeardown) {
+	if !heldTapRe.MatchString(j.tap) {
+		return
+	}
+	if err := os.MkdirAll(heldTeardownDir(), 0o700); err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(heldTeardownDir(), j.tap), []byte(j.sandboxID+" "+j.ip+"\n"), 0o600)
+}
+
+func removeHeldTeardown(tap string) {
+	if heldTapRe.MatchString(tap) {
+		_ = os.Remove(filepath.Join(heldTeardownDir(), tap))
+	}
+}
+
+// recoverHeldTeardowns tears down every TAP a previous agent held back and did
+// not get to, before this agent's poll loop starts any VM: the link, its
+// fair-share classes, its meter counter, its anti-spoof and peer elements and
+// its egress chain, exactly as the queue would have. A TAP some process still
+// holds open is left alone (it cannot be a deleted VM's). Returns how many it
+// tore down.
+func recoverHeldTeardowns() int {
+	ents, err := os.ReadDir(heldTeardownDir())
+	if err != nil || len(ents) == 0 {
+		return 0
+	}
+	inUse, ok := tapsInUse()
+	if !ok {
+		log.Printf("[host-agent] teardown-held: /proc unreadable; leaving %d held TAP(s) to the orphan sweep", len(ents))
+		return 0
+	}
+	n := 0
+	for _, e := range ents {
+		tap := e.Name()
+		if !heldTapRe.MatchString(tap) {
+			continue
+		}
+		if !inUse[tap] {
+			teardownTAP(tap)
+			n++
+		}
+		removeHeldTeardown(tap)
+	}
+	if n > 0 {
+		log.Printf("[host-agent] teardown-held: tore down %d TAP(s) a previous agent held back", n)
+	}
+	return n
 }
 
 // ── sandbox.delete's call into teardownVM ────────────────────────────────────

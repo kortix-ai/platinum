@@ -1348,7 +1348,9 @@ func main() {
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port
 	// bridge cap → every new spawn fails with RTNETLINK Exchange full.
-	// Boot-time + every 5 min.
+	// Boot-time + every 5 min. First the TAPs a previous agent held back for a
+	// burst and never tore down (teardown_yield.go), whatever their age.
+	recoverHeldTeardowns()
 	sweepOrphanTaps()
 	go func() {
 		defer guard("sweepOrphanTaps")
@@ -3519,9 +3521,11 @@ func handle(ctx context.Context, c hostCommand) {
 		// this host, the TAP, the address and the jail's bytes wait for them.
 		yield, yieldWhy := teardownYieldDecide()
 		vmT := planDeleteTeardown(p.SandboxID, yield)
-		stopVM(p.SandboxID)
-		// stopVM took the plan; this forgets one it had no use for.
-		dropDeleteTeardownPlan(p.SandboxID)
+		func() {
+			// stopVM takes the plan; this forgets it whatever stopVM did.
+			defer dropDeleteTeardownPlan(p.SandboxID)
+			stopVM(p.SandboxID)
+		}()
 		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}

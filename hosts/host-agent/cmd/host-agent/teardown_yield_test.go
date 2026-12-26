@@ -140,8 +140,10 @@ func deadVM(t *testing.T, id, tap, ip string) *vmEntry {
 func deleteTeardownForTest(id string) (*deleteTeardownPlan, bool, string) {
 	yield, why := teardownYieldDecide()
 	p := planDeleteTeardown(id, yield)
-	stopVM(id)
-	dropDeleteTeardownPlan(id)
+	func() {
+		defer dropDeleteTeardownPlan(id)
+		stopVM(id)
+	}()
 	return p, yield, why
 }
 
@@ -149,8 +151,8 @@ func deleteTeardownForTest(id string) (*deleteTeardownPlan, bool, string) {
 // order deleteTeardownForTest runs.
 func TestTeardownYieldDeleteHandlerPlansItsStop(t *testing.T) {
 	body := sourceCase(t, "sandbox.delete")
-	order := []string{"teardownYieldDecide()", "planDeleteTeardown(p.SandboxID, yield)", "stopVM(p.SandboxID)",
-		"dropDeleteTeardownPlan(p.SandboxID)", "trashDeletedJail(p.SandboxID", "removeSandboxLocalArtifacts(p.SandboxID)"}
+	order := []string{"teardownYieldDecide()", "planDeleteTeardown(p.SandboxID, yield)", "defer dropDeleteTeardownPlan(p.SandboxID)",
+		"stopVM(p.SandboxID)", "trashDeletedJail(p.SandboxID", "removeSandboxLocalArtifacts(p.SandboxID)"}
 	at := -1
 	for _, call := range order {
 		i := strings.Index(body, call)
@@ -285,13 +287,13 @@ func TestTeardownYieldWaitIsBounded(t *testing.T) {
 	noteBringUpStart("sandbox.start")
 	defer noteBringUpDone("sandbox.start")
 	withVMs(t, map[string]*vmEntry{id: deadVM(t, id, tap, ip)}, func() {
+		t0 := time.Now() // the job is queued after this, inside the delete
 		if _, yield, _ := deleteTeardownForTest(id); !yield {
 			t.Fatal("did not defer")
 		}
-		t0 := time.Now()
 		yieldWaitFor(t, 10*time.Second, "the bounded teardown", func() bool { return !deferredTeardownPending(tap) })
-		if took := time.Since(t0); took < 300*time.Millisecond {
-			t.Fatalf("ran after %v with a VM still coming up, before its 400 ms bound", took)
+		if took := time.Since(t0); took < 400*time.Millisecond {
+			t.Fatalf("ran %v after the delete began, with a VM still coming up: before its 400 ms bound", took)
 		}
 		if f.teardownNftReads() != 1 || ipUsed(guestIPIndex(ip)) {
 			t.Fatal("the bounded teardown did not tear down and release")
@@ -312,6 +314,9 @@ func TestTeardownYieldANewTAPRunsThePendingTeardownFirst(t *testing.T) {
 			t.Fatal("did not defer")
 		}
 	})
+	if !deferredTeardownPending(tap) || f.teardownNftReads() != 0 {
+		t.Fatal("the old TAP's teardown is not pending before the new VM takes the name")
+	}
 	prev := tapNet
 	t.Cleanup(func() { tapNet = prev })
 	tapNet.createLink = func(string) error { f.event("create-link"); return nil }
@@ -422,9 +427,11 @@ func TestTeardownYieldAddressStaysOutOfThePool(t *testing.T) {
 	if n, _, _, err := allocIP(); err == nil {
 		t.Fatalf("allocIP handed out %d, the deferred address", n)
 	}
-	claimDeferredTeardownIP(ip)
+	// A resume asking for the address by name runs the teardown first, from
+	// its precheck on (pause.go claimGuestIP).
+	_ = precheckResumeIP("sbx_RESUMER", ip)
 	if deferredTeardownPending("pt-clo-1802") {
-		t.Fatal("a claim by address left the teardown pending")
+		t.Fatal("a resume's precheck of the address left its teardown pending")
 	}
 	if n, _, _, err := allocIP(); err != nil || n != idx {
 		t.Fatalf("after its teardown the address is not free: %d, %v", n, err)
@@ -553,5 +560,59 @@ func TestTeardownYieldShutdownRunsEverything(t *testing.T) {
 		if ipUsed(guestIPIndex(fmt.Sprintf("10.42.8.%d", 10+i))) {
 			t.Fatalf("address %d still held after the shutdown flush", i)
 		}
+	}
+}
+
+// Every pending TAP has a record on disk until its teardown runs; a new agent
+// tears down what a previous one left recorded (a crash, a shutdown cut short),
+// whatever the TAP's age, and leaves names it does not make alone.
+func TestTeardownYieldHeldTAPsSurviveTheAgent(t *testing.T) {
+	f := newYieldFixture(t, "60000")
+	noteBringUpStart("sandbox.restore_clone")
+	defer noteBringUpDone("sandbox.restore_clone")
+	deferTeardown("sbx_HELD1", "pt-clo-5001", "10.42.19.137")
+	rec := filepath.Join(heldTeardownDir(), "pt-clo-5001")
+	if b, err := os.ReadFile(rec); err != nil || string(b) != "sbx_HELD1 10.42.19.137\n" {
+		t.Fatalf("no record for the held TAP: %q %v", b, err)
+	}
+	claimDeferredTeardown("pt-clo-5001")
+	if _, err := os.Stat(rec); !os.IsNotExist(err) {
+		t.Fatalf("the record outlived its teardown: %v", err)
+	}
+	// What a previous agent left: two records and a stray file.
+	for _, name := range []string{"pt-clo-5002", "pt-tap-1000099", "not-a-tap"} {
+		if err := os.WriteFile(filepath.Join(heldTeardownDir(), name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := f.teardownNftReads()
+	if n := recoverHeldTeardowns(); n != 2 {
+		t.Fatalf("recovered %d held TAPs, want 2", n)
+	}
+	if got := f.teardownNftReads() - before; got != 2 {
+		t.Fatalf("%d teardowns reached nft, want 2", got)
+	}
+	left, _ := os.ReadDir(heldTeardownDir())
+	if len(left) != 1 || left[0].Name() != "not-a-tap" {
+		t.Fatalf("left %v, want only the stray file", left)
+	}
+}
+
+// Wiring the behaviour above depends on: the boot runs the held TAPs before the
+// orphan sweep and the poll loop, the shutdown flushes after the drain, and the
+// orphan sweep leaves a pending TAP to its queue.
+func TestTeardownYieldAgentLifecycleIsWired(t *testing.T) {
+	main := srcOf(t, "main.go")
+	rec, sweep, poll := strings.Index(main, "\trecoverHeldTeardowns()"), strings.Index(main, "\tsweepOrphanTaps()\n"), strings.Index(main, "\tpollLoop(ctx)")
+	if rec < 0 || sweep < rec || poll < sweep {
+		t.Fatalf("boot order: recoverHeldTeardowns at %d, sweepOrphanTaps at %d, pollLoop at %d", rec, sweep, poll)
+	}
+	drain, flush := strings.Index(main, "drainInFlightCommands(inflightDrainTimeout)"), strings.Index(main, "flushDeferredTeardowns(\"shutdown\"")
+	if drain < 0 || flush < drain {
+		t.Fatalf("shutdown: flushDeferredTeardowns at %d, drain at %d", flush, drain)
+	}
+	sw := funcBody(t, srcOf(t, "reaper.go"), "func sweepOrphanTaps(")
+	if p, del := strings.Index(sw, "deferredTeardownPending(name)"), strings.Index(sw, `"tuntap", "del"`); p < 0 || del < p {
+		t.Fatal("sweepOrphanTaps must leave a pending TAP to its queue before it deletes anything")
 	}
 }

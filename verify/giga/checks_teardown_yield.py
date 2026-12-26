@@ -57,7 +57,7 @@ def parse_host(out):
     for line in out.splitlines():
         if line.startswith("MAXMS="):
             v = line.split("=", 1)[1].strip()
-            if v.isdigit():
+            if v.isdigit() and int(v) > 0:  # teardownYieldMaxDelay: <= 0 or unparsable is the default
                 max_ms = min(max(int(v), 250), 60000)
             continue
         m = TEARDOWN.search(line)
@@ -89,13 +89,19 @@ def judge_host(state, old):
     return out
 
 
+def _ip(ctx, sid):
+    out, _, _ = ctx.exec(sid, ["sh", "-c", "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -1"])
+    return out.strip()
+
+
 @check("sandbox.delete_beside_restores_frees", "sandbox", kind="correctness", cost="heavy", serial=True)
 def delete_beside_restores_frees(ctx):
     """Six sandboxes are deleted at once while six more are created, then four more are created at once. Every
-    delete answers and its sandbox reads 404 within 30 s; every new sandbox runs a command, holds its own address and
-    reaches the internet. Where hosts can be read, each deleted sandbox's teardown is read: a held-back one finished
+    delete answers and its sandbox reads 404 within 30 s; every new sandbox runs a command, holds its own address
+    (never one a deleted sandbox held) and reaches the internet. Where hosts can be read, each deleted sandbox's teardown is read: a held-back one finished
     within PT_TEARDOWN_YIELD_MAX_MS (plus 1 s)."""
     old = g.parallel(N_OLD, lambda i: ctx.create(metadata={"giga_yield": f"old{i}"})[0])
+    old_ips = {ip: sid for sid, ip in zip(old, g.parallel(N_OLD, lambda i: _ip(ctx, old[i])))}
 
     def wave(i):
         if i < N_OLD:
@@ -138,18 +144,22 @@ def delete_beside_restores_frees(ctx):
     ips = {}
 
     def probe(sid):
-        out, _, _ = ctx.exec(sid, ["sh", "-c", "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -1"])
+        out = _ip(ctx, sid)
         v = reach_verdict(ctx.exec(sid, ["sh", "-c", REACH], timeout_ms=40000, check_rc=False)[0])
         if v == "none":
             ctx.note(f"{sid}: no public address answered on 443; once more")
             v = reach_verdict(ctx.exec(sid, ["sh", "-c", REACH], timeout_ms=40000, check_rc=False)[0])
-        return sid, out.strip(), v
+        return sid, out, v
 
     for sid, ip, v in g.parallel(len(up), lambda i: probe(up[i])):
         if not ip:
             raise Fail(f"{sid}: no IPv4 address on eth0")
         if ip in ips:
             raise Fail(f"{sid} and {ips[ip]} both hold {ip}")
+        # A deleted sandbox's address goes back to its host's pool only after its TAP is torn down; one handed out
+        # within seconds of the delete would meet that TAP's peer elements and egress rules.
+        if ip in old_ips:
+            raise Fail(f"{sid}, created beside or right after the deletes, holds {ip}, deleted {old_ips[ip]}'s address")
         ips[ip] = sid
         if v == "none":
             raise Fail(f"{sid}, created beside or right after deletes, cannot reach the internet")
@@ -183,4 +193,8 @@ def delete_beside_restores_frees(ctx):
     ctx.metric("yield_hosts_read", read)
     for k, v in totals.items():
         ctx.metric(k, v)
+    if read and not totals.get("teardowns_deferred"):
+        # Placement and timing decide whether a delete met a restore on its own host; the run still judged
+        # every delete, address and network above.
+        ctx.note("no teardown was held back on the read hosts (flag off, or the deletes met no restore on their host)")
     return {"deleted": N_OLD, "created": len(up), **totals}
