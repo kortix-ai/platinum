@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-alerts-dashboard",
+  "pr": 5049,
+  "commit": "85e23df6bfbf19d5efa089c784dcf33fe16b5ef6",
+  "claim": "The owner of an app can see and change its alerts in the dashboard: 4 of 4 changes made on the new tab were read back from the API, where main has no such page.",
+  "metrics": [
+    {
+      "name": "changes to an app's alert made in the dashboard and read back from the API",
+      "unit": "changes",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "after: a headless browser on this commit's pages and a running control plane with GET, PUT and DELETE /v1/apps/:id/alerts (settings routes in progress, not on main): app_down off, on, 10 min, reset, each compared with GET /v1/apps/:id/alerts; before: main 73e96cb43 has no Alerts tab"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main: the dashboard lacks ['No alert has gone off.']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "85e23df6bfbf19d5efa089c784dcf33fe16b5ef6",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit in 111 s. The one later commit changes two lines of CSS for narrow screens.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an alert going off by itself",
+      "why": "the evaluator is part of the API's own alert PRs, which are not on main; the control plane used here had the settings routes and no hosts"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The settings stay in the API; DELETE /v1/apps/:id/alerts/:kind puts one back to its default."
+}
