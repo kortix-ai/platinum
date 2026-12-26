@@ -15,6 +15,13 @@
 // GET /v1/sandboxes/:id that took more than 5 s took 5.03-5.2 s.
 //
 // Every read here is a read-only aggregate outside any transaction.
+//
+// Only reads behind cachedAnalytics belong here. The pool has ADMIN_READ_DB_MAX
+// (one) connection per process and every refresh runs on it, so a read that a
+// request awaits directly waits behind whichever refresh is running. Prod
+// 2026-11-10: topology.json's 15 ms host read sat here after #3198, and one
+// request took 18.8 s (28.0 s reproduced behind a 29 s refresh; #3208 moved it
+// back to the request pool).
 import * as dbClient from './db/client';
 import { db } from './db/client';
 import { ADMIN_READ_DB_MAX } from './db/poolSize';

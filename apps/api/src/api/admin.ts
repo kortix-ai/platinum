@@ -3202,13 +3202,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // No new persistence — pulls from existing rows. Presence comes from
   // hosts.metadata.templatePresence which the heartbeat handler stamps.
   //
-  // Every read runs on the admin read pool (adminReadDb.ts), never on the
-  // request pool. The per-template usage counts come from the analytics cache:
-  // prod 2026-11-09, the first open of the templates tab after a quiet minute
-  // took 14.5-17.9 s (5 of 5 cold reads), all of it in that aggregate.
+  // The per-template usage counts come from the analytics cache, computed on
+  // the admin read pool (adminReadDb.ts): prod 2026-11-09, the first open of the
+  // templates tab after a quiet minute took 14.5-17.9 s (5 of 5 cold reads), all
+  // of it in that aggregate. The host and activity reads stay on the request
+  // pool (prod 2026-11-10: 15 ms and 0.4 ms). The admin pool has ONE connection
+  // per process (ADMIN_READ_DB_MAX) and every analytics refresh runs on it, so a
+  // per-request read there waits behind whichever refresh is running: with them
+  // on it, one topology.json took 18.8 s while warm reads took 0.15-0.23 s.
   .get('/topology.json', async (c) => {
-    const read = adminReadDb();
-    const hostRows = await read.execute(sql`
+    const hostRows = await db.execute(sql`
       SELECT id, region, zone, public_ip, internal_ip, state,
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
@@ -3224,11 +3227,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
 
     const tplRows = await cachedAnalytics('admin:topology:templates', TOPOLOGY_TEMPLATES_TTL_MS,
-      () => read.execute(topologyTemplatesQuery()), { staleMs: TOPOLOGY_TEMPLATES_STALE_MS });
+      () => adminReadDb().execute(topologyTemplatesQuery()), { staleMs: TOPOLOGY_TEMPLATES_STALE_MS });
 
     // Activity strip: last 25 interesting host_commands. Filtered to the
     // ops the dashboard surfaces — templates + sandbox lifecycle.
-    const actRows = await read.execute(sql`
+    const actRows = await db.execute(sql`
       SELECT id, host_id, sandbox_id, op, status, error_message,
              created_at, finished_at,
              COALESCE(result->>'templateId', payload->>'templateId') AS template_id
