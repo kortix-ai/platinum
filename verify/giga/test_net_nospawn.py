@@ -31,6 +31,10 @@ class ParseHost(unittest.TestCase):
     def test_unread_host_is_none(self):
         self.assertIsNone(parse_host("sudo: a password is required\n"))
 
+    def test_agent_uptime(self):
+        self.assertEqual(parse_host(f"{HOST_OK}\nAGENT_UP_S=42\n")["up_s"], 42)
+        self.assertIsNone(parse_host(f"{HOST_OK}\nAGENT_UP_S=\n")["up_s"])
+
 
 class JudgeHost(unittest.TestCase):
     def test_metrics(self):

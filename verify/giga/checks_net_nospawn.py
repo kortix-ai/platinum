@@ -39,7 +39,7 @@ REACH = ("for ip in 1.1.1.1 8.8.8.8 9.9.9.9; do "
 MAC_AND_REACH = "echo MAC $(cat /sys/class/net/eth0/address 2>/dev/null); " + REACH
 
 HOST_OK = "__giga_nospawn_host_read__"
-_MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+_MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 IFF_UP, IFF_TAP, IFF_PERSIST = 0x1, 0x2, 0x800
 BR_STATE_FORWARDING = "3"
 # The lines net_nospawn.go (at most once a minute per step) and restore_attach_fast.go log when a native step fails
@@ -56,6 +56,7 @@ def host_cmd(since):
     j = f"sudo -n journalctl -u platinum-host-agent --since @{int(since)} --no-pager -o cat"
     return ("PID=$(systemctl show -p MainPID --value platinum-host-agent) && sudo -n true && "
             f"echo {HOST_OK}; "
+            "echo AGENT_UP_S=$(ps -o etimes= -p $PID 2>/dev/null | tr -d ' '); "
             "sudo -n cat /proc/$PID/environ 2>/dev/null | tr '\\0' '\\n' | grep -qx 'PT_NET_NOSPAWN=1' && echo NOSPAWN_ON; "
             f"echo FALLBACKS=$({j} | grep -cF {' '.join(f'-e {chr(39)}{x}{chr(39)}' for x in FALLBACK_LINES)}); "
             f"{j} | grep -F '{HELPERS_LINE}' | tail -n 20; "
@@ -66,8 +67,8 @@ def ports_cmd(macs):
     """One PORT line per guest MAC: the pt-br0 port its frames were learned on, that device's tun_flags and
     flags, and its bridge port state ("PORT <mac> -" when pt-br0 has not learned it). Only well-formed MACs go
     into the command."""
-    ms = " ".join(m for m in macs if _MAC.match(m))
-    return (f"sudo -n true && echo {HOST_OK}; for m in {ms}; do "
+    ms = " ".join(m for m in macs if _MAC.fullmatch(m))
+    return (f"sudo -n true && command -v bridge >/dev/null && echo {HOST_OK}; for m in {ms}; do "
             "d=$(bridge fdb show br pt-br0 2>/dev/null | awk -v m=\"$m\" '$1==m && $2==\"dev\" {print $3; exit}'); "
             "if [ -n \"$d\" ]; then echo PORT $m $d $(cat /sys/class/net/$d/tun_flags 2>/dev/null || echo -) "
             "$(cat /sys/class/net/$d/flags 2>/dev/null || echo -) $(cat /sys/class/net/$d/brport/state 2>/dev/null || echo -); "
@@ -116,8 +117,13 @@ def parse_host(out):
     over the helper-count lines, per step. None when the host was not read."""
     if HOST_OK not in out:
         return None
-    st = {"on": "NOSPAWN_ON" in out.split(), "fallbacks": 0, "spawned": {}, "native": {}, "dispatcher": ""}
+    st = {"on": "NOSPAWN_ON" in out.split(), "fallbacks": 0, "spawned": {}, "native": {}, "dispatcher": "", "up_s": None}
     for line in out.splitlines():
+        if line.startswith("AGENT_UP_S="):
+            try:
+                st["up_s"] = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                pass
         if line.startswith("FALLBACKS="):
             try:
                 st["fallbacks"] = int(line.split("=", 1)[1].strip() or 0)
@@ -269,6 +275,10 @@ def restore_burst_nospawn(ctx):
         st = parse_host(out)
         if st is None:
             ctx.note(f"{host} not read: {out.strip()[:120]!r}")
+            continue
+        if st["up_s"] is not None and st["up_s"] < time.time() - since:
+            # The agent restarted after the burst began: its counts start over, so they are not the burst's.
+            ctx.note(f"{host}: agent up {st['up_s']} s, restarted during the burst; its counts not judged")
             continue
         read.append(judge_host(st, len(hs)))
     if not read:
