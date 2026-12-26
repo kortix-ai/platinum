@@ -13,13 +13,13 @@ import { reconcileFailedColdBoots, reconcileLostHostSandboxes, reconcileRestorin
 
 const POOL = `gpurecover${process.pid}`;
 let pg: ReturnType<typeof postgres>;
-let ORG = '', TPL = '', OLD = '', NEW = '';
+let ORG = '', OTHER = '', TPL = '', OLD = '', NEW = '';
 const ago = (min: number) => new Date(Date.now() - min * 60_000);
-const limit = (n?: number) => __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL], ...(n ? { maxTotalGpus: n } : {}) } });
+const limit = (n?: number) => __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL], ...(n ? { maxTotalGpus: n } : {}) }, [OTHER]: { pools: [POOL] } });
 const booked = async (h: string) => Number((await pg`SELECT gpu_allocated FROM hosts WHERE id = ${h}`)[0].gpu_allocated);
 const rowOf = async (id: string) => (await pg`SELECT state, host_id, error_message, metadata, deleted_at FROM sandboxes WHERE id = ${id}`)[0] as any;
-async function gpuBox(state: string, set: Record<string, unknown> = {}, gpus = 1) {
-  const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: OLD }, { state });
+async function gpuBox(state: string, set: Record<string, unknown> = {}, gpus = 1, orgId = ORG) {
+  const id = await makeSandbox(pg, { orgId, templateId: TPL, hostId: OLD }, { state });
   await pg`UPDATE sandboxes SET ${pg({ gpus, region: 'fr-par', pool: POOL, started_at: ago(60), ...set } as any)} WHERE id = ${id}`;
   return id;
 }
@@ -30,14 +30,14 @@ const failedCommand = (id: string, op: string, error: string) => pg`
 const backup = { backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60, last_backup_at: ago(10) };
 const NO_AGENT = "in-VM agent didn't respond within 30s";
 /** Each pass: how its sandbox looks before it, and the state it comes back in. */
-const passes: Array<{ what: string; pass: () => Promise<unknown>; make: () => Promise<string>; back: string; restorable: boolean }> = [
+const passes: Array<{ what: string; pass: () => Promise<unknown>; make: (org?: string) => Promise<string>; back: string; restorable: boolean }> = [
   { what: 'a sandbox reaped as a phantom', pass: () => restorePhantomReaped(), back: 'restoring', restorable: true,
     make: () => gpuBox('failed-start', { ...backup, stopped_at: ago(5), error_message: 'reaped: VM not in host ownedSandboxes for >60s (host=h1)' }) },
   { what: 'a lost stop snapshot', pass: () => restoreLostStopSnap(), back: 'restoring', restorable: true,
     make: () => gpuBox('failed-start', { ...backup, stopped_at: ago(5), error_message: 'read stop-meta: open /x/stop-meta.json: no such file or directory' }) },
   { what: 'a first boot that failed', pass: () => reconcileFailedColdBoots(), back: 'provisioning', restorable: false,
-    make: async () => {
-      const id = await gpuBox('failed-start', { started_at: null, stopped_at: new Date(), error_message: NO_AGENT });
+    make: async (org) => {
+      const id = await gpuBox('failed-start', { started_at: null, stopped_at: new Date(), error_message: NO_AGENT }, 1, org);
       await failedCommand(id, 'sandbox.create', NO_AGENT);
       return id;
     } },
@@ -54,19 +54,47 @@ const passes: Array<{ what: string; pass: () => Promise<unknown>; make: () => Pr
     } },
 ];
 
+/** The reasons recorded for a sandbox (host_events is written behind the pass). */
+async function limitEvents(id: string): Promise<string[]> {
+  for (let i = 0; i < 20; i++) {
+    const rows = await pg`SELECT kind FROM host_events WHERE sandbox_id = ${id}`;
+    if (rows.length) return rows.map((r) => r.kind);
+    await Bun.sleep(50);
+  }
+  return [];
+}
+/** Run `pass` up to the org's GPU lock, which is after its own check and its booking, then `meanwhile`, then the rest. */
+async function heldAtTheLock(pass: () => Promise<unknown>, meanwhile: () => Promise<unknown>) {
+  let running: Promise<unknown> = Promise.resolve();
+  await pg.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`sbx-gpus:${ORG}`}))`;
+    running = pass();
+    for (let i = 0; ; i++) {
+      const waits = await pg`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid::bigint = (hashtext(${`sbx-gpus:${ORG}`})::bigint & 4294967295)`;
+      if (waits.length) break;
+      if (i > 200) throw new Error('the pass never asked for the lock');
+      await Bun.sleep(10);
+    }
+    expect(await booked(NEW)).toBe(1);
+    await meanwhile();
+  });
+  await running;
+}
+
 async function clear() {
   await pg`DELETE FROM host_commands WHERE host_id IN (${OLD}, ${NEW})`;
   await pg`DELETE FROM host_events WHERE host_id IN (${OLD}, ${NEW})`;
   await pg`DELETE FROM volume_mounts WHERE org_id = ${ORG}`;
   await pg`DELETE FROM volumes WHERE org_id = ${ORG}`;
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`;
-  await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id IN (${ORG}, ${OTHER}))`;
+  await pg`DELETE FROM sandboxes WHERE org_id IN (${ORG}, ${OTHER})`;
 }
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
-  await pg`UPDATE bauth_organization SET metadata = ${pg.json({ gpuEnabled: true, internal: 'true' })} WHERE id = ${ORG}`;
+  OTHER = await makeOrg(pg);
+  await pg`UPDATE bauth_organization SET metadata = ${pg.json({ gpuEnabled: true, internal: 'true' })} WHERE id IN (${ORG}, ${OTHER})`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`} WHERE id = ${TPL}`;
   OLD = await makeHost(pg, { state: 'draining', region: 'fr-par' });
@@ -88,10 +116,10 @@ afterAll(async () => {
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   await flushAudit();
   await clear();
-  for (const t of ['billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${ORG}`;
+  for (const t of ['billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id IN (${ORG}, ${OTHER})`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id IN (${OLD}, ${NEW})`;
-  await cleanupOrg(pg, ORG).catch(() => {});
+  for (const o of [ORG, OTHER]) await cleanupOrg(pg, o).catch(() => {});
   await pg.end();
 });
 
@@ -112,6 +140,7 @@ for (const { what, pass, make, back, restorable } of passes) {
     expect([ended.state, ended.deleted_at, await booked(NEW)]).toEqual(['failed-start', null, 0]);
     expect(ended.error_message).toContain('this organization is at its GPU limit (2 of 2 in use, this sandbox needs 1)');
     expect(ended.error_message).toContain(restorable ? 'restore-from-backup' : 'create this one again');
+    expect(await limitEvents(id)).toEqual(['gpu_org_limit']);
 
     // No pass comes back to it: not at the limit, nor once a GPU is free.
     for (const p of passes) await p.pass();
@@ -127,11 +156,52 @@ dbTest('two sandboxes reaped together with one GPU left: one comes back, the oth
   limit(1);
   const ids = [await passes[0]!.make(), await passes[0]!.make()];
   await Promise.all([restorePhantomReaped(), restorePhantomReaped()]);
-  await restorePhantomReaped();
   const rows = await Promise.all(ids.map(rowOf));
   expect(rows.map((r) => r.state).sort()).toEqual(['failed-start', 'restoring']);
   expect(rows.find((r) => r.state === 'failed-start').error_message).toContain('GPU limit (1 of 1 in use');
   expect(await booked(NEW)).toBe(1);
+});
+
+for (const { what, pass, make } of passes.slice(0, 3)) {
+  dbTest(`${what}: the last GPU taken after the pass's own check, it ends in that pass and stays ended`, async () => {
+    const others = [await gpuBox('running', { host_id: NEW })];
+    const id = await make();
+    await heldAtTheLock(pass, async () => { others.push(await gpuBox('running', { host_id: NEW })); });
+    const ended = await rowOf(id);
+    expect([ended.state, await booked(NEW)]).toEqual(['failed-start', 0]);
+    expect(ended.error_message).toContain('this organization is at its GPU limit (2 of 2 in use, this sandbox needs 1)');
+    expect(await limitEvents(id)).toEqual(['gpu_org_limit']);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id IN ${pg(others)}`;
+    for (const p of passes) await p.pass();
+    expect(await rowOf(id)).toEqual(ended);
+  });
+
+  dbTest(`${what}: moved by something else after the pass read it, it is left alone and its booking given back`, async () => {
+    const id = await make();
+    await heldAtTheLock(pass, () => pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`);
+    expect(await rowOf(id)).toMatchObject({ state: 'stopped', host_id: OLD });
+    expect(await booked(NEW)).toBe(0);
+  });
+}
+
+dbTest('a later failure of an ended sandbox is a new one: within the limit it is recovered', async () => {
+  const others = [await gpuBox('running', { host_id: NEW }), await gpuBox('running', { host_id: NEW })];
+  const id = await passes[0]!.make();
+  await restorePhantomReaped();
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id IN ${pg(others)}`;
+  await pg`UPDATE sandboxes SET stopped_at = now() WHERE id = ${id}`;
+  await restorePhantomReaped();
+  expect((await rowOf(id)).state).toBe('restoring');
+});
+
+dbTest('more first boots ended at the limit than a pass reads do not hold back another organization', async () => {
+  await gpuBox('running', { host_id: NEW }, 2);
+  // Three passes' worth: the next pass reads 50 rows, and the other organization's is one of 151.
+  await Promise.all(Array.from({ length: 150 }, () => passes[2]!.make()));
+  for (let i = 0; i < 3; i++) await reconcileFailedColdBoots();
+  const id = await passes[2]!.make(OTHER);
+  await reconcileFailedColdBoots();
+  expect((await rowOf(id)).state).toBe('provisioning');
 });
 
 dbTest('a restart whose GPU was taken while the sandbox was stopped fails at once, with the limit as its reason', async () => {

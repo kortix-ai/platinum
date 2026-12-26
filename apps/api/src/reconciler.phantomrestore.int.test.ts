@@ -81,7 +81,9 @@ function eligibilitySql(): string {
   const marksSql = marks.slice(marks.indexOf('sql`') + 4, marks.indexOf('`;'));
   const exclusive = src.slice(src.indexOf('const LIVE_EXCLUSIVE_MOUNT_SQL'));
   const exclusiveSql = exclusive.slice(exclusive.indexOf('sql`') + 4, exclusive.indexOf('`;'));
+  const ended = src.slice(src.indexOf('const GPU_LIMIT_ENDED_SQL'));
   return q
+    .replace(/\$\{GPU_LIMIT_ENDED_SQL\}/g, ended.slice(ended.indexOf('sql`') + 4, ended.indexOf('`;')))
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
     .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
     .replace(/\$\{gpuBootAllowedSql\(\)\}/g, new PgDialect().sqlToQuery(gpuBootAllowedSql()).sql)
