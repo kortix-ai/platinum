@@ -273,6 +273,10 @@ app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A request a client sent this server. One the control plane sends a route in process (a loopback app) is a new
+  // request that never passes here: a route that serves a client differently from the control plane reads this
+  // (api/sandboxes.ts /stop's hot pause, hotPauseStop).
+  c.set('clientRequest', true);
   // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
   filesTimingStart(c, started);
   try {

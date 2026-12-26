@@ -97,10 +97,11 @@ test('a hot resume is a memory restore marked hot_resume; no other start says so
   expect(startRestoreFromResult({ restore: 'disk_only', hotPause: true })).toEqual({ restore: 'disk_only', ramRestored: false });
 });
 
-// Only the public /pause, and the public /stop of an org that opted it in (hotPauseStop), ask for a hot pause.
-// Every stop the control plane makes on its own (idle and auto-stop, budgets, heals, browser expiry and
-// persist, cluster moves) keeps today's full stop, so a box the user did not pause or stop is never left with
-// its memory only in a paused VM.
+// Only the public /pause, and a client's own /stop for an org that opted it in (hotPauseStop), ask for a hot
+// pause. Every stop the control plane makes on its own (idle and auto-stop, budgets, heals, browser expiry and
+// persist, cluster moves, and the stops it sends through /stop in process: a live memory fork's, a schedule's,
+// an agent worker's) keeps today's full stop, so a box the user did not pause or stop is never left with its
+// memory only in a paused VM.
 test('only POST /v1/sandboxes/:id/pause, and /stop through its own opt-in, send the hot pause hint', () => {
   const root = import.meta.dir;
   const files: string[] = [];
@@ -126,9 +127,14 @@ test('only POST /v1/sandboxes/:id/pause, and /stop through its own opt-in, send 
   for (const at of uses) {
     const r = src.lastIndexOf("\n  .post('/:id/", at);
     const body = src.slice(r, at);
-    const reader = routeOf(at) === '/:id/stop' ? 'hotPauseStopSecondsFor(sbx.orgId)' : 'hotPauseSecondsFor(sbx.orgId)';
-    expect(body).toContain(`const hotPauseS = memory === 'keep' ? ${reader} : 0;`);
+    // /stop: only a client's own request (server.ts marks it), never the control plane's in-process stops.
+    expect(body).toContain(routeOf(at) === '/:id/stop'
+      ? "const hotPauseS = memory === 'keep' && c.get('clientRequest') === true ? hotPauseStopSecondsFor(sbx.orgId) : 0;"
+      : "const hotPauseS = memory === 'keep' ? hotPauseSecondsFor(sbx.orgId) : 0;");
   }
+  // The mark is set where a client's request enters, and nowhere else.
+  const marks = files.filter((f) => /set\('clientRequest',/.test(readFileSync(f, 'utf8'))).map((f) => relative(root, f));
+  expect(marks).toEqual(['server.ts']);
 });
 
 test('/stop pauses in place only for an org with the grant, the flag and its own opt-in', () => {

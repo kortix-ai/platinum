@@ -20,7 +20,7 @@ class FakeCP:
     def __init__(self, *, flag=None, window=None, hot=True, miss=0, spill_saved=True, has_flag=True,
                  patch_answer_old=None, patch_fails_after=False, runs_on_delete=False, overrides_hidden=False,
                  hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3,
-                 stop_opt_in=None, stop_disk_only=False):
+                 stop_opt_in=None, stop_disk_only=False, knows_stop_field=True, set_put_back_fails=False):
         f = tempfile.NamedTemporaryFile("w", delete=False)
         f.write("operator-key")
         f.close()
@@ -30,6 +30,8 @@ class FakeCP:
         if stop_opt_in is not None:
             self.entry[c.STOP_FIELD] = stop_opt_in
         self.stop_disk_only = stop_disk_only   # a /stop that saved only the disk (memory_saved false)
+        self.knows_stop_field = knows_stop_field  # False: an API that predates the opt-in refuses the field
+        self.set_put_back_fails = set_put_back_fails
         self.hot, self.miss, self.spill_saved, self.has_flag = hot, miss, spill_saved, has_flag
         self.hot_resume, self.wrong_restore, self.delete_fails = hot_resume, wrong_restore, delete_fails
         self.gets_to_spill = gets_to_spill
@@ -65,6 +67,11 @@ class FakeCP:
             self.flag = None
             return 200, {"ok": True}, 3
         if base == f"/internal/admin/org-overrides/{ORG}":
+            fields = list((body.get("set") or {})) + list(body.get("unset") or [])
+            if not self.knows_stop_field and c.STOP_FIELD in fields:
+                return 400, {"error": f'field "{c.STOP_FIELD}" is not patchable'}, 3
+            if self.set_put_back_fails and self.patches >= 1:
+                return 500, {"error": "boom"}, 3
             self.patches += 1
             old = dict(self.entry)
             for k, v in (body.get("set") or {}).items():
@@ -340,6 +347,26 @@ class HotPauseStopCheck(unittest.TestCase):
     def test_no_operator_credential_skips(self):
         with self.assertRaises(Skip):
             run_stop(FakeCP(key=False))
+
+    def test_an_api_without_the_opt_in_skips_and_changes_nothing(self):
+        cp = FakeCP(knows_stop_field=False)
+        with self.assertRaises(Skip):
+            run_stop(cp)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+        self.assertFalse([x for x in cp.calls if x[0] == "PUT"])
+
+    def test_put_back_is_one_patch_of_both_fields(self):
+        cp = FakeCP(window=30)
+        run_stop(cp)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5})
+        last = [x for x in cp.calls if x[0] == "PATCH"][-1]
+        self.assertEqual(last[2], {"set": {c.FIELD: 30}, "unset": [c.STOP_FIELD]})
+
+    def test_a_failed_put_back_fails_the_check(self):
+        with self.assertRaises(Fail) as e:
+            run_stop(FakeCP(set_put_back_fails=True))
+        self.assertIn("not put back", str(e.exception))
 
 
 if __name__ == "__main__":

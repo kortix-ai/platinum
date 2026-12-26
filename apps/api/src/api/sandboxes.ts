@@ -5311,7 +5311,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -11562,8 +11562,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // back to running.  A statement snapshot must now see either running with
     // no new command, or stopping with its pending stop command -- never half.
     // An org granted a hot pause that also opted its /stop in (hotPauseStop, hotPause.ts) pauses in place here
-    // as on /pause: its client's stop() is its pause. 0 for every other org and for a discard.
-    const hotPauseS = memory === 'keep' ? hotPauseStopSecondsFor(sbx.orgId) : 0;
+    // as on /pause: its client's stop() is its pause. Only a client's own request (server.ts marks each one it
+    // receives): every stop the control plane sends itself through this route in process (a live memory fork's
+    // stop, a schedule's stop, an agent worker's stop, a compat route's) builds its own request, carries no mark
+    // and stops in full. 0 for every other org and for a discard.
+    const hotPauseS = memory === 'keep' && c.get('clientRequest') === true ? hotPauseStopSecondsFor(sbx.orgId) : 0;
     const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard', hotPauseS } });
     if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id); // transaction committed before cache invalidation and host wake

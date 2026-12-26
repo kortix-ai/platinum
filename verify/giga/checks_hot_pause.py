@@ -312,13 +312,21 @@ def hot_pause_stop(ctx):
     flag_put = override_set = done = False
     since = time.time() - 5
     try:
-        flag_put = True  # before the PUT: one that lands and then errors is still put back
-        _put_flag(ctx, admin, True)
-        override_set = True
-        r = _override(ctx, admin, org, {"set": {FIELD: WINDOW_S, STOP_FIELD: True}})
+        # The grant first: an API that predates the opt-in refuses the field, and the check skips with nothing
+        # changed. A grant without the flag does nothing.
+        override_set = True  # before the PATCH: one that lands and then errors is still put back
+        try:
+            r = _override(ctx, admin, org, {"set": {FIELD: WINDOW_S, STOP_FIELD: True}})
+        except Fail as e:
+            if f'"{STOP_FIELD}" is not patchable' in str(e):
+                override_set = False  # refused whole: nothing was written
+                raise Skip(f"{STOP_FIELD} is not an org override of this API: it predates the /stop opt-in") from e
+            raise
         got = r.get("entry") or {}
         if got.get(FIELD) != WINDOW_S or got.get(STOP_FIELD) is not True:
             raise Fail(f"PATCH org-overrides set {FIELD}={WINDOW_S} {STOP_FIELD}=true, the entry reads {got}")
+        flag_put = True  # before the PUT: one that lands and then errors is still put back
+        _put_flag(ctx, admin, True)
         t_set = time.monotonic()
         sid, _ = ctx.create()
         ctx.exec(sid, "echo kept > /root/hp.txt && sync")
@@ -328,6 +336,8 @@ def hot_pause_stop(ctx):
         for i in range(PAUSE_TRIES):
             pid = ctx.exec(sid, COUNTER)[0].strip()
             _sleep(ctx, 0.3)
+            if ctx.exec(sid, f"kill -0 {pid} && echo alive")[0].strip() != "alive":
+                raise Fail(f"the counter process {pid} died before any stop: the check's own probe, not the hot pause")
             b, ms = _stop(ctx, sid)
             if b.get("memory_saved") is False:
                 raise Fail(f"a /stop with the opt-in answered memory_saved false: {b}")
@@ -358,13 +368,11 @@ def hot_pause_stop(ctx):
     finally:
         problems = []
         if override_set:
+            # One PATCH, set and unset together (applied as one write): both fields back as they were, or neither.
             put = {k: entry[k] for k in (FIELD, STOP_FIELD) if k in entry}
             gone = [k for k in (FIELD, STOP_FIELD) if k not in entry]
             try:
-                if put:
-                    _override(ctx, admin, org, {"set": put})
-                if gone:
-                    _override(ctx, admin, org, {"unset": gone})
+                _override(ctx, admin, org, {**({"set": put} if put else {}), **({"unset": gone} if gone else {})})
             except Fail as e:
                 problems.append(f"the org overrides {FIELD}/{STOP_FIELD} were not put back: {e}")
         if flag_put:
