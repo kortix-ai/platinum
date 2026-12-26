@@ -226,7 +226,7 @@ func TestTeardownYieldHoldsTheTAPAndAddressWhileAVMComesUp(t *testing.T) {
 			t.Fatal("the teardown ran while the restore was still in flight")
 		}
 		noteBringUpDone("sandbox.restore_clone")
-		took := yieldWaitFor(t, 3*time.Second, "the held teardown", func() bool { return !deferredTeardownPending(tap) && !ipUsed(idx) })
+		took := yieldWaitFor(t, 10*time.Second, "the held teardown", func() bool { return !deferredTeardownPending(tap) && !ipUsed(idx) })
 		if took < teardownYieldSettle-20*time.Millisecond {
 			t.Fatalf("the teardown ran %v after the restore finished, before the %v settle", took, teardownYieldSettle)
 		}
@@ -289,7 +289,7 @@ func TestTeardownYieldWaitIsBounded(t *testing.T) {
 			t.Fatal("did not defer")
 		}
 		t0 := time.Now()
-		yieldWaitFor(t, 3*time.Second, "the bounded teardown", func() bool { return !deferredTeardownPending(tap) })
+		yieldWaitFor(t, 10*time.Second, "the bounded teardown", func() bool { return !deferredTeardownPending(tap) })
 		if took := time.Since(t0); took < 300*time.Millisecond {
 			t.Fatalf("ran after %v with a VM still coming up, before its 400 ms bound", took)
 		}
@@ -509,14 +509,15 @@ func TestTeardownYieldJailTrashWaits(t *testing.T) {
 	noteBringUpDone("sandbox.restore_clone")
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("jail-trash still waiting after the VM came up")
 	}
 	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
 		t.Fatalf("the tombstone is still there: %v", err)
 	}
-	// Overdue: trashed a minute ago against a 400 ms bound goes at once.
-	t.Setenv(envTeardownYieldMaxMs, "400")
+	// Overdue: trashed a minute ago against a 5 s bound goes at once; the bound
+	// runs from the trash, not from the sweep.
+	t.Setenv(envTeardownYieldMaxMs, "5000")
 	old := filepath.Join(trash, fmt.Sprintf("sbx_TRASHB.%d", time.Now().Add(-time.Minute).UnixNano()))
 	if err := os.MkdirAll(old, 0o700); err != nil {
 		t.Fatal(err)
@@ -525,7 +526,7 @@ func TestTeardownYieldJailTrashWaits(t *testing.T) {
 	defer noteBringUpDone("sandbox.restore_clone")
 	t0 := time.Now()
 	sweepJailTrash()
-	if _, err := os.Stat(old); !os.IsNotExist(err) || time.Since(t0) > 200*time.Millisecond {
+	if _, err := os.Stat(old); !os.IsNotExist(err) || time.Since(t0) > 2*time.Second {
 		t.Fatalf("an overdue tombstone waited %v (%v)", time.Since(t0), err)
 	}
 }

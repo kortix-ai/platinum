@@ -297,30 +297,35 @@ func (j *deferredTeardown) takeLocked() {
 }
 
 // runDeferredTeardown does what teardownVM would have: the TAP, then the address.
+// The job leaves the registry and wakes its claimers however the TAP's teardown
+// ends: a start waiting on it in claim must never wait for ever.
 func runDeferredTeardown(j *deferredTeardown, why string) {
 	t0 := time.Now()
+	var tNet time.Duration
+	defer func() {
+		tdy.mu.Lock()
+		if tdy.byTap[j.tap] == j {
+			delete(tdy.byTap, j.tap)
+		}
+		if tdy.byIP[j.ipIdx] == j {
+			delete(tdy.byIP, j.ipIdx)
+		}
+		tdy.mu.Unlock()
+		if j.ipIdx >= 0 {
+			ipMu.Lock()
+			delete(deferredIPs, j.ipIdx)
+			delete(usedIPs, j.ipIdx)
+			ipMu.Unlock()
+		}
+		close(j.done)
+		_, inFlight := bringUpQuiet(time.Now())
+		log.Printf("[perf] %s teardown-deferred waited=%dms net=%dms why=%s bringups=%d (released ip=%s tap=%s)",
+			j.sandboxID, t0.Sub(j.queued).Milliseconds(), tNet.Milliseconds(), why, inFlight, j.ip, j.tap)
+	}()
 	if j.tap != "" {
 		teardownTAPBehindStarts(j.tap)
 	}
-	tNet := time.Now().Sub(t0)
-	tdy.mu.Lock()
-	if tdy.byTap[j.tap] == j {
-		delete(tdy.byTap, j.tap)
-	}
-	if tdy.byIP[j.ipIdx] == j {
-		delete(tdy.byIP, j.ipIdx)
-	}
-	tdy.mu.Unlock()
-	if j.ipIdx >= 0 {
-		ipMu.Lock()
-		delete(deferredIPs, j.ipIdx)
-		delete(usedIPs, j.ipIdx)
-		ipMu.Unlock()
-	}
-	close(j.done)
-	_, inFlight := bringUpQuiet(time.Now())
-	log.Printf("[perf] %s teardown-deferred waited=%dms net=%dms why=%s bringups=%d (released ip=%s tap=%s)",
-		j.sandboxID, t0.Sub(j.queued).Milliseconds(), tNet.Milliseconds(), why, inFlight, j.ip, j.tap)
+	tNet = time.Since(t0)
 }
 
 // claim runs j now if nothing has started it, else waits for whoever has.
