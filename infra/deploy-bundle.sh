@@ -246,8 +246,13 @@ rsync -aq --delete \
 # a create carrying Kortix's env (p50 68 KB, max 205 KB) paid ~3 extra round
 # trips per large write: a 68 KB query on an idle connection took 48-52 ms
 # against 14 ms warm on prod (2026-10-29), and 14 ms idle with this set.
-printf 'net.ipv4.tcp_slow_start_after_idle = 0\n' > /etc/sysctl.d/90-platinum-cp-net.conf
-sysctl -q -p /etc/sysctl.d/90-platinum-cp-net.conf || echo "  (tcp_slow_start_after_idle not settable here — continuing)"
+#
+# A blue-green swap closes the outgoing colour's SO_REUSEPORT listener. With the
+# kernel default (0) a connection still in its accept queue is reset; with 1 the
+# kernel moves it to the peer listener. A handover loop under load lost
+# connections in 16 of 300 handovers at 0 and in none of 300 at 1 (2026-11-06).
+printf 'net.ipv4.tcp_slow_start_after_idle = 0\nnet.ipv4.tcp_migrate_req = 1\n' > /etc/sysctl.d/90-platinum-cp-net.conf
+sysctl -q -p /etc/sysctl.d/90-platinum-cp-net.conf || echo "  (a CP net sysctl is not settable here — continuing)"
 # Host-agent binaries are only present when built (PT_NO_BUILD unset, or a prior
 # local build). A CP-only deploy (e.g. CI checkout with no dist/) ships no
 # binaries — keep the CP's existing ones (rsync '--filter protect dist' above

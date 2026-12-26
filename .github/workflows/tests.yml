@@ -450,6 +450,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
+      - name: keep a closed reuseport listener's queue, as the control plane does
+        # infra/deploy-bundle.sh sets this on every CP. selfHeal.reuseport.int.test.ts needs it.
+        run: sudo sysctl -w net.ipv4.tcp_migrate_req=1
       - name: install
         working-directory: apps/api
         run: bun install
