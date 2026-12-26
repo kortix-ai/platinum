@@ -7,10 +7,10 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/feedback';
 import { axisTop, fmtAt, fmtBytes, fmtMs, fmtSpan, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
-import { Chart } from './chart';
+import { Chart, type Dot } from './chart';
 import { useSaved } from './use-saved';
 
-const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
+export const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
 export const OVER: Record<Range, string> = { '1h': 'last hour', '6h': 'last 6 hours', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days' };
 
 /** With `on` false nothing is asked. `off`: this API has no such numbers. */
@@ -26,7 +26,7 @@ const rate = (p: { requests: number; errors: number }) => (p.requests ? (100 * p
 const stepOf = (ms: number) => (ms >= 3_600_000 ? `${ms / 3_600_000} h` : `${ms / 60_000} min`);
 const most = (points: Visit[], ...of: Array<(p: Visit) => number | null>) => Math.max(0, ...points.flatMap((p) => of.map((f) => f(p) ?? 0)));
 
-export function RequestCharts({ data, asking, problem, reload, range, picked, onPick }: { data?: Visits; asking: boolean; problem: Problem | null; reload: () => void; range: Range; picked?: Span | null; onPick?: (s: Span) => void }) {
+export function RequestCharts({ data, asking, problem, reload, range, slow, picked, onPick }: { data?: Visits; asking: boolean; problem: Problem | null; reload: () => void; range: Range; /** The slowest requests that can be opened. */ slow?: Dot[]; picked?: Span | null; onPick?: (s: Span) => void }) {
   const [at, setAt] = useState<number | null>(null);
   if (!data) {
     if (asking) return <section aria-label="Requests" aria-busy><Skeleton height={236} /><div className="ob-charts"><Skeleton height={158} /><Skeleton height={158} /><Skeleton height={158} /></div></section>;
@@ -38,7 +38,7 @@ export function RequestCharts({ data, asking, problem, reload, range, picked, on
   const counted = now && points.length > 1 && now.t + data.step > to ? points.slice(0, -1) : points;
   return (
     <section aria-label="Requests" className="ob-requests" aria-busy={asking}>
-      <Chart {...shared} named label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
+      <Chart {...shared} named dots={slow && { label: 'Slow requests', all: slow }} label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
         series={[{ label: 'p95', value: (p) => p.p95 }, { label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p99', look: 'dashed', value: (p) => p.p99 }]} />
       <div className="ob-charts">
         <Chart {...shared} points={counted} label="Requests" fmt={many} max={axisTop(most(points, (p) => p.requests), 10)} whole={{ values: [total.requests] }}

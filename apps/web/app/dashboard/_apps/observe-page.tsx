@@ -10,9 +10,11 @@ import { ArrowLeft, X } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { fmtSpan, NO_FILTER, RANGES, vmName, type LogFilter, type Range, type Span } from '@/lib/appObserve';
 import { runsInVm, type App } from '@/lib/apps';
+import type { Trace } from '@/lib/appTraces';
 import { RequestCharts, useRequests } from './observe-charts';
 import { ObserveLogs, useLogSearch } from './observe-logs';
-import { Traces } from './trace-list';
+import { TraceDrawer } from './trace-drawer';
+import { Traces, useSlow } from './trace-list';
 import './observe.css';
 
 export function ObservePage(props: { app: App; only: boolean; vmLog: ReactNode }) {
@@ -29,6 +31,8 @@ function Observed({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactN
   const settled = { ...filter, q };
   const search = useLogSearch(app.id, settled, range, span, live && !span);
   const requests = useRequests(app.id, range, filter.vm, !only);
+  const [trace, setTrace] = useState<Trace | null>(null);
+  const slow = useSlow(app.id, range, filter.vm, !requests.off, setTrace);
 
   if (inVm) return <><Button className="mb-4" onClick={() => setInVm(false)}><ArrowLeft aria-hidden />Saved logs</Button>{vmLog}</>;
   const unsaved = search.problem?.kind === 'off' && !search.page;
@@ -41,8 +45,9 @@ function Observed({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactN
         {span && <Chip clear="Clear the picked time" onClear={() => setSpan(null)}>{fmtSpan(span, Date.now())}</Chip>}
         {filter.vm && !requests.off && <Chip clear="Show every VM" onClear={() => setFilter({ ...filter, vm: '' })}>VM {vmName(filter.vm)}</Chip>}
       </Bar>
-      {!requests.off && <RequestCharts {...requests} range={range} picked={span} onPick={unsaved ? undefined : pick} />}
-      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={wide} onLogs={(f, during) => { setFilter({ ...NO_FILTER, ...f }); pick(during); }} />}
+      {!requests.off && <RequestCharts {...requests} range={range} slow={slow} picked={span} onPick={unsaved ? undefined : pick} />}
+      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={wide} onOpen={setTrace} />}
+      <TraceDrawer app={app} t={trace} onClose={() => setTrace(null)} onLogs={(f, during) => { setFilter({ ...NO_FILTER, ...f }); pick(during); }} />
       {unsaved ? vmLog : (
         <ObserveLogs app={app} only={only} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={pick} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={wide} onVmLog={() => setInVm(true)}
           onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); pick([l.t - 30_000, l.t + 30_000]); }} />

@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
+import { Chart } from '../app/dashboard/_apps/chart';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
 import { Request } from '../app/dashboard/_apps/trace-drawer';
@@ -23,18 +24,20 @@ const refused = (status: number, code = '') => Object.assign(new Error(code), { 
 const q = (p: string) => Object.fromEntries(new URL(p, 'http://x').searchParams);
 
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
-async function open(traces: (q: Record<string, string>, signal?: AbortSignal) => any, run: (p: Page & { asked: Array<Record<string, string>>; rows: () => string[]; list: () => any; pick: (label: string, value: string) => Promise<void> }) => Promise<void>, app = APP, tab: 'observability' | 'logs' = 'observability') {
-  const asked: Array<Record<string, string>> = [];
+async function open(traces: (q: Record<string, string>, signal?: AbortSignal) => any, run: (p: Page & { asked: Array<Record<string, string>>; slow: Array<Record<string, string>>; rows: () => string[]; list: () => any; pick: (label: string, value: string) => Promise<void> }) => Promise<void>, app = APP, tab: 'observability' | 'logs' = 'observability', chart: { slow?: any[]; visits?: any } = {}) {
+  const asked: Array<Record<string, string>> = [], slow: typeof asked = [];
   const get = async (path: string, o?: { signal?: AbortSignal }) => {
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
+    if (u.pathname.endsWith('/traces') && u.searchParams.get('limit') === '50') { slow.push(q(path)); return page(chart.slow ?? []); }   // for the chart, not the list
+    if (u.pathname.endsWith('/requests') && chart.visits) return chart.visits;
     if (u.pathname === '/v1/apps/app_1/traces') { asked.push(q(path)); return traces(q(path), o?.signal); }
     return u.pathname.endsWith('/logs/search') ? { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: null } : [];
   };
   await mount({ get }, <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>, async (p) => {
     const list = () => p.node.querySelector('.tr');
     await run({
-      ...p, asked, list, rows: () => [...p.node.querySelectorAll('.tr-row')].map((r: any) => [...r.children].slice(1, 4).map((c: any) => c.textContent).join('|')),
+      ...p, asked, slow, list, rows: () => [...p.node.querySelectorAll('.tr-row')].map((r: any) => [...r.children].slice(1, 4).map((c: any) => c.textContent).join('|')),
       pick: async (label, value) => {
         const s = p.node.querySelector(`select[aria-label="${label}"]`);
         assert.ok(s, `no select ${label}`);
@@ -88,7 +91,29 @@ test('the VM picked for the page is theirs too, and the view of the logs alone a
     await pick('VM', VM); assert.equal(asked.at(-1)!.vm, VM);
     await press(/Show every VM/); assert.equal(asked.at(-1)!.vm, undefined);
   }, { ...APP, vms: [...APP.vms!, { id: `${VM}2`, state: 'running' }] } as App);
-  await open(() => page([req(1)]), async ({ asked, list }) => assert.deepEqual([list(), asked.length], [null, 0]), APP, 'logs');
+  await open(() => page([req(1)]), async ({ asked, slow, list }) => assert.deepEqual([list(), asked.length, slow.length], [null, 0, 0]), APP, 'logs');
+});
+
+test('slow requests are dots on the latency chart; one the axis does not reach says so', async () => {
+  const visits = { from: iso(NOW - 3_600_000), to: iso(NOW), step_s: 60, total: {}, releases: [], points: [{ t: iso(NOW - 600_000), requests: 9, p50_ms: 40, p95_ms: 900, p99_ms: 1900 }] };
+  await open(() => page([req(1)]), async ({ node, slow, pick }) => {
+    const dots = [...node.querySelectorAll('.ap-spot')];
+    assert.deepEqual(dots.map((d: any) => [d.getAttribute('aria-label').replace(/ at .*/, ''), d.hasAttribute('data-over')]), [['GET /r12, 1.20 s', false], ['GET /r31, 3.10 s', true]], 'the slowest on top, none from outside the chart');
+    assert.equal(node.querySelectorAll('.ap-chart')[0].contains(dots[0]), true); assert.match(node.querySelector('.ap-chart figcaption').textContent, /Slow requests/); assert.equal(dots[0].tabIndex, -1);
+    assert.deepEqual([slow.length, slow[0].min_ms, slow[0].sort], [1, '1000', 'slow']);
+    await pick('VM', VM); assert.equal(slow.at(-1)!.vm, VM);
+  }, { ...APP, vms: [...APP.vms!, { id: `${VM}2`, state: 'running' }] } as App, 'observability', { visits, slow: [req(31), req(12), req(40, { t: iso(NOW - 7_200_000) })] });
+  await open(() => page([req(1)]), async ({ node }) => assert.doesNotMatch(node.querySelector('.ap-chart').textContent, /Slow requests/), APP, 'observability', { visits });
+});
+
+test('a dot opens what it stands for, and is no part of picking a time', async () => {
+  const opened: string[] = [], picked: Span[] = [];
+  const dots = { label: 'Slow', all: [{ key: 'a', t: 5, v: 1, label: 'one', onOpen: () => opened.push('a') }] };
+  await mount({}, <Chart label="Latency" over="now" points={[{ t: 1 }]} from={0} to={10} max={2} series={[{ value: () => 1 }]} fmt={String} at={null} onAt={() => {}} onPick={(s) => picked.push(s)} dots={dots} />, async ({ node }) => {
+    const dot = node.querySelector('.ap-spot');
+    assert.equal(node.querySelector('.ap-plot').contains(dot), false);
+    await act(async () => dot.click()); assert.deepEqual([opened, picked], [['a'], []]);
+  });
 });
 
 test('nothing matches a filter: it can be cleared', async () => {

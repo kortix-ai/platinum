@@ -22,6 +22,7 @@ MARKERS = (
     "Show only the logs",
     "Add OpenTelemetry and deploy to see each request, step by step.",
     "Its first step has not arrived. These are the steps so far.",
+    "Slow requests",
 )
 
 

@@ -8,11 +8,13 @@ import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
-import { fmtAt, fmtSpan, problemOf, rangeBackTo, RANGES, readSaved, vmName, type LogFilter, type Problem, type Range, type Span } from '@/lib/appObserve';
+import { fmtAt, fmtSpan, problemOf, rangeBackTo, RANGES, readSaved, vmName, type Problem, type Range, type Span } from '@/lib/appObserve';
 import { ANY_TRACE, ARRIVING, fmtTook, SLOW_MS, tracePage, tracesFiltered, tracesPath, withMoreTraces, type Trace, type TraceFilter, type TracePage } from '@/lib/appTraces';
 import { errText, type App } from '@/lib/apps';
+import type { Dot } from './chart';
+import { EVERY } from './observe-charts';
 import { useApps } from './parts';
-import { TraceDrawer } from './trace-drawer';
+import { useSaved } from './use-saved';
 import './traces.css';
 
 type Found = { key: string; page?: TracePage; problem: Problem | null; asking: boolean; further: boolean; /** With nothing found: is any trace kept at all? */ ever?: boolean };
@@ -71,8 +73,16 @@ function useTraces(app: string, filter: TraceFilter, range: Range, span: Span | 
   return { ...s, asking: s.asking || s.key !== key, more, retry: () => setTurn((n) => n + 1) };
 }
 
-export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
-  const [open, setOpen] = useState<Trace | null>(null);
+/** The slowest requests of a range, for the latency chart; the list has them too, under `Over 1 s`. None is no fault: the
+ *  list says what is wrong. An app without any is asked seldom. */
+export function useSlow(app: string, range: Range, vm: string, on: boolean, onOpen: (t: Trace) => void): Dot[] {
+  const { data } = useSaved(JSON.stringify(['slow', app, range, vm]), on ? () => tracesPath(app, { ...ANY_TRACE, show: 'slow', vm }, { span: null, range, now: Date.now() }, 50) : null,
+    (raw) => tracePage(raw)?.traces, (d) => d ? (d.length ? EVERY[range] : 300_000) : null);
+  // The slowest is the last: on top.
+  return (data ?? []).flatMap((t) => (t.ms == null ? [] : [{ key: t.key, t: t.t, v: t.ms, label: `${t.title || 'Unknown request'}, ${fmtTook(t.ms)} at ${fmtAt(t.t, Date.now(), true)}`, onOpen: () => onOpen(t) }])).reverse();
+}
+
+export function Traces({ app, range, span, vm, onRange, onOpen }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onOpen: (t: Trace) => void }) {
   const [filter, setFilter] = useState<TraceFilter>(ANY_TRACE), asked = { ...filter, vm };
   const { page, problem, asking, further, ever, more, retry } = useTraces(app.id, asked, range, span);
   const set = (f: Partial<TraceFilter>) => setFilter({ ...filter, ...f });
@@ -103,7 +113,7 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
         {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
       </p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
-        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={setOpen} />)}
+        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={onOpen} />)}
       </ul>}
       {!traces.length && page && !asking && <div className="ob-none tr-none">
         <p>{tracesFiltered(filter) ? 'No requests match.' : 'No requests in this time.'}</p>
@@ -111,7 +121,6 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
           : (span || RANGES[all] > RANGES[range]) && <Button size="sm" onClick={() => onRange(all)}>Show everything kept</Button>}
       </div>}
       {traces.length > 0 && page?.older && <Button size="sm" className="tr-more" loading={further} onClick={more}>Show more</Button>}
-      <TraceDrawer app={app} t={open} onClose={() => setOpen(null)} onLogs={onLogs} />
     </section>
   );
 }

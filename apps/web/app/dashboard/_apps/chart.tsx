@@ -10,6 +10,9 @@ import { fmtAt, type Span } from '@/lib/appObserve';
 /** One line. Where there are several, `label` names each, and a `look` keeps the others behind the one that matters. */
 export type Series<P> = { value: (p: P) => number | null; label?: string; look?: 'quiet' | 'dashed' };
 
+/** One of what the lines are made of: a request that was slow. */
+export type Dot = { key: string; t: number; v: number; label: string; onOpen: () => void };
+
 /** Something that happened: a release. */
 export type Mark = { t: number; label: string };
 
@@ -29,7 +32,7 @@ function placed(marks: Array<Mark & { at: number }>): Array<Mark & { at: number;
   return out;
 }
 
-export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, picked, onPick, at, onAt }: {
+export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, dots, picked, onPick, at, onAt }: {
   label: string;
   /** The range in words, for a screen reader: `last hour`. */
   over: string;
@@ -42,6 +45,8 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   whole?: { values: Array<number | null>; note?: string };
   /** `named` writes their labels too. */
   marks?: Mark[]; named?: boolean;
+  /** Each opens on a click. Not a stop for Tab: whoever draws them also lists them. */
+  dots?: { label: string; all: Dot[] };
   /** The time picked, here or elsewhere on the page. */
   picked?: Span | null; onPick?: (s: Span) => void;
   /** The moment read out; null is the latest. */
@@ -96,6 +101,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
     else if (next != null && seen.length) { e.preventDefault(); onAt(seen[Math.min(last, Math.max(0, next))].t); }
   };
   const left = cur ? `${(x(cur.t) / W) * 100}%` : 0, shown = drawn ?? picked, pct = (t: number) => (Math.min(W, Math.max(0, x(t))) / W) * 100;
+  const spots = dots?.all.filter((d) => d.t >= from && d.t <= to) ?? [];
   return (
     <figure className="ap-chart">
       <figcaption>
@@ -106,22 +112,30 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
             {values[k] != null ? fmt(values[k]) : all ? '' : 'No sample'}{k === series.length - 1 && after && <small> {after}</small>}
           </span>
         ))}
+        {spots.length > 0 && <span className="ap-chart-v"><i className="ap-chart-key" data-look="spot" aria-hidden /><small>{dots!.label}</small></span>}
         <span className="ap-chart-t tabular-nums">{when}</span>
       </figcaption>
-      {/* A slider over the samples, so a screen reader says each one it is moved to. */}
-      <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}, peak ${fmt(peak)}`}
-        aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={all ? `${said}, ${over}` : cur ? `${said} at ${clock(cur.t)}` : said}
-        onPointerMove={move} onPointerDown={down} onPointerUp={() => done(true)} onPointerCancel={() => done(false)} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
-        {shown && shown[1] > from && shown[0] < to && <span className="ap-picked" style={{ left: `${pct(shown[0])}%`, width: `${pct(shown[1]) - pct(shown[0])}%` }} />}
-        {placed(marks.filter((m) => m.t >= from && m.t <= to).map((m) => ({ ...m, at: pct(m.t) }))).map((m) => (
-          <span key={m.t} className="ap-mark tabular-nums" data-left={m.left || undefined} style={{ left: `${m.at}%` }} aria-hidden>{named && m.said && m.label}</span>
-        ))}
-        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden>
-          {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="square" vectorEffect="non-scaling-stroke" />)}
-        </svg>
-        {at != null && sampled && <span className="ap-cross" style={{ left }} />}
-        {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `${(y(v) / H) * 100}%` }} />)}
-        <span className="ap-max tabular-nums" aria-hidden>{fmt(max)}</span>
+      <div className="ap-plotted">
+        {/* A slider over the samples, so a screen reader says each one it is moved to. */}
+        <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}, peak ${fmt(peak)}`}
+          aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={all ? `${said}, ${over}` : cur ? `${said} at ${clock(cur.t)}` : said}
+          onPointerMove={move} onPointerDown={down} onPointerUp={() => done(true)} onPointerCancel={() => done(false)} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
+          {shown && shown[1] > from && shown[0] < to && <span className="ap-picked" style={{ left: `${pct(shown[0])}%`, width: `${pct(shown[1]) - pct(shown[0])}%` }} />}
+          {placed(marks.filter((m) => m.t >= from && m.t <= to).map((m) => ({ ...m, at: pct(m.t) }))).map((m) => (
+            <span key={m.t} className="ap-mark tabular-nums" data-left={m.left || undefined} style={{ left: `${m.at}%` }} aria-hidden>{named && m.said && m.label}</span>
+          ))}
+          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden>
+            {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="square" vectorEffect="non-scaling-stroke" />)}
+          </svg>
+          {at != null && sampled && <span className="ap-cross" style={{ left }} />}
+          {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `${(y(v) / H) * 100}%` }} />)}
+          <span className="ap-max tabular-nums" aria-hidden>{fmt(max)}</span>
+        </div>
+        {/* Beside the slider, for what is in a slider cannot be reached. One over the top of the axis points up from it. */}
+        {spots.length > 0 && <div className="ap-spots">{spots.map((d) => (
+          <button key={d.key} type="button" tabIndex={-1} className="ap-spot" data-over={d.v > max || undefined} style={{ left: `${pct(d.t)}%`, top: `${(y(d.v) / H) * 100}%` }}
+            aria-label={d.label} title={d.label} onClick={d.onOpen} />
+        ))}</div>}
       </div>
       <div className="ap-axis tabular-nums" aria-hidden><span>{clock(from)}</span><span>{clock(to)}</span></div>
     </figure>

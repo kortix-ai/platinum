@@ -80,6 +80,15 @@
 .ap-mark[data-left] { transform: translateX(-100%); border-left: 0; border-right: 1px dashed var(--dx-line-strong); padding: 3px 4px 0 0; }
 .ap-chart-key[data-look] { border-color: var(--dx-muted); }
 .ap-chart-key[data-look='dashed'] { border-top-style: dotted; }
+.ap-chart-key[data-look='spot'] { width: 7px; height: 7px; margin-left: 2px; border: 0; background: var(--dx-orange); transform: rotate(45deg); }
+.ap-plotted { position: relative; }
+/* Only the spots take the pointer: the rest is the chart's. */
+.ap-spots { position: absolute; inset: 1px 0; pointer-events: none; }
+.ap-spot { position: absolute; width: 24px; height: 24px; margin: -12px; padding: 0; border: 0; background: none; pointer-events: auto; cursor: pointer; }
+.ap-spot::before { content: ''; position: absolute; inset: 8px; background: var(--dx-orange); box-shadow: 0 0 0 2px var(--dx-page); transform: rotate(45deg); }
+.ap-spot[data-over]::before { inset: 4px 7px 12px; transform: none; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.ap-spot:hover { z-index: 1; }
+.ap-spot:hover::before { background: var(--dx-text); }
 .ap-max { position: absolute; top: 3px; left: 0; padding-right: 4px; font-size: 11px; line-height: 14px; color: var(--dx-muted); background: var(--dx-page); pointer-events: none; }
 .ap-cross { position: absolute; inset-block: 0; width: 1px; background: var(--dx-line-strong); pointer-events: none; }
 .ap-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; background: var(--dx-text); box-shadow: 0 0 0 2px var(--dx-page); pointer-events: none; }

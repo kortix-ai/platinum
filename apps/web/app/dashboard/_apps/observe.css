@@ -68,6 +68,8 @@ html.pt-boot-light .ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color:
 @media (max-width: 767px) {
   .ob-bar > .ui-segmented { width: 100%; }
   .ob-bar > .ui-segmented > .ui-segment { flex: 1; justify-content: center; padding: 0 4px; }
+  /* Two rows, always: the lines, and what the dots are. */
+  .ob-requests figcaption:has([data-look='spot']) { height: 44px; flex-wrap: wrap; }
   .ob-log-bar .ap-log-find { flex-basis: 100%; }
   .ob-log-bar .ap-log-find input { font-size: 16px; }
   .ob-line { grid-template-columns: auto auto 1fr; padding-block: 5px; }
