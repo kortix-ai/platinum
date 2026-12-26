@@ -18,7 +18,7 @@ Create a template with `"global": true` to make it visible to every organization
 
 ```bash
 # on the control plane, in /opt/platinum/infra/compose
-ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/templates/from-image \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"name":"pt-base","image":"python:3.12-slim","global":true}'
