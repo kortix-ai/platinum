@@ -96,17 +96,17 @@ test('a GPU host supplies its raw RAM only, whatever the ratio', async () => {
   resetRegionSupplyCache();
 });
 
-test('GPUs: the share of the region binds only where several hosts have some', async () => {
-  cfgRows = [{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'ultra' } } }];
-  await loadConfig();
-  const cap = async (...gpuHosts: number[]) => {
+test('GPUs: the configured limit holds on a small fleet, no share of the region cuts it', async () => {
+  const cap = async (org: Record<string, unknown>, ...gpuHosts: number[]) => {
+    cfgRows = [{ key: 'limits.org_overrides', value: { [ORG]: org } }];
+    await loadConfig();
     hostRows = [host(), ...gpuHosts.map((gpu_total) => ({ ...host(), gpu_total }))];
     resetRegionSupplyCache();
     return effectiveOrgPool(ORG, await regionSupply()).maxTotalGpus;
   };
-  expect(await cap()).toBe(32);           // none: the host check answers, not a cap of 0
-  expect(await cap(8)).toBe(32);          // one host: nothing to share
-  expect(await cap(8, 8)).toBe(8);        // 40% of 16, never under one host
-  expect(await cap(8, 8, 8, 8)).toBe(12); // 40% of 32
+  expect(await cap({}, 1, 1)).toBe(2);                    // 40% of 2 hosts x 1 GPU would be 1
+  expect(await cap({ maxTotalGpus: 3 }, 1, 1, 1)).toBe(3);
+  expect(await cap({ tier: 'ultra' }, 8, 8)).toBe(32);
+  expect(await cap({})).toBe(2);                          // no GPU host: the host check answers
   resetRegionSupplyCache();
 });

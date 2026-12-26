@@ -16,6 +16,9 @@
 // It applies to EVERY org and every role, internal orgs and platform admins
 // included — an operator's own org can take the fleet down as easily as anyone.
 //
+// GPUs have only the configured limit (maxTotalGpus); the share does not apply to them.
+// Like the other three it is counted per region.
+//
 // The supply is this region's (sandboxes, hosts and the pool count are regional,
 // db/ownership.ts), read from the hosts table and cached for 30 s.
 
@@ -24,8 +27,7 @@ import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, type PoolLimits } from './config';
 import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
 
-type PoolAmounts = { cpu: number; ramMb: number; diskGb: number; gpus: number };
-export type Supply = PoolAmounts & { maxHost: PoolAmounts; hosts: number };
+export type Supply = { cpu: number; ramMb: number; diskGb: number; maxHost: { cpu: number; ramMb: number; diskGb: number }; hosts: number };
 export type PoolResource = 'cpu' | 'ram_mb' | 'disk_gb';
 export type PoolRefusal = { resource: PoolResource; used: number; adding: number; cap: number; configured: number; share_ceiling: number | null };
 type Exec = { execute: (q: any) => Promise<any> };
@@ -66,15 +68,14 @@ async function readSupply(ex: Exec): Promise<Supply | null> {
          AND last_heartbeat > now() - interval '2 minutes'`) as any;
     const list: any[] = Array.isArray(rows) ? rows : (rows?.rows ?? []);
     const cpuRatio = cpuAllocRatio();
-    value = { cpu: 0, ramMb: 0, diskGb: 0, gpus: 0, maxHost: { cpu: 0, ramMb: 0, diskGb: 0, gpus: 0 }, hosts: list.length };
+    value = { cpu: 0, ramMb: 0, diskGb: 0, maxHost: { cpu: 0, ramMb: 0, diskGb: 0 }, hosts: list.length };
     for (const h of list) {
       const cpu = Math.floor(Number(h.cpu_total) * cpuRatio);
       // At most 1 on a GPU host (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST): its supply is what placement sells.
-      const gpus = Number(h.gpu_total ?? 0);
-      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool, gpus));
+      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)));
       const diskGb = Number(h.disk_total_gb);
-      value.cpu += cpu; value.ramMb += ramMb; value.diskGb += diskGb; value.gpus += gpus;
-      value.maxHost = { cpu: Math.max(value.maxHost.cpu, cpu), ramMb: Math.max(value.maxHost.ramMb, ramMb), diskGb: Math.max(value.maxHost.diskGb, diskGb), gpus: Math.max(value.maxHost.gpus, gpus) };
+      value.cpu += cpu; value.ramMb += ramMb; value.diskGb += diskGb;
+      value.maxHost = { cpu: Math.max(value.maxHost.cpu, cpu), ramMb: Math.max(value.maxHost.ramMb, ramMb), diskGb: Math.max(value.maxHost.diskGb, diskGb) };
     }
   } catch (e: any) {
     // No supply known: the configured (finite) pool still applies.
@@ -91,10 +92,9 @@ export function resetRegionSupplyCache(): void { supplyCache = null; }
  * The share ceiling for one resource: pct × supply, never below one host. null
  * without a supply, and null when it would be the whole region (a one-host
  * region): a ceiling equal to everything protects no one, and the host's own
- * capacity check answers that case with its 503. A region without GPUs is the
- * same case for them.
+ * capacity check answers that case with its 503.
  */
-export function shareCeiling(supply: Supply | null, field: keyof PoolAmounts, pct = cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT)): number | null {
+export function shareCeiling(supply: Supply | null, field: 'cpu' | 'ramMb' | 'diskGb', pct = cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT)): number | null {
   if (!supply || supply.hosts === 0) return null;
   const p = Math.min(100, Math.max(1, Number(pct) || 40));
   const c = Math.max(Math.floor((supply[field] * p) / 100), supply.maxHost[field]);
@@ -102,15 +102,15 @@ export function shareCeiling(supply: Supply | null, field: keyof PoolAmounts, pc
 }
 
 /** An org's effective pool here: min(configured, share ceiling). Always finite and positive. */
-export function effectiveOrgPool(orgId: string, supply: Supply | null): PoolLimits & { configured: PoolLimits; ceiling: Record<keyof PoolAmounts, number | null> } {
+export function effectiveOrgPool(orgId: string, supply: Supply | null): PoolLimits & { configured: PoolLimits; ceiling: { cpu: number | null; ramMb: number | null; diskGb: number | null } } {
   const configured = orgPoolLimits(orgId);
-  const ceiling = { cpu: shareCeiling(supply, 'cpu'), ramMb: shareCeiling(supply, 'ramMb'), diskGb: shareCeiling(supply, 'diskGb'), gpus: shareCeiling(supply, 'gpus') };
+  const ceiling = { cpu: shareCeiling(supply, 'cpu'), ramMb: shareCeiling(supply, 'ramMb'), diskGb: shareCeiling(supply, 'diskGb') };
   const min = (a: number, b: number | null) => (b === null ? a : Math.max(1, Math.min(a, b)));
   return {
     maxTotalCpu: min(configured.maxTotalCpu, ceiling.cpu),
     maxTotalRamMb: min(configured.maxTotalRamMb, ceiling.ramMb),
     maxTotalDiskGb: min(configured.maxTotalDiskGb, ceiling.diskGb),
-    maxTotalGpus: min(configured.maxTotalGpus, ceiling.gpus),
+    maxTotalGpus: configured.maxTotalGpus, // no share ceiling: a region has few, a share would undercut the plan
     configured, ceiling,
   };
 }

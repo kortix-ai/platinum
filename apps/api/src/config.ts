@@ -1919,7 +1919,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // its configured pool and this share of the region's placeable supply (ready
   // hosts x allocation ratios), and never less than one host. Applies to every
   // org, internal ones included, on every path that allocates compute.
-  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM, disk and GPUs that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
+  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM and disk that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
   // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
   // same-region creates — the measured source of create-pickup p90 for one

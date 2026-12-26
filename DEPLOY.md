@@ -536,6 +536,10 @@ curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
                "maxTotalGpus": 4}}'
 ```
 
+`maxTotalGpus` is the most GPUs the organization may hold at once. Without an override
+its plan decides (2 on the lowest). As the other `maxTotal` limits, it is per region: an
+organization that uses two regions may hold that many in each.
+
 A host pins all of a GPU sandbox's RAM before it boots, so a big one starts later.
 
 Add `"gpu_type"` to ask for a model: a name (`h100`, `l40s`, `rtx-4090`; the list is
