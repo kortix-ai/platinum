@@ -10,6 +10,7 @@ FROM app_usage FINAL
 WHERE org_id = {org:String} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')}
 GROUP BY signal, reason
 ORDER BY signal, reason`,
+  },
   /** When some of an app's logs or requests were not stored, whatever the reason, by steps of time. Bytes alone, of requests that were counted, are none. */
   left_out_by_time: {
     sql: `SELECT toUInt32(intDiv(toUnixTimestamp(minute), {step:UInt32}) * {step:UInt32}) AS t_s, toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s,
