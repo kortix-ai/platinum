@@ -353,6 +353,28 @@ storeTest('what it cannot read it refuses: a wrong or unknown parameter, a curso
   ]) expect([p, (await on.get(`${app}/logs/search`, p as any)).status]).toEqual([p, 400]);
 });
 
+storeTest('a cursor of a time no search has is refused before the store is asked', async () => {
+  const app = await on.app(), now = Date.now(), at = (s: number, u: number, ms: number) => Buffer.from(JSON.stringify({ s, u, p: [ms, '', '', '0', ''] })).toString('base64url');
+  await put([row(app, now - 5 * MIN, 0, 'here')]);
+  let asked = 0;
+  await on.through(() => { asked++; }, async () => {
+    const far = Date.UTC(2100, 0, 1);
+    for (const cursor of [
+      at(0, far, far), at(now - HOUR, far, now), at(now - HOUR, now, far), at(now - HOUR, now + 2 * MIN, now), at(now - HOUR, now, now + 2),
+      at(now, now - HOUR, now), at(now - HOUR, now, now - 2 * HOUR), at(now - 32 * DAY, now, now),
+    ]) expect([cursor, (await on.get(`${app}/logs/search`, { cursor })).status]).toEqual([cursor, 400]);
+    expect(asked).toBe(0);
+    // Those it makes, also on a server whose clock is a little ahead, and one that was left open for long.
+    expect(texts((await search(app, { cursor: at(now - HOUR, now + 30_000, now + 30_001) })).lines)).toEqual(['here']);
+    expect((await search(app, { cursor: at(now - 60 * DAY, now - 40 * DAY, now - 50 * DAY) })).older).toBeNull();
+  });
+});
+
+storeTest('an app id that no row can have is not found', async () => {
+  for (const id of ['%00', 'app_%00', '%ff', "app_'%20OR%201"]) expect([id, (await on.get(`${id}/logs/search`)).status]).toEqual([id, 404]);
+  expect((await on.get('%00')).status).toBe(404);
+});
+
 storeTest('a store that is down, slow or not there answers so, and says when to ask again', async () => {
   const app = await on.app(), was = process.env.PT_TELEMETRY_READ_URL;
   const ask = async () => { const r = await on.get(`${app}/logs/search`); return [r.status, r.body.code, r.headers.get('retry-after')]; };
