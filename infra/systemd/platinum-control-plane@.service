@@ -25,15 +25,20 @@ EnvironmentFile=-/etc/platinum/cp-%i.env
 # optimizedCodeAgingQuietSeconds (default 30 s; an idle collection that finds
 # more than optimizedCodeAgingQuietAllocationMB allocated counts as activity),
 # JavaScriptCore throws away its FTL code (and DFG code without a tier-up
-# counter): the create path then runs in the lower tiers until it re-optimizes,
-# on a main thread a burst already saturates. A day keeps it through the quiet
-# hours. Bun refuses to start on an option its JSC does not know;
+# counter), and useExecutionCountForCodeBlockAging ages code by how little it
+# ran: after a quiet spell the create path runs in the lower tiers again until it
+# re-optimizes, on a main thread a burst already saturates. A warm process's
+# 50-create burst after 30 min idle (scripts/cp-burst.sh, 7 ms from the
+# database): 380 ms of process CPU and p50 138 ms; quiet 86400 alone 362 ms and
+# 113 ms; with execution-count aging off as well 250 ms and 113 ms, the CPU of a
+# burst 35 s after the last (~275 ms). Bun refuses to start on an option its JSC does not know;
 # cpUnitJscOptions.test.ts runs the Bun the deploy installs (deploy-bundle.sh
 # PT_CP_BUN_VERSION) with exactly these. Settings in the EnvironmentFile= files
 # above override this one (systemd.exec): BUN_JSC_optimizedCodeAgingQuietSeconds=30
 # in node.env goes back on a node (systemctl show keeps printing this line; read
 # /proc/<pid>/environ for what the process got).
 Environment=BUN_JSC_optimizedCodeAgingQuietSeconds=86400
+Environment=BUN_JSC_useExecutionCountForCodeBlockAging=false
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun run src/server.ts
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
