@@ -183,6 +183,8 @@ import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening, setResumeOpeningReader } from '../sandboxStartOpening';
 import { resumeViaStartEnabled } from '../config';
+import { filesReadGzipEnabled } from '../config';
+import { acceptsGzip } from '../fileReadGzip';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
@@ -10575,11 +10577,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       released = true;
       try { releaseRead?.(); } finally { releaseTransfer?.(); }
     };
+    // flags.files_read_gzip (fileReadGzip.ts): the payload crosses the host's
+    // and this process's NICs as one gzip member, passed to a client that takes
+    // gzip undecoded. The answer then varies with Accept-Encoding.
+    const orgId = c.get('auth')?.orgId;
+    const gzipOn = filesReadGzipEnabled(orgId);
+    const gzip = gzipOn && acceptsGzip(c.req.header('accept-encoding'));
     try {
-      releaseTransfer = await acquireBodyTransfer(c.get('auth')?.orgId, BODY_BUDGET_WAIT_MS, signal);
+      releaseTransfer = await acquireBodyTransfer(orgId, BODY_BUDGET_WAIT_MS, signal);
       // A read sends nothing the guest acts on, so a host-agent restart is
       // ridden out as for the other verbs (rpcJSONViaProxy).
-      const file = await retryWhileHostAgentRestarts(() => readFileStream(sbx.id, path, 120000, undefined, range, signal), {
+      const file = await retryWhileHostAgentRestarts(() => readFileStream(sbx.id, path, 120000, undefined, range, signal, { gzip }), {
         what: `read_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
         budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS,
       });
@@ -10589,19 +10597,30 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       const body = releaseOnSettle(file.body, (failed) => { try { releaseAll(); } finally { restoreIdle(failed); } });
       const mode = (file.mode ?? 0o644).toString(8);
+      // An encoded body's length is not known up front: it goes chunked, and
+      // the decoded length is the plain answer's (x-total-bytes, x-pt-eof).
+      // x-pt-content-length states the decoded length, as the volume file reads do, so a client
+      // (or a proxy that decodes for it) can check the bytes it decoded against it.
+      const decodedLength = String(range ? file.returned : file.size);
+      const length: Record<string, string> = file.encoding === 'gzip'
+        ? { 'content-encoding': 'gzip', 'x-pt-content-length': decodedLength }
+        : { 'content-length': decodedLength };
+      const vary: Record<string, string> = gzipOn ? { vary: 'accept-encoding' } : {};
       if (range) {
         return new Response(body, { status: 206, headers: {
           'content-type': 'application/octet-stream',
-          'content-length': String(file.returned),
+          ...length,
           'x-total-bytes': String(file.size),
           'x-pt-eof': file.eof ? 'true' : 'false',
           'x-pt-mode': mode,
+          ...vary,
         } });
       }
       return new Response(body, { status: 200, headers: {
         'content-type': 'application/octet-stream',
-        'content-length': String(file.size),
+        ...length,
         'x-pt-mode': mode,
+        ...vary,
       } });
     } catch (e: any) {
       releaseAll();
