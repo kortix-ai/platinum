@@ -1,0 +1,530 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: snapshot a restored VM as its image plus the pages that changed
+
+Stopping a VM is almost all memory-snapshot write, and the snapshot writes
+every resident page even when the VM was restored from an image a few minutes
+earlier and changed little since. Prod 2026-10-29: stop p50 1.55 s, p90 7.2 s,
+the tail being 12 GiB guests rewriting about 12 GiB. A read-only comparison of
+three running resumed VMs with the image they were restored from found 0.8%,
+14% and 20% of their pages different (15 MiB, 586 MiB and 2.4 GiB).
+
+On an on-demand restore, MemoryManager now keeps the image open. The next
+snapshot reflink-clones it into the new memory-ranges (FICLONE), so the new
+file holds exactly what the image holds at that instant. Guest RAM is then
+compared with the image page by page on four threads, and only the pages that
+differ are written into the new file, in runs. The comparison reads the image,
+not the clone: the restore already pulled the image into page cache, while the
+clone has none. Comparing with the clone instead took 4.0 s on Dev, against
+1.45 s. Nothing writes the image meanwhile: the host has unlinked it before the
+snapshot, and only this process holds it. The clone works from the open,
+unlinked file.
+
+The full write is kept, and used whenever the incremental path does not apply:
+- no restored image, or a different memory layout;
+- RAM not backed by a shareable file;
+- a filesystem that cannot clone;
+- an image with more than 16,384 physical extents.
+The extent bound matters because a clone costs about 0.05 ms per extent and
+every incremental write splits more of them, so the full write also puts an
+image back into few extents. If the incremental write fails partway, the file
+is truncated and written in full. The vmm seccomp filter allows FICLONE, and
+FS_IOC_FIEMAP for the extent count.
+
+Dev, 4 GiB guest with 3.2 GiB of data. Before each stop, a guest process
+rewrote 5,000 random pages of its 1 GiB heap and 8 MiB of a tmpfs file, then
+recorded their hashes on disk:
+- incremental stops wrote 9.5-11.4k of 1,048,576 pages;
+- time inside the hypervisor: 1.45 s from a 21-extent image and 2.03 s from a
+  12.5k-extent one, against 6.56 s for the whole write on the same host;
+- every incremental write split the image into about 10-12k more extents, so
+  every second stop crossed the bound and rewrote the image whole;
+- heap and tmpfs hashes matched after every one of 15 cycles;
+- 18 memory_manager unit tests pass, 2 of them new (changed-page writer, both
+  offsets).
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index fe0e2d5..6bdd9e6 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -101,6 +101,12 @@ struct UffdHandler {
+     handle: thread::JoinHandle<()>,
+ }
+ 
++struct RestoreImage {
++    file: File,
++    // (gpa, length) of the snapshot ranges the image was written with, in file order.
++    ranges: Vec<(u64, u64)>,
++}
++
+ /// Sets the flag when dropped, on every exit path including a panic.
+ struct SetOnDrop<'a>(&'a AtomicBool);
+ 
+@@ -250,6 +256,127 @@ fn merge_hot_pages(served: &[u64], previous: &[u64]) -> Vec<u64> {
+         .collect()
+ }
+ 
++/// FICLONE, _IOW(0x94, 9, int): make the destination share the source's extents.
++pub(crate) const FICLONE: u64 = 0x4004_9409;
++/// FS_IOC_FIEMAP, _IOWR('f', 11, struct fiemap); with fm_extent_count 0 it only counts.
++pub(crate) const FS_IOC_FIEMAP: u64 = 0xc020_660b;
++/// A restored image with more physical extents than this is rewritten whole
++/// instead of cloned. A clone costs ~0.05 ms per extent (prod template clones,
++/// 2026-10-28), and every incremental snapshot splits more of them, so the
++/// whole rewrite also puts an image back into few extents.
++const INCREMENTAL_MAX_EXTENTS: u32 = 16_384;
++
++/// Physical extents of `f` (FIEMAP in count-only mode).
++fn file_extent_count(f: &File) -> io::Result<u32> {
++    #[repr(C)]
++    struct Fiemap {
++        start: u64,
++        length: u64,
++        flags: u32,
++        mapped_extents: u32,
++        extent_count: u32,
++        reserved: u32,
++    }
++    let mut fm = Fiemap {
++        start: 0,
++        length: u64::MAX,
++        flags: 0,
++        mapped_extents: 0,
++        extent_count: 0,
++        reserved: 0,
++    };
++    // SAFETY: `fm` is a correctly sized fiemap header; extent_count 0 means the
++    // kernel writes no extent records after it.
++    let ret = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP as libc::Ioctl, &mut fm) };
++    if ret < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(fm.mapped_extents)
++}
++
++/// Replace `dst`'s contents with a reflink of `src`'s (no data is copied).
++fn ficlone(dst: &File, src: &File) -> io::Result<()> {
++    // SAFETY: both descriptors are valid for the duration of the call.
++    let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as libc::Ioctl, src.as_raw_fd()) };
++    if ret < 0 {
++        Err(io::Error::last_os_error())
++    } else {
++        Ok(())
++    }
++}
++
++/// Make `dest[dest_off..dest_off+len]` byte-identical to `mem[mem_off..mem_off+len]`,
++/// given that it holds what `base` holds over the same range, by writing only
++/// the 4 KiB pages where `mem` and `base` differ, in runs. Reading `base`
++/// instead of `dest` is what keeps this fast: `dest` is a fresh reflink clone
++/// with nothing in page cache, while `base` was read in full by the restore.
++/// Four threads, one contiguous slice each: reading and comparing is the bulk
++/// of the work and it scales, unlike writes to one file. Returns (pages
++/// written, pages compared).
++fn write_changed_pages(
++    mem: &File,
++    mem_off: u64,
++    base: &File,
++    dest: &File,
++    dest_off: u64,
++    len: u64,
++) -> io::Result<(u64, u64)> {
++    const THREADS: u64 = 4;
++    const CHUNK: usize = 1 << 20;
++    const PAGE: usize = 4096;
++    let slice = (len / THREADS).div_ceil(PAGE as u64).max(1) * PAGE as u64;
++    thread::scope(|scope| {
++        let mut handles = Vec::new();
++        let mut start = 0u64;
++        while start < len {
++            let end = (start + slice).min(len);
++            let worker = move || -> io::Result<(u64, u64)> {
++                let mut a = vec![0u8; CHUNK];
++                let mut b = vec![0u8; CHUNK];
++                let (mut written, mut compared) = (0u64, 0u64);
++                let mut off = start;
++                while off < end {
++                    let n = ((end - off) as usize).min(CHUNK);
++                    mem.read_exact_at(&mut a[..n], mem_off + off)?;
++                    base.read_exact_at(&mut b[..n], dest_off + off)?;
++                    compared += n.div_ceil(PAGE) as u64;
++                    if a[..n] != b[..n] {
++                        let mut i = 0;
++                        while i < n {
++                            let page = PAGE.min(n - i);
++                            if a[i..i + page] == b[i..i + page] {
++                                i += page;
++                                continue;
++                            }
++                            let run = i;
++                            while i < n && a[i..i + PAGE.min(n - i)] != b[i..i + PAGE.min(n - i)] {
++                                i += PAGE.min(n - i);
++                            }
++                            dest.write_all_at(&a[run..i], dest_off + off + run as u64)?;
++                            written += (i - run).div_ceil(PAGE) as u64;
++                        }
++                    }
++                    off += n as u64;
++                }
++                Ok((written, compared))
++            };
++            handles.push(
++                thread::Builder::new()
++                    .name("snapshot-diff".to_string())
++                    .spawn_scoped(scope, worker)?,
++            );
++            start = end;
++        }
++        let mut total = (0u64, 0u64);
++        for h in handles {
++            let (w, c) = h.join().map_err(|_| io::Error::other("snapshot-diff thread panicked"))??;
++            total.0 += w;
++            total.1 += c;
++        }
++        Ok(total)
++    })
++}
++
+ #[cfg(target_arch = "x86_64")]
+ const X86_64_IRQ_BASE: u32 = 5;
+ 
+@@ -410,6 +537,10 @@ pub struct MemoryManager {
+     // The guest's wake-up pages from its last on-demand restore (HOT_FILENAME),
+     // written by send() into the next snapshot.
+     uffd_hot_pages: Arc<Mutex<Vec<u64>>>,
++    // The image an on-demand restore read guest RAM from, held open so the next
++    // snapshot can clone it and write only what changed (send_incremental),
++    // even after the host has deleted its directory.
++    restore_image: Option<RestoreImage>,
+ 
+     pub acpi_address: Option<GuestAddress>,
+     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+@@ -1106,6 +1237,10 @@ impl MemoryManager {
+ 
+         let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
+         let prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
++        self.restore_image = File::open(file_path).ok().map(|file| RestoreImage {
++            file,
++            ranges: saved_regions.regions().iter().map(|r| (r.gpa, r.length)).collect(),
++        });
+         let hot_out = Arc::clone(&self.uffd_hot_pages);
+         *hot_out.lock().unwrap() = prev_hot.clone();
+ 
+@@ -1826,6 +1961,68 @@ impl MemoryManager {
+         replayed
+     }
+ 
++    /// Write this snapshot as the image the VM was restored from plus the
++    /// pages that differ from it. The image is reflink-cloned into `dest`, so
++    /// `dest` holds exactly what the image holds at that instant, then guest
++    /// RAM is compared with the image page by page and the pages that differ
++    /// are written into `dest`. Nothing writes the image meanwhile: the host
++    /// has unlinked it and only this process holds it. Prod 2026-10-29:
++    /// 0.8-20% of a resumed VM's pages differ from its image at stop time.
++    ///
++    /// Ok(None) leaves `dest` untouched: no restored image, a different
++    /// layout, too many extents, RAM not backed by a shareable file, or a
++    /// filesystem that cannot clone.
++    fn send_incremental(&self, dest: &File, total_len: u64) -> io::Result<Option<(u64, u64, u32)>> {
++        let Some(image) = &self.restore_image else {
++            return Ok(None);
++        };
++        let ranges: Vec<(u64, u64)> = self
++            .snapshot_memory_ranges
++            .regions()
++            .iter()
++            .map(|r| (r.gpa, r.length))
++            .collect();
++        if ranges != image.ranges {
++            return Ok(None);
++        }
++        let Ok(extents) = file_extent_count(&image.file) else {
++            return Ok(None);
++        };
++        if extents > INCREMENTAL_MAX_EXTENTS {
++            info!("snapshot: the restored image has {extents} extents; writing the whole image");
++            return Ok(None);
++        }
++        let guest_memory = self.guest_memory.memory();
++        let mut parts = Vec::new();
++        let mut file_cursor = 0u64;
++        for range in self.snapshot_memory_ranges.regions() {
++            let Some(region) = guest_memory.find_region(GuestAddress(range.gpa)) else {
++                return Ok(None);
++            };
++            if region.flags() & libc::MAP_SHARED != libc::MAP_SHARED {
++                return Ok(None);
++            }
++            let Some(file_offset) = region.file_offset() else {
++                return Ok(None);
++            };
++            let in_fd_off = file_offset.start() + (range.gpa - region.start_addr().raw_value());
++            parts.push((file_offset.file(), in_fd_off, file_cursor, range.length));
++            file_cursor += range.length;
++        }
++        if let Err(e) = ficlone(dest, &image.file) {
++            info!("snapshot: cannot clone the restored image ({e}); writing the whole image");
++            return Ok(None);
++        }
++        dest.set_len(total_len)?;
++        let (mut written, mut compared) = (0u64, 0u64);
++        for (mem, in_fd_off, out_off, len) in parts {
++            let (w, c) = write_changed_pages(mem, in_fd_off, &image.file, dest, out_off, len)?;
++            written += w;
++            compared += c;
++        }
++        Ok(Some((written, compared, extents)))
++    }
++
+     fn validate_memory_config(
+         config: &MemoryConfig,
+         user_provided_zones: bool,
+@@ -2296,6 +2493,7 @@ impl MemoryManager {
+             guest_ram_mappings: Vec::new(),
+             uffd_handler: None,
+             uffd_hot_pages: Arc::new(Mutex::new(Vec::new())),
++            restore_image: None,
+             acpi_address,
+             log_dirty: dynamic, // Cannot log dirty pages on a TD
+             arch_mem_regions,
+@@ -3723,72 +3921,91 @@ impl Transportable for MemoryManager {
+             .map(|r| r.length)
+             .sum();
+ 
+-        // Pre-size the file so per-region write_at lands at the dense-layout
+-        // offset. On filesystems that support sparse files unwritten bytes
+-        // become real holes; on others the kernel zero-fills the allocation,
+-        // which is still byte-correct. If extending the file is not
+-        // supported by the destination filesystem (some FUSE backends
+-        // reject ftruncate-extend with EOPNOTSUPP), fall back to the dense
+-        // write path which never writes past the growing EOF.
+-        let sparse_layout = memory_file.set_len(total_len).is_ok();
++        let incremental = match self.send_incremental(&memory_file, total_len) {
++            Ok(Some((written, compared, extents))) => {
++                info!(
++                    "snapshot: incremental, wrote {written} of {compared} pages (the rest is the restored image, {extents} extents, cloned)"
++                );
++                true
++            }
++            Ok(None) => false,
++            Err(e) => {
++                warn!("snapshot: incremental write failed ({e}); writing the whole image");
++                memory_file
++                    .set_len(0)
++                    .map_err(|e| MigratableError::MigrateSend(e.into()))?;
++                false
++            }
++        };
+ 
+-        let guest_memory = self.guest_memory.memory();
+-        let mut file_cursor: u64 = 0;
++        if !incremental {
++            // Pre-size the file so per-region write_at lands at the dense-layout
++            // offset. On filesystems that support sparse files unwritten bytes
++            // become real holes; on others the kernel zero-fills the allocation,
++            // which is still byte-correct. If extending the file is not
++            // supported by the destination filesystem (some FUSE backends
++            // reject ftruncate-extend with EOPNOTSUPP), fall back to the dense
++            // write path which never writes past the growing EOF.
++            let sparse_layout = memory_file.set_len(total_len).is_ok();
+ 
+-        for range in self.snapshot_memory_ranges.regions() {
+-            let mut wrote_sparse = false;
+-            if sparse_layout
+-                && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
+-                && (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+-                && let Some(file_offset) = region.file_offset()
+-            {
+-                let region_base = region.start_addr().raw_value();
+-                let in_fd_off = file_offset.start()
+-                    + range
+-                        .gpa
+-                        .checked_sub(region_base)
+-                        .expect("range outside its region");
+-                wrote_sparse = write_region_sparse(
+-                    file_offset.file(),
+-                    in_fd_off,
+-                    &memory_file,
+-                    file_cursor,
+-                    range.length,
+-                )
+-                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+-            }
++            let guest_memory = self.guest_memory.memory();
++            let mut file_cursor: u64 = 0;
+ 
+-            if !wrote_sparse {
+-                // Dense fallback: anonymous mmap or hugetlbfs (no
+-                // SEEK_HOLE). Match the dense layout by seeking to
+-                // file_cursor and streaming bytes via the existing
+-                // volatile copy.
+-                memory_file
+-                    .seek(SeekFrom::Start(file_cursor))
++            for range in self.snapshot_memory_ranges.regions() {
++                let mut wrote_sparse = false;
++                if sparse_layout
++                    && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
++                    && (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
++                    && let Some(file_offset) = region.file_offset()
++                {
++                    let region_base = region.start_addr().raw_value();
++                    let in_fd_off = file_offset.start()
++                        + range
++                            .gpa
++                            .checked_sub(region_base)
++                            .expect("range outside its region");
++                    wrote_sparse = write_region_sparse(
++                        file_offset.file(),
++                        in_fd_off,
++                        &memory_file,
++                        file_cursor,
++                        range.length,
++                    )
+                     .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+-                let mut offset: u64 = 0;
+-                // Manual partial-write loop preserves the workaround for
+-                // https://github.com/rust-vmm/vm-memory/issues/174
+-                loop {
+-                    let bytes_written = guest_memory
+-                        .write_volatile_to(
+-                            GuestAddress(range.gpa + offset),
+-                            &mut memory_file,
+-                            (range.length - offset) as usize,
+-                        )
++                }
++
++                if !wrote_sparse {
++                    // Dense fallback: anonymous mmap or hugetlbfs (no
++                    // SEEK_HOLE). Match the dense layout by seeking to
++                    // file_cursor and streaming bytes via the existing
++                    // volatile copy.
++                    memory_file
++                        .seek(SeekFrom::Start(file_cursor))
+                         .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+-                    offset += bytes_written as u64;
+-                    if offset == range.length {
+-                        break;
++                    let mut offset: u64 = 0;
++                    // Manual partial-write loop preserves the workaround for
++                    // https://github.com/rust-vmm/vm-memory/issues/174
++                    loop {
++                        let bytes_written = guest_memory
++                            .write_volatile_to(
++                                GuestAddress(range.gpa + offset),
++                                &mut memory_file,
++                                (range.length - offset) as usize,
++                            )
++                            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
++                        offset += bytes_written as u64;
++                        if offset == range.length {
++                            break;
++                        }
+                     }
+                 }
++
++                file_cursor += range.length;
+             }
+ 
+-            file_cursor += range.length;
++            debug_assert_eq!(file_cursor, total_len);
+         }
+ 
+-        debug_assert_eq!(file_cursor, total_len);
+-
+         // Best effort: without the file the next restore only loses its replay.
+         let hot = self.uffd_hot_pages.lock().unwrap().clone();
+         if !hot.is_empty() {
+@@ -3880,9 +4097,69 @@ mod unit_tests {
+ 
+     use super::{
+         HOT_MAX_PAGES, UffdRange, merge_hot_pages, next_data_extent, next_data_page,
+-        read_hot_pages, write_hot_pages, write_region_sparse,
++        read_hot_pages, write_changed_pages, write_hot_pages, write_region_sparse,
+     };
+ 
++    #[test]
++    fn changed_pages_make_the_destination_identical_and_only_they_are_written() {
++        const P: u64 = 4096;
++        let pages = 3000u64; // not a multiple of the 4 slices' page split
++        let base = make_memfd(pages * P);
++        let mem = make_memfd(pages * P);
++        // base: every page holds its index; mem: the same, then a few runs changed,
++        // some pages zeroed (gone), some written where base is zero (new).
++        for i in 0..pages {
++            if i % 7 != 0 {
++                base.write_all_at(&vec![(i % 251) as u8; P as usize], i * P).unwrap();
++                mem.write_all_at(&vec![(i % 251) as u8; P as usize], i * P).unwrap();
++            }
++        }
++        let mut changed = 0u64;
++        for i in [1u64, 2, 3, 500, 1499, 1500, 1501, 2999] {
++            mem.write_all_at(&vec![0xAB; P as usize], i * P).unwrap();
++            changed += 1;
++        }
++        for i in [10u64, 11] {
++            mem.write_all_at(&vec![0u8; P as usize], i * P).unwrap();
++            changed += 1;
++        }
++        for i in [7u64, 14] {
++            mem.write_all_at(&vec![0x55; P as usize], i * P).unwrap();
++            changed += 1;
++        }
++        // dest starts as a copy of base, as a clone of the image does.
++        let dest = make_memfd(pages * P);
++        let mut copy = vec![0u8; (pages * P) as usize];
++        base.read_exact_at(&mut copy, 0).unwrap();
++        dest.write_all_at(&copy, 0).unwrap();
++        let (written, compared) = write_changed_pages(&mem, 0, &base, &dest, 0, pages * P).unwrap();
++        assert_eq!(compared, pages);
++        assert_eq!(written, changed, "only the differing pages are written");
++        let mut a = vec![0u8; (pages * P) as usize];
++        let mut b = vec![0u8; (pages * P) as usize];
++        mem.read_exact_at(&mut a, 0).unwrap();
++        dest.read_exact_at(&mut b, 0).unwrap();
++        assert!(a == b, "the destination is byte-identical to guest RAM");
++        // Against a base that already equals guest RAM there is nothing to write.
++        assert_eq!(write_changed_pages(&mem, 0, &dest, &dest, 0, pages * P).unwrap().0, 0);
++    }
++
++    #[test]
++    fn changed_pages_honour_both_offsets() {
++        const P: u64 = 4096;
++        let mem = make_memfd(64 * P);
++        let dest = make_memfd(128 * P);
++        mem.write_all_at(&vec![9u8; (64 * P) as usize], 0).unwrap();
++        let base = make_memfd(128 * P);
++        let (written, _) = write_changed_pages(&mem, 16 * P, &base, &dest, 100 * P, 8 * P).unwrap();
++        assert_eq!(written, 8);
++        let mut out = vec![0u8; (128 * P) as usize];
++        dest.read_exact_at(&mut out, 0).unwrap();
++        assert!(out[..(100 * P) as usize].iter().all(|&x| x == 0), "nothing before the destination offset");
++        assert!(out[(100 * P) as usize..(108 * P) as usize].iter().all(|&x| x == 9));
++        assert!(out[(108 * P) as usize..].iter().all(|&x| x == 0), "nothing past the length");
++    }
++
+     #[test]
+     fn hot_pages_round_trip_and_reject_malformed() {
+         let dir = std::env::temp_dir().join(format!("pt-hot-{}", std::process::id()));
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index 06897f0..f378ecb 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -25,6 +25,7 @@ use vhost::vhost_kern::vhost_binding::{
+     VHOST_VDPA_SET_STATUS, VHOST_VDPA_SET_VRING_ENABLE, VHOST_VDPA_SUSPEND,
+ };
+ 
++use crate::memory_manager::{FICLONE, FS_IOC_FIEMAP};
+ use crate::userfaultfd::{
+     UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_UNREGISTER, UFFDIO_WAKE,
+     USERFAULTFD_IOC_NEW,
+@@ -431,6 +432,11 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         // prefault (Platinum twin 2026-10-16).
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_UNREGISTER)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, USERFAULTFD_IOC_NEW)?],
++        // A snapshot of an on-demand-restored VM clones the image it was
++        // restored from and writes only what changed (MemoryManager::send_incremental);
++        // the vmm thread counts the image's extents first.
++        and![Cond::new(1, ArgLen::Dword, Eq, FICLONE)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, FS_IOC_FIEMAP)?],
+     ];
+ 
+     let hypervisor_rules = create_vmm_ioctl_seccomp_rule_hypervisor(hypervisor_type)?;
