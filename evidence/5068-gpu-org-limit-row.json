@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-org-limit-row",
+  "pr": 5068,
+  "commit": "5e3e83df2bbf3539865d2d3ac7f4df8c91c34537",
+  "claim": "The Organization page shows GPUs in use out of the limit, one block per GPU: 8 blocks for a limit of 8, where the page had 0.",
+  "metrics": [
+    {
+      "name": "GPU blocks drawn for a limit of 8",
+      "unit": "blocks",
+      "before": 0,
+      "after": 8,
+      "n": 1,
+      "where": "local",
+      "source": "a browser on the Organization page, in one build of the four GPU dashboard branches, against a local stand-in API that answers pool.gpus with 3 used of 8; the page on the parent commit has no GPU row"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_gpu.py::web.dashboard_gpu",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.dashboard_gpu",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run on the released dashboard, which lacks this change: /dashboard ships no styles for GPU column of the Sandboxes list, GPU limit of the Organization page"
+    },
+    {
+      "id": "apps/web/test/gpu-org-limit.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/gpu-org-limit.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 of 5 fail, among them: one block per GPU, filled for each in use"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5e3e83df2bbf3539865d2d3ac7f4df8c91c34537",
+      "result": "pass",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a live quota answer with pool.gpus",
+      "why": "#5053 adds the field and is not merged; the row stays hidden until it is there"
+    },
+    {
+      "what": "a real GPU sandbox in the dashboard",
+      "why": "GPUs are off on Dev, so the data was a local stand-in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Nothing is stored and no setting was added."
+}

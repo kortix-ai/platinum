@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-sandbox-column",
+  "pr": 5066,
+  "commit": "235616a450b9c6ba59d4addedbbe97f3ebe86aac",
+  "claim": "The Sandboxes list names the GPUs of 3 of 3 GPU sandboxes, where it named 0 before. An organization without GPUs sees the same list as before.",
+  "metrics": [
+    {
+      "name": "GPU sandboxes whose GPUs the Sandboxes list names",
+      "unit": "sandboxes",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on the list, in one build of the four GPU dashboard branches, against a local stand-in API with 3 GPU and 3 CPU sandboxes; the list on main has no GPU column"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_gpu.py::web.dashboard_gpu",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.dashboard_gpu",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run on the released dashboard, which lacks this change: /dashboard ships no styles for GPU column of the Sandboxes list"
+    },
+    {
+      "id": "apps/web/test/gpu-column.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/gpu-column.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "error: Cannot find module '../lib/gpu.ts': the names and the column do not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "235616a450b9c6ba59d4addedbbe97f3ebe86aac",
+      "result": "pass",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real GPU sandbox in the dashboard",
+      "why": "GPUs are off on Dev, so the data was a local stand-in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Nothing is stored and no setting was added."
+}
