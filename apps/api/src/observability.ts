@@ -73,6 +73,7 @@ const REDACT_HEADERS = [
   'cookie',
   'x-api-key',
   'x-platinum-token',
+  'x-platinum-trace-token',
   'x-hmac-signature',
   'x-hmac-timestamp',
 ];

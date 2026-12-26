@@ -112,6 +112,7 @@ import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { otlpRoute } from './api/otlp';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
@@ -2097,6 +2098,9 @@ app.route('/', webBotAuthRoute);
 // (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
 // /v1/* authMiddleware, like the Web Bot Auth sign call.
 app.route('/', captchaGuestRoute);
+// Traces of apps — what the OpenTelemetry SDK in an app's VM sends (api/otlp.ts), with the VM's own key,
+// checked in the handler: PUBLIC, before the /v1/* authMiddleware, like the routes above. 404 without a store.
+app.route('/', otlpRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake

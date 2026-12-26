@@ -9,9 +9,11 @@
 // internal call that FAILS (status >= 400) or is SLOW (>= QUIET_SLOW_MS) still
 // gets its own line, and every customer /v1 call does too: those are what an
 // incident needs, and tick-scan reads them. A quiet call cannot be forged by a
-// stranger, because "quiet" needs a success and the routes need host auth.
+// stranger, because "quiet" needs a success and the routes need host auth. The
+// batches of traces that apps send (api/otlp.ts) are summed too: their VMs send
+// them all day long, and each needs the key of one.
 
-export const QUIET_INTERNAL = /^\/internal\/(hosts|cache-nodes)\//;
+export const QUIET_INTERNAL = /^\/internal\/(hosts|cache-nodes)\/|^\/v1\/otlp\/v1\/traces$/;
 export const QUIET_SLOW_MS = 1000;
 const MAX_SAMPLES = 4096; // per route per window: enough for a p99, bounded memory
 
