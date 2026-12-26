@@ -20,6 +20,9 @@
 // else. runtimeGate.test.ts pins /:id/logs as ungated for every runtime.
 import { DEFAULT_RUNTIME } from './runtimes';
 
+/** What the image's own command prints, both streams, opened anew at each boot (infra/scripts/template-from-docker.sh pt-app-launch). */
+export const APP_LOG = '/var/log/pt-app.log';
+
 interface LogSource {
   path: string;
   description: string;
@@ -54,7 +57,7 @@ export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
     // no such process, and the route answers exists:false rather than
     // inventing one.
     app: {
-      path: '/var/log/pt-app.log',
+      path: APP_LOG,
       description: 'the app process started by pt-app (App deploys)',
     },
   },
@@ -103,19 +106,29 @@ export const LOG_MISSING_EXIT = 44;
 // arrive as POSITIONAL PARAMETERS, not by interpolation: nothing user-controlled
 // reaches this function, and keeping it that way means nothing needs quoting.
 //
-// tail is asked for ONE MORE line than the caller wants: if it arrives, the
-// file has more than `n` lines and parseLogTail reports truncated:true.
-export function tailArgv(path: string, n: number): string[] {
-  return ['sh', '-c', `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}; exec tail -n "$2" -- "$1"`, 'pt-logs', path, String(n + 1)];
+// The start of the file can be a hole, gigabytes of zeros that take no disk
+// (apps/logTrim.ts). `tail -n` alone reads back through it when the lines after
+// it are too few, so it is given only the last LOG_READ_BYTES, without the NULs.
+// When the file is longer than that, CUT on stderr says so.
+const LOG_READ_BYTES = 4 * 1024 * 1024;
+const CUT = 'pt-logs: cut';
+const TAIL = `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}
+[ -z "$(find -L "$1" -size +${LOG_READ_BYTES}c 2>/dev/null)" ] || echo '${CUT}' >&2
+tail -c ${LOG_READ_BYTES} -- "$1" | LC_ALL=C tr -d '\\000' | tail -n "$2"`;
+/** The last `lines` lines of the file. */
+export function tailArgv(path: string, lines: number): string[] {
+  return ['sh', '-c', TAIL, 'pt-logs', path, String(lines)];
 }
 
 // Split what tail returned into at most `n` lines. The trailing newline is not
-// an empty line; a CR before it is not content.
-export function parseLogTail(text: string, n: number): { lines: string[]; truncated: boolean } {
-  if (text === '') return { lines: [], truncated: false };
+// an empty line; a CR before it is not content. Asked for one line more than
+// `n`, a file that has more is truncated:true; so is one of which only the end
+// was read, said on stderr.
+export function parseLogTail(text: string, n: number, stderr = ''): { lines: string[]; truncated: boolean } {
+  if (text === '') return { lines: [], truncated: stderr.includes(CUT) };
   const all = text.split('\n');
   if (all[all.length - 1] === '') all.pop();
   const lines = all.map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
-  if (lines.length <= n) return { lines, truncated: false };
+  if (lines.length <= n) return { lines, truncated: stderr.includes(CUT) };
   return { lines: lines.slice(-n), truncated: true };
 }

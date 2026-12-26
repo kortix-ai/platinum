@@ -26,6 +26,7 @@ import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, s
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
+import { APP_LOG, LOG_MISSING_EXIT, tailArgv } from '../sandboxLogs';
 import {
   AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
@@ -1457,8 +1458,8 @@ async function appLogs(c: any, named?: string): Promise<Response> {
   const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
   const { execInvm } = await import('../invmAgent');
   try {
-    const r = await execInvm(vm.id, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-    return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, live), exit_code: (r as any)?.exit_code, vm: vm.id, other_vms: others });
+    const r = await execInvm(vm.id, tailArgv(APP_LOG, lines), 15000);
+    return c.json({ logs: withoutSecrets(String(r.stdout ?? ''), app, live), exit_code: r.exit_code === LOG_MISSING_EXIT ? 0 : r.exit_code, vm: vm.id, other_vms: others });
   } catch (e: any) {
     return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
   }

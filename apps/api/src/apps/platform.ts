@@ -20,6 +20,7 @@ import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, execInvm } from '../invmAgent';
+import { APP_LOG, tailArgv } from '../sandboxLogs';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -454,7 +455,7 @@ export const platform = {
   /** The end of what the app itself printed; '' when the VM does not answer. */
   async appLog(sandboxId: string, lines = 200): Promise<string> {
     try {
-      const r = await execInvm(sandboxId, ['tail', '-n', String(lines), '/var/log/pt-app.log'], 8000);
+      const r = await execInvm(sandboxId, tailArgv(APP_LOG, lines), 8000);
       return String((r as { stdout?: unknown }).stdout ?? '');
     } catch { return ''; }
   },

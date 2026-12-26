@@ -120,6 +120,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
+import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
@@ -3955,6 +3956,8 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // apps' health. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
+// What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
+startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
 // Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).

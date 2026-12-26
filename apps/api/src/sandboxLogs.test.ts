@@ -67,15 +67,34 @@ test('?tail= is an integer in [1, MAX_TAIL]; absent means DEFAULT_TAIL', () => {
   }
 });
 
-test('the guest command carries path and count as positional parameters, asks for n+1 lines, and exits 44 on a missing file', () => {
-  const argv = tailArgv('/var/log/celld-0.log', 200);
-  expect(argv[0]).toBe('sh');
-  expect(argv[1]).toBe('-c');
+test('the guest command carries path and count as positional parameters, and exits 44 on a missing file', () => {
+  const argv = tailArgv('/var/log/celld-0.log', 201);
+  expect(argv.slice(0, 2)).toEqual(['sh', '-c']);
   // The script itself never contains the path: it reads "$1" and "$2".
   expect(argv[2]).not.toContain('/var/log');
   expect(argv[2]).toContain(`exit ${LOG_MISSING_EXIT}`);
-  expect(argv[2]).toContain('tail -n "$2" -- "$1"');
   expect(argv.slice(3)).toEqual(['pt-logs', '/var/log/celld-0.log', '201']);
+});
+
+test('a hole at the start of the file never reaches the reader, who is told the start is gone', async () => {
+  const { mkdtempSync, openSync, writeSync, closeSync, rmSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'pt-logs-'));
+  const read = (file: string, n: number) => { const r = Bun.spawnSync(tailArgv(file, n + 1)); return { bytes: r.stdout.length, ...parseLogTail(r.stdout.toString(), n, r.stderr.toString()) }; };
+  try {
+    const file = join(dir, 'pt-app.log'), fd = openSync(file, 'w');
+    // 3 GB of nothing, then two lines: `tail -n` alone answers with the zeros as well.
+    writeSync(fd, 'l1\nl2 \u00e9\n', 3_000_000_000);
+    closeSync(fd);
+    expect(read(file, 200)).toEqual({ bytes: 9, lines: ['l1', 'l2 \u00e9'], truncated: true });
+    writeFileSync(file, 'l1\nl2\n');
+    expect(read(file, 200)).toMatchObject({ lines: ['l1', 'l2'], truncated: false });
+    // 2000 lines of 2 KB are all still answered.
+    writeFileSync(file, `${'x'.repeat(2047)}\n`.repeat(2001));
+    expect(read(file, 2000)).toMatchObject({ truncated: true });
+    expect(read(file, 2000).lines).toHaveLength(2000);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the guest command actually runs: tail of a real file, and 44 for a missing one', async () => {
@@ -86,7 +105,7 @@ test('the guest command actually runs: tail of a real file, and 44 for a missing
   try {
     const file = join(dir, 'celld-0.log');
     writeFileSync(file, ['l1', 'l2', 'l3', 'l4', 'l5', ''].join('\n'));
-    const ok = Bun.spawnSync(tailArgv(file, 2));
+    const ok = Bun.spawnSync(tailArgv(file, 3));
     expect(ok.exitCode).toBe(0);
     // 2 wanted, 3 delivered — the extra line is the truncation signal.
     expect(parseLogTail(ok.stdout.toString(), 2)).toEqual({ lines: ['l4', 'l5'], truncated: true });

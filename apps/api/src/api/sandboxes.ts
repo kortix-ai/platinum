@@ -9966,7 +9966,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
     let r: Awaited<ReturnType<typeof execInvm>>;
-    try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
+    try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail + 1), 15000); }
     catch (e: any) { return guestTransportError(c, e); }
     const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
     if (r.exit_code === LOG_MISSING_EXIT) {
@@ -9976,7 +9976,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return err(c, 502, 'guest_command_failed',
         `could not read ${resolved.path} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr ?? r.error ?? '').trim().slice(0, 300)}`);
     }
-    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail);
+    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail, r.stderr);
     return c.json({ ...base, exists: true, lines, truncated });
   })
 
