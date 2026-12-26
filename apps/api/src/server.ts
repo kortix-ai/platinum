@@ -1042,16 +1042,31 @@ INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 # auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
 # over a tailnet or private network. Used instead of auto-detect for
 # registration, the :18048 cert SAN, and host.env (PUBLIC_IP + PT_INTERNAL_IP,
-# which the CP prefers for :18048). Unset = auto-detect, unchanged.
+# which the CP prefers for :18048). Unset = auto-detect (below).
 PT_HOST_IP="\${5:-\${PT_HOST_IP:-}}"
 if [ -n "\$PT_HOST_IP" ] && ! [[ "\$PT_HOST_IP" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$ ]]; then
   echo "[install] HOST_IP / PT_HOST_IP must be an IPv4 address (got: \$PT_HOST_IP)"; exit 4
+fi
+# A CP on a private address can only be let through this host's firewall from that
+# address, so it reaches the host on the private network too: use the address this
+# host has on the route to it. The public egress IP would register a host that is
+# ready and never gets a sandbox.
+PT_HOST_IP_FROM="explicit; public-IP auto-detect off"
+is_private_ipv4() {
+  [[ "\$1" =~ ^(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01])|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\\. ]]
+}
+if [ -z "\$PT_HOST_IP" ] && [ -z "\${PT_INTERNAL_IP:-}" ] && is_private_ipv4 '${vsockEnabled ? cpIp : ''}'; then
+  PT_ROUTE_IP="\$(ip -4 -o route get '${vsockEnabled ? cpIp : ''}' 2>/dev/null | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p')"
+  if is_private_ipv4 "\$PT_ROUTE_IP"; then
+    PT_HOST_IP="\$PT_ROUTE_IP"
+    PT_HOST_IP_FROM="this host's address on the control plane's private network; a fifth argument overrides it"
+  fi
 fi
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
-[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
+[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (\$PT_HOST_IP_FROM)"
 [ "\$PT_GPU_PREP" != 1 ] || echo "[install]   GPU prep = on (GPUs bound to vfio-pci at the reboot)"
 
 # Pre-flight
