@@ -68,7 +68,7 @@ storeTest('a file that fails half way is not recorded', async () => {
   await expect(migrateStore({ ...o, dir: bad.dir })).rejects.toThrow(/was changed after it was applied|SYNTAX_ERROR|refused a statement/);
   expect(await versions()).not.toContain(newest + 2);
   await store.owner('DROP TABLE IF EXISTS app_half');
-  await store.owner('REVOKE SELECT ON app_half FROM telemetry_reader');
+  await store.owner(`REVOKE SELECT ON app_half FROM ${store.reader}`);
   expect((await selfTest(store.readUrl)).ok).toBe(true);
 });
 
@@ -104,26 +104,51 @@ storeTest('a new password in a URL is taken over; one login for two jobs is refu
   await expect(migrateStore({ ...o, readUrl: store.writeUrl })).rejects.toThrow('three different users');
 });
 
+storeTest('a right that was taken away is told', async () => {
+  const other = await testStore();
+  try {
+    const again = { ownerUrl: other.ownerUrl, readUrl: other.readUrl, writeUrl: other.writeUrl, region: '' };
+    await other.owner(`REVOKE SELECT ON app_usage FROM ${other.writer}`);
+    await expect(migrateStore(again)).rejects.toThrow(/no right SELECT ON app_usage TO \w+_writer/);
+    await other.owner(`GRANT SELECT ON app_usage TO ${other.writer}`);
+    expect(await migrateStore(again)).toEqual([]);
+  } finally { await other.stop(); }
+});
+
 storeTest('a table dropped by hand is told, not recorded as fine', async () => {
   await store.owner('DROP TABLE app_vm_samples SYNC');
   await expect(migrateStore(o)).rejects.toThrow('no table app_vm_samples');
 });
 
-storeTest('a table that is there but is not what its file makes is told, and the file is not recorded', async () => {
+storeTest('a table, policy, right or login that is not what the files make is told, and no file is recorded', async () => {
   const cases: [string, RegExp][] = [
     ['ALTER TABLE app_logs DROP COLUMN cut_bytes', /app_logs has no column cut_bytes/],
     ['ALTER TABLE app_logs REMOVE TTL', /app_logs: expiry is empty, not toDate\(ts\) \+ toIntervalDay\(8\)/],
     ['ALTER TABLE app_requests MODIFY COLUMN bytes_in UInt32', /app_requests: column bytes_in is UInt32.*, not UInt64/],
     ['ALTER TABLE app_usage MODIFY SETTING ttl_only_drop_parts = 0', /app_usage: setting ttl_only_drop_parts is 0, not 1/],
     ['ALTER TABLE app_logs DROP INDEX by_arrival', /app_logs has no index by_arrival/],
-    ['CREATE ROW POLICY wide ON app_logs USING org_id = \'org_x\' TO telemetry_reader', /a row policy no file makes: wide ON app_logs/],
+    [`CREATE ROW POLICY wide ON app_logs USING org_id = 'org_x' TO READER`, /row policies of app_logs are not the one/],
+    [`CREATE ROW POLICY wide ON app_logs USING org_id = 'org_x' TO WRITER`, /a row policy no file makes: wide ON app_logs/],
+    [`CREATE ROW POLICY wide ON DATABASE.* USING org_id = 'org_x' TO WRITER`, /a row policy no file makes: wide ON \* USING/],
+    ['GRANT INSERT ON app_logs TO READER', /a right no file gives: INSERT ON app_logs TO \w+_reader/],
+    ['GRANT SELECT ON DATABASE.* TO WRITER', /a right no file gives: SELECT ON \* TO \w+_writer/],
+    ['GRANT SELECT ON system.query_log TO READER', /a right no file gives: SELECT ON elsewhere query_log TO \w+_reader/],
+    ['GRANT SELECT(line) ON app_logs TO WRITER', /a right no file gives: SELECT ON app_logs \(in part, or to pass on\) TO \w+_writer/],
+    ['GRANT READER TO WRITER', /a right no file gives: the role \w+_reader ON elsewhere/],
+    ['GRANT WRITER TO READER', /one org sees another's rows in app_usage/],
+    // The logins themselves: their one role, and nothing else.
+    ['GRANT SELECT ON DATABASE.* TO READ_LOGIN', /_reader login has rights of its own \(SELECT\)/],
+    ['GRANT ALL ON DATABASE.* TO WRITE_LOGIN', /_writer login has rights of its own \(/],
+    ['GRANT WRITER TO READ_LOGIN', /_reader login has rights of its own \(\w+_writer\)/],
+    ['GRANT READER TO READ_LOGIN WITH ADMIN OPTION', /_reader login has rights of its own \(\w+_reader\)/],
     // The same columns in a table with another order: FINAL would keep one row of a whole minute.
     [`DROP TABLE app_usage SYNC; CREATE TABLE app_usage (org_id String, app_id String, minute DateTime('UTC'), writer String DEFAULT '', flush UInt32 DEFAULT 0, row UInt32 DEFAULT 0, signal Enum8('logs' = 1, 'requests' = 2, 'samples' = 3, 'spans' = 4) DEFAULT 'logs', reason LowCardinality(String) DEFAULT 'stored', rows UInt64 DEFAULT 0, bytes UInt64 DEFAULT 0, ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(ingested_at) PARTITION BY toDate(minute) ORDER BY (org_id, app_id, minute) TTL toDate(minute) + INTERVAL 61 DAY SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = 1000`, /app_usage: sort key is org_id, app_id, minute, not org_id, app_id, minute, writer, flush, row/],
   ];
   await Promise.all(cases.map(async ([sql, says]) => {
     const other = await testStore();
     try {
-      for (const s of sql.split('; ')) await other.owner(s);
+      const names: Record<string, string> = { READER: other.reader, WRITER: other.writer, DATABASE: other.database, READ_LOGIN: new URL(other.readUrl).username, WRITE_LOGIN: new URL(other.writeUrl).username };
+      for (const s of sql.split('; ')) await other.owner(s.replace(/\b(READER|WRITER|DATABASE|READ_LOGIN|WRITE_LOGIN)\b/g, (n) => names[n]!));
       await other.owner('TRUNCATE TABLE schema_version');
       const again = { ownerUrl: other.ownerUrl, readUrl: other.readUrl, writeUrl: other.writeUrl, region: '' };
       await expect(migrateStore(again)).rejects.toThrow(says);
