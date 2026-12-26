@@ -6,14 +6,15 @@
 //           read-only, so no SQL can name another.
 //
 // The second wall is not assumed. No query runs before this process has proven it (selfTest.ts), nor once that proof is
-// 20 minutes old; it is asked again every 10. A store that fails it is read by nobody until it passes.
+// 20 minutes old; it is asked again every 10. A store that fails it is read by nobody until it passes. And no answer is
+// given out before the store, asked once more as the same org, has shown that the wall was still there.
 //
 // Off unless PT_TELEMETRY_READ_URL is set: then nothing here runs, logs or connects.
 import { capabilityLost } from '../capabilityLoss';
 import { PT_REGION } from '../cpRegion';
 import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
 import { QUERIES, type Query, type QueryName } from './queries';
-import { VERSION_TABLE, selfTest } from './selfTest';
+import { TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
 
 /** No answer to be had now: no store, a store that is down or slow, or one that failed its self-test. */
 export class TelemetryUnavailable extends Error {
@@ -50,7 +51,11 @@ const RETRY_MS = 5_000;
 /** Is there a store on this installation? Its health is another matter: query() says that. */
 export function telemetryOn(): boolean { return !!process.env.PT_TELEMETRY_READ_URL; }
 
-type Proof = { url: string; at: number; ok: boolean; schema: number; region: string; reason: string | null };
+/** The store's own codes for: timed out (159, 209), no room for another query or no memory (202, 241, 745), and a network
+ *  fault behind it (203, 210, 279). Like no answer at all, they say nothing about what it would have answered. */
+const AWAY = new Set<number | null>([null, 159, 202, 203, 209, 210, 241, 279, 745]);
+
+type Proof = { url: string; at: number; ok: boolean; schema: number; region: string; tables: string[]; reason: string | null };
 let proof: Proof | null = null;
 let proving: Promise<Proof> | null = null;
 /** What was last said to the operator, so a lasting fault is reported once. */
@@ -74,15 +79,17 @@ async function prove(): Promise<Proof> {
     const t = await selfTest(url);
     const wrongRegion = region !== '' && region !== PT_REGION;
     const reason = !t.ok ? t.reason : wrongRegion ? `the store belongs to region ${region}` : null;
-    next = { url, at: Date.now(), ok: reason === null, schema: Number(schema), region, reason };
+    next = { url, at: Date.now(), ok: reason === null, schema: Number(schema), region, tables: t.tables, reason };
     if (reason !== null) say('telemetry.isolation', `${reason}. Saved logs and charts of apps are switched off until the store passes its self-test (telemetry/selfTest.ts); apps are not affected.`, 'error');
     else reported = null;
   } catch (e: any) {
-    // Not an answer about isolation: an earlier proof stands until it is too old.
+    // A store that is away says nothing about isolation: an earlier proof stands until it is too old. Any other error is
+    // a self-test that was not passed.
     const reason = e instanceof StoreError ? e.message : `the self-test could not run (${e?.name ?? 'error'})`;
-    if (last?.ok && Date.now() - last.at < PROOF_VALID_MS) return last;
-    next = { url, at: Date.now(), ok: false, schema: 0, region: '', reason };
-    say('telemetry.store', `${reason}. Saved logs and charts of apps answer 503 until it does; apps are not affected.`, 'warning');
+    const away = e instanceof StoreError && AWAY.has(e.code);
+    if (away && last?.ok && Date.now() - last.at < PROOF_VALID_MS) return last;
+    next = { url, at: Date.now(), ok: false, schema: 0, region: '', tables: [], reason };
+    say('telemetry.store', `${reason}. Saved logs and charts of apps answer 503 until the store passes its self-test; apps are not affected.`, away ? 'warning' : 'error');
   }
   return proof = next;
 }
@@ -117,6 +124,25 @@ export function telemetryStatus(): { on: boolean; ready?: boolean; schema?: numb
 }
 
 const TIMEOUT_EXCEEDED = 159, TOO_SLOW = 160, TOO_MANY_ROWS = 158, TOO_MANY_BYTES = 307, MEMORY_LIMIT_EXCEEDED = 241;
+/** What a query may cost the store, and nothing kept: answers are kept by the login, which every org shares. */
+const LIMITS = {
+  readonly: 1, max_execution_time: STORE_SECONDS, max_memory_usage: MAX_MEMORY_BYTES, max_threads: 4,
+  cancel_http_readonly_queries_on_client_close: 1, use_query_cache: 0, use_query_condition_cache: 0,
+};
+
+/**
+ * Whether the store still keeps other orgs' rows from `orgId`, in every table `sql` names: the self-test's rows are two
+ * other orgs', and must not be seen. Asked after the answer has come, and not in the same statement: the store reads its
+ * policies when a statement starts, so only a later one can tell that they were not gone by then.
+ */
+async function keptApart(orgId: string, sql: string, tables: readonly string[], signal?: AbortSignal): Promise<boolean> {
+  const read = tables.filter((t) => new RegExp(`\\b${t}\\b`).test(sql));
+  if (!read.length) return false;
+  const seen = read.map((t) => `(SELECT countIf(org_id != {org:String}) FROM ${t} WHERE _partition_id = '${TEST_DAY.replaceAll('-', '')}')`).join(' + ');
+  try { return (await statement(process.env.PT_TELEMETRY_READ_URL!, `SELECT ${seen} FORMAT TSVRaw`, { params: { org: orgId }, settings: { SQL_org_id: orgId, ...LIMITS }, signal, timeoutMs: WAIT_MS })).trim() === '0'; }
+  catch (e) { if (e instanceof StoreError) throw new TelemetryUnavailable(); throw e; }
+}
+
 const BROAD = new Set([TIMEOUT_EXCEEDED, TOO_SLOW, TOO_MANY_ROWS, TOO_MANY_BYTES, MEMORY_LIMIT_EXCEEDED, RESULT_TOO_LARGE]);
 
 /**
@@ -135,20 +161,23 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
   if (mine >= PER_ORG || runningAll >= PER_PROCESS) throw new TooMany();
   running.set(orgId, mine + 1); runningAll++;
   try {
-    if ((await proven()).schema < (q.schema ?? 1)) throw new TelemetryUnavailable();
+    const { schema, tables } = await proven();
+    if (schema < (q.schema ?? 1)) throw new TelemetryUnavailable();
     const text = await statement(process.env.PT_TELEMETRY_READ_URL!, `${q.sql}\nFORMAT JSONEachRow`, {
       params: { ...params, org: orgId }, signal: o.signal, timeoutMs: WAIT_MS, maxBytes: MAX_ANSWER_BYTES,
       settings: {
-        SQL_org_id: orgId, readonly: 1,
-        max_execution_time: STORE_SECONDS, max_memory_usage: MAX_MEMORY_BYTES, max_threads: 4,
+        SQL_org_id: orgId, ...LIMITS,
         max_result_rows: q.rows ?? MAX_ROWS, max_result_bytes: MAX_ANSWER_BYTES, result_overflow_mode: 'throw',
-        cancel_http_readonly_queries_on_client_close: 1,
-        // Answers are kept by the login, which every org shares.
-        use_query_cache: 0, use_query_condition_cache: 0,
         do_not_merge_across_partitions_select_final: 1,
         date_time_output_format: 'iso', output_format_json_quote_64bit_integers: 0,
       },
     });
+    if (!await keptApart(orgId, q.sql, tables, o.signal)) {
+      // The proof is worth nothing now: nobody asks anything before the store has passed again.
+      proof = null;
+      void proveStore();
+      throw new TelemetryUnavailable();
+    }
     return text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as T);
   } catch (e) {
     if (!(e instanceof StoreError)) throw e;

@@ -48,16 +48,31 @@ test('rows that are added up carry an identity that the table sorts by', () => {
   expect(create('app_vm_samples')).toMatch(/ENGINE = ReplacingMergeTree\(ingested_at\)[^]*ORDER BY \(org_id, app_id, minute, sandbox_id\)/);
 });
 
-test('every question names one org, reads no table twice, and lives here', async () => {
-  const replacing = tables.filter((t) => create(t).includes('ReplacingMergeTree'));
-  for (const [name, q] of Object.entries(QUERIES) as [string, Query][]) {
-    const reads = [...q.sql.matchAll(/\b(?:FROM|JOIN)\s+(\w+)(\s+FINAL\b)?/gi)];
-    expect([name, reads.length > 0]).toEqual([name, true]);
-    // Once per table read: a subquery without it would lean on the store's own wall alone.
-    expect([name, q.sql.split('org_id = {org:String}').length - 1]).toEqual([name, reads.length]);
-    for (const [, t, final] of reads) if (replacing.includes(t!)) expect([name, t, !!final]).toEqual([name, t, true]);
-    expect([name, /\$\{|SETTINGS|FORMAT|;/.test(q.sql)]).toEqual([name, false]);
-  }
+/** What is wrong with the way a question reads our tables. What it answers is asked of a real store: walls.int.test.ts. */
+function badReads(sql: string): string[] {
+  const names = tables.join('|'), wrong: string[] = [];
+  const reads = [...sql.matchAll(new RegExp(`\\bFROM (${names})( FINAL)?\\s+WHERE org_id = \\{org:String\\} AND `, 'g'))];
+  if (!reads.length) wrong.push('reads no table of ours');
+  if (reads.length !== [...sql.matchAll(new RegExp(`\\b(${names})\\b`, 'g'))].length) wrong.push('a table is named other than as FROM table [FINAL] WHERE org_id = {org:String} AND ...');
+  for (const [, t, final] of reads) if (!final && create(t!).includes('ReplacingMergeTree')) wrong.push(`${t} without FINAL`);
+  // An OR beside the org, not in brackets of its own, would let other orgs' rows in. Brackets around a SELECT stay.
+  let flat = sql;
+  for (let was = ''; was !== flat;) { was = flat; flat = flat.replace(/\((?![^()]*\bSELECT\b)[^()]*\)/g, ' '); }
+  if (/\bOR\b/i.test(flat)) wrong.push('OR without brackets');
+  if (/\$\{|SETTINGS|FORMAT|;/.test(sql)) wrong.push('settings, a format or a second statement');
+  return wrong;
+}
+
+test('every question names one org wherever it reads, reads no row twice, and lives here', async () => {
+  for (const [name, q] of Object.entries(QUERIES) as [string, Query][]) expect([name, badReads(q.sql)]).toEqual([name, []]);
+  const org = 'WHERE org_id = {org:String} AND';
+  expect(badReads(`SELECT 1 FROM (SELECT 2 FROM app_logs ${org} (a = 1 OR b IN (1, 2))) WHERE x IN (SELECT y FROM app_usage FINAL ${org} 1)`)).toEqual([]);
+  for (const [sql, why] of [
+    [`SELECT 1 FROM app_logs, app_usage ${org} 1`, /named other than/], [`SELECT 1 FROM app_logs ${org} x IN app_usage`, /named other than/],
+    [`SELECT 1 FROM app_logs l JOIN app_usage u USING app_id ${org} 1`, /reads no table/], [`SELECT 1 FROM app_logs ${org} 1 UNION ALL SELECT 1 FROM app_logs`, /named other than/],
+    [`SELECT 1 FROM app_logs ${org} a = 1 OR 1`, /OR without/], [`SELECT 1 FROM (SELECT 1 FROM app_logs ${org} f(a) OR (b))`, /OR without/],
+    [`SELECT 1 FROM app_usage ${org} 1`, /without FINAL/], [`SELECT 1 FROM app_logs ${org} 1 SETTINGS a = 1`, /settings/],
+  ] as [string, RegExp][]) expect([sql, badReads(sql).join()]).toEqual([sql, expect.stringMatching(why)]);
   // No other file holds SQL for these tables.
   const src = join(import.meta.dir, '..');
   const own = /^telemetry\/(queries(\/\w+)?|migrate|selfTest|store|testStore)\.ts$/;
