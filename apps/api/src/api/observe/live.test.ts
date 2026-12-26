@@ -81,3 +81,9 @@ test('a cursor this API did not make is refused', () => {
   expect(LiveZ.safeParse(ok).success).toBe(true);
   for (const s of ['', 'x', '.', `${head}.AAAA`, `${head}.${'A'.repeat(6_680)}`, Buffer.from('[[1,2,"a","b","-1",""],null]').toString('base64url'), Buffer.from('{}').toString('base64url')]) expect([s.slice(0, 60), LiveZ.safeParse(s).success]).toEqual([s.slice(0, 60), false]);
 });
+
+test('a cursor of a time still to come is refused, but for what clocks may differ', () => {
+  const now = Date.now(), of = (at: number, older: Live['older'] = null) => LiveZ.safeParse(sealLive({ ...fromNow(at), older })).success;
+  expect([of(now), of(now + 30_000), of(now, { at: now + 30_000, ms: now })]).toEqual([true, true, true]);
+  expect([of(now + 120_000), of(Date.UTC(2100, 0, 1)), of(now, { at: now + 120_000, ms: now }), of(now, { at: now, ms: now + 120_000 })]).toEqual([false, false, false, false]);
+});
