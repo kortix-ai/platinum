@@ -259,6 +259,7 @@ for H in "${HOSTS[@]}"; do
     live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
     free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
+    host_tuning_addr='${H##*@}'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
@@ -325,6 +326,17 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: PT_LIVE_RESIZE is '\$lr_now', wanted '\$live_resize'\"; exit 37;
     }
     echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting\"
+    # Per-host tuning: this host's rows of infra/host-tuning.tsv (reviewed, checked
+    # in), keyed by the address this roll reached it at. Written on every roll and
+    # read back by the script; a host the file does not name is left as it is.
+    # Before the CPU governor pin below (PT_CPU_GOVERNOR) and the agent restart,
+    # which is what makes the env keys live. An invalid file or a key that did not
+    # land stops the roll here, before anything restarts.
+    if ! tuning_out=\$(sudo /opt/platinum/infra/scripts/apply-host-tuning.sh \"\$host_tuning_addr\" /opt/platinum/infra/host-tuning.tsv /etc/platinum/host.env 2>&1); then
+      printf '%s\n' \"\$tuning_out\" | sed 's/^/    /'
+      echo \"    GATE FAIL: host tuning did not apply (infra/host-tuning.tsv, see above)\"; exit 40
+    fi
+    printf '%s\n' \"\$tuning_out\" | sed 's/^/    /'
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
