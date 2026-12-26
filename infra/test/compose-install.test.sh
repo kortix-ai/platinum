@@ -158,6 +158,14 @@ NG2="$T/other"; mkdir -p "$NG2"; echo x > "$NG2/file"
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$NG2" --yes --domain api.test.example --email me@corp.test </dev/null 2>&1); RC=$?
 [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q "not a Platinum checkout or source tree" && pass "any other non-empty directory is refused" || fail "exit $RC: $OUT"
 
+# ── A console on plain HTTP ──────────────────────────────────────────────
+CS="$T/console"; mkdir -p "$CS"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$CS/"
+con() { PATH="$BIN:$PATH" bash "$CS/setup.sh" --version edge --domain http://10.0.0.5 --private-ip 10.0.0.5 --console-domain "$1" </dev/null >"$T/con.out" 2>&1 || cat "$T/con.out"; printf '%s|%s' "$(envv PT_CONSOLE_DOMAIN "$CS/.env")" "$(envv PT_PUBLIC_APP_ORIGIN "$CS/.env")"; }
+GOT=$(con http://app.corp.test/)
+[ "$GOT" = "http://app.corp.test|http://app.corp.test" ] && pass "an http:// console writes its own origin" || fail "got $GOT"
+GOT=$(con https://app.corp.test)
+[ "$GOT" = "app.corp.test|" ] && pass "moving the console to https drops the http origin" || fail "got $GOT"
+
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?
 [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q -- "--email is required" && pass "a first run without --email is refused" || fail "exit $RC: $OUT"

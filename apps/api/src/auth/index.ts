@@ -1257,7 +1257,9 @@ export const auth = betterAuth({
     } : { enabled: false },
     defaultCookieAttributes: {
       sameSite: 'lax',
-      secure:   isProd,
+      // A browser drops a Secure cookie it gets over plain HTTP, so on an
+      // http:// install (a private network) sign-in would answer 200 and not stick.
+      secure:   isProd && !BASE_URL.startsWith('http://'),
       httpOnly: true,
     },
   },
