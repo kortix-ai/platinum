@@ -1,0 +1,162 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "scope-bus-prewarm",
+ "pr": 5004,
+ "commit": "a6bce0c79a9d7bdfc2a2c197127fdefbc60880f2",
+ "claim": "With PT_SCOPE_BUS_PREWARM=1 the agent opens its PID 1 connection before ready: a 25-wide first burst after restart falls back 0 times, not 25 at 5 s.",
+ "metrics": [
+  {
+   "name": "Prod OVH, first burst after an agent restart (2 incidents): restoreClone launch=, p50",
+   "unit": "ms",
+   "before": 5041,
+   "n_before": 49,
+   "where": "prod",
+   "window": "2026-12-26 06:24:31-06:24:37Z and 06:30:15-06:30:21Z",
+   "source": "OVH host 40.160.19.203, read only: sudo -n journalctl -u platinum-host-agent --since '2026-12-26 06:23' --until '2026-12-26 06:36' -o short-iso-precise; each restore's '[perf] sbx_ID restoreClone TOTAL= ... launch=Nms ... scope=X' line; scope=systemd-run lines (every one of the 49 had logged 'native RESTORE scope unavailable, using systemd-run: <deadline or i/o timeout>' 5.0 s after its request); nearest rank; p95 5085, min 5026, max 5088"
+  },
+  {
+   "name": "Prod OVH, same run, the 5 bursts with the connection open or opened alone: launch=, p95",
+   "unit": "ms",
+   "before": 76,
+   "n_before": 130,
+   "where": "prod",
+   "window": "2026-12-26 06:26-06:35Z, 5 bursts",
+   "source": "OVH host 40.160.19.203, read only: sudo -n journalctl -u platinum-host-agent --since '2026-12-26 06:23' --until '2026-12-26 06:36' -o short-iso-precise; each restore's '[perf] sbx_ID restoreClone TOTAL= ... launch=Nms ... scope=X' line; scope=native lines in the burst minutes 06:26, 06:27, 06:31, 06:33, 06:35 (130 of 130 native, 0 fallbacks); p50 17 ms, max 89 ms; TOTAL p50 307 ms"
+  },
+  {
+   "name": "Prod us-east bench burst, round 0 after an agent restart: per-sandbox create+first exec p50 on the restarted host",
+   "unit": "ms",
+   "before": 5771,
+   "n_before": 25,
+   "where": "prod",
+   "window": "2026-12-26 06:24:30Z",
+   "source": "~/dev/sbx-bench/runs/post14-1225.log 'round 0' line (bench-lab, python3 /root/edge_burst.py 1 50 nyc via r2x.py): WPFYQHQA:n=25 p50=5771 p95=5896 vs EBF5A89E:n=25 p50=703 on the other host of the same burst; the 06:30:14Z restart gave WPFYQHQA:n=24 p50=5672 vs 718"
+  },
+  {
+   "name": "First burst of 25 admissions, fake PID 1 not answering an in-burst setup: admissions out of time",
+   "unit": "count",
+   "before": 25,
+   "after": 0,
+   "n_before": 25,
+   "n_after": 25,
+   "where": "local",
+   "source": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=1 -run 'TestScopeBusWithoutPrewarmTheFirstBurstWaitsOutItsDeadline|TestScopeBusPrewarmFirstBurstAfterRestartNeverWaitsOnSetup' -v (fake PID 1 on a unix socket speaking EXTERNAL auth, Subscribe, StartTransientUnit and JobRemoved; 300-400 ms deadline per admission); without the flag 25 of 25 failed after the whole deadline and PID 1 admitted 0; with it 25 of 25 admitted over the one connection opened before ready"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusPrewarmFirstBurstAfterRestartNeverWaitsOnSetup",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=5 -run TestScopeBusPrewarmFirstBurstAfterRestartNeverWaitsOnSetup",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With prewarmScopeBus returning at once (nothing opens the bus at start, as on gh/main) it failed: chscope_native_warm_test.go:235: connections opened before ready = 0, want 1: the agent must open its PID 1 connection at start; the burst that follows is TestScopeBusWithoutPrewarmTheFirstBurstWaitsOutItsDeadline: 25 of 25 admissions out of time, 0 admitted."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusPrewarmRunsBeforeTheAgentReportsReady",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=1 -run TestScopeBusPrewarmRunsBeforeTheAgentReportsReady",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's main.go (no prewarmScopeBus call) it failed: main must call prewarmScopeBus before runSelfTestAndMarkReady and the poll loop (offsets -1, ...)."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusWithoutPrewarmTheFirstBurstWaitsOutItsDeadline",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=5 -run TestScopeBusWithoutPrewarmTheFirstBurstWaitsOutItsDeadline",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusPrewarmIsBoundedWhenPID1DoesNotAnswer",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=5 -run TestScopeBusPrewarmIsBoundedWhenPID1DoesNotAnswer",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusKeeperDrainsIdleSignalsAndReopensADroppedConnection",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=5 -run TestScopeBusKeeperDrainsIdleSignalsAndReopensADroppedConnection",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_warm_test.go::TestScopeBusPrewarmSkipsAHostWithoutNativeAdmission",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=5 -run TestScopeBusPrewarmSkipsAHostWithoutNativeAdmission",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/chscope_native_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent -race -count=1 -run 'TestNative'",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/host-install-hardening-carry.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_SCOPE_BUS_PREWARM in host-install.sh's carry list it failed: PT_SCOPE_BUS_PREWARM lost on reinstall: HOST<<>>."
+  },
+  {
+   "id": "verify/giga/test_hosts_scope_bus.py",
+   "kind": "unit",
+   "command": "python3 -c \"import sys,unittest; sys.exit(not unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('verify/giga', pattern='test_hosts_scope_bus.py')).wasSuccessful())\"",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_hosts_scope_bus.py::hosts.scope_bus_open_at_start",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check hosts.scope_bus_open_at_start: PASS 3.0 s, 8 of 8 creates running (run 20261226T130700-a579bb; Dev runs main, flag off, no host key here, so the host read was noted, not made)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-prod",
+   "commit": "840cef280281ca9a2da1e7e286a78eb1bce3fd83",
+   "result": "pass",
+   "detail": "The cause, read only on the prod OVH agent of that commit: both slow first bursts logged 'native RESTORE scope unavailable, using systemd-run' for every restore 5.0 s after the burst began and no native scope Started in PID 1's journal; the third restart's burst, whose first restore came alone, opened the connection in 24 ms and admitted 26 of 26 natively; 14 other agent restarts since 2026-12-19 began with a lone admission and logged 0 fallbacks.",
+   "source": "sudo -n journalctl -u platinum-host-agent --since 2026-12-19 | grep -E 'scope unavailable|Started platinum-host-agent|native RESTORE scope admitted'; sudo -n journalctl _PID=1 --since '2026-12-26 06:24:31' --until '2026-12-26 06:24:40'"
+  },
+  {
+   "kind": "giga",
+   "commit": "427c309d26246ee3ae09905f07fd13f2ff364df7",
+   "result": "pass",
+   "detail": "hosts.scope_bus_open_at_start on Dev against main: 8 creates at once all running; no host access from this box, so the agents' lines were not read.",
+   "source": "giga run 20261226T130700-a579bb"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the open before ready and the first burst after a restart on a host running this code with the flag on (Dev, lane or Prod)",
+   "why": "Unmerged code runs on no host, and the flag needs the merge, a host roll and the line in a host's host.env plus an agent restart; hosts.scope_bus_open_at_start asserts it on every gate run once a lane or Dev host has the flag"
+  },
+  {
+   "what": "dynamic test hosts.scope_bus_open_at_start with host access and the flag on",
+   "why": "This box has no Dev host key and no host has the flag yet; on the lane the check reads each agent's own journal after the deploy's restart"
+  },
+  {
+   "what": "the pre-prod gate run on this head",
+   "why": "The lane runs it after ready-for-test; with the flag off everywhere it exercises gh/main's admission path, which this change leaves as it was"
+  },
+  {
+   "what": "why PID 1 left the in-burst setup unanswered for 5 s",
+   "why": "PID 1's journal shows no native scope job and served the 25 systemd-run fallbacks in about 30 ms right after; reproducing it needs an agent restart plus a burst on a host with PT_RESTORE_PRELAUNCH=1, and the only such hosts are Prod (read only for this work) and a Dev host this box cannot reach"
+  }
+ ],
+ "rollback": "Remove PT_SCOPE_BUS_PREWARM from /etc/platinum/host.env (or set it to 0) and restart platinum-host-agent: the first admission opens the connection again, as before. Otherwise revert; no schema, API, CP, guest or CH change.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/chscope_native_warm.go",
+  "hosts/host-agent/cmd/host-agent/chscope_native.go",
+  "hosts/host-agent/cmd/host-agent/main.go",
+  "verify/giga/checks_hosts_scope_bus.py"
+ ]
+}

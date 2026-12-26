@@ -1075,6 +1075,11 @@ func main() {
 	// registered-but-unschedulable with no automatic recovery.
 	republishVsockCert()
 
+	// 1.09. PT_SCOPE_BUS_PREWARM=1 (chscope_native_warm.go): open the native
+	// admission's PID 1 connection while the host is idle, before 'ready' lets
+	// the scheduler send the first burst (at most 2 x 2 s; off by default).
+	prewarmScopeBus(ctx, createScopeBus)
+
 	// 1.1. Self-test, then flip to 'ready'. /register parked us at
 	// state='verifying' (for bootstrap-token-authed registers), so the CP
 	// scheduler is currently skipping us. We won't get any sandbox.create
