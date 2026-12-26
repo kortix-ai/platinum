@@ -40,7 +40,8 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
 // else none (undefined), and the API builds its default image on that create.
 async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
   if (given) return given;
-  const ready = await readyTemplates(ctx);
+  // Browsers on, the list also holds the images the browser service builds for itself.
+  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$/.test(String(t.name)));
   if (!ready.length) {
     note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
     return undefined;
