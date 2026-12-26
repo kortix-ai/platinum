@@ -8,7 +8,7 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { type Live, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
+import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
 import { FILTERS, RANGE, asksForSecret, filterParams, rangeOf } from './logFilters';
 import { cursorZ, isoOf, keptSince, nextDay, sealCursor } from './params';
 import { inTime, late, observe } from './read';
@@ -72,7 +72,9 @@ type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot:
 type Place = [ms: number, vm: string, boot: string, pos: string, event: string];
 
 const Ms = z.number().int().min(0).max(8.64e15);
-const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) });
+const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) })
+  // A search ends when it was asked for, looks back no further than one may, and has got to a time in between.
+  .refine(({ s, u, p: [at] }) => s <= u && u - s <= SPAN_MAX && u <= Date.now() + AHEAD_MS && at >= s && at <= u + 1);
 
 const limit = z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(1).max(1000)).default(200);
 const Search = z.strictObject({
