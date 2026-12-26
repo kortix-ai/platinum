@@ -1,5 +1,6 @@
 // How the dashboard writes a GPU model. The API names one by its type ('h100') or, for a card nobody named, by
-// its PCI id ('10de:2330'): apps/api/src/gpuModels.ts, which gpuModels.web.test.ts beside it holds this table to. An id or type that is not here still shows, as the API wrote it.
+// its PCI id ('10de:2330'): apps/api/src/gpuModels.ts, which gpuModels.web.test.ts beside it holds this table to.
+// An id or type that is not here still shows, as the API wrote it.
 
 export type GpuModel = { name: string; vramGb: number; ids: readonly string[] };
 
