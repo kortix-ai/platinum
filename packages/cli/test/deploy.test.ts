@@ -61,9 +61,9 @@ const reset = (s: Partial<typeof script> = {}) => { seen = []; script = { pendin
 const sent = (method: string, path: string) => seen.filter((s) => s.method === method && s.path === path);
 
 describe('pt deploy', () => {
-  test('keys from the environment, --yes: secret, create, link; the link alone on stdout', async () => {
+  test('keys named with --key come from the environment: secret, create, link; the link alone on stdout', async () => {
     reset();
-    const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-test' });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes'], { OPENAI_API_KEY: 'sk-test' });
     expect(r.code, r.err).toBe(0);
     expect(r.out).toBe('https://8080-sbx.example/?t=x\n');
     expect(r.err).toContain('OPENAI_API_KEY: from the environment');
@@ -80,23 +80,40 @@ describe('pt deploy', () => {
 
   test('no --yes and no terminal: nothing is created', async () => {
     reset();
-    const r = await pt(['deploy', 'kubet/kap'], { OPENAI_API_KEY: 'sk-test' });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY'], { OPENAI_API_KEY: 'sk-test' });
     expect(r.code).not.toBe(0);
     expect(r.err).toContain('pass --yes');
     expect(seen.map((s) => s.method)).toEqual(['GET']);
   });
 
-  test('a required key missing and no terminal: nothing is created, and it says which', async () => {
+  test('a key the manifest names is never read from the environment unless --key names it', async () => {
     reset();
-    const r = await pt(['deploy', 'kubet/kap', '--yes']);
+    const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-ambient' });
     expect(r.code).not.toBe(0);
     expect(r.err).toContain('OPENAI_API_KEY is required');
+    expect(r.err).toContain('pass --key OPENAI_API_KEY');
+    expect(seen.map((s) => s.method)).toEqual(['GET']);
+  });
+
+  test('--key for a key the manifest does not ask for is refused', async () => {
+    reset();
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'GITHUB_TOKEN', '--yes'], { GITHUB_TOKEN: 'ghp-test' });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('asks for no such key');
+    expect(seen.map((s) => s.method)).toEqual(['GET']);
+  });
+
+  test('--key for a variable that is not set is refused', async () => {
+    reset();
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes']);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('is not set');
     expect(seen.map((s) => s.method)).toEqual(['GET']);
   });
 
   test('a build in progress is waited out with one Idempotency-Key', async () => {
     reset({ pending: 2 });
-    const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-test' });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes'], { OPENAI_API_KEY: 'sk-test' });
     expect(r.code, r.err).toBe(0);
     const creates = sent('POST', '/v1/sandboxes');
     expect(creates.length).toBe(3);
@@ -106,7 +123,7 @@ describe('pt deploy', () => {
 
   test('no bought credit: it starts without the residential IP and says so', async () => {
     reset({ residentialRefused: true });
-    const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-test' });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes'], { OPENAI_API_KEY: 'sk-test' });
     expect(r.code, r.err).toBe(0);
     expect(r.err).toContain('without the residential IP');
     const creates = sent('POST', '/v1/sandboxes');
@@ -115,7 +132,7 @@ describe('pt deploy', () => {
 
   test('a refused create deletes the secret it stored', async () => {
     reset({ createFails: true });
-    const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-test' });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes'], { OPENAI_API_KEY: 'sk-test' });
     expect(r.code).not.toBe(0);
     expect(r.err).toContain('insufficient credits');
     expect(sent('DELETE', `/v1/secrets/${'sec_2'}`).length).toBe(1);
@@ -133,12 +150,21 @@ describe('pt deploy', () => {
 describe('pt sandbox create --image --expose --auto-stop', () => {
   test('the image, the stop and the ports reach the create; the links are printed', async () => {
     reset();
-    const r = await pt(['sandbox', 'create', '--image', 'nginx:1.27-alpine', '--expose', '80,8080', '--auto-stop', '10m', '--no-wait']);
+    const r = await pt(['sandbox', 'create', '--image', 'nginx:1.27-alpine', '--expose', '80,8080', '--auto-stop', '10m']);
     expect(r.code, r.err).toBe(0);
     const [create] = sent('POST', '/v1/sandboxes');
     expect(create.body).toEqual({ image: { base_image: 'nginx:1.27-alpine' }, auto_stop_minutes: 10, expose: [{ port: 80 }, { port: 8080 }] });
+    expect(create.query).toContain('wait_for_state=running');
     expect(create.idem).toMatch(/^cli-/);
     expect(r.err).toContain('port 80: https://80-sbx.example/?t=x');
+  });
+
+  test('--expose with --no-wait is refused before anything is sent', async () => {
+    reset();
+    const r = await pt(['sandbox', 'create', '--image', 'nginx:1.27', '--expose', '80', '--no-wait']);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('drop --no-wait');
+    expect(seen.length).toBe(0);
   });
 
   test('--image with --template is refused before anything is sent', async () => {

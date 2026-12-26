@@ -11,6 +11,7 @@ import { ApiError } from '../client';
 import { GLOBAL_ARGS, confirm, handler, note, promptHidden, spinner } from '../util';
 import { paint, render, termSafe } from '../output';
 import { createRetryingBuild, waitFor } from './sandbox';
+import { repeated } from './volume';
 
 export type DeployPlan = {
   repo: string; ref: string | null; commit: string; dir: string | null; manifest_url: string;
@@ -40,21 +41,36 @@ export function describePlan(p: DeployPlan): string[] {
   return lines;
 }
 
-/** Each key's value: its environment variable, else a hidden prompt. Blank optional keys are left out. */
-export async function readKeys(ctx: Ctx, p: DeployPlan, env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+/**
+ * Each key's value. The manifest is a stranger's: it names keys, and a key read from the environment just because
+ * the manifest named it would hand a CI job's GITHUB_TOKEN to whatever host the manifest lists. So the environment
+ * is read only for the names given with --key; any other key is typed at a hidden prompt, or left out if optional.
+ */
+export async function readKeys(ctx: Ctx, p: DeployPlan, named: string[], env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+  const asked = new Set(p.secrets.map((s) => s.env));
+  const stray = named.filter((n) => !asked.has(n));
+  if (stray.length) throw new CliError(`--key ${stray.join(', ')}: ${p.repo} asks for no such key`, p.secrets.length ? `it asks for ${p.secrets.map((s) => s.env).join(', ')}` : 'it asks for none');
   const keys: Record<string, string> = {};
   const canAsk = !ctx.noInput && !!process.stdin.isTTY;
   for (const s of p.secrets) {
-    const v = env[s.env]?.trim();
-    if (v) { keys[s.env] = v; note(ctx, paint.dim(`${s.env}: from the environment`)); continue; }
+    if (named.includes(s.env)) {
+      const v = env[s.env]?.trim();
+      if (!v) throw new CliError(`--key ${s.env}: the environment variable ${s.env} is not set`);
+      keys[s.env] = v;
+      note(ctx, paint.dim(`${s.env}: from the environment, sent only to ${s.hosts.join(', ')}`));
+      continue;
+    }
     if (canAsk) {
       const typed = (await promptHidden(`${s.env}${s.optional ? ' (optional, Enter to skip)' : ''}, sent only to ${s.hosts.join(', ')}: `)).trim();
       if (typed) { keys[s.env] = typed; continue; }
     }
-    if (!s.optional) throw new CliError(`${s.env} is required`, `set ${s.env} in the environment${canAsk ? '' : ', or run pt deploy in a terminal to type it'}`);
+    if (!s.optional) throw new CliError(`${s.env} is required`, `set ${s.env} and pass --key ${s.env}${canAsk ? '' : ', or run pt deploy in a terminal to type it'}`);
   }
   return keys;
 }
+
+/** Refusals of the residential IP that mean "start without it": not bought, not offered here, or out of budget. */
+const RESIDENTIAL_UNAVAILABLE = new Set(['residential_proxy_requires_payment', 'residential_proxy_unavailable', 'residential_proxy_budget_exhausted']);
 
 export type Started = { id: string; name: string; url: string; residential: 'on' | 'skipped' | 'none' };
 
@@ -79,8 +95,8 @@ export async function startPlan(ctx: Ctx, p: DeployPlan, keys: Record<string, st
     let sb: any;
     try { sb = await createRetryingBuild(ctx, body, query, opts.pause); }
     catch (e) {
-      // The residential IP needs bought credit: without it, start without it and say so.
-      if (!(e instanceof ApiError && e.status === 402 && e.code === 'residential_proxy_requires_payment' && body.network)) throw e;
+      // No residential IP for this org or here: start without it and say so.
+      if (!(e instanceof ApiError && RESIDENTIAL_UNAVAILABLE.has(e.code ?? '') && body.network)) throw e;
       const { network: _n, ...rest } = body;
       body = rest; residential = 'skipped';
       sb = await createRetryingBuild(ctx, body, query, opts.pause);
@@ -104,12 +120,13 @@ export const deployCommand = defineCommand({
     repo: { type: 'positional', required: true, description: 'owner/name, or its github.com URL' },
     ref: { type: 'string', description: 'Branch, tag or commit (default: the default branch)' },
     dir: { type: 'string', description: 'Folder holding platinum.json (default: the root)' },
-    yes: { type: 'boolean', alias: 'y', description: 'Deploy without asking (keys still come from the environment)' },
+    key: { type: 'string', description: 'A key to read from the environment variable of the same name (repeatable). Keys not named are asked for, hidden' },
+    yes: { type: 'boolean', alias: 'y', description: 'Deploy without asking' },
   },
   run: handler(async (ctx, args) => {
     const plan: DeployPlan = await ctx.client.get('/v1/deploy/plan', { repo: args.repo, ref: args.ref, dir: args.dir });
     for (const l of describePlan(plan)) note(ctx, l);
-    const keys = await readKeys(ctx, plan);
+    const keys = await readKeys(ctx, plan, repeated(args.key).flatMap((k) => k.split(',')).map((k) => k.trim()).filter(Boolean));
     if (!args.yes) {
       if (ctx.noInput || !process.stdin.isTTY) throw new CliError('nothing was started: deploying costs money, so it needs a yes', 'pass --yes');
       if (!(await confirm('Deploy it?'))) throw new CliError('cancelled: nothing was started');
@@ -118,7 +135,7 @@ export const deployCommand = defineCommand({
     let started: Started;
     try { started = await startPlan(ctx, plan, keys, { say: (s) => sp.update(s) }); }
     finally { sp.stop(); }
-    if (started.residential === 'skipped') note(ctx, paint.yellow('!') + ' started without the residential IP: it needs bought credit. Turn it on later with `pt sandbox network ' + started.id + ' --residential-proxy on`');
+    if (started.residential === 'skipped') note(ctx, paint.yellow('!') + ' started without the residential IP, which needs bought credit. Turn it on later with `pt sandbox network ' + started.id + ' --residential-proxy on`');
     if (ctx.output !== 'table') return render({ ...started, repo: plan.repo, commit: plan.commit }, ctx.output);
     note(ctx, `${paint.green('✓')} ${termSafe(plan.repo)} is running as ${started.name} (${started.id})${plan.sleep_after_minutes ? `; it sleeps after ${plan.sleep_after_minutes} idle minutes and the link wakes it` : ''}`);
     note(ctx, paint.dim('private link: anyone who has it can open the app'));

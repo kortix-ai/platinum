@@ -1,9 +1,14 @@
 // deployPlan.ts: the manifest is untrusted input from any public repository.
 // What it may ask for, what is refused and why, and the requests the plan sends.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { PlanError, forgetPlans, parseDir, parseRef, parseRepo, planOf, readManifest, readPlan } from './deployPlan';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 
 const SHA = 'a'.repeat(40);
+// The ref advertisement (apps/git.ts readRef) is git over HTTPS: here, a table.
+class GitSourceError extends Error { constructor(public status: number, public code: string, message: string) { super(message); } }
+let refsRead = 0;
+let refAnswer: (ref?: string) => { sha: string; branch: string | null } = () => ({ sha: SHA, branch: 'main' });
+mock.module('./apps/git', () => ({ GitSourceError, readRef: async (_repo: string, ref?: string) => { refsRead++; return refAnswer(ref); } }));
+const { PlanError, forgetPlans, parseDir, parseRef, parseRepo, planOf, readManifest, readPlan } = await import('./deployPlan');
 const KAP = {
   name: 'kap',
   image: 'ghcr.io/kubet/kap:0.10.0',
@@ -16,10 +21,11 @@ const KAP = {
 
 const realFetch = globalThis.fetch;
 let asked: string[] = [];
-function serve(files: Record<string, string | number>) {
+function serve(files: Record<string, string | number | ReadableStream>) {
   asked = [];
   globalThis.fetch = (async (u: string | URL) => {
-    const url = String(u);
+    // raw.githubusercontent.com ignores the case of owner and name, not of the path after them.
+    const url = String(u).replace(/^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)/, (m) => m.toLowerCase());
     asked.push(url);
     const v = files[url];
     if (typeof v === 'number') return new Response('', { status: v });
@@ -28,7 +34,7 @@ function serve(files: Record<string, string | number>) {
 }
 const raw = (path: string, commit = SHA) => `https://raw.githubusercontent.com/kubet/kap/${commit}/${path}`;
 
-beforeEach(() => forgetPlans());
+beforeEach(() => { forgetPlans(); refsRead = 0; refAnswer = () => ({ sha: SHA, branch: 'main' }); });
 afterEach(() => { globalThis.fetch = realFetch; });
 
 describe('repo, ref and dir', () => {
@@ -45,10 +51,14 @@ describe('repo, ref and dir', () => {
     expect(parseRef('v1.2.3')).toBe('v1.2.3');
     expect(parseRef('feature/x')).toBe('feature/x');
     for (const bad of ['../x', '-x', 'a..b', 'x/', 'a b', 'x.lock', '@{1}', 'a//b']) expect(() => parseRef(bad)).toThrow(PlanError);
+    // A commit could be a fork's or a pull request's, served under this repository's name.
+    expect(() => parseRef('80978c25' + 'b'.repeat(32))).toThrow(/a branch or a tag/);
   });
   test('dirs stay inside the repository', () => {
     expect(parseDir('/apps/web/')).toBe('apps/web');
-    for (const bad of ['..', 'a/../b', 'a/./b', 'a b', 'a\\b']) expect(() => parseDir(bad)).toThrow(PlanError);
+    expect(parseDir('.github/app')).toBe('.github/app');
+    // The page prints `pt deploy … --dir <dir>`: a dir that is a flag would be read as one.
+    for (const bad of ['..', 'a/../b', 'a/./b', 'a b', 'a\\b', '--yes', 'apps/-y']) expect(() => parseDir(bad)).toThrow(PlanError);
   });
 });
 
@@ -94,6 +104,10 @@ describe('manifest', () => {
     ['a field the secret does not have', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'K', hosts: ['a.com'], value: 'sk-1' }] }, /Unrecognized key/],
     ['too many vCPUs', { image: 'nginx:1.27', port: 80, cpu: 64 }, /cpu:/],
     ['an env name with a dash', { image: 'nginx:1.27', port: 80, env: { 'A-B': '1' } }, /env/],
+    ['a key the guest needs for itself', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'LD_PRELOAD', hosts: ['a.com'] }] }, /reserved/],
+    ['a key named PATH', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'PATH', hosts: ['a.com'] }] }, /reserved/],
+    ['two keys that are one secret', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'KEY', hosts: ['a.com'] }, { env: 'key', hosts: ['a.com'] }] }, /listed twice/],
+    ['a key name too long for its secret', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'K'.repeat(29), hosts: ['a.com'] }] }, /28/],
   ];
   test.each(refused)('refuses %s', (_why, m, said) => {
     let e: unknown;
@@ -108,27 +122,35 @@ describe('manifest', () => {
   test('not JSON', () => {
     expect(() => readManifest('{"image":')).toThrow(/not valid JSON/);
   });
+
+  test('thousands of problems: ten are told, so a kept answer stays small', () => {
+    const env = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`bad-${i}`, 'x']));
+    const e = (() => { try { readManifest(JSON.stringify({ image: 'nginx:1.27', port: 80, env })); } catch (x) { return x as InstanceType<typeof PlanError>; } })()!;
+    expect(e.issues).toHaveLength(10);
+    expect(e.message).toMatch(/and \d+ more$/);
+    expect(e.message.length).toBeLessThan(4000);
+  });
 });
 
 describe('readPlan reads GitHub at one commit', () => {
   test('raw.githubusercontent.com at the commit, nowhere else', async () => {
     serve({ [raw('platinum.json')]: JSON.stringify(KAP) });
-    const p = await readPlan({ repo: 'kubet/kap', ref: SHA });
+    const p = await readPlan({ repo: 'kubet/kap' });
     expect(p.commit).toBe(SHA);
     expect(asked).toEqual([raw('platinum.json')]);
     // The same commit is answered from memory.
-    await readPlan({ repo: 'kubet/kap', ref: SHA });
+    await readPlan({ repo: 'kubet/kap' });
     expect(asked).toHaveLength(1);
   });
 
   test('a folder', async () => {
     serve({ [raw('deploy/platinum.json')]: '{"image":"nginx:1.27-alpine","port":80}' });
-    expect((await readPlan({ repo: 'kubet/kap', ref: SHA, dir: 'deploy' })).dir).toBe('deploy');
+    expect((await readPlan({ repo: 'kubet/kap', dir: 'deploy' })).dir).toBe('deploy');
   });
 
   test('no manifest: 404 manifest_missing, naming the commit and the docs', async () => {
     serve({});
-    const e = await readPlan({ repo: 'kubet/kap', ref: SHA }).catch((x) => x);
+    const e = await readPlan({ repo: 'kubet/kap' }).catch((x) => x);
     expect(e).toBeInstanceOf(PlanError);
     expect([e.status, e.code]).toEqual([404, 'manifest_missing']);
     expect(e.message).toContain('platinum.dev/docs/deploy-button');
@@ -136,15 +158,37 @@ describe('readPlan reads GitHub at one commit', () => {
 
   test('GitHub down is a 502 and is not kept', async () => {
     serve({ [raw('platinum.json')]: 503 });
-    const e = await readPlan({ repo: 'kubet/kap', ref: SHA }).catch((x) => x);
+    const e = await readPlan({ repo: 'kubet/kap' }).catch((x) => x);
     expect([e.status, e.code]).toEqual([502, 'github_unreachable']);
     serve({ [raw('platinum.json')]: JSON.stringify(KAP) });
-    expect((await readPlan({ repo: 'kubet/kap', ref: SHA })).name).toBe('kap');
+    expect((await readPlan({ repo: 'kubet/kap' })).name).toBe('kap');
+  });
+
+  test('a missing ref is kept briefly: the ref list is not read again for it', async () => {
+    refAnswer = () => { throw new GitSourceError(400, 'ref_not_found', 'the repository has no branch or tag named nope'); };
+    for (let i = 0; i < 3; i++) await expect(readPlan({ repo: 'kubet/kap', ref: 'nope' })).rejects.toMatchObject({ code: 'ref_not_found' });
+    expect(refsRead).toBe(1);
+  });
+
+  test('refs and folders keep their case; owner and name do not', async () => {
+    serve({ [raw('Web/platinum.json')]: '{"image":"nginx:1.27-alpine","port":80}', [raw('web/platinum.json')]: '{"image":"nginx:1.27-alpine","port":8080}' });
+    expect((await readPlan({ repo: 'kubet/kap', dir: 'Web' })).port).toBe(80);
+    expect((await readPlan({ repo: 'Kubet/KAP', dir: 'web' })).port).toBe(8080);
+  });
+
+  test('a gzip-sized body that unpacks past 64 KiB is cut off as it is read', async () => {
+    const chunk = new TextEncoder().encode(' '.repeat(16 * 1024));
+    let sent = 0;
+    const body = new ReadableStream({ pull(c) { if (sent++ < 4096) c.enqueue(chunk); else c.close(); } });   // 64 MiB unpacked
+    serve({ [raw('platinum.json')]: body });
+    const e = await readPlan({ repo: 'kubet/kap' }).catch((x) => x);
+    expect([e.status, e.code]).toEqual([422, 'manifest_invalid']);
+    expect(sent).toBeLessThan(10);
   });
 
   test('a manifest past 64 KiB', async () => {
     serve({ [raw('platinum.json')]: JSON.stringify({ ...KAP, description: 'x'.repeat(70_000) }) });
-    const e = await readPlan({ repo: 'kubet/kap', ref: SHA }).catch((x) => x);
+    const e = await readPlan({ repo: 'kubet/kap' }).catch((x) => x);
     expect([e.status, e.code]).toEqual([422, 'manifest_invalid']);
   });
 });

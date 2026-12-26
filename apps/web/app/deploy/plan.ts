@@ -29,9 +29,19 @@ export function deployQuery(v: { repo?: string; ref?: string; dir?: string }): U
 /** What "Let your agent do it" copies. `here` is the page's path and query. */
 export const agentPrompt = (here: string) => `Set this up for me: ${SITE_ORIGIN}${here}`;
 
-/** The pt command that deploys the same plan. */
-export const cliCommand = (p: Pick<DeployPlan, 'repo' | 'ref' | 'dir'>) =>
-  `pt deploy ${p.repo}${p.ref ? ` --ref ${p.ref}` : ''}${p.dir ? ` --dir ${p.dir}` : ''}`;
+/** A word as the shell reads it: bare when it is plain, else single-quoted. */
+const sh = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) && !w.startsWith('-') ? w : `'${w.replace(/'/g, `'\\''`)}'`);
+
+/** The pt command that deploys the same plan. Each key is named with --key: pt deploy reads only the environment
+ *  variables named on its command line, never one a manifest picks. */
+export const cliCommand = (p: Pick<DeployPlan, 'repo' | 'ref' | 'dir' | 'secrets'>) =>
+  ['pt deploy', sh(p.repo), ...(p.ref ? ['--ref', sh(p.ref)] : []), ...(p.dir ? ['--dir', sh(p.dir)] : []),
+    ...p.secrets.flatMap((s) => ['--key', sh(s.env)])].join(' ');
+
+/** Refusals of the residential IP that mean "start without it": not bought, not offered here, or out of budget. */
+export const RESIDENTIAL_UNAVAILABLE = new Set(['residential_proxy_requires_payment', 'residential_proxy_unavailable', 'residential_proxy_budget_exhausted']);
+/** States a sandbox does not leave for running by itself. */
+const SETTLED = new Set(['error', 'failed', 'stopped', 'deleted', 'deleting', 'lost', 'archived']);
 
 export type Step = 'keys' | 'build' | 'start' | 'link';
 export type Api = (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<{ status: number; body: any }>;
@@ -80,7 +90,7 @@ export async function deploy(plan: DeployPlan, keys: Record<string, string>, api
     let r: { status: number; body: any };
     for (;;) {
       r = await api('POST', '/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000', body, { 'Idempotency-Key': key });
-      if (r.status === 402 && r.body?.code === 'residential_proxy_requires_payment' && body.network) {
+      if (r.status >= 400 && RESIDENTIAL_UNAVAILABLE.has(r.body?.code) && body.network) {
         const { network: _n, ...rest } = body;
         body = rest; residential = 'skipped';
         continue;
@@ -95,7 +105,7 @@ export async function deploy(plan: DeployPlan, keys: Record<string, string>, api
     const id: string = r.body.id;
     let state: string = r.body.state;
     while (state !== 'running') {
-      if (state === 'error' || state === 'failed' || state === 'stopped' || Date.now() > until) {
+      if (SETTLED.has(state) || Date.now() > until) {
         throw new DeployError(`the sandbox is ${state}${r.body?.error_message ? `: ${r.body.error_message}` : ''}`, 'not_running', id);
       }
       await pause(1500);

@@ -96,7 +96,7 @@ export default async function DeployPage({ searchParams }: { searchParams: Searc
         <h2 id="pt-dp-agent-h" className="pt-dp-h2">Let your agent do it</h2>
         <p className="pt-dp-help">Paste this to a coding agent. It reads this page and runs the commands below.</p>
         <CopyAgentPrompt text={agentPrompt(here)} />
-        <p className="pt-dp-help">Or run it yourself. <code>pt deploy</code> reads each key from the environment variable of the same name, or asks for it.</p>
+        <p className="pt-dp-help">Or run it yourself. <code>pt deploy</code> shows the plan and asks before it starts anything. Each <code>--key</code> is read from the environment variable of that name; a key you leave out is asked for, hidden.</p>
         <pre className="pt-dp-code"><code>{`npm i -g @platinum-dev/cli
 pt login
 ${cliCommand(p)}`}</code></pre>

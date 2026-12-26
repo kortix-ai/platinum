@@ -276,6 +276,7 @@ const create = defineCommand({
     if (args.image) body.image = { base_image: String(args.image) };
     if (args['auto-stop'] !== undefined) body.auto_stop_minutes = parseMinutes(args['auto-stop'], '--auto-stop');
     const ports = args.expose === undefined ? [] : parsePorts(args.expose);
+    if (ports.length && noWait(args)) throw new CliError('--expose opens its ports once the sandbox runs, so it waits', 'drop --no-wait, or expose later with `pt sandbox expose`');
     if (ports.length) body.expose = ports.map((port) => ({ port }));
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
@@ -329,13 +330,13 @@ const create = defineCommand({
     if (!noWait(args) && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
+    // Ports the create could not open (it answered before running) are opened now.
+    const links: any[] = Array.isArray(sb.exposed) && sb.exposed.length === ports.length ? sb.exposed
+      : await Promise.all(ports.map((port) => ctx.client.post(`/v1/sandboxes/${sb.id}/expose`, { port })));
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
     // The create answer leaves out size and template (only GET carries them),
     // so the table printed `-` for cpu, ram_mb and template.
-    // Ports the create could not open (it answered before running) are opened now.
-    const links: any[] = Array.isArray(sb.exposed) && sb.exposed.length === ports.length ? sb.exposed
-      : await Promise.all(ports.map((port) => ctx.client.post(`/v1/sandboxes/${sb.id}/expose`, { port })));
     if (sb.cpu === undefined && sb.ramMb === undefined && sb.ram_mb === undefined) {
       sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
     }

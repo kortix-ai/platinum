@@ -83,6 +83,20 @@ test('no bought credit: the residential IP is dropped and the app starts without
   assert.equal(creates[1].body.network, undefined);
 });
 
+test('a deployment without the residential IP: it starts without it', async () => {
+  const { api, sent } = fakeApi([(s) => (s.path.startsWith('/v1/sandboxes?') && s.body?.network
+    ? { status: 400, body: { code: 'residential_proxy_unavailable', error: 'not offered here' } } : undefined)]);
+  const r = await deploy(PLAN, { OPENAI_API_KEY: 'sk-1' }, api, () => {}, noWait);
+  assert.equal(r.residential, 'skipped');
+  assert.equal(sent.filter((s) => s.path.startsWith('/v1/sandboxes?')).length, 2);
+});
+
+test('a sandbox deleted while starting ends the wait at once', async () => {
+  const { api } = fakeApi([(s) => (s.path.startsWith('/v1/sandboxes?') ? { status: 202, body: { id: 'sbx_1', state: 'provisioning' } }
+    : s.method === 'GET' ? { status: 200, body: { id: 'sbx_1', state: 'deleted' } } : undefined)]);
+  await assert.rejects(deploy(PLAN, { OPENAI_API_KEY: 'sk-1' }, api, () => {}, noWait), (e: DeployError) => e.code === 'not_running' && e.sandboxId === 'sbx_1');
+});
+
 test('a refused create deletes the secrets it stored', async () => {
   const { api, sent } = fakeApi([(s) => (s.path.startsWith('/v1/sandboxes?') ? { status: 402, body: { code: 'insufficient_credits', error: 'insufficient credits' } } : undefined)]);
   await assert.rejects(deploy(PLAN, { OPENAI_API_KEY: 'sk-1', GITHUB_TOKEN: 'gh-1' }, api, () => {}, noWait),
@@ -96,6 +110,8 @@ test('a refused create deletes the secrets it stored', async () => {
 test('names, links and the command', () => {
   assert.equal(secretName('kap-ab12', 'OPENAI_API_KEY'), 'kap-ab12-openai-api-key');
   assert.equal(deployQuery({ repo: ' kubet/kap ', ref: '', dir: 'x', }).toString(), 'repo=kubet%2Fkap&dir=x');
-  assert.equal(cliCommand({ repo: 'kubet/kap', ref: 'v1', dir: null }), 'pt deploy kubet/kap --ref v1');
+  assert.equal(cliCommand({ repo: 'kubet/kap', ref: 'v1', dir: null, secrets: PLAN.secrets }), 'pt deploy kubet/kap --ref v1 --key OPENAI_API_KEY --key GITHUB_TOKEN');
+  // Nothing from the link becomes a flag or a second command.
+  assert.equal(cliCommand({ repo: 'a/b', ref: "x'; rm -rf ~ #", dir: '-y', secrets: [] }), `pt deploy a/b --ref 'x'\\''; rm -rf ~ #' --dir '-y'`);
   assert.match(agentPrompt('/deploy?repo=kubet%2Fkap'), /^Set this up for me: https:\/\/[^ ]+\/deploy\?repo=kubet%2Fkap$/);
 });

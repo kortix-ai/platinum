@@ -11,8 +11,8 @@
 
 import { z } from 'zod';
 import { readRef, GitSourceError } from './apps/git';
-import { parseAllow } from './api/secrets';
-import { ALIAS_RE } from './api/secrets';
+import { ALIAS_RE, parseAllow } from './api/secrets';
+import { placeholderEnvNameRefusal } from './orgSecrets/placeholderEnv';
 import { floatingImageRefusal } from './imageTag';
 import { cfgNumber, K } from './config';
 
@@ -28,8 +28,8 @@ const DEFAULTS = { cpu: 1, ram_mb: 1024, disk_gb: 4, sleep_after_minutes: 10 } a
 /** Why a plan could not be made, as a status and a code the clients show. */
 export class PlanError extends Error {
   constructor(
-    public status: 400 | 404 | 422 | 502,
-    public code: 'invalid_repo' | 'repo_not_found' | 'ref_not_found' | 'manifest_missing' | 'manifest_invalid' | 'github_unreachable',
+    public status: 400 | 404 | 422 | 502 | 503,
+    public code: 'invalid_repo' | 'repo_not_found' | 'ref_not_found' | 'manifest_missing' | 'manifest_invalid' | 'github_unreachable' | 'busy',
     message: string,
     public issues?: { path: string; message: string }[],
   ) { super(message); }
@@ -40,7 +40,8 @@ export class PlanError extends Error {
 const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const REF_RE = /^(?![-/.])(?!.*(?:\.\.|\/\/|@\{|\.lock(?:\/|$)))[A-Za-z0-9._\/-]{1,200}(?<![/.])$/;
-const DIR_SEGMENT_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
+// No segment starts with -: the page prints `pt deploy … --dir <dir>`, and a -flag there would be read as a flag.
+const DIR_SEGMENT_RE = /^(?!\.{1,2}$)(?!-)[A-Za-z0-9._-]{1,100}$/;
 
 /** `owner/name` or its github.com URL, as `owner/name`. */
 export function parseRepo(raw: string | undefined | null): { owner: string; name: string } {
@@ -54,11 +55,15 @@ export function parseRepo(raw: string | undefined | null): { owner: string; name
   return { owner, name };
 }
 
-/** A branch, a tag or a commit; blank is the default branch. */
+/**
+ * A branch or a tag; blank is the default branch. Never a commit: raw.githubusercontent.com serves a fork's or
+ * a pull request's commit under the upstream repository's name, so a link with a commit could show
+ * "Deploy owner/name" over a stranger's manifest. A branch or tag is one only the repository's writers make.
+ */
 export function parseRef(raw: string | undefined | null): string | undefined {
   const s = String(raw ?? '').trim();
   if (!s) return undefined;
-  if (!REF_RE.test(s)) throw new PlanError(400, 'invalid_repo', 'ref must be a branch, a tag or a commit of the repository');
+  if (!REF_RE.test(s) || /^[0-9a-f]{40}$/i.test(s)) throw new PlanError(400, 'invalid_repo', 'ref must be a branch or a tag of the repository');
   return s;
 }
 
@@ -93,20 +98,26 @@ export const ManifestZ = z.object({
   sleep_after_minutes: z.number().int().min(0).max(1440).optional(),
   env: z.record(EnvKey, z.string().max(4096)).refine((e) => Object.keys(e).length <= 64, 'at most 64 variables').optional(),
   secrets: z.array(z.object({
-    env: EnvKey,
+    // At most 28 characters: the secret's name is the sandbox's (≤ 35) and this, in at most 64.
+    env: EnvKey.refine((k) => k.length <= 28, 'at most 28 characters').superRefine((k, ctx) => {
+      const no = placeholderEnvNameRefusal(k);
+      if (no) ctx.addIssue({ code: 'custom', message: no });
+    }),
     hosts: z.array(host).min(1).max(16),
     description: z.string().max(200).optional(),
     optional: z.boolean().optional(),
   }).strict()).max(16).optional(),
   residential_proxy: z.object({
     country: z.string().regex(/^[a-z]{2}$/, 'a two-letter country code in lowercase, such as us').optional(),
-    bypass: z.array(host).max(64).optional(),
+    // The sandbox's own defaults take room in the same list (residential bypass, at most 64 together).
+    bypass: z.array(host).max(32).optional(),
   }).strict().optional(),
 }).strict().superRefine((m, ctx) => {
   const seen = new Set<string>();
   (m.secrets ?? []).forEach((s, i) => {
-    if (seen.has(s.env)) ctx.addIssue({ code: 'custom', path: ['secrets', i, 'env'], message: `${s.env} is listed twice` });
-    seen.add(s.env);
+    // Secret names are lowercase: OPENAI_KEY and openai_key would be one secret.
+    if (seen.has(s.env.toLowerCase())) ctx.addIssue({ code: 'custom', path: ['secrets', i, 'env'], message: `${s.env} is listed twice` });
+    seen.add(s.env.toLowerCase());
     if (m.env && s.env in m.env) ctx.addIssue({ code: 'custom', path: ['secrets', i, 'env'], message: `${s.env} is also in env: a key is a secret or a value, not both` });
     try { parseAllow(s.hosts); } catch (e) { ctx.addIssue({ code: 'custom', path: ['secrets', i, 'hosts'], message: (e as Error).message }); }
   });
@@ -178,11 +189,18 @@ async function fetchManifest(owner: string, name: string, commit: string, dir: s
   }
   if (res.status === 404) { void res.body?.cancel().catch(() => {}); return null; }
   if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new PlanError(502, 'github_unreachable', `GitHub answered ${res.status}`); }
-  const declared = Number(res.headers.get('content-length') ?? '');
-  if (declared > MANIFEST_MAX_BYTES) { void res.body?.cancel().catch(() => {}); throw tooBig(); }
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.length > MANIFEST_MAX_BYTES) throw tooBig();
-  return new TextDecoder().decode(bytes);
+  // Counted as read, after decoding: content-length is the compressed size, and a small gzip can hold a lot.
+  const reader = res.body!.getReader(), parts: Uint8Array[] = [];
+  let read = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if ((read += value.length) > MANIFEST_MAX_BYTES) throw tooBig();
+      parts.push(value);
+    }
+  } finally { void reader.cancel().catch(() => {}); }
+  return new TextDecoder().decode(Buffer.concat(parts));
 }
 const tooBig = () => new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
 
@@ -190,46 +208,58 @@ const tooBig = () => new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is
 export function readManifest(text: string): Manifest {
   let raw: unknown;
   try { raw = JSON.parse(text); }
-  catch (e) { throw new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is not valid JSON: ${(e as Error).message}`); }
+  catch (e) { throw new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is not valid JSON: ${(e as Error).message.slice(0, 200)}`); }
   const r = ManifestZ.safeParse(raw);
   if (r.success) return r.data;
-  const issues = r.error.issues.map((i) => ({ path: i.path.join('.') || '(root)', message: i.message }));
-  throw new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} has ${issues.length} problem${issues.length === 1 ? '' : 's'}: ${issues.map((i) => `${i.path}: ${i.message}`).join('; ')}`, issues);
+  // Kept for an hour per commit, so bounded: the first 10 problems, each cut short.
+  const all = r.error.issues, issues = all.slice(0, 10).map((i) => ({ path: (i.path.join('.') || '(root)').slice(0, 100), message: i.message.slice(0, 200) }));
+  const more = all.length > issues.length ? `; and ${all.length - issues.length} more` : '';
+  throw new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} has ${all.length} problem${all.length === 1 ? '' : 's'}: ${issues.map((i) => `${i.path}: ${i.message}`).join('; ')}${more}`, issues);
 }
 
-// A commit's manifest never changes, so its plan is kept; a branch moves, so its commit is kept briefly.
+// A commit's manifest never changes, so its plan is kept; a branch moves, so its commit is kept briefly. A ref that
+// is not there is kept briefly too: reading it again means reading the whole ref list again.
 const REF_TTL_MS = 60_000, PLAN_TTL_MS = 60 * 60_000, CACHE_MAX = 2_000;
-const refs = new Map<string, { sha: string; until: number }>();
+/** GitHub reads in flight at once on this node: past it the plan answers 503 busy, never queues. */
+const READS_MAX = 16;
+let reading = 0;
+const refs = new Map<string, { sha?: string; error?: PlanError; until: number }>();
 const plans = new Map<string, { plan?: DeployPlan; error?: PlanError; until: number }>();
 function keep<V>(m: Map<string, V>, k: string, v: V) { if (m.size >= CACHE_MAX) m.delete(m.keys().next().value as string); m.set(k, v); }
 
-/** The plan for a repository at a ref (default branch when none), resolved to its commit. */
+async function github<T>(read: () => Promise<T>): Promise<T> {
+  if (reading >= READS_MAX) throw new PlanError(503, 'busy', 'too many repositories are being read right now; try again in a few seconds');
+  reading++;
+  try { return await read(); } finally { reading--; }
+}
+
+/** The plan for a repository at a branch or tag (the default branch when none), resolved to its commit. */
 export async function readPlan(q: { repo?: string | null; ref?: string | null; dir?: string | null }, now = Date.now()): Promise<DeployPlan> {
   const { owner, name } = parseRepo(q.repo);
   const ref = parseRef(q.ref), dir = parseDir(q.dir);
-  const url = `https://github.com/${owner}/${name}`;
+  // GitHub's owner and repository names ignore case; refs and paths do not.
+  const repoKey = `${owner}/${name}`.toLowerCase();
+  const rk = `${repoKey}@${ref ?? ''}`, hit = refs.get(rk);
   let commit: string;
-  if (ref && /^[0-9a-f]{40}$/.test(ref)) commit = ref;
-  else {
-    const rk = `${owner}/${name}@${ref ?? ''}`.toLowerCase(), hit = refs.get(rk);
-    if (hit && hit.until > now) commit = hit.sha;
-    else {
-      try { commit = (await readRef(url, ref)).sha; }
-      catch (e) {
-        if (e instanceof GitSourceError) {
-          if (e.code === 'git_unreachable') throw new PlanError(502, 'github_unreachable', e.message);
-          if (e.code === 'ref_not_found') throw new PlanError(400, 'ref_not_found', e.message);
-          throw new PlanError(400, 'repo_not_found', `${owner}/${name} is not a public GitHub repository`);
-        }
-        throw e;
-      }
-      keep(refs, rk, { sha: commit, until: now + REF_TTL_MS });
+  if (hit && hit.until > now) {
+    if (hit.error) throw hit.error;
+    commit = hit.sha!;
+  } else {
+    try { commit = (await github(() => readRef(`https://github.com/${owner}/${name}`, ref))).sha; }
+    catch (e) {
+      if (!(e instanceof GitSourceError)) throw e;
+      if (e.code === 'git_unreachable') throw new PlanError(502, 'github_unreachable', e.message.slice(0, 300));
+      const err = e.code === 'ref_not_found' ? new PlanError(400, 'ref_not_found', e.message.slice(0, 300))
+        : new PlanError(400, 'repo_not_found', `${owner}/${name} is not a public GitHub repository`);
+      keep(refs, rk, { error: err, until: now + REF_TTL_MS });
+      throw err;
     }
+    keep(refs, rk, { sha: commit, until: now + REF_TTL_MS });
   }
-  const pk = `${owner}/${name}@${commit}:${dir ?? ''}:${ref ?? ''}`.toLowerCase(), kept = plans.get(pk);
+  const pk = `${repoKey}@${commit}:${dir ?? ''}:${ref ?? ''}`, kept = plans.get(pk);
   if (kept && kept.until > now) { if (kept.error) throw kept.error; return kept.plan!; }
   try {
-    const text = await fetchManifest(owner, name, commit, dir);
+    const text = await github(() => fetchManifest(owner, name, commit, dir));
     if (text === null) {
       throw new PlanError(404, 'manifest_missing',
         `${owner}/${name} has no ${dir ? `${dir}/` : ''}${MANIFEST_FILE} at ${commit.slice(0, 12)}: add one to make it deployable (https://platinum.dev/docs/deploy-button)`);
@@ -238,8 +268,8 @@ export async function readPlan(q: { repo?: string | null; ref?: string | null; d
     keep(plans, pk, { plan, until: now + PLAN_TTL_MS });
     return plan;
   } catch (e) {
-    // A missing or invalid manifest at a commit stays so; GitHub being down does not.
-    if (e instanceof PlanError && e.status !== 502) keep(plans, pk, { error: e, until: now + PLAN_TTL_MS });
+    // A missing or invalid manifest at a commit stays so; GitHub being down or busy does not.
+    if (e instanceof PlanError && e.status !== 502 && e.status !== 503) keep(plans, pk, { error: e, until: now + PLAN_TTL_MS });
     throw e;
   }
 }
