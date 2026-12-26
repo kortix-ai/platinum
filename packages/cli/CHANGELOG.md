@@ -11,6 +11,9 @@
   opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
+### Changed
+- `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
+
 ## 0.12.0
 
 ### Added

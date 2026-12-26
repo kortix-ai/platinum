@@ -352,6 +352,7 @@ const set = defineCommand({
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
+    if (body.sleep_after_minutes) note(ctx, paint.dim('  background jobs stop while your app sleeps'));
   }),
 });
 const cancel = defineCommand({

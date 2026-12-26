@@ -139,6 +139,7 @@ export function SleepFields({ value, onChange }: { value: string | null; onChang
       </div>
       {other && <Field label="Minutes idle" error={sleepProblem(value) ?? undefined}>
         <Input className="ap-sleep-min" value={value ?? ''} placeholder={`1 to ${SLEEP_MAX}`} inputMode="numeric" onChange={(e) => onChange(e.target.value)} /></Field>}
+      {value !== null && <p className="ap-sub" role="status">Background jobs stop while your app sleeps.</p>}
     </>
   );
 }
