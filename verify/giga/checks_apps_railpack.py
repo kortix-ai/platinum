@@ -8,15 +8,23 @@ missing builder off a failed deploy: where a host has it, an app built any other
 import os
 import re
 import secrets
+import tempfile
+import time
+from pathlib import Path
 
 from checks_agents import _operator_key
-from checks_apps import DEPLOY_S, _folder, _until, apps_on
+from checks_apps import DEPLOY_S, _folder, _named, _pt, _until, apps_on
+from checks_cli_volume_labels import _cli
 from core import Fail, Skip, check
 
 # The apps are verify/giga/fixtures/railpack of this repository. A branch that changes them names itself here.
 REPO, REF = "https://github.com/kortix-ai/platinum", os.environ.get("GIGA_RAILPACK_REF") or "main"
 # What each builder says of itself in an app's log: Railpack's planner, BuildKit reading its plan, and nixpacks.
 PLAN, BUILD, NIXPACKS = "\u2502 Railpack ", "load build definition from railpack-plan.json", " Nixpacks v"
+
+# A folder with no Dockerfile.
+NODE = {"package.json": '{"name":"f","version":"1.0.0","engines":{"node":"22.x"},"scripts":{"start":"node index.js"}}',
+        "index.js": 'require("http").createServer((_, r) => r.end(`railpack-fixture folder ${process.version}\\n`)).listen(process.env.PORT)'}
 
 
 def _need_railpack(ctx):
@@ -126,13 +134,11 @@ def railpack_layouts(ctx):
 def railpack_folder(ctx):
     """An uploaded folder with no Dockerfile is built by Railpack. One with a nixpacks.toml is refused, naming the
     file, and never built without it. A Dockerfile goes before both."""
-    node = {"package.json": '{"name":"f","version":"1.0.0","engines":{"node":"22.x"},"scripts":{"start":"node index.js"}}',
-            "index.js": 'require("http").createServer((_, r) => r.end(`railpack-fixture folder ${process.version}\\n`)).listen(process.env.PORT)'}
-    legacy = {**node, "nixpacks.toml": '[start]\ncmd = "node other.js"\n'}
+    legacy = {**NODE, "nixpacks.toml": '[start]\ncmd = "node other.js"\n'}
     dockerfile = 'FROM nginx:1.27-alpine\nRUN echo "railpack-fixture dockerfile 1" > /usr/share/nginx/html/index.html && sed -i "s/listen  *80;/listen 8080;/" /etc/nginx/conf.d/default.conf\n'
     with apps_on(ctx) as apps:
         _need_railpack(ctx)
-        a = apps.create(_folder(ctx, node), port=8080)
+        a = apps.create(_folder(ctx, NODE), port=8080)
         _built(apps, a, a["deployment"]["id"], "folder")
         refused = _release(apps, a, {"source": _folder(ctx, legacy)})
         d = apps.ended(a["id"], refused)
@@ -146,3 +152,18 @@ def railpack_folder(ctx):
         if PLAN in _log(apps, a["id"], own):
             raise Fail("a folder with a Dockerfile was planned by Railpack")
         _until("the Dockerfile's app to answer", lambda: _answer(apps, a).startswith("railpack-fixture dockerfile"), 60)
+
+
+@check("apps.cli_railpack_folder", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_railpack_folder(ctx):
+    """pt app deploy <folder> takes a folder with no Dockerfile, says that Railpack builds it, and the app answers."""
+    slug = f"giga-railpack-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        for name, text in NODE.items():
+            (Path(tmp) / name).write_text(text)
+        code, said = _pt(ctx, cli, "deploy", tmp, "--app", slug, "--port", "8080", "--wait")
+        a = _named(apps, slug)
+        if code or not a or "Railpack builds the folder" not in said:
+            raise Fail(f"pt app deploy <folder with no Dockerfile> exited {code}: {said[-300:]}")
+        _built(apps, a, apps.call("GET", f"/{a['id']}/deployments")[0]["id"], "folder")

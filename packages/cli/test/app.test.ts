@@ -544,6 +544,11 @@ describe('pt app deploy <folder>', () => {
     const r = await pt('deploy', dir);
     expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } } });
     expect(r.err).toContain('https://again.apps.test/');
+    expect(r.err).not.toContain('also changes');
+    // A Dockerfile it named and names no more: the next one may be missing.
+    mine = [{ id: 'app_9', slug: 'again', source: { kind: 'source', dockerfile: 'Dockerfile' } }];
+    expect((await pt('deploy', dir)).err).toContain('also changes dockerfile');
+    expect((await pt('deploy', dir, '--dockerfile', 'Dockerfile')).err).not.toContain('also changes');
     mine = [{ id: 'app_9', slug: 'again', source: { kind: 'git' } }];
     calls = [];
     const no = await pt('deploy', dir);
@@ -553,8 +558,37 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', dir, '--app', 'again')).code).toBe(0);
   });
 
-  test('no Dockerfile, no port, or a setting the API would refuse is said before anything is uploaded', async () => {
-    expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
+  test('a folder with no Dockerfile is sent as it is, for Railpack to build, and says so', async () => {
+    const r = await pt('deploy', folder('plain', { 'package.json': '{}' }), '--port', '3000');
+    expect([r.code, r.err.includes('Railpack builds the folder')]).toEqual([0, true]);
+    expect(sent()).toEqual(['package.json']);
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { port: 3000, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } } });
+    expect(calls.at(-1)!.body.source).not.toHaveProperty('dockerfile');
+  });
+
+  test('a Dockerfile that would not be sent, or is none, never leaves the folder to Railpack', async () => {
+    const files = { 'package.json': '{}', Dockerfile: 'FROM nginx:1.27\nEXPOSE 80\n', 'deploy/Dockerfile': 'FROM nginx:1.27\nEXPOSE 80\n', '.gitignore': 'Dockerfile\n' };
+    const ignored = folder('ignored', files, true);
+    for (const [flags, name] of [[[], 'Dockerfile'], [['--dockerfile', './deploy/Dockerfile'], 'deploy/Dockerfile']] as const) {
+      const r = await pt('deploy', ignored, ...flags);
+      expect([r.code, r.err.includes(`${name} is in the folder but not among the files that are sent`)]).toEqual([1, true]);
+    }
+    const dir = folder('dockerfile-dir', { 'package.json': '{}', 'Dockerfile/x': '' }), link = folder('dockerfile-link', { 'package.json': '{}' });
+    require('node:fs').symlinkSync('gone', join(link, 'Dockerfile'));
+    for (const [at, says] of [[dir, 'Dockerfile is a folder'], [link, 'Dockerfile is a link to nothing']] as const) {
+      const r = await pt('deploy', at, '--port', '3000');
+      expect([says, r.code, r.err.includes(says)]).toEqual([says, 1, true]);
+    }
+    expect(uploaded).toBeNull();
+    // Not ignored, it is sent and named as given.
+    expect((await pt('deploy', folder('named', { ...files, '.gitignore': '' }, true), '--dockerfile', './deploy/Dockerfile')).code).toBe(0);
+    expect(calls.at(-1)!.body.source.dockerfile).toBe('./deploy/Dockerfile');
+  }, 30_000);
+
+  test('no port, a Dockerfile that is not there, or a setting the API would refuse is said before anything is uploaded', async () => {
+    const bare = folder('bare', { 'a.txt': 'a' });
+    expect((await pt('deploy', bare)).err).toContain('which port');
+    for (const named of ['Dockerfile', 'deploy/Dockerfile']) expect((await pt('deploy', bare, '--port', '80', '--dockerfile', named)).err).toContain('names a file that is not in the folder');
     expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
     // The values as they would be sent: a path once it has its slash, a port once the Dockerfile gave it.
     const bad = { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 99999\n' };
@@ -585,7 +619,7 @@ describe('pt app deploy <folder>', () => {
     await pt('deploy', dir, '--static');
     expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_7/deploy', body: { source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz' } } });
     mine = [{ id: 'app_7', slug: 'site', source: { kind: 'source' } }];
-    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder with a Dockerfile');
+    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder\n');
     mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
     writeFileSync(join(dir, 'Dockerfile'), 'FROM nginx:1.27\nEXPOSE 80\n');
     expect((await pt('deploy', dir)).err).toContain('deploys from the files of a static site');

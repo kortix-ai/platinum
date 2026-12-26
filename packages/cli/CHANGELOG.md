@@ -10,7 +10,7 @@
 - `pt member list` lists the members of your organization, and `pt member invites list` the invitations it sent.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
-  deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.
+  deploy and updates it after that. A folder without a Dockerfile is built by Railpack. `.env` files are never sent.
 - `pt app create --repo URL [--branch] [--dockerfile] [--subdir] [--connection]` deploys a git repository, and `--secret` and
   `--build-env` set secrets and build variables. `pt app deploy` takes a new source (`--image`, `--repo`), `--wait` follows a
   deploy until it is live and fails when it is not, `pt app env` changes single variables, `pt app cancel` stops a deployment
