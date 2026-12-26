@@ -418,7 +418,8 @@ if [ "$CONFIGURE_NEW" = 1 ] && [ -z "$RENDER" ]; then
   fdb_log "waiting for the coordinators (all boxes must be installed)"
   st=""
   for _ in $(seq 1 60); do
-    st=$(fdbcli -C "$CF" --exec 'status json' --timeout 10 2>/dev/null) && [ -n "$st" ] && break
+    # A database with no configuration takes about 20 s to answer this.
+    st=$(fdbcli -C "$CF" --exec 'status json' --timeout 60 2>/dev/null) && [ -n "$st" ] && break
     sleep 5
   done
   if printf '%s' "$st" | jq -e '.cluster.configuration.redundancy_mode' >/dev/null 2>&1; then

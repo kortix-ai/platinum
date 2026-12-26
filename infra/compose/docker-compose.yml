@@ -80,6 +80,8 @@ services:
       # A create with no template, or with `pt-base`, boots this image unless a
       # template named pt-base is registered. It is built on the first such create.
       PT_DEFAULT_IMAGE: ${PT_DEFAULT_IMAGE:-python:3.12-slim}
+      # Public ports for raw TCP exposures, published below.
+      PT_TCP_PORT_RANGE: ${PT_TCP_PORT_RANGE:-20000-20049}
       # Sandbox hosts allow the control channel (:18048) from this address.
       PT_CP_ADVERTISE_IP: ${PT_CP_ADVERTISE_IP:-${PT_PRIVATE_IP:-}}
       # The database URL the installer gives each host's edge proxy.
@@ -95,10 +97,14 @@ services:
       # Pinned sandbox-host TLS certificates (PT_VSOCK_PROXY_CA). Losing this
       # volume makes every enrolled host unschedulable until it re-registers.
       - cpstate:/var/lib/platinum
-    # Not published: Caddy is the only ingress. Uncomment to reach the API on
-    # the box directly (for example from sandbox hosts over a private network).
-    # ports:
-    #   - "127.0.0.1:3000:3000"
+    # The API itself is not published: Caddy is its only ingress. These ports are for
+    # raw TCP exposures (`protocol: "tcp"`): each takes one, on this machine's address.
+    # Docker runs a process per published port, so the range is small by default.
+    ports:
+      - "${PT_TCP_PORT_RANGE:-20000-20049}:${PT_TCP_PORT_RANGE:-20000-20049}"
+      # To reach the API on the box directly (for example from sandbox hosts over a
+      # private network):
+      # - "127.0.0.1:3000:3000"
     stop_grace_period: 40s
     depends_on:
       postgres:
