@@ -32,7 +32,7 @@ import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
-import { prepareResidentTerminal } from '../sandboxStartTerminal';
+import { hotResumeClaimSql, prepareHotResidentTerminal, prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
@@ -119,7 +119,7 @@ import { expectSnapshotRecord, takeSnapshotRecorded } from '../snapshotRecorded'
 import { userSnapshotCountQuery, userSnapshotCounts } from '../snapshotLimits';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { noteBoot } from '../bootOrgHint';
+import { forgetBoot, noteBoot } from '../bootOrgHint';
 import { noteStopCommand } from '../stopCompletionHint';
 import { completePipelinedStopEnabled } from '../config';
 import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, restoreOneTripPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor, hotPauseStopSecondsFor } from '../config';
@@ -182,7 +182,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening, setResumeOpeningReader } from '../sandboxStartOpening';
-import { resumeViaStartEnabled } from '../config';
+import { hotResumeFastEnabled, resumeViaStartEnabled } from '../config';
 import { filesReadGzipEnabled } from '../config';
 import { acceptsGzip } from '../fileReadGzip';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
@@ -2455,6 +2455,10 @@ type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' |
  *    decides, a host that cannot book it), with its claim and any booking given back first;
  *  - the host edge's auto-resume and an app's wake (a host key), an operator acting across orgs, and a
  *    request this router makes on a caller's behalf (asCaller) never come here: they are /resume's alone.
+ *  - a hot-paused box (hotPause.ts) goes /resume's own way too, unless flags.hot_resume_fast: then this handler
+ *    serves it (and a /start of it, which has always been its resume), claiming it only while still hot and
+ *    publishing its start behind the claim with no booking (prepareHotResidentTerminal); whatever that path
+ *    does not take goes /resume's own way, its claim given back first (hotResumeFastCounts).
  *
  * Where /start's handler is stricter, a resume it serves is too, on purpose: a memory fork still pinning the
  * box's stop image answers 409 memory_fork_in_progress instead of resuming under it, a wedged VMM on its host
@@ -2464,6 +2468,9 @@ type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' |
  * refusals apply at once, /start's order picks which one answers (an exclusive volume before the org pool).
  */
 const servedAsResume = new WeakSet<object>();
+/** flags.hot_resume_fast: how often a hot-paused box's resume went out the fast way, and how often, and why, it
+ *  went to /resume's own handler instead. For tests and logs. */
+export const hotResumeFastCounts = { published: 0, notHere: 0, noTerminal: 0, notClaimed: 0, notPublished: 0 };
 const resumeOwnWay = new WeakSet<object>();
 let startRouteHandler: (c: StartRouteContext) => Promise<Response>;
 let resumeRouteHandler: (c: StartRouteContext) => Promise<Response>;
@@ -2514,6 +2521,9 @@ async function resumeStaysOnItsHost(
   sbx: { orgId: string; hostId: string | null; internalIp: string | null; errorMessage: string | null; cpu: number; diskGb: number;
          stopCpuFeatures?: unknown; relocationOriginHostId?: string | null } & Parameters<typeof guestRamMb>[0],
   early?: Promise<unknown>,
+  // A hot-paused box (hotPause.ts): its room on its host is still booked, so neither that room nor the host's CPU
+  // load is a reason to move it, as /resume's own handler judges it (hotHere).
+  hot = false,
 ): Promise<Date | false> {
   if (!sbx.hostId || isGuestIpConflict(sbx.errorMessage)) return false;
   // Read with the start opening (no round trip of its own), else now; /start reads the last two again after
@@ -2524,8 +2534,8 @@ async function resumeStaysOnItsHost(
   if (!h || h.id !== sbx.hostId || h.state !== 'ready' || !h.lastHeartbeat) return false;
   if (h.neighbour) return false;
   const cpuPct = (h.metadata as any)?.cpu_used_pct;
-  if (!residentStartFits(h, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })
-    || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
+  if ((!hot && !residentStartFits(h, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb }))
+    || (!hot && cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
     || h.proxyReachable === false
     || Number(h.secretPolicyV ?? 0) < minSecretPolicyV
     || !hostMeetsVol(h, volNeeds)) return false;
@@ -11616,7 +11626,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // A POST /:id/resume this handler serves (flags.resume_via_start): see servedAsResume.
-    const asResume = servedAsResume.has(c);
+    let asResume = servedAsResume.has(c);
     // One [start-timing] line per start that reaches its enqueue; see createPhaseClock.ts.
     // POST /start answered p50 ~500 ms at the CP on prod 2026-10-31 for resumes the host
     // finished in ~130-230 ms: ~240-310 ms passed before the host command was inserted
@@ -11657,16 +11667,39 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the booking below would count it twice: it goes /resume's resident way,
     // which books nothing and keeps it on its host. Never a GPU's (no hot pause),
     // so /resume never hands it back here.
-    if (hotPauseHeld(sbx)) {
-      // A resume this handler serves (flags.resume_via_start) is that request already: its own handler, no hop.
-      if (asResume) return resumeTheOwnWay(c);
+    //
+    // flags.hot_resume_fast (per org): a client's own resume of it (or /start, which for a hot-paused box IS its
+    // resume, as below) takes this handler's path instead: its claim takes the box only while it is still hot,
+    // and its command goes out behind that claim, booking nothing (prepareHotResidentTerminal). Anything that
+    // path does not take goes /resume's own way after all, its claim given back first. Never for the control
+    // plane's own in-process starts (no client mark: server.ts), a host key, or an operator across orgs.
+    const hotFast = hotPauseHeld(sbx) && c.get('clientRequest') === true && auth?.role !== 'host' && !isCrossOrgActor(auth)
+      && !c.get('onBehalf') && !sbx.gpus && hotResumeFastEnabled(sbx.orgId);
+    // /resume's own way for a hot-paused box, as this handler always sent it: a resume it serves runs that
+    // handler on the same request; a /start goes there on the caller's behalf. A boot noted for the fast path
+    // is forgotten first: the command /resume's own handler sends is not that boot.
+    const servedResume = asResume;
+    const hotOwnWay = async (): Promise<Response> => {
+      forgetBoot(id);
+      if (servedResume) return resumeTheOwnWay(c);
       const { search } = new URL(c.req.url);
       return asCaller(auth).request(`/v1/sandboxes/${id}/resume${search}`, { method: 'POST' });
+    };
+    if (hotPauseHeld(sbx)) {
+      // A resume this handler serves (flags.resume_via_start) is that request already: its own handler, no hop.
+      if (!hotFast) {
+        if (asResume) return resumeTheOwnWay(c);
+        const { search } = new URL(c.req.url);
+        return asCaller(auth).request(`/v1/sandboxes/${id}/resume${search}`, { method: 'POST' });
+      }
+      // A /start of a hot-paused box is served as the resume it has always been (its answers, refusals and
+      // audit row are /resume's): here, by this handler.
+      if (!asResume) { servedAsResume.add(c); asResume = true; }
     }
     // A resume of an archived or GPU box goes /resume's own way (servedAsResume).
     if (asResume && (sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
     // Would /resume start it on its host? Read with the opening (else now), judged before the claim.
-    let staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads) : null;
+    let staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads, hotFast) : null;
     staysHere?.catch(() => {}); // a refusal before the claim never reads it
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     if (asResume) { const refused = resumeStateRefusal(c, sbx.state); if (refused) return refused; }
@@ -11751,6 +11784,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
          AND (state IN ('stopped', 'archived')
               ${asResume ? sqlExpr`` : sqlExpr`OR (state = 'failed-start' AND started_at IS NOT NULL)`})
          AND NOT ${memoryForkPending(id)}
+         ${hotFast ? sqlExpr`AND ${hotResumeClaimSql()}` : sqlExpr``}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`;
     // Archived starts retain their billing settlement before any placement read.
@@ -11776,11 +11810,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     // A box /resume's own handler would not start on its host (it would move it, or refuse in its own words)
     // goes its own way, before anything is claimed or booked here.
-    if (staysHere && !(await resumeStays(staysHere))) return resumeTheOwnWay(c);
+    if (staysHere && !(await resumeStays(staysHere))) {
+      if (!hotFast) return resumeTheOwnWay(c);
+      hotResumeFastCounts.notHere++;
+      return hotOwnWay();
+    }
     // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
-    // its completion may then commit in one round trip. Only for an org with the setting.
-    if (completePipelinedEnabled(sbx.orgId)) noteBoot(id, sbx.orgId);
-    const terminal = is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
+    // its completion may then commit in one round trip. Only for an org with the setting. A hot resume's report
+    // carries result.hotPause, which that path takes only for a start this path noted as one.
+    if (completePipelinedEnabled(sbx.orgId)) noteBoot(id, sbx.orgId, null, Date.now(), hotFast);
+    // A hot-paused box's start goes out behind its claim booking nothing (prepareHotResidentTerminal). One this
+    // path cannot publish that way (a volume, a worker, its address refused, ...): /resume's own way, before
+    // anything is claimed.
+    const terminal = hotFast
+      ? (is(db, PgDatabase) ? await prepareHotResidentTerminal(sbx).catch(() => undefined) : undefined)
+      : is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
+    if (hotFast && !terminal) { hotResumeFastCounts.noTerminal++; return hotOwnWay(); }
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
       ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal) : undefined;
@@ -11789,6 +11834,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const residentReady = residentFacts && residentBatch?.ready;
     timing.mark('claim');
     if (!(claimed as any[]).length) {
+      // Not claimed while still hot-paused (its end report gave the room back since the load, or anything else
+      // took it): /resume's own handler reads the row again and decides, as it always did for this box.
+      if (hotFast) { hotResumeFastCounts.notClaimed++; return hotOwnWay(); }
       // A memory fork still pinning this box's stop image holds the claim.
       if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a start in flight.
@@ -11809,8 +11857,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     if (!(residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length)) holdStartClaim(c, id, claim);
     if (residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length) {
+      if (hotFast) hotResumeFastCounts.published++;
       wakeHost(sbx.hostId!);
       return finishStart(sbx.hostId!);
+    }
+    // A hot resume whose start did not go out with its claim: the claim goes back, and /resume's own handler
+    // decides (it books nothing for a hot box either). Nothing below may book this box.
+    if (hotFast) {
+      hotResumeFastCounts.notPublished++;
+      await dropStartClaim(id, claim, 'stopped');
+      handOffStartClaim(c);
+      return hotOwnWay();
     }
     // The org pool check below reads the org's running sum, which counts this box
     // from the claim above on. Nothing between here and the check changes it

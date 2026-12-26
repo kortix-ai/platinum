@@ -29,6 +29,10 @@ so no other check's pause may run while it is set.
 lifecycle.hot_pause_stop: the same grant plus the org's hotPauseStop opt-in makes a plain /stop (an SDK's stop(),
 which keeps memory) pause in place as /pause does, and answers as /pause does (memory_saved null, never false: an
 SDK that pauses with stop() reads false as "only the disk was saved"). Timed: hot_stop_api, hot_stop_resume_api.
+
+lifecycle.hot_resume_fast: the grant plus resumeViaStart and hotResumeFast: a resume of a hot-paused box goes out
+/start's fast way (flags.hot_resume_fast) and is still the same resume: hot_resume, the same process, its files,
+GET running with no hotPausedUntil. Timed: hot_fast_pause_api, hot_fast_resume_api.
 """
 import shlex
 import time
@@ -42,6 +46,8 @@ FLAG = "flags.hot_pause"
 OVERRIDES = "limits.org_overrides"
 FIELD = "hotPause"
 STOP_FIELD = "hotPauseStop"
+FAST_FIELD = "hotResumeFast"
+VIA_START = "resumeViaStart"
 WINDOW_S = 4
 # app_config reaches every control-plane process within its ~20 s refresh; the writing process at once.
 CONFIG_SETTLE_S = 25
@@ -375,6 +381,82 @@ def hot_pause_stop(ctx):
                 _override(ctx, admin, org, {**({"set": put} if put else {}), **({"unset": gone} if gone else {})})
             except Fail as e:
                 problems.append(f"the org overrides {FIELD}/{STOP_FIELD} were not put back: {e}")
+        if flag_put:
+            try:
+                if flag_was_set:
+                    _put_flag(ctx, admin, flag_old)
+                else:
+                    _delete_flag(ctx, admin)
+            except Fail as e:
+                problems.append(f"{FLAG} was not put back: {e}")
+        for p in problems:
+            ctx.note(p)
+        if problems and done:
+            raise Fail("; ".join(problems))
+
+
+@check("lifecycle.hot_resume_fast", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def hot_resume_fast(ctx):
+    """With flags.hot_pause on, the org granted and its resumeViaStart and hotResumeFast settings: a resume of a
+    hot-paused box answers running, restore memory, hot_resume true, and the process started before the pause is
+    the same process, still counting. Puts the flag and the three fields back with one PATCH."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the hot pause is turned on and granted by an operator")
+    org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
+    if not org:
+        raise Fail("GET /v1/me named no orgId")
+    (flag_was_set, flag_old), _ = _settings(ctx, admin, org)
+    entry = _org_entry(ctx, admin, org)
+    fields = (FIELD, VIA_START, FAST_FIELD)
+    flag_put = override_set = done = False
+    since = time.time() - 5
+    try:
+        override_set = True  # before the PATCH: one that lands and then errors is still put back
+        try:
+            r = _override(ctx, admin, org, {"set": {FIELD: WINDOW_S, VIA_START: True, FAST_FIELD: True}})
+        except Fail as e:
+            if f'"{FAST_FIELD}" is not patchable' in str(e):
+                override_set = False  # refused whole: nothing was written
+                raise Skip(f"{FAST_FIELD} is not an org override of this API: it predates the fast hot resume") from e
+            raise
+        got = r.get("entry") or {}
+        if got.get(FIELD) != WINDOW_S or got.get(VIA_START) is not True or got.get(FAST_FIELD) is not True:
+            raise Fail(f"PATCH org-overrides set {FIELD}={WINDOW_S} {VIA_START} {FAST_FIELD}, the entry reads {got}")
+        flag_put = True  # before the PUT: one that lands and then errors is still put back
+        _put_flag(ctx, admin, True)
+        t_set = time.monotonic()
+        sid, _ = ctx.create()
+        ctx.exec(sid, "echo kept > /root/hp.txt && sync")
+        _sleep(ctx, max(0.0, CONFIG_SETTLE_S - (time.monotonic() - t_set)))
+
+        b, ms, pid = hot_pause(ctx, sid, since)
+        ctx.time("hot_fast_pause_api", ms)
+        rb, ms = _resume(ctx, sid)
+        ctx.time("hot_fast_resume_api", ms)
+        if rb.get("hot_resume") is not True or rb.get("restore") != "memory" or rb.get("ram_restored") is not True:
+            raise Fail(f"a fast resume inside the window answered {rb}, wanted restore memory and hot_resume true")
+        if ctx.exec(sid, f"kill -0 {pid} && echo alive")[0].strip() != "alive":
+            raise Fail(f"process {pid} started before the hot pause is gone after its fast resume")
+        before = _counter(ctx, sid)
+        _sleep(ctx, 0.5)
+        if _counter(ctx, sid) <= before:
+            raise Fail("the counter process stopped counting after the fast resume")
+        if ctx.exec(sid, "cat /root/hp.txt")[0].strip() != "kept":
+            raise Fail("a file written before the hot pause is gone after its fast resume")
+        g1 = _get(ctx, sid)
+        if g1.get("state") != "running" or g1.get("hotPausedUntil"):
+            raise Fail(f"GET after a fast resume reads state={g1.get('state')!r} hotPausedUntil={g1.get('hotPausedUntil')!r}")
+        done = True
+    finally:
+        problems = []
+        if override_set:
+            put = {k: entry[k] for k in fields if k in entry}
+            gone = [k for k in fields if k not in entry]
+            try:
+                _override(ctx, admin, org, {**({"set": put} if put else {}), **({"unset": gone} if gone else {})})
+            except Fail as e:
+                problems.append(f"the org overrides {'/'.join(fields)} were not put back: {e}")
         if flag_put:
             try:
                 if flag_was_set:
