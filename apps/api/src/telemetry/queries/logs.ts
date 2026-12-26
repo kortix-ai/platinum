@@ -31,7 +31,7 @@ LIMIT {limit:UInt32}`,
 FROM app_logs
 WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ingested_at >= {after:DateTime64(3, 'UTC')}
   AND (ingested_at, ts, sandbox_id, boot, pos, event_key) > ({after:DateTime64(3, 'UTC')}, {after_ts:DateTime64(3, 'UTC')}, {after_vm:String}, {after_boot:String}, {after_pos:UInt64}, {after_event:String})
-  AND NOT has({seen:Array(UInt32)}, toUInt32(${ID}))
+  AND NOT has(arrayMap(i -> toUInt64(i), {seen:Array(String)}), ${ID}) AND (ingested_at > {older_at:DateTime64(3, 'UTC')} OR ts >= {older_ms:DateTime64(3, 'UTC')})
   AND ${ASKED}
 ORDER BY ingested_at, ts, sandbox_id, boot, pos, event_key
 LIMIT {limit:UInt32}`,

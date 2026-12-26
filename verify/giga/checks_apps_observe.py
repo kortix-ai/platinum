@@ -2,14 +2,43 @@
 
 They are kept in a store of their own that an installation may not have. Where there is none, every one of these
 routes says so (404 telemetry_off), /v1/auth/me does not name the feature, and there is nothing more to check: Skip.
+
+What is kept is what an app that runs there did. A target without hosts can give the store's write address instead
+(meta.telemetry_write_url_file): then these checks put the rows in themselves, as the process that ships them does,
+for an app that never ran. That leaves the reading of a VM's log unchecked, and they say so in their result.
 """
+import base64
+import json
+import os
 import time
+import urllib.request
 import uuid
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlencode, urlsplit
 
 from checks_apps import IMAGE, _until, apps_on
 from core import Fail, Skip, check
 
 STORED_S = 90  # a line is read from its VM, stored, and found
+ROWS = "rows were put into the store by this check; no VM's log was read"
+
+
+def _write_url(ctx):
+    p = os.path.expanduser(ctx.t.meta.get("telemetry_write_url_file") or "")
+    return open(p).read().strip() if p and os.path.exists(p) else None
+
+
+def _store(ctx, table, rows):
+    """Insert as the shipping process does: with its login, which may write and not read."""
+    u = urlsplit(_write_url(ctx))
+    q = urlencode({"database": u.path.strip("/"), "date_time_input_format": "best_effort", "query": f"INSERT INTO {table} FORMAT JSONEachRow"})
+    r = urllib.request.Request(f"{u.scheme}://{u.hostname}:{u.port or 443}/?{q}", data="\n".join(json.dumps(x) for x in rows).encode(), method="POST")
+    r.add_header("Authorization", "Basic " + base64.b64encode(f"{unquote(u.username)}:{unquote(u.password)}".encode()).decode())
+    urllib.request.urlopen(r, timeout=30).read()
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _needs_store(ctx, apps, path):
@@ -24,62 +53,96 @@ def _needs_store(ctx, apps, path):
         raise Skip("this installation has no store for logs and metrics of apps (404 telemetry_off, as it should be)")
     if code != 200 or not said:
         raise Fail(f"GET {path} of a new app -> HTTP {code}, appsTelemetry={said}: {str(b)[:200]}")
-    return b
+    return a, b
+
+
+class Printing:
+    """An app that prints a line of its own for each word it is told. `app` has its id, `vm` the VM it runs in."""
+
+    def __init__(self, ctx, apps, empty):
+        self.ctx, self.apps, self.direct, self.n = ctx, apps, bool(_write_url(ctx)), 0
+        if self.direct:
+            self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
+            self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
+        else:
+            self.app = apps.create({"kind": "image", "image": IMAGE})
+            apps.live(self.app["id"], self.app["deployment"]["id"])
+            self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+
+    def say(self, word):
+        if not self.direct:
+            self.apps.visit(self.app, f"/{word}")  # the image prints each request, and an error for a file it has not got
+            return
+        self.n += 100
+        line = {"org_id": self.org, "app_id": self.app["id"], "ts": _iso(time.time()), "sandbox_id": self.vm, "boot": "b1", "pos": self.n, "release": 1, "line": f"GET /{word} 404"}
+        _store(self.ctx, "app_logs", [line])
+        _store(self.ctx, "app_logs", [line | {"ts": _iso(time.time() + 0.5)}])  # a second reader took the same line
+
+    def redeploy(self):
+        """Release 2 is live and the first VM is gone."""
+        if self.direct:
+            return
+        again = self.apps.call("POST", f"/{self.app['id']}/deploy", {"source": {"kind": "image", "image": "nginx:1.26-alpine"}})
+        self.apps.live(self.app["id"], again["deployment"]["id"])
+        _until("the first VM to be deleted", lambda: self.ctx.req("GET", f"/v1/sandboxes/{self.vm}", retry_503=False)[0] == 404, 180, 3)
+
+    @property
+    def how(self):
+        return ROWS if self.direct else "lines came from the app's own VM"
 
 
 @check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
 def logs_search(ctx):
     """A line an app printed is found by its text once its VM is gone, and only by what it says."""
     with apps_on(ctx) as apps:
-        if _needs_store(ctx, apps, "logs/search")["lines"]:
+        empty, b = _needs_store(ctx, apps, "logs/search")
+        if b["lines"]:
             raise Fail("an app that never ran has lines")
-        a = apps.create({"kind": "image", "image": IMAGE})
-        apps.live(a["id"], a["deployment"]["id"])
-        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        p = Printing(ctx, apps, empty)
         word = f"giga-{uuid.uuid4().hex[:12]}"
-        apps.visit(a, f"/{word}")  # the image prints each request, and an error for a file it has not got
 
         def found(query):
-            return apps.call("GET", f"/{a['id']}/logs/search?{query}")["lines"]
+            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
         t0 = time.monotonic()
+        p.say(word)
         _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
         ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
-        again = apps.call("POST", f"/{a['id']}/deploy", {"source": {"kind": "image", "image": "nginx:1.26-alpine"}})
-        apps.live(a["id"], again["deployment"]["id"])
-        _until("the first VM to be deleted", lambda: ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)[0] == 404, 180, 3)
-        lines = found(f"q={word}&vm={vm}&release=1")
-        if not lines or any(word not in l["text"] or l["vm"] != vm or l["release"] != 1 for l in lines):
+        p.redeploy()
+        lines = found(f"q={word}&vm={p.vm}&release=1")
+        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
             raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
+        if p.direct and len(lines) != 1:
+            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
         if found(f"q={word}-not") or found(f"q={word}&release=2"):
             raise Fail("lines were found that do not match what was asked")
-        code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/logs/search?levl=error", retry_503=False)
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
         if code != 400:
             raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how
 
 
 @check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
 def logs_tail(ctx):
     """A live view gives a line an app prints within seconds, once, and never one from before it began."""
     with apps_on(ctx) as apps:
-        _needs_store(ctx, apps, "logs/search")
-        a = apps.create({"kind": "image", "image": IMAGE})
-        apps.live(a["id"], a["deployment"]["id"])
+        p = Printing(ctx, apps, _needs_store(ctx, apps, "logs/search")[0])
         before, word = (f"giga-{uuid.uuid4().hex[:12]}" for _ in range(2))
-        apps.visit(a, f"/{before}")
-        _until(f"a line with {before}", lambda: apps.call("GET", f"/{a['id']}/logs/search?q={before}")["lines"], STORED_S, 2)
-        tail, got = apps.call("GET", f"/{a['id']}/logs/search")["tail"], []
+        search = f"/{p.app['id']}/logs/search"
+        p.say(before)
+        _until(f"a line with {before}", lambda: apps.call("GET", f"{search}?q={before}")["lines"], STORED_S, 2)
+        tail, got = apps.call("GET", search)["tail"], []
 
         def news():
             nonlocal tail
-            r = apps.call("GET", f"/{a['id']}/logs/search?tail={tail}")
+            r = apps.call("GET", f"{search}?tail={tail}")
             tail = r["tail"]
             got.extend(r["lines"])
             return any(word in l["text"] for l in got)
         t0 = time.monotonic()
-        apps.visit(a, f"/{word}")
+        p.say(word)
         _until(f"{word} to come in", news, STORED_S, 1)
         ctx.metric("apps_log_line_live_s", round(time.monotonic() - t0, 1))
-        for _ in range(6):  # what it read again must not come again
+        for _ in range(6):  # what it looks at again must not come again
             time.sleep(2)
             news()
         ids = [l["id"] for l in got]
@@ -87,3 +150,4 @@ def logs_tail(ctx):
             raise Fail(f"{len(ids) - len(set(ids))} of {len(ids)} lines came twice")
         if any(before in l["text"] for l in got):
             raise Fail("a line from before the view began came in")
+        return p.how

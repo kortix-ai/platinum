@@ -164,18 +164,65 @@ storeTest('an answer stays under 512 KiB, and the next page goes on from there',
   expect([lines.length, new Set(lines.map((l) => l.id)).size, pages]).toEqual([300, 300, 10]);
 });
 
-storeTest('out of time, it answers what it has and where to go on', async () => {
-  const app = await on.app(), was = LOOK_MS.max;
-  await put([row(app, Date.now() - 3 * HOUR, 0, 'three hours ago')]);
-  LOOK_MS.max = 0;
-  try {
-    const since = new Date(Date.now() - 6 * HOUR).toISOString(), r = await search(app, { since });
-    expect(r.lines).toEqual([]);
-    expect(r.older).not.toBeNull();
-    expect(new Date(r.searched_to).getTime()).toBeGreaterThan(Date.now() - 16 * MIN);
-    LOOK_MS.max = was;
-    expect(texts((await search(app, { cursor: r.older! })).lines)).toEqual(['three hours ago']);
-  } finally { LOOK_MS.max = was; }
+storeTest('a line whose first copy is from before what is kept is shown by its later one', async () => {
+  const app = await on.app(), kept = Math.floor(Date.now() / DAY) * DAY - 7 * DAY;
+  await on.store.owner(`SYSTEM STOP TTL MERGES ${on.store.database}.app_logs`);
+  await put([row(app, kept - HOUR, 0, 'read twice'), row(app, kept + HOUR, 0, 'read twice'), row(app, kept - HOUR, 9, 'only before')]);
+  const r = await all(app, { since: new Date(kept - DAY).toISOString() });
+  expect(r.lines.map((l) => [l.text, l.t])).toEqual([['read twice', new Date(kept + HOUR).toISOString()]]);
+});
+
+storeTest('a store that is slow all along is one that is not there, within the time of one answer', async () => {
+  const app = await on.app();
+  await search(app);
+  // Each answer alone is quick enough.
+  await on.through(() => Bun.sleep(2_500), async () => {
+    const t = Date.now(), r = await on.get(`${app}/logs/search`);
+    expect([r.status, r.body.code]).toEqual([503, 'telemetry_unavailable']);
+    expect(Date.now() - t).toBeLessThan(LOOK_MS.max + 1_000);
+  });
+});
+
+storeTest('lines that JSON makes six times as long still fit the answers of the store', async () => {
+  const app = await on.app(), t = Date.now() - MIN;
+  await put(Array.from({ length: 40 }, (_, i) => row(app, t + i, i, `${i}${'\u0001'.repeat(16_000)}`)));
+  const { lines } = await all(app, { limit: 1000 });
+  expect([lines.length, new Set(lines.map((l) => l.id)).size]).toEqual([40, 40]);
+});
+
+storeTest('out of time after some lines, it answers those and where to go on', async () => {
+  const app = await on.app(), now = Date.now(), since = new Date(now - 6 * HOUR).toISOString();
+  await put([row(app, now - 3 * HOUR, 0, 'three hours ago'), row(app, now - MIN, 9, 'now')]);
+  let older = '';
+  // What was left out, the newest lines, and whether they were there before.
+  await on.through((_, n) => n < 3 ? undefined : Bun.sleep(10_000), async () => {
+    const t = Date.now(), r = await search(app, { since });
+    expect(Date.now() - t).toBeLessThan(LOOK_MS.max + 1_000);
+    expect(texts(r.lines)).toEqual(['now']);
+    expect(Date.parse(r.searched_to)).toBeWithin(now - 16 * MIN, now - 14 * MIN);
+    older = r.older!;
+  });
+  expect(texts((await search(app, { cursor: older })).lines)).toEqual(['three hours ago']);
+});
+
+storeTest('too much for one question is asked for in smaller ones', async () => {
+  const app = await on.app(), t = Date.now() - 14 * MIN;
+  await put(Array.from({ length: 150 }, (_, i) => row(app, t + i * 5_000, i, `n${i}`)));
+  const asked: string[] = [];
+  await on.through((p) => {
+    if (!p.has('param_limit')) return;
+    const seconds = Number(p.get('param_at')) - Number(p.get('param_from'));
+    asked.push(`${p.get('param_limit')} in ${Math.round(seconds)} s`);
+    return seconds > 300 ? Observed.tooBroad('reads') : Number(p.get('param_limit')) > 40 ? Observed.tooBroad('answers') : undefined;
+  }, async () => {
+    const r = await all(app);
+    expect([asked.slice(0, 4), r.lines.length, new Set(texts(r.lines)).size]).toEqual([['120 in 900 s', '120 in 225 s', '60 in 225 s', '30 in 225 s'], 150, 150]);
+  });
+  // And one that is too much however little it asks for says so.
+  await on.through((p) => p.has('param_limit') ? Observed.tooBroad('reads') : undefined, async () => {
+    const r = await on.get(`${app}/logs/search`);
+    expect([r.status, r.body.code]).toEqual([400, 'too_broad']);
+  });
 });
 
 storeTest('over its day, it says since when and how much was left out of the time asked for, each count once', async () => {
@@ -253,6 +300,40 @@ storeTest('live: the same filters and the same secrets, and nothing of another o
   for (const p of [{ since: new Date().toISOString() }, { cursor: 'x' }, { tail: 'x' }, { until: new Date().toISOString() }]) expect((await on.get(`${app}/logs/search`, { tail: tail!, ...(p as object) })).status).toBe(400);
   // A time that has an end has nothing to follow.
   expect((await search(app, { until: new Date().toISOString() })).tail).toBeNull();
+});
+
+storeTest('live: two lines whose numbers end alike are two lines', async () => {
+  const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000, x = { sandbox_id: 'sbx_a', boot: 'boot-1' };
+  const ids = await on.store.rows(`SELECT toUInt32(cityHash64('sbx_a', 'boot-1', toUInt64(number), '')) AS low, groupArray(number) AS pos FROM numbers(300000) GROUP BY low HAVING count() > 1 LIMIT 1`);
+  const [one, two] = ids[0].pos.map(Number);
+  await put([row(app, t, one, 'one', { ...x, ...came(1_000) })]);
+  const r = await follow(app, tail!);
+  expect(texts(r.lines)).toEqual(['one']);
+  await put([row(app, t, two, 'two', { ...x, ...came(900) })]);
+  expect(texts((await follow(app, r.tail)).lines)).toEqual(['two']);
+});
+
+storeTest('live: a line that can be read late, stored at the moment of the oldest one shown, comes in', async () => {
+  const app = await on.app(), t = Date.now() - 3_000, moment = came(2_000);
+  await put([row(app, t, 0, 'older', moment), row(app, t + 100, 10, 'shown', moment)]);
+  const first = await search(app, { limit: 1 });
+  expect(texts(first.lines)).toEqual(['shown']);
+  await put([row(app, t + 200, 20, 'late', moment)]);
+  const r = await follow(app, first.tail!);
+  expect(texts(r.lines)).toEqual(['late']);
+  expect(texts((await search(app, { cursor: first.older! })).lines)).toEqual(['older']);
+});
+
+storeTest('live: a store that is slow all along answers so in time, and one that says too much is asked for less', async () => {
+  const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000;
+  await put(Array.from({ length: 100 }, (_, i) => row(app, t, i, `n${i}`, came(1_000))));
+  await on.through((p) => p.has('param_seen') && Number(p.get('param_limit')) > 30 ? Observed.tooBroad('answers') : undefined, async () => {
+    expect((await follow(app, tail!)).lines.length).toBe(100);
+  });
+  await on.through(() => Bun.sleep(2_500), async () => {
+    const at = Date.now(), r = await on.get(`${app}/logs/search`, { tail: tail! });
+    expect([r.status, Date.now() - at < LOOK_MS.max + 1_000]).toEqual([503, true]);
+  });
 });
 
 storeTest('live: an answer stays under 512 KiB', async () => {

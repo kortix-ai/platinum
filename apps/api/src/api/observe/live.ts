@@ -14,25 +14,25 @@ export const BEHIND_MS = 30_000;
 
 /** A place among the lines as they arrived. */
 export type Arrival = [arrived: number, at: number, vm: string, boot: string, pos: string, event: string];
-type Seen = [arrived: number, hash: number];
-/** Every line after `from` that is not `seen` is still to come. */
-export type Live = { from: Arrival; seen: Seen[] };
+type Seen = [arrived: number, id: bigint];
+/** Every line after `from` that is not `seen` is still to come. `older`: of those that arrived up to `at`, the ones read before `ms` are left to the search. */
+export type Live = { from: Arrival; seen: Seen[]; older: { at: number; ms: number } | null };
 type Line = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot: string; place: string; event: string };
 
 const startOf = (ms: number): Arrival => [ms, 0, '', '', '0', ''];
-/** As the store cuts it: the low half of the line's number (telemetry/queries/logs.ts). */
-const hashOf = (id: string): number => Number(BigInt(id) & 0xffffffffn);
-const seenOf = (l: Line): Seen => [l.arrived_ms, hashOf(l.id)];
+const seenOf = (l: Line): Seen => [l.arrived_ms, BigInt(l.id)];
 
-/** The view from now on, after a search that showed `lines`. `older`: there are others before them, which a live view leaves out. */
-export function begin(lines: Line[], older: boolean, now: number): Live {
-  const from = older && lines.length ? lines.reduce((ms, l) => Math.min(ms, l.arrived_ms), Infinity) + 1 : 0;
-  return next({ from: startOf(Math.max(from, now - OVERLAP_MS)), seen: lines.map(seenOf) }, [], false, now);
-}
-export const fromNow = (now: number): Live => ({ from: startOf(now - OVERLAP_MS), seen: [] });
+/**
+ * The view from now on, after a search that read `lines`. `older`: the search stopped at that time, and goes on from
+ * there with its own cursor; what it left is not news.
+ */
+export const begin = (lines: Line[], older: number | null, now: number): Live =>
+  next({ from: startOf(now - OVERLAP_MS), seen: lines.map(seenOf), older: older === null ? null : { at: now, ms: older } }, [], false, now);
+export const fromNow = (now: number): Live => ({ from: startOf(now - OVERLAP_MS), seen: [], older: null });
 
 /** The view once `lines`, the first of those still to come, are seen. `more`: there are others after them. */
 export function next(v: Live, lines: Line[], more: boolean, now: number): Live {
+  const at = (from: Arrival, seen: Seen[]): Live => ({ from, seen, older: v.older && from[0] <= v.older.at ? v.older : null });
   const last = lines.at(-1);
   let ms = Math.max(v.from[0], now - OVERLAP_MS);
   if (more && last) ms = Math.min(ms, Math.max(v.from[0], last.arrived_ms));
@@ -42,27 +42,28 @@ export function next(v: Live, lines: Line[], more: boolean, now: number): Live {
     ms = seen[seen.length - SEEN_MAX - 1]![0] + 1;
     seen = seen.filter(([at]) => at >= ms);
     // So many at one moment that they do not fit: go on right after the last of them.
-    if (last && ms > last.arrived_ms) return { from: [last.arrived_ms, last.at_ms, last.vm, last.vm_boot, last.place, last.event], seen: v.seen.filter(([at]) => at >= last.arrived_ms) };
+    if (last && ms > last.arrived_ms) return at([last.arrived_ms, last.at_ms, last.vm, last.vm_boot, last.place, last.event], v.seen.filter(([ms]) => ms >= last.arrived_ms));
   }
-  return { from: ms > v.from[0] ? startOf(ms) : v.from, seen };
+  return at(ms > v.from[0] ? startOf(ms) : v.from, seen);
 }
 
-const ENTRY = 6, AHEAD_MAX = 0xffff;
+const ENTRY = 10, AHEAD_MAX = 0xffff;
 const Ms = z.number().int().min(0).max(8.64e15), Text = z.string().max(256);
-const From = z.tuple([Ms, Ms, Text, Text, z.string().regex(/^\d{1,20}$/), Text]);
+const Head = z.tuple([z.tuple([Ms, Ms, Text, Text, z.string().regex(/^\d{1,20}$/), Text]), z.strictObject({ at: Ms, ms: Ms }).nullable()]);
 
 export function sealLive(v: Live): string {
   // One too far ahead of the rest is left out: it may come again, and has the same id.
   const seen = v.seen.filter(([at]) => at - v.from[0] <= AHEAD_MAX), b = Buffer.alloc(seen.length * ENTRY);
-  seen.forEach(([at, hash], i) => { b.writeUInt16BE(at - v.from[0], i * ENTRY); b.writeUInt32BE(hash, i * ENTRY + 2); });
-  return `${Buffer.from(JSON.stringify(v.from)).toString('base64url')}.${b.toString('base64url')}`;
+  seen.forEach(([at, id], i) => { b.writeUInt16BE(at - v.from[0], i * ENTRY); b.writeBigUInt64BE(id, i * ENTRY + 2); });
+  return `${Buffer.from(JSON.stringify([v.from, v.older])).toString('base64url')}.${b.toString('base64url')}`;
 }
 /** Made here, and checked like any input. It gives no rights. */
 export const LiveZ = z.string().max(8192).transform((s, x): Live => {
   const [head = '', tail = ''] = s.split('.'), b = Buffer.from(tail, 'base64url');
   let v: unknown;
   try { v = JSON.parse(Buffer.from(head, 'base64url').toString()); } catch { v = undefined; }
-  const from = From.safeParse(v);
-  if (!from.success || b.length % ENTRY || b.length > SEEN_MAX * ENTRY) { x.addIssue({ code: 'custom', message: 'not a cursor this API gave' }); return z.NEVER; }
-  return { from: from.data, seen: Array.from({ length: b.length / ENTRY }, (_, i) => [from.data[0] + b.readUInt16BE(i * ENTRY), b.readUInt32BE(i * ENTRY + 2)]) };
+  const h = Head.safeParse(v);
+  if (!h.success || b.length % ENTRY || b.length > SEEN_MAX * ENTRY) { x.addIssue({ code: 'custom', message: 'not a cursor this API gave' }); return z.NEVER; }
+  const [from, older] = h.data;
+  return { from, older, seen: Array.from({ length: b.length / ENTRY }, (_, i) => [from[0] + b.readUInt16BE(i * ENTRY), b.readBigUInt64BE(i * ENTRY + 2)]) };
 });

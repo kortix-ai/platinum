@@ -11,7 +11,7 @@
 // Off unless PT_TELEMETRY_READ_URL is set: then nothing here runs, logs or connects.
 import { capabilityLost } from '../capabilityLoss';
 import { PT_REGION } from '../cpRegion';
-import { type Param, StoreError, statement } from './http';
+import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
 import { QUERIES, type Query, type QueryName } from './queries';
 import { VERSION_TABLE, selfTest } from './selfTest';
 
@@ -20,10 +20,11 @@ export class TelemetryUnavailable extends Error {
   readonly status = 503; readonly code = 'telemetry_unavailable';
   constructor(message = 'telemetry is not available right now') { super(message); this.name = 'TelemetryUnavailable'; }
 }
-/** The question reads or answers too much. Asking the same again gives the same. */
+/** The question reads or answers too much. Asking the same again gives the same. `answer`: only the answer was too
+ *  large, so the same question for fewer rows can pass (a page of long lines). */
 export class TooBroad extends Error {
   readonly status = 400; readonly code = 'too_broad';
-  constructor() { super('this asks for too much at once; choose a shorter time range'); this.name = 'TooBroad'; }
+  constructor(readonly answer = false) { super('this asks for too much at once; choose a shorter time range'); this.name = 'TooBroad'; }
 }
 /** The org, or this process, already has as many queries running as it may. */
 export class TooMany extends Error {
@@ -35,6 +36,7 @@ const PER_ORG = 2;
 const PER_PROCESS = 8;
 /** A thousand lines, and one more that says there is a next page. */
 export const MAX_ROWS = 1_001;
+/** Of the answer as it arrives (http.ts); the store stops at the same number of its own bytes, which are fewer. */
 const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
 const MAX_MEMORY_BYTES = 256 * 1024 * 1024;
 const STORE_SECONDS = 5;
@@ -114,7 +116,7 @@ export function telemetryStatus(): { on: boolean; ready?: boolean; schema?: numb
   };
 }
 
-const TIMEOUT_EXCEEDED = 159, TOO_SLOW = 160, TOO_MANY_ROWS = 158, TOO_MANY_BYTES = 307, MEMORY_LIMIT_EXCEEDED = 241, RESULT_TOO_LARGE = 396;
+const TIMEOUT_EXCEEDED = 159, TOO_SLOW = 160, TOO_MANY_ROWS = 158, TOO_MANY_BYTES = 307, MEMORY_LIMIT_EXCEEDED = 241;
 const BROAD = new Set([TIMEOUT_EXCEEDED, TOO_SLOW, TOO_MANY_ROWS, TOO_MANY_BYTES, MEMORY_LIMIT_EXCEEDED, RESULT_TOO_LARGE]);
 
 /**
@@ -135,7 +137,7 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
   try {
     if ((await proven()).schema < (q.schema ?? 1)) throw new TelemetryUnavailable();
     const text = await statement(process.env.PT_TELEMETRY_READ_URL!, `${q.sql}\nFORMAT JSONEachRow`, {
-      params: { ...params, org: orgId }, signal: o.signal, timeoutMs: WAIT_MS,
+      params: { ...params, org: orgId }, signal: o.signal, timeoutMs: WAIT_MS, maxBytes: MAX_ANSWER_BYTES,
       settings: {
         SQL_org_id: orgId, readonly: 1,
         max_execution_time: STORE_SECONDS, max_memory_usage: MAX_MEMORY_BYTES, max_threads: 4,
@@ -150,7 +152,7 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
     return text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as T);
   } catch (e) {
     if (!(e instanceof StoreError)) throw e;
-    if (e.code !== null && BROAD.has(e.code) && !e.whole) throw new TooBroad();
+    if (e.code !== null && BROAD.has(e.code) && !e.whole) throw new TooBroad(e.code === RESULT_TOO_LARGE);
     if (e.code !== null) console.warn(`[telemetry] query ${name}: ${e.message}`);
     throw new TelemetryUnavailable();
   } finally {

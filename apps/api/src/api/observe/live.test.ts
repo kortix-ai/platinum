@@ -13,7 +13,7 @@ const order = (a: Arrival, b: Arrival): number => {
 };
 /** What the store answers: the first `limit` readable lines after the view's place that it has not seen. */
 const ask = (all: Line[], v: Live, limit: number): Line[] =>
-  all.filter((l) => order(place(l), v.from) > 0 && !v.seen.some(([, hash]) => hash === Number(BigInt(l.id) & 0xffffffffn))).sort((a, b) => order(place(a), place(b))).slice(0, limit);
+  all.filter((l) => order(place(l), v.from) > 0 && !v.seen.some(([, id]) => id === BigInt(l.id)) && (!v.older || l.arrived_ms > v.older.at || l.at_ms >= v.older.ms)).sort((a, b) => order(place(a), place(b))).slice(0, limit);
 const reopened = (v: Live): Live => LiveZ.parse(sealLive(v));
 
 test('every line comes once, however late it can be read within the overlap, and however small the answers', () => {
@@ -46,21 +46,38 @@ test('thousands of lines that arrived at one moment come once each, and the curs
     got.push(...some.map((l) => l.id));
     v = reopened(next(v, some, more, T + 500));
     expect(v.seen.length).toBeLessThanOrEqual(SEEN_MAX);
-    expect(sealLive(v).length).toBeLessThan(6_000);
+    expect(sealLive(v).length).toBeLessThan(7_000);
   }
   expect([got.length, new Set(got).size]).toEqual([3_000, 3_000]);
 });
 
-test('after a search: what it showed does not come again, nor what it left out as older; what comes late does', () => {
-  const T = 1_700_000_000_000, shown = [line(1, T - 100), line(2, T - 200), line(3, T - 20_000)], late = line(4, T - 5_000);
-  expect(ask([...shown, late], begin(shown, false, T), 10).map((l) => l.id)).toEqual([late.id]);
-  // It showed the newest two of many.
-  expect(ask([...shown, late], begin(shown.slice(0, 2), true, T), 10)).toEqual([]);
-  expect(begin([], false, T)).toEqual(fromNow(T));
+test('after a search: what it showed does not come again; what comes late does, at the same moment too', () => {
+  const T = 1_700_000_000_000, shown = [line(1, T - 100), line(2, T - 200), line(3, T - 20_000)], late = [line(4, T - 5_000), line(5, T - 200, T - 1_100)];
+  expect(ask([...shown, ...late], reopened(begin(shown, null, T)), 10).map((l) => l.id)).toEqual(late.map((l) => l.id));
+  expect(begin([], null, T)).toEqual(fromNow(T));
+});
+
+test('after a search that stopped: what is older is left to it, and what comes late is not', () => {
+  const T = 1_700_000_000_000, shown = [line(1, T - 100, T - 300), line(2, T - 200, T - 1_000)], older = [line(3, T - 200, T - 1_500), line(4, T - 9_000)];
+  // Read since the oldest line shown, or stored since the search.
+  const late = [line(5, T - 200, T - 900), line(6, T + 500, T - 60_000)];
+  let v = reopened(begin(shown, T - 1_000, T));
+  const some = ask([...shown, ...older, ...late], v, 10);
+  expect(some.map((l) => l.id)).toEqual(late.map((l) => l.id));
+  v = reopened(next(v, some, false, T + 2_000));
+  expect(ask([...shown, ...older, ...late], v, 10)).toEqual([]);
+  expect(next(v, [], false, T + 60_000).older).toBeNull();
+});
+
+test('a full cursor fits an address, with the longest names a line can have', () => {
+  const T = 1_700_000_000_000, long = 'x'.repeat(256);
+  const v: Live = { from: [T, T, long, long, '18446744073709551615', long], seen: Array.from({ length: SEEN_MAX }, (_, i) => [T + i, (1n << 63n) + BigInt(i)]), older: { at: T, ms: T } };
+  expect(sealLive(v).length).toBeLessThanOrEqual(8_192);
+  expect(reopened(v)).toEqual(v);
 });
 
 test('a cursor this API did not make is refused', () => {
   const ok = sealLive(fromNow(1_700_000_000_000)), head = ok.split('.')[0]!;
   expect(LiveZ.safeParse(ok).success).toBe(true);
-  for (const s of ['', 'x', '.', `${head}.AAAA`, `${head}.${'A'.repeat(4_008)}`, Buffer.from('[1,2,"a","b","-1",""]').toString('base64url'), Buffer.from('{}').toString('base64url')]) expect([s.slice(0, 60), LiveZ.safeParse(s).success]).toEqual([s.slice(0, 60), false]);
+  for (const s of ['', 'x', '.', `${head}.AAAA`, `${head}.${'A'.repeat(6_680)}`, Buffer.from('[[1,2,"a","b","-1",""],null]').toString('base64url'), Buffer.from('{}').toString('base64url')]) expect([s.slice(0, 60), LiveZ.safeParse(s).success]).toEqual([s.slice(0, 60), false]);
 });

@@ -48,6 +48,24 @@ export class Observed {
     await this.pg`INSERT INTO apps (id, org_id, slug, source, port, runtime_env) VALUES (${id}, ${org}, ${id.slice(-20).toLowerCase()}, ${this.pg.json({ kind: 'image', image: 'web:1' })}, 80, ${this.pg.json(env as any)})`;
     return id;
   }
+  /** While `run` runs, every question these routes ask the store passes `on` first: it can wait, or answer itself. */
+  async through(on: (params: URLSearchParams, n: number) => unknown, run: () => Promise<void>): Promise<void> {
+    const was = process.env.PT_TELEMETRY_READ_URL!, to = new URL(was);
+    let n = 0;
+    const between = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 60, fetch: async (req) => {
+      const { search, searchParams } = new URL(req.url), body = await req.text();
+      // The store's self-test names no app.
+      const own = searchParams.has('param_app') ? await on(searchParams, n++) : undefined;
+      if (own instanceof Response) return own;
+      const headers = new Headers(req.headers); headers.delete('host'); headers.set('accept-encoding', 'identity');
+      return fetch(`${to.origin}/${search}`, { method: 'POST', headers, body });
+    } });
+    const through = new URL(was); through.port = String(between.port);
+    process.env.PT_TELEMETRY_READ_URL = through.href;
+    try { await run(); } finally { process.env.PT_TELEMETRY_READ_URL = was; await between.stop(true); }
+  }
+  /** What the store says of a question that answers too much, or reads too much. */
+  static tooBroad = (what: 'answers' | 'reads'): Response => new Response('', { status: 500, headers: { 'x-clickhouse-exception-code': what === 'answers' ? '396' : '241' } });
   /** GET as an organization, its request budget as full as after a quiet while. */
   async get(path: string, params: Record<string, string | number> = {}, org = this.orgs[0]!): Promise<Answer> {
     (await import('../../rateLimit')).__resetBucketsForTest();
