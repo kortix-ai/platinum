@@ -5,10 +5,15 @@ export const OG_SIZE = { width: 1200, height: 630 } as const;
 
 /** The master headline. Pending founder sign-off: change it here and every card and alt text that uses it follows. */
 export const OG_HEADLINE = 'The AI cloud you can run yourself.';
-export const OG_SUBLINE = 'Sandboxes, volumes, runners, browsers and inference behind one API.';
 
 /** The master cover (app/og/[[...slug]]/route.tsx); /aec-cover.png is the same picture as a static file. */
 export const OG_MASTER_IMAGE = { url: '/og', ...OG_SIZE, alt: `Platinum. ${OG_HEADLINE}` };
+/**
+ * The master cover, animated (public/og.gif, scripts/build-og-gif.py). It goes first in og:image, so the places that
+ * play a GIF (Discord, Telegram, iMessage, Facebook) play it; the still /og PNG follows as the fallback, and X keeps
+ * the PNG, since it shows a GIF's first frame only.
+ */
+export const OG_MASTER_GIF = { url: '/og.gif', ...OG_SIZE, type: 'image/gif', alt: `Platinum. ${OG_HEADLINE}` };
 
 /** The existing voxel pieces a card or a blog cover may show (public/brand/voxel/platinum-voxel-<id>-<dark|light>.svg). */
 export const OG_ARTS = [

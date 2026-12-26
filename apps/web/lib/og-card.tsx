@@ -3,18 +3,18 @@
 // The words live in lib/og-copy.ts.
 //
 //   +-------------------------------------------------------------+
-//   |  ■ PLATINUM  Sandboxes                                       |  lockup, top left
+//   |  ■ Platinum  Sandboxes                                       |  lockup, top left
 //   |                                                 [voxel art]  |  at most one cube piece, right
-//   |  EYEBROW (optional, mono label)                              |
-//   |  Headline in Obel Mono 500,                             |  the one thing to read at 300 px
+//   |  EYEBROW (optional label)                                    |
+//   |  Headline in Inter 500,                                       |  the one thing to read at 300 px
 //   |  two or three lines.                                         |
 //   |  One short line in Inter.                                    |
 //   +-------------------------------------------------------------+
 //
 // Rules it keeps: zero radius; the mark is a solid square in the heading tone; no glow, gradient or wash; violet only
 // as the 3 px underline that marks the selected section in a product lockup; the art is an existing voxel file from
-// public/brand/voxel/ (scripts/build-brand-voxels.tsx), in the bright tier the site shows on hover, static. Fonts are
-// the site's own faces as static TTF instances (app/fonts/og/, scripts/build-og-fonts.py): nothing is fetched while
+// public/brand/voxel/ (scripts/build-brand-voxels.tsx), in the bright tier the site shows on hover, static. Inter is the only face
+// (owner call 2026-11-30), as static TTF instances (app/fonts/og/, scripts/build-og-fonts.py): nothing is fetched while
 // an image renders.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -89,7 +89,7 @@ async function artSrc(art: OgArt): Promise<string> {
 export type OgCard = {
   /** The name after the wordmark in a product lockup ("Sandboxes", "Docs", "Blog"); none for the master. */
   section?: string;
-  /** A short mono label over the headline (a docs section, a post's date and author). */
+  /** A short label over the headline (a docs section, a post's date and author). */
   eyebrow?: string;
   title: string;
   line?: string;
@@ -100,8 +100,6 @@ let fonts: Promise<{ name: string; data: Buffer; weight: 400 | 500; style: 'norm
 function loadFonts() {
   const at = (f: string) => readFile(join(process.cwd(), 'app/fonts/og', f));
   fonts ??= Promise.all([
-    at('ObelMono-Regular.ttf').then((data) => ({ name: 'Obel Mono', data, weight: 400 as const, style: 'normal' as const })),
-    at('ObelMono-Medium.ttf').then((data) => ({ name: 'Obel Mono', data, weight: 500 as const, style: 'normal' as const })),
     at('Inter-Regular.ttf').then((data) => ({ name: 'Inter', data, weight: 400 as const, style: 'normal' as const })),
     at('Inter-Medium.ttf').then((data) => ({ name: 'Inter', data, weight: 500 as const, style: 'normal' as const })),
   ]);
@@ -150,21 +148,21 @@ export async function ogImage(card: OgCard): Promise<ImageResponse> {
           padding: MARGIN,
           backgroundColor: PAGE,
           color: HEADING,
-          fontFamily: 'Obel Mono',
+          fontFamily: 'Inter',
           position: 'relative',
         }}
       >
-        {/* Lockup: the square, 1u, PLATINUM (mono 400, +0.22em); a product adds 1u and the name in Inter 500 at 1.17u. */}
+        {/* Lockup: the square, 0.6u, Platinum (Inter 500); a product adds 1u and the name in Inter 500 at 1.17u. */}
         <div style={{ display: 'flex', alignItems: 'center', height: U * 1.6 }}>
           <div style={{ display: 'flex', width: U, height: U, backgroundColor: HEADING }} />
-          <div style={{ display: 'flex', marginLeft: U, fontSize: U, fontWeight: 400, letterSpacing: '0.22em', lineHeight: 1, color: HEADING }}>
-            PLATINUM
+          <div style={{ display: 'flex', marginLeft: Math.round(U * 0.6), fontSize: Math.round(U * 1.1), fontWeight: 500, letterSpacing: '-0.01em', lineHeight: 1, color: HEADING }}>
+            Platinum
           </div>
           {card.section ? (
             <div
               style={{
                 display: 'flex',
-                marginLeft: U - U * 0.22, // the tracking after the last M already opens part of the gap
+                marginLeft: U,
                 paddingBottom: 6,
                 borderBottom: `3px solid ${ACCENT}`,
                 marginBottom: -9,

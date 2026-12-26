@@ -3,7 +3,7 @@ import { interStack, interVariables } from "./fonts/inter";
 import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
-import { OG_MASTER_IMAGE } from "@/lib/og-copy";
+import { OG_MASTER_GIF, OG_MASTER_IMAGE } from "@/lib/og-copy";
 import { obelStack, obelVariables } from "./fonts/obel-mono";
 import ReferralCapture from "@/components/referral-capture";
 import "./globals.css";
@@ -45,7 +45,7 @@ export const metadata: Metadata = {
     description:
       "Running in under a second, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
-    images: [OG_MASTER_IMAGE],
+    images: [OG_MASTER_GIF, OG_MASTER_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
