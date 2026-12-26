@@ -54,6 +54,8 @@ class Cloud:
     def boot(self, b, gpus):
         self.leaked = {c: o for c, o in self.leaked.items() if o != b["id"]}   # as the host agent: a claim first releases its owner's
         cards = CARDS[:gpus] if self.broken == "same card" or (self.broken == "same card after restart" and self.agent > 100 and not self.killed) else self.free()[:gpus]
+        if self.broken == "drill card handed out" and self.drilled:
+            cards = sorted(self.drilled)
         b.update(cards=cards, state="running" if len(cards) == gpus else "failed-start", pid=1000 + self.n)
         self.n += 1
         self.vms[b["id"]] = b["pid"]
@@ -438,7 +440,7 @@ class Script(unittest.TestCase):
         rc, r, out, cloud = run(drill=True)
         self.assertEqual((rc, r.n["FAIL"], cloud.drilled), (0, 0, set()), out)
         self.assertIn("counts 1 of 2 GPUs", out)
-        for broken, word in {"drill not quarantined": "quarantined: not within", "drill takes both": "one GPU short: not within", "drill marks both": "no other card is quarantined", "drill still counted": "one GPU short: not within",
+        for broken, word in {"drill not quarantined": "quarantined: not within", "drill takes both": "one GPU short: not within", "drill card handed out": "a sandbox gets another card", "drill marks both": "no other card is quarantined", "drill still counted": "one GPU short: not within",
                              "drill for another reason": "the reason is its scrub", "drill not undone": "GPUs free: not within"}.items():
             with self.subTest(broken):
                 rc, r, out, cloud = run(broken, drill=True)
