@@ -11476,6 +11476,27 @@
                     "total": {
                       "type": "integer"
                     },
+                    "missing": {
+                      "type": "array",
+                      "description": "When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until"
+                        ]
+                      }
+                    },
                     "vms": {
                       "type": "array",
                       "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.",
@@ -11509,6 +11530,7 @@
                     "step_s",
                     "buckets",
                     "total",
+                    "missing",
                     "vms"
                   ]
                 }
@@ -11944,6 +11966,27 @@
                         ]
                       }
                     },
+                    "missing": {
+                      "type": "array",
+                      "description": "When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until"
+                        ]
+                      }
+                    },
                     "capped": {
                       "type": [
                         "object",
@@ -11977,6 +12020,7 @@
                     "points",
                     "total",
                     "releases",
+                    "missing",
                     "capped"
                   ]
                 }
