@@ -2,26 +2,26 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "jsc-code-aging",
  "pr": 4997,
- "commit": "564a697ffe5a70270f090cb88f5bd5ec858f4cb5",
- "claim": "The control plane keeps its JIT code through a lull: a warm process's 50-create burst after 30 min idle, 352-417 -> 244 ms of CPU; bursts every 20 s unchanged (160 -> 166 ms).",
+ "commit": "9fdd18c8926401f620386633125ed613b02683c5",
+ "claim": "The control plane keeps its JIT code through a lull: a warm process's 50-create burst after 30 min idle, mean 387 -> 271 ms of CPU (4 runs each); bursts every 20 s unchanged (160 -> 166 ms).",
  "metrics": [
   {
    "name": "Process CPU of a 50-create burst after 30 min idle, warm process (2 bursts first): defaults vs the unit's two options",
    "unit": "ms",
-   "before": 383,
-   "after": 244,
-   "n": 1,
+   "before": 387,
+   "after": 271,
+   "n": 4,
    "where": "local",
-   "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper); CPB_ARMS=w,w,base[,base] CPB_IDLE_LIST=35,35,1800[,1800]; defaults 380, 417, 352 ms (3 processes, mean 383); the two options 244 ms; a burst 35 s after the previous one in the same processes ~275 ms"
+   "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper); CPB_ARMS=w,w,base[,base] CPB_IDLE_LIST=35,35,1800[,1800]; defaults 380, 417, 352, 397 ms (4 processes), the two options 244, 334, 269, 235 ms (4 processes); a burst 35 s after the previous one in the same processes ~265-320 ms"
   },
   {
    "name": "Create p50 ([create-timing] total) of that burst: defaults vs the unit's two options",
    "unit": "ms p50",
-   "before": 127,
-   "after": 105,
-   "n": 50,
+   "before": 133,
+   "after": 104,
+   "n": 200,
    "where": "local",
-   "source": "the same runs: defaults 138, 113, 127 (median 127), the two options 105 (p95 129)"
+   "source": "the same runs, median of the 4 bursts' p50: defaults 138, 113, 127, 145; the two options 105, 103, 106, 97"
   },
   {
    "name": "Process CPU per 50-create burst, bursts every 20 s: defaults vs the unit's two options",
@@ -86,14 +86,14 @@
  "eval": [
   {
    "kind": "load",
-   "commit": "564a697ffe5a70270f090cb88f5bd5ec858f4cb5",
+   "commit": "9fdd18c8926401f620386633125ed613b02683c5",
    "result": "pass",
-   "detail": "one warm process per arm, 50 creates per burst, every create 201: after 30 min idle the defaults took 380/417/352 ms of CPU (p50 138/113/127), the two options 244 ms (p50 105); bursts every 20 s, median CPU 160 (defaults), 166 (the two options), 250 (execution-count aging off, rejected)",
+   "detail": "one warm process per run, 50 creates per burst, every create 201: after 30 min idle the defaults took 380/417/352/397 ms of CPU (p50 138/113/127/145), the two options 244/334/269/235 ms (p50 105/103/106/97); bursts every 20 s, median CPU 160 (defaults), 166 (the two options), 250 (execution-count aging off, rejected)",
    "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper)"
   },
   {
    "kind": "giga",
-   "commit": "564a697ffe5a70270f090cb88f5bd5ec858f4cb5",
+   "commit": "9fdd18c8926401f620386633125ed613b02683c5",
    "result": "pass",
    "detail": "cp.jsc_code_aging on Development main, as-is (the Dev target has no operator key, and Dev's release has no /internal/admin/runtime before this merges): GET /health answered; run 20261226T004328-ba6f32. The check's branches (options as the unit, none, a wrong value, a stray option, some missing, 404, 500) were run against a scripted answer: pass, pass with a note, fail, fail, fail, pass as-is, fail",
    "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check cp.jsc_code_aging --cost light"
