@@ -554,8 +554,20 @@ PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
   bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict --drill-quarantine
 ```
 
-It needs every GPU idle, and two of them. If the organization has a GPU limit
-(`maxTotalGpus`), it must be at least the number of GPUs in the host. It checks:
+It needs every GPU idle, and two of them. Before the run, set the GPU limit of the
+organization you test with to the number of GPUs in the host, here 2. The script
+only reads the limit and never changes it:
+
+```sh
+curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"set": {"maxTotalGpus": 2}}'
+```
+
+The answer's `old.maxTotalGpus` is the value to put back afterwards. If there is
+none, send `{"unset": ["maxTotalGpus"]}`. With a lower limit the run does not start. With a
+higher one it cannot reach the limit with a start, and above 8 not with a create
+either: those checks are skipped. It checks:
 
 - `nvidia-smi` and a CUDA kernel with a known answer on each card and on all at once;
 - stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
@@ -572,20 +584,21 @@ It needs every GPU idle, and two of them. If the organization has a GPU limit
 - GPU time in usage and, when a price is set, what it costs, on the sandbox and
   in the organization's usage over the same minutes. No other GPU sandbox of the
   organization may run meanwhile;
-- the organization's GPU limit, on create and on start. It sets the limit to 1
-  with `PT_ADMIN_TOKEN` for a minute, then puts it back;
-- with `--drill-quarantine`: the scrub of one card is made to fail, and that card
-  alone leaves service until it is cleared. It restarts the host agent twice. The
+- the organization's GPU limit: a create of one GPU too many, and the start of a
+  stopped sandbox while others hold all that the limit allows, answer 429;
+- only with `--drill-quarantine`, which needs `PT_ADMIN_TOKEN`: the scrub of one
+  card is made to fail, and that card alone leaves service until it is cleared. It restarts the host agent twice. The
   agent's own scrub is off in between; the second restart clears every idle card.
 
 With `--strict` a skipped step fails the run; without it, one GPU is enough and a
 skip is printed. A feature this version does not have, or a GPU price that is not
 set, is `NOT HERE`: it fails nothing, and the result line names it. Read that line:
-only `RESULT: PASSED` with nothing after it means that all of the above was proven.
+only `RESULT: PASSED` with nothing after it means that all of the above was proven,
+and that needs `--drill-quarantine`. Without the drill the best result is
+`RESULT: PASSED, without the quarantine drill`.
 
-If the run is killed before its cleanup, send the `PATCH` it printed before it
-lowered the limit. After a drill, run this on the host; until then the next drill
-refuses to start:
+If a run with the drill is killed before its cleanup, run this on the host. Until
+then the next drill refuses to start:
 
 ```
 rm -f /run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf \

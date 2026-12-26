@@ -14,7 +14,8 @@ organization's GPU limit holds.
 An HTTP error, an API error, a missing exit code or an empty answer is a
 failure. INCONCLUSIVE and SKIPPED are never a pass. NOT HERE is a feature this
 control plane or host does not have (or a price nobody set): it fails nothing,
---strict neither, and the result line names it. A feature that is there and
+--strict neither, and the result line names it. Only a bare "RESULT: PASSED"
+means that everything was proven, and it needs --drill-quarantine. A feature that is there and
 answers in a shape this script does not know is a failure, never NOT HERE.
 
 Required:
@@ -27,18 +28,20 @@ Optional:
                 placement, the scrub's receipts, the agent restart and the kill
                 -9 are skipped. So are the receipts when the host runs a
                 PT_GPU_SCRUB_CMD: the agent keeps nothing of what it says.
-  PT_ADMIN_TOKEN  the admin token. The GPU limit step sets the organization's
-                maxTotalGpus to 1 with it for a minute, then puts it back.
+  PT_ADMIN_TOKEN  the admin token, only for --drill-quarantine: it reads the
+                state of the host's cards.
   PT_GPU_PYTORCH_TPL   the template of the PyTorch step (cuda-pytorch). Named
                 here it must exist; the default one may be missing.
   PT_GPU_CPU / PT_GPU_RAM_MB / PT_GPU_DISK_GB   sandbox size (4 / 16384 / 40)
 
 Every GPU the control plane has must be idle: the script takes them all.
-The organization's GPU limit must be at least that many.
+The organization's GPU limit (maxTotalGpus) must be at least that many, and
+exactly that many for the limit step to be complete. It is only read: this script
+changes no setting of the control plane.
 --strict, to qualify a host: a skipped step fails the run too. Needs PT_GPU_HOST
 and two GPUs.
 --drill-quarantine: makes the scrub of one card fail, and expects that card out
-of service and the others in it. Restarts the host agent twice. Needs
+of service and the others in it. A run without it says so in the result. Restarts the host agent twice. Needs
 PT_GPU_HOST and PT_ADMIN_TOKEN.
 
 Exit: 0 all passed, 1 something failed or is inconclusive (or skipped, with
@@ -48,6 +51,7 @@ import array, hashlib, json, os, re, secrets, shlex, signal, subprocess, sys, th
 import urllib.error, urllib.request
 
 POLL = 2.0
+MOST_GPUS = 8          # that one create may ask for
 SETTLE = 40.0          # two heartbeats: what the control plane says after a host event
 USAGE_WINDOW = 180.0   # usage is written once a minute
 SANDBOX_ID = re.compile(r"^sbx_[0-9A-Za-z]{20,40}$")
@@ -378,18 +382,6 @@ def receipts(journal, since, until):
     return out
 
 
-def override(entry, where):
-    """The maxTotalGpus of one organization's override, None when it has none. Anything unexpected is an error."""
-    if not isinstance(entry, dict):
-        raise Bad(f"{where}: the organization's override is not an object")
-    if "maxTotalGpus" not in entry:
-        return None
-    v = entry["maxTotalGpus"]
-    if type(v) is not int or v < 1:
-        raise Bad(f"{where}: maxTotalGpus is not a whole number above 0")
-    return v
-
-
 def lcg_digest(seed, rounds, n=1 << 20):
     """sha256 of what the lcg kernel must write, from its closed form."""
     a, c, m = 1, 0, (1 << 32) - 1
@@ -421,7 +413,7 @@ class Run:
         self.devices, self.cards = set(), set()   # every GPU of the host: PCI addresses, UUIDs
         self.models = set()  # the PCI ids of all of them
         self.card, self.pid = set(), None
-        self.undo = {}       # what → how, of each change to the host or the organization that must not outlive the run
+        self.undo = {}       # what → how, of each change to the host that must not outlive the run
         self.began = time.time()
         self.n = {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0, "SKIPPED": 0, "NOT HERE": 0}
         self.absent = []
@@ -508,13 +500,6 @@ class Run:
         code, b = self.api(method, path, body, timeout)
         if code not in want:
             raise Bad(f"{method} {path.split('?')[0]} → HTTP {code}: {str(b)[:300]}")
-        return b
-
-    def as_admin(self, method, path, body=None):
-        """The body of an admin answer is never printed: it can hold other organizations' data, or the request's own token."""
-        code, b = self.api(method, path, body, headers={"Authorization": f"Bearer {self.admin}"})
-        if code != 200:
-            raise Bad(f"{method} {path} with PT_ADMIN_TOKEN → HTTP {code or 'no answer'}")
         return b
 
     def rows(self, path, *fields, admin=False):
@@ -820,7 +805,7 @@ class Run:
         except Bad as e:
             raise Abort(str(e))
         if cap is not None and cap - used < self.total:
-            raise Abort(f"the organization uses {used} of the {cap} GPUs it may have, and this needs {self.total}: raise its maxTotalGpus (DEPLOY.md, GPU support)")
+            raise Abort(f"the organization uses {used} of the {cap} GPUs it may have, and this needs {self.total}: set its maxTotalGpus to {self.total} (DEPLOY.md, GPU support)")
         if self.host:
             try:
                 uid, active = self.on_host("id -u; systemctl is-active platinum-host-agent").split()
@@ -1168,74 +1153,45 @@ class Run:
         return price or 0
 
     def org_limit(self):
-        """With the limit at the one GPU in use and another card free: no create, no start. With it back: the start works."""
+        """One GPU over the limit: no create, no start. The limit itself is only read. It is judged before the hosts
+        are, so 429 is the answer although no host has such a GPU free either: 503 would mean that nobody looked."""
         if self.limit() is None:
             return self.not_here("the organization's GPU limit", "/v1/auth/orgs/quota has no pool.gpus")
-        if not self.admin:
-            return self.say("SKIPPED", "the organization's GPU limit: PT_ADMIN_TOKEN is not set")
-        if self.total < 2:
-            return self.say("SKIPPED", "the organization's GPU limit: with one GPU, no free one is left to refuse")
-        b = self.create(1)
-        self.good("POST", f"/v1/sandboxes/{b}/stop", {})
-        self.wait_state(b, "stopped", 300)
-        self.gone(b, "its stop")
-        self.wait_free(self.total - 1)
         used, cap = self.limit()
-        if not self.check("the organization's usage counts the one GPU that runs", used == 1, used):
-            return self.remove(b)
-        org = self.good("GET", "/v1/auth/me").get("orgId")
-        if not isinstance(org, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", org):
-            raise Bad(f"/v1/auth/me names no organization: {org!r}")
-        path = f"/internal/admin/org-overrides/{org}"
-
-        def stored():
-            """The organization's own maxTotalGpus, as the database has it. config.json answers from a cache that can be
-            behind; a PATCH reads the row under its lock and answers with it as `old`. This one removes a field nobody has."""
-            return override(self.as_admin("PATCH", path, {"unset": ["gpuE2eReadsOnly"]}).get("old"), f"PATCH {path}")
-        # Known before the change, because the answer to the change can be lost. When it is not, it says what it replaced.
-        was, answered = stored(), False
-        change = lambda: json.dumps({"unset": ["maxTotalGpus"]} if was is None else {"set": {"maxTotalGpus": was}})
-        what = lambda: f"the organization's maxTotalGpus: PATCH {path} {change()}"
-
-        def back():
-            if not answered:   # the change may still be on its way
-                time.sleep(SETTLE)
-            self.as_admin("PATCH", path, json.loads(change()))
-            if stored() != was:
-                raise Bad(f"the control plane did not store {what()}")
-            self.limit_is(cap)
-        self.undo[what()] = back
-        print(f"    should this run be killed, undo {what()}", flush=True)
-        r = self.as_admin("PATCH", path, {"set": {"maxTotalGpus": 1}})
-        was = override(r.get("old"), f"PATCH {path}, what it replaced")
-        answered = True
-        self.undo = {what(): back}   # by its final name; nothing else is changed here
-        self.limit_is(1)
+        self.check("the organization's usage counts the one GPU that runs", used == 1, used)
+        if cap is None:
+            return self.say("SKIPPED", "the organization's GPU limit: it has none")
 
         def refused(what, code, answer):
             got = (code, answer.get("code"), answer.get("resource"))
-            self.check(f"{what} over the limit, with a GPU free → 429, code pool_exceeded, resource gpus", got == (429, "pool_exceeded", "gpus"), got)
-        code, answer, extra = self.ask(1, 600)
-        refused("a create", code, answer)
-        if extra:
-            self.remove(extra)
-        code, answer = self.api("POST", f"/v1/sandboxes/{b}/start", {})
+            self.check(f"{what} over the limit → 429, code pool_exceeded, resource gpus", got == (429, "pool_exceeded", "gpus"), got)
+        over = cap - used + 1
+        if over > MOST_GPUS:
+            self.say("SKIPPED", f"a create over the organization's GPU limit of {cap}: one create takes at most {MOST_GPUS}. Set maxTotalGpus to {self.total} for this run (DEPLOY.md)")
+        else:
+            code, answer, extra = self.ask(over, 600)
+            refused(f"a create of {over} GPU(s), one", code, answer)
+            if extra:
+                self.remove(extra)
+        if cap > self.total:
+            return self.say("SKIPPED", f"a start over the organization's GPU limit: the {self.total} GPU(s) here cannot reach its {cap}. Set maxTotalGpus to {self.total} for this run (DEPLOY.md)")
+        # Stopped, it holds none. Others then take all that the limit allows.
+        self.good("POST", f"/v1/sandboxes/{self.a}/stop", {})
+        self.wait_state(self.a, "stopped", 300)
+        self.gone(self.a, "its stop")
+        self.wait_free(self.total)
+        full = self.create(cap)
+        self.check(f"the organization is at its limit of {cap}", self.limit() == (cap, cap), self.limit())
+        code, answer = self.api("POST", f"/v1/sandboxes/{self.a}/start", {})
         refused("a start", code, answer)
-        if code == 429:
-            self.check("the sandbox that was not started is still stopped", self.state(b) == "stopped")
-        self.put_back()
-        if self.undo:
-            raise Bad("the limit is not back: the start under it cannot be tested")
-        if code == 429:
-            self.good("POST", f"/v1/sandboxes/{b}/start", {})
-            self.wait_state(b, "running")
-            self.check("with the limit back it starts", True)
-        self.remove(b)
+        self.check("the sandbox that was not started is still stopped", self.state(self.a) == "stopped")
+        self.remove(full)
+        self.wait_free(self.total)
+        self.good("POST", f"/v1/sandboxes/{self.a}/start", {})
+        self.wait_state(self.a, "running")
+        self.ready(self.a)
+        self.check("with room under the limit it starts", True)
         self.wait_free(self.total - 1)
-
-    def limit_is(self, cap):
-        """Several times in a row: each control plane process reads a changed limit for itself."""
-        self.poll(f"the organization's GPU limit at {cap}", 90, lambda: all((self.limit() or (0, 0))[1] == cap for _ in range(5)))
 
     def quarantine(self):
         """A card whose memory could not be cleared is out of service, alone, until it is cleared."""
@@ -1377,8 +1333,16 @@ class Run:
         if stopped:
             return 2
         bad = self.n["FAIL"] + self.n["INCONCLUSIVE"] + (self.n["SKIPPED"] if self.strict else 0)
-        print("RESULT: " + ("NOT PASSED" if bad or not self.n["PASS"] else "PASSED") + (f", without {'; '.join(dict.fromkeys(self.absent))} (NOT HERE above)" if self.absent else ""))
-        return 1 if bad or not self.n["PASS"] else 0
+        without = []
+        if self.absent:
+            without.append("; ".join(dict.fromkeys(self.absent)) + " (NOT HERE above)")
+        if self.n["SKIPPED"]:
+            without.append("what is SKIPPED above")
+        if not self.drill:
+            without.append("the quarantine drill")
+        passed = self.n["PASS"] and not bad
+        print("RESULT: " + ("PASSED" + "".join(", without " + w for w in without) if passed else "NOT PASSED"))
+        return 0 if passed else 1
 
 
 def interrupted(*_):

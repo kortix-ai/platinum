@@ -31,10 +31,10 @@ THEIRS, NEAR = "sbx_SOMEONEELSES0000000000", "sbx_THEIRSTOONEARNAME00000"
 class Cloud:
     """Two GPUs, a control plane, a host and its guests. `broken` names what goes wrong."""
     def __init__(self, broken="", without=()):
-        self.has, self.own, self.tier, self.ended = ALL - set(without), None, 2 if broken == "limit is the host" else 8, 0   # ended: GPU-seconds of deleted sandboxes
+        self.has, self.cap, self.ended = ALL - set(without), 8 if broken in ("other 503", "their id in a 503") else 2, 0   # ended: GPU-seconds of deleted sandboxes
         self.journal, self.drilled, self.job, self.looked, self.before = [], set(), None, 0, None
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
-        self.nonce, self.patched = "", 0
+        self.nonce, self.usage_seen = "", False
         self.keys, self.vms, self.leaked, self.theirs = {}, {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
 
@@ -42,11 +42,8 @@ class Cloud:
         used = [c for b in self.box.values() if b["state"] == "running" for c in b["cards"]]
         return [c for c in CARDS if c not in used and c not in self.leaked and c not in self.drilled]
 
-    def cap(self):
-        return self.own or self.tier
-
     def over(self, gpus):
-        return "limit" in self.has and 2 - len(self.drilled) - self.idle() + gpus > self.cap()
+        return "limit" in self.has and 2 - len(self.drilled) - self.idle() + gpus > self.cap
 
     def idle(self):
         return 2 - len(self.drilled) - sum(len(b["cards"]) for b in self.box.values() if b["state"] == "running")
@@ -94,8 +91,9 @@ class Cloud:
             models = {"models null": None, "models by name": {"rtx-pro-4500": 1.5}, "models without a price": [{"type": "rtx-pro-4500"}]}.get(br, models)
             return 200, {"gpuTotal": up, "gpuFree": self.idle(), **({"models": models} if "price" in self.has else {})}
         if path == "/v1/auth/orgs/quota":
-            used = 0 if br == "limit counts nothing" else 2 - len(self.drilled) - self.idle()
-            gpus = {"gpus": {"used": used} if br == "limit without a cap" else {"used": used, "cap": self.cap()}}
+            used = 0 if br == "limit counts nothing" and self.usage_seen else 2 - len(self.drilled) - self.idle()
+            used = min(used, 1) if br == "limit counts one" and self.usage_seen else used
+            gpus = {"gpus": {"used": used} if br == "limit without a cap" else {"used": used, "cap": self.cap}}
             pool = {**{k: {"used": 1, "cap": None if k == "ramMb" else 9} for k in ("cpu", "ramMb", "diskGb")}, **(gpus if "limit" in self.has else {})}
             pool = {"empty pool": {}, "pool of nulls": {"cpu": None, "ramMb": None, "diskGb": None}, "pool without a disk": {k: pool[k] for k in ("cpu", "ramMb")}}.get(br, pool)
             return 200, {"pool": pool}
@@ -109,6 +107,7 @@ class Cloud:
                 del rows[1]["state"]
             return 200, {"templates in a page": {"rows": rows}, "templates under list": {"list": []}, "templates as text": "none"}.get(br, rows)
         if path == "/v1/billing/usage":
+            self.usage_seen = True   # the limit step is the next one
             units = self.ended + sum(b["gpus"] * (clock.now - b["born"]) for b in self.box.values() if "born" in b)
             if br == "org charged only before":   # what the sandboxes of the earlier steps used, and nothing since
                 self.before = units = self.before or units
@@ -118,29 +117,6 @@ class Cloud:
                 units *= 2
             e = {"units": units, "micros": round(units / 3600 * 1.5e6 / (2 if br == "org at half the price" else 1)), "rows": 1}
             return 200, {} if br == "org has no by_event" else {"by_event": {} if br == "org is not charged" else {"sandbox.uptime/gpu": e}}
-        if path == "/internal/admin/config.json":
-            return 200, {"config": [{"key": "limits.org_overrides", "value": {}}]}   # a cache that has not seen the override: never to be believed
-        if path == "/internal/admin/org-overrides/org1":
-            assert method == "PATCH"
-            old = {"maxTotalGpus": self.own, "tier": "pro"} if self.own else {}
-            if body == {"unset": ["gpuE2eReadsOnly"]}:   # takes away what is not there, and says what is
-                if br == "override unreadable":
-                    return 400, {"error": "stored limits.org_overrides is invalid"}
-                old = {"override null": None, "override of a list": [], "override of zero": {"maxTotalGpus": 0}}.get(br, old)
-                return 200, {"ok": True, "org_id": "org1", **({} if br == "override not told" else {"old": old}), "entry": old or None}
-            if br == "limit cannot be set":
-                return 400, {"error": "field is not patchable"}
-            self.patched += 1
-            if "set" in body:
-                self.own = body["set"]["maxTotalGpus"]
-                if self.patched > 1 and br == "restore deletes it":
-                    self.own = None
-            elif br != "limit stays":
-                assert body == {"unset": ["maxTotalGpus"]}
-                self.own = None
-            if br == "first patch unanswered" and self.patched == 1:
-                return 504, None
-            return 200, {"ok": True, "org_id": "org1", **({} if br == "patch without old" else {"old": old}), "entry": {**old, **body.get("set", {})} or None}
         if path == "/internal/admin/hosts.json":
             gpus = [{"bdf": b, "model": MODEL, **({"state": "quarantined", "why": "reset: no" if br == "drill for another reason" else "memory scrub: exit status 1"}
                      if self.drilled and (CARDS[i] in self.drilled or br == "drill marks both") and br != "drill not quarantined" else {"state": "free"})} for i, b in enumerate(BDFS)]
@@ -167,7 +143,9 @@ class Cloud:
             kind = body.get("gpu_type")
             if kind not in (None, "rtx-pro-4500", MODEL) and not (br == "bogus type accepted" and kind == "no-such-gpu") and not (br == "other model accepted" and kind != "no-such-gpu"):
                 return 400, {"code": "bad_request"} if br == "bogus type unnamed" else {"code": "gpu_type_unavailable", "valid_gpu_types": [] if br in ("no valid types", "mixed host") else ["rtx-pro-4500"]}
-            if self.over(body["gpus"]) and not (br == "limit not on create" and self.own):
+            if br == "hosts before the limit" and self.usage_seen and self.idle() < body["gpus"]:
+                return 503, {"code": "capacity", "resource": "gpu"}
+            if self.over(body["gpus"]) and not (br == "limit not on create" and self.usage_seen):
                 return 429, {"code": "pool_exceeded", "resource": "cpu" if br == "limit names cpu" else "gpus"}
             if self.idle() < body["gpus"]:
                 return 503, ({"code": "shutting_down"} if br == "other 503" else {"code": "capacity", "resource": "gpu", "id": THEIRS} if br == "their id in a 503" else {"code": "capacity", "resource": "gpu"})
@@ -216,6 +194,8 @@ class Cloud:
         if op == "start":
             if br == "start fails":
                 return 503, {"code": "capacity"}
+            if br == "hosts before the limit on start" and self.idle() < b["gpus"]:
+                return 503, {"code": "capacity", "resource": "gpu"}
             if self.over(b["gpus"]) and br != "limit not on start":
                 if br == "refused start runs":
                     self.boot(b, b["gpus"])
@@ -327,14 +307,16 @@ class Cloud:
         return json.dumps({"pid": b["pid"], "start": "1", "gpus": [f"0000:0{CARDS.index(c) + 1}:00.0" for c in b["cards"]]})
 
 
-def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=False, **env):
+def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=True, **env):
     cloud = Cloud(broken, without)
 
     def urlopen(req, timeout):
         """The control plane without a socket: a run makes thousands of requests, and each would leave a closed connection behind."""
         path, auth = req.full_url.removeprefix("http://cp"), req.get_header("Authorization")
+        if req.method not in ("GET", "POST", "DELETE") or path.startswith("/internal/") and req.method != "GET" or req.method != "GET" and not path.startswith("/v1/sandboxes"):
+            wrong.append(f"{req.method} {path}: the script changes nothing but its own sandboxes")
         if auth != "Bearer " + (r.admin if path.startswith("/internal/") else r.key):
-            raise AssertionError("the wrong token")
+            wrong.append(f"{req.method} {path}: the wrong token")
         if broken == "echo of " + req.method + " " + path:   # a proxy's debug page; `pad` puts the 300th character inside the token
             pad = 300 - len("{'org': 'SOMEONE ELSE', 'error': '', 'authorization': 'Bearer ") - 20
             raise e2e.urllib.error.HTTPError(req.full_url, 500, "", {}, io.BytesIO(json.dumps({"org": "SOMEONE ELSE", "error": "e" * pad, "authorization": auth}).encode()))
@@ -344,7 +326,7 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Fa
         if code >= 400:
             raise e2e.urllib.error.HTTPError(req.full_url, code, "", {}, raw)
         return e2e.urllib.response.addinfourl(raw, {}, req.full_url, code)
-    lock = threading.Lock()
+    lock, wrong = threading.Lock(), []   # raised in urlopen, it would only be one more lost answer to the script
     r = e2e.Run({"PT_API_URL": "http://cp", "PT_API_KEY": "k", "PT_GPU_TPL": "cuda", "PT_GPU_HOST": "x" if host else "", "PT_ADMIN_TOKEN": "admin", **env}, strict, drill)
     r.on_host, r.on_host_py = cloud.shell, cloud.python
     if interrupt == "create":   # the sandbox is made, and the script never sees the answer
@@ -363,6 +345,8 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Fa
     with contextlib.redirect_stdout(out), mock.patch.object(e2e.urllib.request, "urlopen", urlopen):
         rc = r.main()
     [e2e.signal.signal(s, h) for s, h in keep.items()]
+    if wrong:
+        raise AssertionError(wrong)
     return rc, r, out.getvalue(), cloud
 
 
@@ -376,7 +360,7 @@ class Script(unittest.TestCase):
         self.assertGreater(r.n["PASS"], 130)
         self.assertEqual(r.n["NOT HERE"], 0, out)
         self.assertTrue(out.endswith("RESULT: PASSED\n"), out)
-        self.assertEqual((cloud.own, r.undo), (None, {}))
+        self.assertEqual(r.undo, {})
         self.assertEqual(len(cloud.killed), 1)
         self.clean(cloud)
 
@@ -397,14 +381,12 @@ class Script(unittest.TestCase):
             "models null": "models is None", "models by name": "models is {", "models without a price": "models is [",
             "unpriced without gpu_hours": "gpu_hours is", "priced without gpu_hours": "gpu_hours is",
             "org charged only before": "grew by [0.0, 0, ", "org charged twice": "as the sandbox's did", "org at half the price": "by what they cost", "org has no by_event": "no by_event",
-            **{b: "is not an object" for b in ("override null", "override of a list", "override not told")}, "override unreadable": "HTTP 400",
-            "override of zero": "not a whole number above 0", "patch without old": "what it replaced",
             "template not ready": "is not ready: ['building']", "torch sees nothing": "is_available()", "torch sees one": "device_count() is 2",
             "torch stays on the cpu": "multiplied on every one", "torch is wrong": "to the bit", "torch crashes": "no kernel image",
             "no price for the model": "not one price", "price is text": "is '1.50'", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
             "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
-            "limit counts nothing": "counts the one GPU", "limit not on create": "a create over the limit", "limit not on start": "a start over the limit",
-            "refused start runs": "is still stopped", "limit names cpu": "a create over the limit", "limit cannot be set": "HTTP 400", "limit stays": "STILL CHANGED", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
+            "limit counts nothing": "counts the one GPU", "limit not on create": "one over the limit", "limit not on start": "a start over the limit",
+            "refused start runs": "is still stopped", "limit names cpu": "over the organization's limit of 2", "hosts before the limit": "one over the limit", "hosts before the limit on start": "a start over the limit", "limit counts one": "at its limit of 2", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
             "stop leaves the vm": "is left after its stop", "delete leaves the vm": "is left after its delete",
             "kill leaks a gpu": "is failed-start", "stop leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",
@@ -417,8 +399,6 @@ class Script(unittest.TestCase):
                 self.assertRegex(out, r"✗.*" + re.escape(word))
                 self.assertNotIn("RESULT: PASSED", out)
                 self.clean(cloud)
-                if broken.startswith("override"):
-                    self.assertEqual(cloud.patched, 0, "what cannot be read is not changed")
                 if broken.startswith("clone"):
                     self.assertIn("by hand", out)
                 if broken in ("504 on create", "empty id"):
@@ -430,51 +410,42 @@ class Script(unittest.TestCase):
             self.assertEqual((rc, cloud.deleted), (2, []), out)
             self.assertIn(word, out)
 
-    def test_a_limit_as_high_as_the_host_answers_before_its_capacity(self):
-        rc, r, out, _ = run("limit is the host")
-        self.assertEqual((rc, r.n["FAIL"]), (0, 0), out)
-        self.assertIn("one GPU over the organization's limit of 2 → 429", out)
-        cloud = Cloud(); cloud.tier = 1
+    def with_a_limit(self, cap, **k):
+        cloud = Cloud(); cloud.cap = cap
         with mock.patch(__name__ + ".Cloud", lambda *a: cloud):
-            rc, _, out, _ = run()
+            return (*run(**k)[:3], cloud)
+
+    def test_the_limit_is_tested_as_far_as_the_operator_set_it(self):
+        rc, r, out, _ = run()   # as many as the host has: both, with one sandbox running and with all GPUs taken
+        self.assertEqual(rc, 0, out)
+        for word in ("✓.*a create of 2 GPU\\(s\\), one over the limit → 429", "✓.*at its limit of 2", "✓.*a start over the limit → 429", "✓.*is still stopped", "✓.*with room under the limit it starts"):
+            self.assertRegex(out, word)
+        for cap, creates in ((3, 3), (8, 8), (9, None)):   # out of the host's reach: no start; and past what one create may ask for: no create
+            for strict in (True, False):
+                with self.subTest(cap, strict=strict):
+                    rc, r, out, cloud = self.with_a_limit(cap, strict=strict)
+                    self.assertEqual((rc, r.n["FAIL"], r.n["SKIPPED"]), (int(strict), 0, 1 if creates else 2), out)
+                    self.assertIn(f"a start over the organization's GPU limit: the 2 GPU(s) here cannot reach its {cap}. Set maxTotalGpus to 2", out)
+                    self.assertEqual(f"a create of {creates} GPU(s), one over the limit" in out, bool(creates), out)
+                    self.assertEqual(f"a create over the organization's GPU limit of {cap}: one create takes at most 8" in out, not creates, out)
+                    self.assertIn("RESULT: NOT PASSED\n" if strict else "RESULT: PASSED, without what is SKIPPED above\n", out)
+                    self.clean(cloud)
+        rc, _, out, cloud = self.with_a_limit(1)
         self.assertEqual((rc, cloud.deleted), (2, []), out)
-        self.assertIn("raise its maxTotalGpus", out)
+        self.assertIn("set its maxTotalGpus to 2", out)
 
-    def test_an_override_of_the_organization_is_put_back(self):
-        for interrupt in (False, True):
-            cloud = Cloud(); cloud.own = 5
-
-            def ask(r, *a, real=e2e.Run.ask, **k):
-                if interrupt and cloud.own == 1:   # the first create under the lowered limit
-                    raise KeyboardInterrupt
-                return real(r, *a, **k)
-            with mock.patch(__name__ + ".Cloud", lambda *a: cloud), mock.patch.object(e2e.Run, "ask", ask):
-                rc, r, out, _ = run()
-            self.assertEqual((rc, cloud.own, r.undo), (2 if interrupt else 0, 5, {}), out)
-            self.clean(cloud)
-
-    def test_the_override_itself_is_put_back(self):
-        """Its value is the plan's own, so the limit in force looks right without it."""
-        def lost(r, *a, real=e2e.Run.as_admin):
-            v = real(r, *a)
-            if a[2:] == ({"set": {"maxTotalGpus": 1}},):   # stored, and the script never hears of it
-                raise KeyboardInterrupt
-            return v
-        for own in (8, 5, None):
-            for broken, want in (("", 0), ("first patch unanswered", 1), ("interrupted", 2), ("restore deletes it", 1 if own else 0)):
-                with self.subTest(broken, own=own):
-                    cloud = Cloud(broken); cloud.own = own
-                    with mock.patch(__name__ + ".Cloud", lambda *a: cloud), mock.patch.object(e2e.Run, "as_admin", lost if broken == "interrupted" else e2e.Run.as_admin):
-                        rc, r, out, _ = run(broken)
-                    stays = broken == "restore deletes it" and own
-                    self.assertEqual((rc, cloud.own, cloud.patched >= 2), (want, None if stays else own, True), out)
-                    by_hand = "PATCH /internal/admin/org-overrides/org1 " + json.dumps({"set": {"maxTotalGpus": own}} if own else {"unset": ["maxTotalGpus"]})
-                    self.assertIn("should this run be killed, undo the organization's maxTotalGpus: " + by_hand, out)
-                    self.assertEqual(f"STILL CHANGED, put it back by hand: the organization's maxTotalGpus: {by_hand}" in out, bool(stays), out)
+    def test_the_result_names_the_drill_that_was_not_run(self):
+        self.assertTrue(run()[2].endswith("RESULT: PASSED\n"))
+        for env in ({}, {"PT_ADMIN_TOKEN": ""}):   # the token is the drill's alone
+            rc, r, out, _ = run(drill=False, **env)
+            self.assertEqual((rc, r.n["SKIPPED"]), (0, 0), out)
+            self.assertTrue(out.endswith("RESULT: PASSED, without the quarantine drill\n"), out)
+        self.assertTrue(run(drill=False, without=["torch"])[2].endswith("RESULT: PASSED, without PyTorch (NOT HERE above), without the quarantine drill\n"))
+        self.assertTrue(run("no usage", drill=False)[2].endswith("RESULT: NOT PASSED\n"))
 
     def test_no_token_is_ever_printed(self):
         key, admin = "pt_live_SENTINELKEY0123456789abcdef", "SENTINELADMIN0123456789abcdef"
-        for call in ("PATCH /internal/admin/org-overrides/org1", "GET /internal/admin/hosts.json",
+        for call in ("GET /internal/admin/hosts.json",
                      "POST /v1/sandboxes", "GET /v1/auth/orgs/quota", "GET /v1/templates"):
             with self.subTest(call):
                 rc, _, out, _ = run("echo of " + call, drill=True, PT_API_KEY=key, PT_ADMIN_TOKEN=admin)
@@ -510,7 +481,7 @@ class Script(unittest.TestCase):
         self.assertIn("template mine is not ready: there is none", out)
 
     def test_what_exists_and_was_not_tested_fails_a_strict_run(self):
-        for broken, env, word in (("", {"PT_ADMIN_TOKEN": ""}, "PT_ADMIN_TOKEN is not set"), ("mixed host", {}, "this host mixes 10de:2330 10de:2c3a"),
+        for broken, env, word in (("mixed host", {}, "this host mixes 10de:2330 10de:2c3a"),
                                   ("own scrub", {}, "PT_GPU_SCRUB_CMD=/x/scrub runs in place")):
             for strict in (True, False):
                 rc, r, out, _ = run(broken, strict=strict, without=["price"], **env)
@@ -533,12 +504,12 @@ class Script(unittest.TestCase):
             self.assertRegex(out, r"✓.*to the bit")
 
     def test_usage_needs_no_host(self):
-        rc, r, out, cloud = run(host=False, strict=False)
+        rc, r, out, cloud = run(host=False, strict=False, drill=False)
         self.assertEqual((rc, r.n["FAIL"]), (0, 0), out)
         self.assertRegex(out, r"✓.* GPU-seconds \(")
         self.assertRegex(out, r"✓.* a start over the limit")
         self.clean(cloud)
-        rc, _, out, _ = run("no usage", host=False, strict=False)
+        rc, _, out, _ = run("no usage", host=False, strict=False, drill=False)
         self.assertEqual(rc, 1, out)
 
     def test_the_quarantine_drill(self):
@@ -662,7 +633,7 @@ class Script(unittest.TestCase):
             self.assertNotIn("✓\033[0m tenant B", out)
 
     def test_a_skip_is_a_failure_only_when_strict(self):
-        self.assertEqual(run(host=False, strict=False)[0], 0)
+        self.assertEqual(run(host=False, strict=False, drill=False)[0], 0)
         self.assertEqual(run(host=False)[0], 2)
 
     def test_a_name_that_starts_like_ours_is_not_ours(self):
