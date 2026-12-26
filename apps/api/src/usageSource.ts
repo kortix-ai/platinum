@@ -59,6 +59,8 @@ export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   residential_bytes: 1024 * 1024 * 1024,
   // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
   worker_storage_bytes: 1024 * 1024 * 1024,
+  // GPU-seconds against a per-GPU-HOUR price (gpuPricing.ts).
+  gpu: 3600,
   build_seconds: 60,
   // Named-model inference (inferenceModels.ts): tokens against a per-1M-token price.
   input_mtok: 1_000_000,
@@ -198,8 +200,8 @@ function requestSide(from: SQL, to: SQL | null): SQL {
  * the window shape. It must be 0 for a segment that does not belong in this
  * bucket at all, and the WHERE below drops those rather than summing zeros.
  *
- * `gpu_secs`, in every reader's rows: a cpu row's GPU-seconds, null on all others. Beside `quantity` and never a class
- * of its own, so no sum of cost can meet them (billingMeter.ts meterGpuSecs).
+ * `gpu_secs`, in every reader's rows: the GPU-seconds of a `gpu` row, or of a cpu row while they had no price
+ * (billingMeter.ts meterGpu); null on all others. So its sum is every GPU-second once, priced or not.
  */
 function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
   return sql`
@@ -212,8 +214,9 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
            (q.gpu_secs::numeric * (${share})) AS gpu_secs
       FROM billing_usage_segments g
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     g.cpu_secs,         g.cpu_price_micros, NULLIF(g.billed_secs * g.gpus, 0)),
+              ('cpu',     g.cpu_secs,         g.cpu_price_micros, CASE WHEN g.gpu_price_micros IS NULL THEN NULLIF(g.billed_secs * g.gpus, 0) END),
               ('ram_gib', g.ram_gib_secs,     g.ram_price_micros, NULL),
+              ('gpu',     g.billed_secs * g.gpus, g.gpu_price_micros, g.billed_secs * g.gpus),
               ('storage', g.storage_gib_secs, g.storage_price_micros, NULL)
             ) AS q(size_class, qty, price, gpu_secs)
      WHERE ${where} AND q.qty > 0 AND q.price IS NOT NULL AND (${share}) > 0`;
@@ -364,7 +367,7 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
       FROM (
         SELECT g.org_id, g.sandbox_id, g.user_id,
                g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, NULLIF(g.billed_secs * g.gpus, 0) AS gpu_secs,
-               g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+               g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros, g.gpu_price_micros,
                ${bstart} AS bucket_start,
                (${share}) AS share
           FROM billing_usage_segments g
@@ -381,8 +384,9 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            AND ${bstart} < ${to}
       ) s
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     s.cpu_secs,         s.cpu_price_micros, s.gpu_secs),
+              ('cpu',     s.cpu_secs,         s.cpu_price_micros, CASE WHEN s.gpu_price_micros IS NULL THEN s.gpu_secs END),
               ('ram_gib', s.ram_gib_secs,     s.ram_price_micros, NULL),
+              ('gpu',     s.gpu_secs,         s.gpu_price_micros, s.gpu_secs),
               ('storage', s.storage_gib_secs, s.storage_price_micros, NULL)
             ) AS q(size_class, qty, price, gpu_secs)
      WHERE s.share > 0 AND q.qty > 0 AND q.price IS NOT NULL`;

@@ -1275,7 +1275,7 @@ export async function enqueueDeleteWithTombstone(
            ${command.status}, ${visibility}, ${command.maxAttempts}
       FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
   `, ...(args.billingFacts ? [sql`
-    SELECT 1 AS ok, billable_since, gpus,
+    SELECT 1 AS ok, billable_since, gpus, gpu_model,
       EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
       FROM sandboxes s WHERE s.id = ${args.sandboxId}
         AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}

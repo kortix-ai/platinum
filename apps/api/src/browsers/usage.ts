@@ -67,7 +67,8 @@ const toMicros = (dollars: number) => Math.round(dollars * 1_000_000);
  * plus its bytes at the per-GiB prices (micro-dollars). `cpu` is the sandbox's vCPU count.
  */
 export function usageEstimate(
-  billed: Pick<SandboxUsage, 'since' | 'cpu_seconds' | 'cost_breakdown_usd'>, cpu: number,
+  // Without gpu: a browser's sandbox has none.
+  billed: Pick<SandboxUsage, 'since' | 'cpu_seconds'> & { cost_breakdown_usd: Omit<SandboxUsage['cost_breakdown_usd'], 'gpu'> }, cpu: number,
   bytes: { egress: number; residential: number }, prices: EgressPrices,
 ): BrowserUsage {
   const compute = toMicros(billed.cost_breakdown_usd.cpu) + toMicros(billed.cost_breakdown_usd.ram);

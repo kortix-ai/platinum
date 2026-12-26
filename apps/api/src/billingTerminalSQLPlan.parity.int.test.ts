@@ -15,6 +15,9 @@ afterAll(() => pg.end());
 const at = Date.parse('2026-10-31T23:59:00.000Z');
 const prices: SamplePrices = { cpu: 7, ram: 3, storage: 11, requests: 0, archivedStorage: 2 };
 const spec: Spec = { sandboxId: 'terminal-parity', orgId: 'terminal-parity-org', userId: null, cpu: 2, ramMb: 512, diskGb: 20 };
+const H100 = '10de:2330';
+const gpu: Spec = { ...spec, gpus: 2, gpuModel: H100 };
+const gpuPrices: SamplePrices = { ...prices, gpuHour: { default: 7, [H100]: 1_000_001 } };
 type Fixture = {
   name: string; compute: string; storage: string; endMs: number;
   computeUntil: boolean; billStorage: boolean; rootVolume: boolean;
@@ -71,6 +74,17 @@ const fixtures: Fixture[] = [
   { ...base, name: 'microsecond boundary above end', boundary: '2026-11-01T00:00:00.000001Z', open: [open('storage')] },
   { ...base, name: 'microsecond boundary below end', boundary: '2026-10-31T23:59:59.999999Z', open: [open('compute')] },
   { ...base, name: 'quoted boundary', boundary: JSON.stringify(new Date(at + 30_000).toISOString()) },
+  { ...base, name: 'GPUs without a price', shape: gpu, open: [open('compute', { gpus: 2, gpuModel: H100 })] },
+  { ...base, name: 'GPUs at their model\'s price', shape: gpu, prices: gpuPrices },
+  { ...base, name: 'GPUs continue a segment', shape: gpu, prices: gpuPrices, open: [open('compute', { gpus: 2, gpuModel: H100, gpuPriceMicros: 1_000_001 }), open('storage')] },
+  { ...base, name: 'GPUs of an unlisted model at the default', shape: { ...gpu, gpuModel: '10de:ffff' }, prices: gpuPrices },
+  { ...base, name: 'GPUs of no known model at the default', shape: { ...gpu, gpuModel: null }, prices: gpuPrices },
+  { ...base, name: 'GPUs of a model priced at 0', shape: gpu, prices: { ...prices, gpuHour: { default: 5, [H100]: 0 } } },
+  { ...base, name: 'GPU price set', shape: gpu, prices: gpuPrices, open: [open('compute', { gpus: 2, gpuModel: H100 })] },
+  { ...base, name: 'GPU price removed', shape: gpu, open: [open('compute', { gpus: 2, gpuModel: H100, gpuPriceMicros: 1_000_001 })] },
+  { ...base, name: 'GPU model change', shape: gpu, open: [open('compute', { gpus: 2, gpuModel: '10de:ffff' })] },
+  { ...base, name: 'GPUs while stopped', shape: gpu, prices: gpuPrices, computeUntil: false, open: [open('compute', { gpus: 2, gpuModel: H100, gpuPriceMicros: 1_000_001 }), open('storage')] },
+  { ...base, name: 'GPU prices without GPUs', prices: gpuPrices, open: [open('compute')] },
   { ...base, name: 'old segment across boundary', boundary: new Date(at).toISOString(), open: [open('storage', { settledThroughMs: at - 1 })] },
 ];
 

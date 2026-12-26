@@ -1,0 +1,223 @@
+// GPU-seconds once they have a price: what a sandbox, its organization and its member are charged under every
+// billing.write_mode, by the stop flush, the minute sampler and the DELETE that settles in one batch. The prices are
+// injected: the shipped ones are 0 (gpuPricing.test.ts), where gpuMetering.int.test.ts is the behaviour. Real Postgres.
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, DB_READY, intPg } from './test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
+import { sandboxesRoute } from './api/sandboxes';
+import { getOrgPeriodUsage, getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries, getSandboxUsage, getUserSpendMicros, sampleUptime } from './billing';
+import { finalizeInterval } from './billingFinalize';
+import { mergeCapSegmentsChunk } from './billingSegmentMerge';
+import { treeSpentMicros } from './sandboxBudget';
+import { __resetPolicyForTest, __setPolicyForTest, K, loadConfig } from './config';
+import { flushAudit } from './audit';
+
+const H100 = '10de:2330', UNLISTED = '10de:ffff';
+/** Per GPU-hour, so an h100 is 1000 µ$ a second and any other model 250. */
+const PRICES = { default: 900_000, h100: 3_600_000 };
+const MODES = ['events', 'dual', 'accumulators'] as const;
+let pg: ReturnType<typeof postgres>;
+let ORG = '', HOST = '', TPL = '';
+let saved: any[] = [];
+const orgs: string[] = [];
+const KEYS = [K.BILLING_ENFORCED, K.BILLING_WRITE_MODE, K.COMPACT_READ_FROM, K.BILLING_RESUME_AT, K.BILL_STORAGE];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, scopes: ['*'], userId: 'u_gpu' }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+
+async function mode(m: typeof MODES[number]) {
+  await pg`DELETE FROM app_config WHERE key = ANY(${KEYS})`;
+  const rows: [string, unknown][] = [[K.BILLING_WRITE_MODE, m], [K.BILLING_ENFORCED, true], [K.BILL_STORAGE, true]];
+  if (m === 'accumulators') rows.push([K.COMPACT_READ_FROM, new Date(0).toISOString()]);
+  for (const [key, value] of rows) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${key}, ${pg.json(value as any)}, 'gpu-billing')`;
+  await loadConfig();
+}
+const since = () => Date.now() - 3_600_000;
+const usd = (micros: number) => micros / 1_000_000;
+/** A sandbox running for 10 minutes, metered up to when it started. */
+async function running(gpus: number, model: string | null = null) {
+  const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running', createdBy: 'u_gpu' });
+  const from = new Date(Date.now() - 600_000);
+  await pg`UPDATE sandboxes SET gpus = ${gpus}, started_at = ${from}, created_at = ${from} WHERE id = ${id}`;
+  await pg`UPDATE sandboxes SET gpu_model = ${model} WHERE id = ${id}`;
+  await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${id}`;
+  return { id, from };
+}
+/** Moves everything settled so far a minute back, so another minute is owed. (seg_writer_at: the database refuses a watermark no segment writer moved.) */
+async function owesAMinute(id: string) {
+  await pg`UPDATE sandbox_billing_watermark SET seg_writer_at = clock_timestamp(), billed_through = billed_through - interval '60 seconds',
+    storage_billed_through = storage_billed_through - interval '60 seconds' WHERE sandbox_id = ${id}`;
+  await pg`UPDATE billing_usage_segments SET started_at = started_at - interval '60 seconds', settled_through = settled_through - interval '60 seconds',
+    ended_at = ended_at - interval '60 seconds' WHERE sandbox_id = ${id}`;
+  await pg`UPDATE billing_events SET ts = ts - interval '60 seconds' WHERE sandbox_id = ${id}`;
+}
+const sample = (id: string) => sampleUptime(undefined, { sandboxId: id });
+const segments = (id: string) => pg`SELECT gpus, gpu_model AS model, gpu_price_micros::int AS price, billed_secs::int AS secs, close_reason AS why, ended_at IS NULL AS open,
+    accrued_micros::float8 AS micros, (cpu_secs * cpu_price_micros + ram_gib_secs * ram_price_micros)::float8 AS other
+  FROM billing_usage_segments WHERE sandbox_id = ${id} AND bill_state = 'compute' ORDER BY started_at, segment_version` as Promise<any[]>;
+const events = (id: string) => pg`SELECT size_class, quantity::int AS quantity, unit_price_micros::int AS price, gpu_secs::int AS gpu_secs
+  FROM billing_events WHERE sandbox_id = ${id} ORDER BY ts, size_class` as Promise<any[]>;
+/** What was settled: accrued to the organization and to the member, and debited from the balance. */
+async function settled() {
+  const [r] = await pg`SELECT coalesce(sum(micros) FILTER (WHERE target = 'org'), 0)::float8 AS org, coalesce(sum(micros) FILTER (WHERE target = 'user'), 0)::float8 AS member,
+      coalesce(sum(micros) FILTER (WHERE target = 'debit'), 0)::float8 AS debit, count(*) FILTER (WHERE target = 'debit')::int AS n
+    FROM billing_settlement_outbox WHERE org_id = ${ORG}`;
+  return r as unknown as { org: number; member: number; debit: number; n: number };
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  saved = await pg`SELECT * FROM app_config WHERE key = ANY(${KEYS})`;
+  TPL = await makeTemplate(pg);
+  HOST = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET gpu_total = 4, gpu_allocated = 1 WHERE id = ${HOST}`;
+});
+beforeEach(async () => {
+  if (!DB_READY) return;
+  __setPolicyForTest(K.GPU_HOUR_PRICES, PRICES);
+  orgs.push(ORG = await makeOrg(pg));
+});
+afterEach(__resetPolicyForTest);
+afterAll(async () => {
+  if (!pg) return;
+  await flushAudit();
+  await pg`DELETE FROM app_config WHERE key = ANY(${KEYS})`;
+  for (const r of saved) await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at})`;
+  await loadConfig();
+  for (const t of ['billing_settlement_outbox', 'billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ANY(${orgs})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ANY(${orgs}))`;
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ANY(${orgs})`;
+  await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+  for (const o of orgs) await cleanupOrg(pg, o).catch(() => {});
+  await pg.end();
+});
+
+for (const m of MODES) {
+  for (const [gpus, model, perSecond] of [[2, H100, 1000], [1, UNLISTED, 250], [1, null, 250]] as const) {
+    dbTest(`${m}: ${gpus} GPU(s) of ${model ?? 'an unknown model'} are charged on top of the rest, by the flush, the sampler and the DELETE`, async () => {
+      await mode(m);
+      const { id, from } = await running(gpus, model);
+      await finalizeInterval({
+        spec: { sandboxId: id, orgId: ORG, userId: 'u_gpu', cpu: 1, ramMb: 512, diskGb: 2 },
+        endAt: new Date(from.getTime() + 300_000), computeUntil: true, terminal: false,
+      });
+      expect((await getSandboxUsage(ORG, id, since())).cost_breakdown_usd.gpu).toBeCloseTo(usd(300 * gpus * perSecond), 5);
+      await sample(id);
+      await owesAMinute(id);
+      expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);
+
+      const u = await getSandboxUsage(ORG, id, since());
+      const { cpu, ram, storage, gpu } = u.cost_breakdown_usd;
+      expect(u.gpu_seconds).toBeGreaterThanOrEqual(658 * gpus);
+      expect(u.gpu_seconds).toBe(u.cpu_seconds * gpus);
+      expect(gpu).toBeCloseTo(usd(u.gpu_seconds * perSecond), 5);
+      expect(Math.min(cpu, ram, storage)).toBeGreaterThan(0);
+      expect(u.cost_usd).toBeCloseTo(cpu + ram + storage + gpu, 5);
+
+      // Every reader of spend, the limits' included, has the same number. The settlements round once each.
+      const micros = u.cost_usd * 1e6;
+      const near = (v: number, by = 1) => expect(Math.abs(v - micros)).toBeLessThanOrEqual(by);
+      const s = await settled();
+      expect(s.n).toBe(3);
+      for (const v of m === 'events' ? [s.debit] : [s.org, s.member, s.debit]) near(v, 3); // events mode accrues no period
+      const month = new Date(); const start = Date.UTC(month.getUTCFullYear(), month.getUTCMonth(), 1);
+      if (from.getTime() >= start) {
+        near((await getOrgPeriodUsage(ORG, start)).total_usd * 1e6);
+        near(await getUserSpendMicros(ORG, 'u_gpu', start));
+      }
+      near(await treeSpentMicros(ORG, id, new Date(since())));
+      near((await getOrgUsage(ORG, since())).total_usd * 1e6);
+      near((await getOrgUsageBySandbox(ORG, since())).by_sandbox[0].cost_usd * 1e6);
+      const { points } = await getOrgUsageSeries(ORG, since(), 'hour');
+      near(points.reduce((sum: number, p: any) => sum + p.cost_usd, 0) * 1e6, 3);
+    });
+  }
+
+  dbTest(`${m}: a price change bills each side at its own price, and an unpriced side nothing`, async () => {
+    await mode(m);
+    const { id } = await running(2, H100);
+    for (const [i, h100] of [0, 3_600_000, 7_200_000, 0].entries()) {
+      __setPolicyForTest(K.GPU_HOUR_PRICES, { default: 0, h100 });
+      if (i) await owesAMinute(id);
+      await sample(id);
+    }
+    const u = await getSandboxUsage(ORG, id, since());
+    expect(u.gpu_seconds).toBe(u.cpu_seconds * 2);
+    // 2 GPUs for about a minute at 1000 µ$ a second, and as long at 2000.
+    const micros = u.cost_breakdown_usd.gpu * 1e6;
+    if (m === 'events') {
+      const rows = await events(id);
+      expect(rows.filter((r) => r.size_class === 'gpu').map((r) => r.price)).toEqual([3_600_000, 7_200_000]);
+      expect(rows.filter((r) => r.size_class === 'cpu').map((r) => r.gpu_secs === null)).toEqual([false, true, true, false]);
+      expect(micros).toBeCloseTo(rows.reduce((sum, r) => sum + (r.size_class === 'gpu' ? r.quantity * r.price / 3600 : 0), 0), 0);
+    } else {
+      const segs = await segments(id);
+      expect(segs.map((s) => [s.price, s.model, s.why, s.open])).toEqual([
+        [null, H100, 'price', false], [3_600_000, H100, 'price', false], [7_200_000, H100, 'price', false], [null, H100, null, true]]);
+      expect(micros).toBeCloseTo(segs.reduce((sum, s) => sum + 2 * s.secs * (s.price ?? 0) / 3600, 0), 0);
+      for (const s of segs) expect(s.micros).toBeCloseTo(s.other + 2 * s.secs * (s.price ?? 0) / 3600, 3);
+    }
+    expect(micros).toBeGreaterThanOrEqual(2 * 59 * 3000);
+  });
+
+  dbTest(`${m}: a GPU price changes nothing of a sandbox without GPUs`, async () => {
+    await mode(m);
+    const { id } = await running(0, null);
+    await sample(id);
+    await owesAMinute(id);
+    expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);
+    const u = await getSandboxUsage(ORG, id, since());
+    expect([u.gpu_seconds, u.cost_breakdown_usd.gpu]).toEqual([0, 0]);
+    expect((await events(id)).filter((r) => r.size_class === 'gpu' || r.gpu_secs !== null)).toEqual([]);
+    for (const s of await segments(id)) {
+      expect([s.gpus, s.model, s.price]).toEqual([0, null, null]);
+      expect(s.micros).toBeCloseTo(s.other, 5);
+    }
+  });
+}
+
+dbTest('accumulators: a priced sandbox adds no row; dual keeps its rows and its segments equal', async () => {
+  await mode('accumulators');
+  const a = await running(1, H100);
+  for (let i = 0; i < 3; i++) { if (i) await owesAMinute(a.id); await sample(a.id); }
+  expect([(await events(a.id)).length, (await segments(a.id)).length]).toEqual([0, 1]);
+
+  await mode('dual');
+  const d = await running(1, H100);
+  for (let i = 0; i < 3; i++) { if (i) await owesAMinute(d.id); await sample(d.id); }
+  const [seg, ...more] = await segments(d.id);
+  expect(more).toEqual([]);
+  const micros = (await events(d.id)).filter((r) => r.size_class !== 'storage')
+    .reduce((sum, r) => sum + r.quantity * r.price / (r.size_class === 'gpu' ? 3600 : 1), 0);
+  expect(seg.micros).toBeCloseTo(micros, 3);
+});
+
+dbTest('a sandbox that starts again on another model is charged at that model\'s price from there on', async () => {
+  await mode('accumulators');
+  const { id } = await running(1, UNLISTED);
+  await sample(id);
+  await pg`UPDATE sandboxes SET gpu_model = ${H100} WHERE id = ${id}`;
+  await owesAMinute(id);
+  await sample(id);
+  expect((await segments(id)).map((s) => [s.model, s.price, s.why])).toEqual([[UNLISTED, 900_000, 'resize'], [H100, 3_600_000, null]]);
+});
+
+dbTest('a merge keeps segments of different GPU prices and models apart', async () => {
+  await mode('dual');
+  const { id, from } = await running(1, H100);
+  const parts = [[H100, 5], [H100, 5], [H100, 7], [UNLISTED, 7], [UNLISTED, null], [UNLISTED, null]] as const;
+  for (const [i, [model, price]] of parts.entries()) {
+    const at = new Date(from.getTime() + i * 60_000), to = new Date(at.getTime() + 60_000);
+    await pg`INSERT INTO billing_usage_segments (id, sandbox_id, org_id, user_id, started_at, ended_at, period_start, bill_state, cpu, ram_mb,
+        cpu_price_micros, ram_price_micros, cpu_secs, ram_gib_secs, accrued_micros, billed_secs, settle_count, settled_through, close_reason, segment_version, gpus, gpu_model, gpu_price_micros)
+      VALUES (${`seg_p${i}_${id}`}, ${id}, ${ORG}, 'u_gpu', ${at}, ${to}, date_trunc('month', ${from}::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', 'compute', 1, 512,
+        1, 1, 60, 30, 90, 60, 1, ${to}, 'cap_next', ${i * 2}, 1, ${model}, ${price})`;
+  }
+  await mergeCapSegmentsChunk(pg as any, { after: id.slice(0, -1), sandboxes: 1, apply: true });
+  expect((await segments(id)).map((s) => [s.model, s.price, s.secs])).toEqual([[H100, 5, 120], [H100, 7, 60], [UNLISTED, 7, 60], [UNLISTED, null, 120]]);
+});

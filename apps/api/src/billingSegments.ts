@@ -43,7 +43,7 @@ const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'stora
  * reader must refuse to apportion.
  */
 export type CloseReason =
-  | 'resize'    // cpu / ram / disk / gpus changed
+  | 'resize'    // cpu / ram / disk / gpus or their model changed
   | 'price'     // a unit price changed
   | 'period'    // the UTC month rolled; keeps period_start exact
   | 'gap'       // this settlement's base is not where the last one ended
@@ -70,6 +70,9 @@ export type OpenSegment = {
   settledThroughMs: number;
   /** Whole GPUs the segment counts: 0 for a sandbox without, and for one opened before they were recorded. */
   gpus?: number;
+  gpuModel?: string | null;
+  /** Per GPU-HOUR; null while they are not priced. */
+  gpuPriceMicros?: number | null;
 };
 
 /**
@@ -96,8 +99,10 @@ export type ResourceSettlement = {
   cpuPriceMicros: number | null;
   ramPriceMicros: number | null;
   storagePriceMicros: number | null;
-  /** Whole GPUs held while it ran. Compute only. */
+  /** Whole GPUs held while it ran, with their model and their price if they have one. Compute only. */
   gpus?: number;
+  gpuModel?: string | null;
+  gpuPriceMicros?: number;
   /**
    * The cap clipped this settlement: it billed fewer whole seconds than the
    * span it was asked to cover, or its base was moved forward by the arrears
@@ -159,6 +164,8 @@ export type OpenOp = {
   billedSecs: number;
   segmentVersion: number;
   gpus?: number;
+  gpuModel?: string | null;
+  gpuPriceMicros?: number;
 };
 
 export type SegmentPlan = { accumulate: AccumulateOp[]; close: CloseOp[]; open: OpenOp[] };
@@ -215,8 +222,10 @@ export function segmentVersionFor(newOpenVer: number, kind: ResourceKind): numbe
 /** Did anything price-affecting change between an open segment and a settlement? */
 function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReason | null {
   if (s.kind === 'compute') {
-    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb || (open.gpus ?? 0) !== (s.gpus ?? 0)) return 'resize';
-    if (open.cpuPriceMicros !== s.cpuPriceMicros || open.ramPriceMicros !== s.ramPriceMicros) return 'price';
+    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb || (open.gpus ?? 0) !== (s.gpus ?? 0)
+        || (open.gpuModel ?? null) !== (s.gpuModel ?? null)) return 'resize';
+    if (open.cpuPriceMicros !== s.cpuPriceMicros || open.ramPriceMicros !== s.ramPriceMicros
+        || (open.gpuPriceMicros ?? null) !== (s.gpuPriceMicros ?? null)) return 'price';
     return null;
   }
   if (open.diskGb !== s.diskGb) return 'resize';
@@ -272,6 +281,12 @@ export function closeReasonFor(
   if (isolates(s)) return 'cap_next';
   if (open.periodStartMs !== periodStartMs(s.toMs)) return 'period';
   return shapeOrPriceReason(open, s);
+}
+
+/** The GPU part of a settlement and of the segment it opens: nothing without GPUs, no price while they have none. */
+function gpuFields(s: { gpus?: number | null; gpuModel?: string | null; gpuPriceMicros?: number }) {
+  if (!s.gpus) return {};
+  return { gpus: s.gpus, ...(s.gpuModel ? { gpuModel: s.gpuModel } : {}), ...(s.gpuPriceMicros ? { gpuPriceMicros: s.gpuPriceMicros } : {}) };
 }
 
 /**
@@ -371,7 +386,7 @@ export function planSegments(args: {
       micros: s.micros,
       billedSecs: s.secs,
       segmentVersion: segmentVersionFor(args.newOpenVer, kind),
-      ...(s.gpus ? { gpus: s.gpus } : {}),
+      ...gpuFields(s),
     });
   }
 
@@ -386,7 +401,7 @@ export function planSegments(args: {
  * segment untouched rather than closed.
  */
 export function settlementsFromRows(args: {
-  rows: readonly { sizeClass: string; quantity: number; micros: number }[];
+  rows: readonly { sizeClass: string; quantity: number; micros: number; unitPriceMicros?: number }[];
   computeFromMs: number;
   computeSecs: number;
   storageFromMs: number;
@@ -411,7 +426,7 @@ export function settlementsFromRows(args: {
    */
   computeTruncated: boolean;
   storageTruncated: boolean;
-  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus?: number | null };
+  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus?: number | null; gpuModel?: string | null };
   prices: { cpu: number; ram: number; storage: number };
 }): ResourceSettlement[] {
   const out: ResourceSettlement[] = [];
@@ -419,7 +434,7 @@ export function settlementsFromRows(args: {
   const computeTo = args.computeToMs ?? args.toMs;
   const storageTo = args.storageToMs ?? args.toMs;
 
-  const compute = pick(['cpu', 'ram_gib']);
+  const compute = pick(['cpu', 'ram_gib', 'gpu']);
   if (compute.length > 0 && args.computeSecs > 0) {
     out.push({
       kind: 'compute',
@@ -433,7 +448,11 @@ export function settlementsFromRows(args: {
       cpu: args.shape.cpu, ramMb: args.shape.ramMb, diskGb: null,
       cpuPriceMicros: args.prices.cpu, ramPriceMicros: args.prices.ram, storagePriceMicros: null,
       truncated: args.computeTruncated,
-      ...(args.shape.gpus ? { gpus: args.shape.gpus } : {}),
+      ...gpuFields({
+        gpus: args.shape.gpus, gpuModel: args.shape.gpuModel,
+        // From its row: there is one only while the model has a price (billingMeter.ts meterGpu).
+        gpuPriceMicros: pick(['gpu'])[0]?.unitPriceMicros,
+      }),
     });
   }
 

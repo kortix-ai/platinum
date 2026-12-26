@@ -22,7 +22,7 @@
 // under it answers 402 too. Each capped ancestor of a sandbox applies, nearest first.
 // Descendant rows the reconciler hard-deletes 30 days after their delete drop out of the sum.
 import { sql } from 'drizzle-orm';
-import { usageWindow } from './usageSource';
+import { usageMicros, usageWindow } from './usageSource';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { getSandboxUsage } from './billing';
@@ -57,8 +57,7 @@ export async function treeSpentMicros(orgId: string, rootId: string, since: Date
       UNION ALL
       SELECT s.id, t.depth + 1 FROM ${sandboxes} s JOIN tree t ON s.parent_id = t.id WHERE t.depth < ${TREE_DEPTH_MAX}
     )
-    SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
+    SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
       FROM ${usageWindow(Number.isFinite(from.getTime()) ? from : new Date(0))} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id IN (SELECT id FROM tree)

@@ -44,6 +44,7 @@ import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
+import { gpuHourPrices } from './gpuPricing';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { BILLABLE_COMPUTE_STATES } from './sandboxState';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -53,7 +54,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -196,6 +197,7 @@ export function livePrices(): SamplePrices {
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
+    gpuHour: gpuHourPrices(),
   };
 }
 
@@ -209,7 +211,7 @@ export function quotedPrices(): SamplePrices {
   return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
 }
 
-type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+type SizeClass = 'cpu' | 'ram_gib' | 'gpu' | 'storage';
 
 type BillRow = {
   orgId: string;
@@ -221,7 +223,7 @@ type BillRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
-  /** On a GPU sandbox's cpu row (billingMeter.ts meterGpuSecs). */
+  /** On a GPU sandbox's gpu row, or its cpu row while they are not priced (billingMeter.ts meterGpu). */
   gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
@@ -251,6 +253,7 @@ export type Spec = {
   diskGb: number | null;
   /** Read from the sandbox row by finalizeInterval; a caller need not pass it. */
   gpus?: number | null;
+  gpuModel?: string | null;
 };
 
 // `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
@@ -289,10 +292,11 @@ export function buildRows(
   const storageTs = Number.isFinite(opts.storageToMs as number) ? { tsMs: opts.storageToMs } : {};
 
   if (computeSecs > 0) {
+    const gpu = meterGpu(computeSecs, spec, prices);
     const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...meterGpuSecs(computeSecs, spec) });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...gpu.onCpuRow });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
@@ -302,6 +306,7 @@ export function buildRows(
       rows.push({ ...common, ...computeTs, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                   unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
     }
+    for (const r of gpu.rows) rows.push({ ...common, ...computeTs, ...r });
   }
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
@@ -487,7 +492,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       // Any root mount counts, ended or not: a delete may end the mount before
       // this flush runs, and the disk was the volume's for the whole interval.
       preparedDelete ? Promise.resolve([]) : tx.execute(sql`
-        SELECT 1 AS ok, billable_since, gpus,
+        SELECT 1 AS ok, billable_since, gpus, gpu_model,
                EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
           FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
       // Separate statements on THIS connection, behind FOR UPDATE. READ
@@ -498,7 +503,8 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,
-               period_start::text AS period_start, settled_through::text AS settled_through, gpus
+               period_start::text AS period_start, settled_through::text AS settled_through, gpus,
+               gpu_model, gpu_price_micros
           FROM billing_usage_segments
          WHERE sandbox_id = ${sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
     ]);
@@ -808,7 +814,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
-    const shape: Spec = { ...spec, gpus: alive.gpus, ...(alive.root_volume ? { diskGb: 0 } : {}) };
+    const shape: Spec = { ...spec, gpus: alive.gpus, gpuModel: alive.gpu_model, ...(alive.root_volume ? { diskGb: 0 } : {}) };
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -863,6 +869,8 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           periodStartMs: new Date(g.period_start).getTime(),
           settledThroughMs: new Date(g.settled_through).getTime(),
           gpus: Number(g.gpus),
+          gpuModel: g.gpu_model ?? null,
+          gpuPriceMicros: g.gpu_price_micros == null ? null : Number(g.gpu_price_micros),
         });
       }
     }
@@ -1058,7 +1066,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           // segment it continues.
           computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
           storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
-          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus) },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus), gpuModel: shape.gpuModel },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,

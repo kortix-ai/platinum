@@ -11,13 +11,13 @@ import { test, expect, mock } from 'bun:test';
 let CPU_PRICE = 10, RAM_PRICE = 4, STORAGE_PRICE = 90, BILL_STORAGE = false;
 let WRITE_MODE = 'events';
 mock.module('./config', () => ({
-  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'storage', BILL_STORAGE: 'bill_storage',
+  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'storage', GPU_HOUR_PRICES: 'gpu_hour', BILL_STORAGE: 'bill_storage',
        BILLING_ENFORCED: 'billing_enforced', ENFORCE_ORG_ALLOWLIST: 'allowlist',
        BILLING_WRITE_MODE: 'billing_write_mode', BILLING_RESUME_AT: 'billing_resume_at',
        COMPACT_READ_FROM: 'compact_read_from' },
   cfgNumber: (k: string) => (k === 'cpu' ? CPU_PRICE : k === 'ram' ? RAM_PRICE : STORAGE_PRICE),
   cfgBool: () => BILL_STORAGE,
-  cfgJson: () => null,
+  cfgJson: (k: string) => (k === 'gpu_hour' ? { default: 0 } : null),
   cfgString: () => WRITE_MODE,
   // Mirrors the real billingSinks. It has to be here for the same reason the
   // comment above gives for cfgJson: a partial mock does not shadow the module,

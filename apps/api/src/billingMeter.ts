@@ -17,6 +17,8 @@
  *            (rounded — see meterRamGibSecs)
  *   storage  quantity = GiB-SECONDS, but the price is per GiB-HOUR,
  *            so micros = qty * price / 3600
+ *   gpu      quantity = GPU-SECONDS, priced per GPU-HOUR, so /3600 as well
+ *            (only while the model has a price — see meterGpu)
  *
  * That /3600 is the one every reader has to remember, and forgetting it
  * overstates storage revenue by 3600x. It is applied here exactly once.
@@ -157,6 +159,8 @@ export type MeterShape = {
   diskGb: number | null;
   /** Whole GPUs held while it runs (sandboxes.gpus). */
   gpus?: number | null;
+  /** Their model (sandboxes.gpu_model), which picks their price. */
+  gpuModel?: string | null;
 };
 
 /** Coerce anything to a finite number; a NaN in a price must never become NaN money. */
@@ -391,13 +395,24 @@ export function meterStorageGibSecs(secs: number, shape: MeterShape): number {
 }
 
 /**
- * The GPU-seconds of `secs` of compute, for the record of it: recorded, NOT PRICED, so no reader can turn them into
- * money. They ride on the interval's cpu row (billing_events.gpu_secs), never on a row of their own: a sandbox writes
- * its usage every minute and nothing deletes those rows. Nothing at all for a sandbox without GPUs.
+ * The GPUs of `secs` of compute, on top of its vCPU and RAM. Their GPU-seconds are in exactly one of two places, so no
+ * reader can count them twice, and `gpu_secs` is on it either way:
+ *
+ *   not priced  on the interval's cpu row (`onCpuRow`), beside its quantity: no sum of cost can meet them, and the
+ *               sandbox writes no extra row
+ *   priced      a `gpu` row of its own: quantity = GPU-SECONDS, against a price per GPU-HOUR
+ *
+ * Nothing at all for a sandbox without GPUs.
  */
-export function meterGpuSecs(secs: number, shape: MeterShape): { gpuSecs?: number } {
+export function meterGpu(secs: number, shape: MeterShape, prices: SamplePrices) {
   const gpuSecs = secs * num(shape.gpus);
-  return gpuSecs > 0 ? { gpuSecs } : {};
+  if (!(gpuSecs > 0)) return { onCpuRow: {}, rows: [] };
+  const price = gpuPriceFor(shape.gpuModel, prices);
+  if (!(price > 0)) return { onCpuRow: { gpuSecs }, rows: [] };
+  return { onCpuRow: {}, rows: [{
+    sizeClass: 'gpu' as const, storageTier: null, quantity: gpuSecs, unitPriceMicros: price,
+    micros: meterGpuMicros(gpuSecs, price), gpuSecs,
+  }] };
 }
 
 // ── money ──────────────────────────────────────────────────────────────────
