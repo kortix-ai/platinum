@@ -1,5 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { basename, join, posix } from 'node:path';
 import { ProcessHandle, Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
@@ -239,6 +240,7 @@ const create = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     template: { type: 'string', alias: 't', description: 'Template name or id (default: a ready template in your org)' },
+    image: { type: 'string', description: 'Start from this image instead of a template (pinned: node:22, ghcr.io/o/app:1.2). The first create builds it, later ones reuse the build' },
     name: { type: 'string', description: 'Human name' },
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
@@ -252,6 +254,8 @@ const create = defineCommand({
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
     ttl: { type: 'string', description: 'Hard lifetime: deleted (not stopped) after this long. Seconds or 30m, 1h, 1d (max 24h)' },
+    'auto-stop': { type: 'string', description: 'Stop after this long with no activity: minutes or 30m, 2h, 1d; 0 never stops' },
+    expose: { type: 'string', description: 'Expose these ports once it runs, each behind a private link: 8080 or 8080,3000. Prints the links' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
@@ -265,9 +269,15 @@ const create = defineCommand({
     // (prefer pt-base if present, else the first) rather than assuming pt-base
     // exists — it's org-scoped and often doesn't. With none at all, name none:
     // the API builds its default image into a template on that first create.
-    const template = await defaultTemplate(ctx, args.template as string | undefined);
+    if (args.image && args.template) throw new CliError('--image and --template both name what to start from', 'pass one of them');
+    const template = args.image ? undefined : await defaultTemplate(ctx, args.template as string | undefined);
     const body: Record<string, unknown> = {};
     if (template) body.template = template;
+    if (args.image) body.image = { base_image: String(args.image) };
+    if (args['auto-stop'] !== undefined) body.auto_stop_minutes = parseMinutes(args['auto-stop'], '--auto-stop');
+    const ports = args.expose === undefined ? [] : parsePorts(args.expose);
+    if (ports.length && noWait(args)) throw new CliError('--expose opens its ports once the sandbox runs, so it waits', 'drop --no-wait, or expose later with `pt sandbox expose`');
+    if (ports.length) body.expose = ports.map((port) => ({ port }));
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -301,10 +311,10 @@ const create = defineCommand({
     if (volumes) body.volumes = volumes;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.network = { residential_proxy: residential };
-    const sp = spinner('creating sandbox');
+    const sp = spinner(args.image ? 'creating sandbox (a new image builds first, 1 to 3 minutes)' : 'creating sandbox');
     let sb: any;
     try {
-      sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
+      sb = await createRetryingBuild(ctx, body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
       // If the template the caller named was the problem, show what exists in
@@ -320,6 +330,9 @@ const create = defineCommand({
     if (!noWait(args) && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
+    // Ports the create could not open (it answered before running) are opened now.
+    const links: any[] = Array.isArray(sb.exposed) && sb.exposed.length === ports.length ? sb.exposed
+      : await Promise.all(ports.map((port) => ctx.client.post(`/v1/sandboxes/${sb.id}/expose`, { port })));
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
     // The create answer leaves out size and template (only GET carries them),
@@ -328,8 +341,47 @@ const create = defineCommand({
       sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
     }
     render(publicSandbox(sb), ctx.output);
+    for (const l of links) note(ctx, `port ${l.port}: ${l.url}`);
   }),
 });
+
+/** `--auto-stop`: minutes, or a number with an m/h/d unit; 0 = never. */
+export function parseMinutes(raw: unknown, flag: string): number {
+  const m = /^\s*(\d+)\s*([mhd]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError(`${flag} must be minutes or a duration like 30m, 2h, 1d`);
+  const minutes = Number(m[1]) * ({ '': 1, m: 1, h: 60, d: 1440 } as Record<string, number>)[m[2].toLowerCase()];
+  if (minutes > 43_200) throw new CliError(`${flag} is at most 30d (43200 minutes)`);
+  return minutes;
+}
+
+/** `--expose 8080,3000`: ports 1-65535, each once. */
+export function parsePorts(raw: unknown): number[] {
+  const ports = String(raw ?? '').split(',').map((p) => p.trim()).filter(Boolean).map(Number);
+  if (!ports.length || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) throw new CliError('--expose takes ports from 1 to 65535: 8080 or 8080,3000');
+  if (ports.length > 8) throw new CliError('--expose takes at most 8 ports');
+  return [...new Set(ports)];
+}
+
+/** POST /v1/sandboxes, waiting out an image build: the API answers a retryable 503 image_build_pending while a new
+ *  image builds, and a retry joins that build. One Idempotency-Key for every try, so a lost answer never makes two. */
+export async function createRetryingBuild(ctx: Ctx, body: Record<string, unknown>, query?: Record<string, unknown>,
+  pause: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
+  if (!body.image) return ctx.client.post('/v1/sandboxes', body, query);
+  const headers = { 'idempotency-key': `cli-${randomUUID()}` };
+  const until = Date.now() + 15 * 60_000;
+  // A build in progress is waited out; a lost answer (502, 504, no connection) is tried again a few times only:
+  // the same refusal every time is not a build.
+  let lost = 0;
+  for (;;) {
+    try { return await ctx.client.request('POST', '/v1/sandboxes', { body, query, headers }); }
+    catch (e) {
+      const building = e instanceof ApiError && e.code === 'image_build_pending';
+      const later = building || (e instanceof ApiError && (e.status === 502 || e.status === 504 || e.status === 0) && ++lost <= 4);
+      if (!later || Date.now() > until) throw e;
+      await pause(Math.max(1, Number(((e as ApiError).body as any)?.retry_after) || 5) * 1000);
+    }
+  }
+}
 
 const shellQuote = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
 
@@ -509,14 +561,25 @@ const expose = defineCommand({
     tcp: { type: 'boolean', description: 'Raw TCP (game server, database, SSH): always public, printed as host:port' },
     'proxy-protocol': { type: 'boolean', description: 'With --tcp: send the guest a PROXY v1 line with the client address' },
     direct: { type: 'boolean', description: 'With --tcp: also open the port on the sandbox\'s host (one hop, no control plane in the path); prints that address' },
+    ttl: { type: 'string', description: 'How long a private link works: 90s, 30m, 12h, 30d, 1y (default 1d, at most 1y)' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}) });
+    const ttl = args.ttl === undefined ? undefined : parseLinkTtl(args.ttl);
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}), ...(ttl ? { ttl_seconds: ttl } : {}) });
     if (ctx.output !== 'table') return render(r, ctx.output);
     process.stdout.write((r.protocol === 'tcp' ? `${r.host}:${r.public_port}` : r.url || '') + '\n');
     if (r.direct_host) process.stdout.write(`${r.direct_host}:${r.public_port}  (direct, follows the host)\n`);
   }),
 });
+
+/** `pt sandbox expose --ttl`: seconds, or a number with s/m/h/d/y; the API takes up to a year. */
+export function parseLinkTtl(raw: unknown): number {
+  const m = /^\s*(\d+)\s*([smhdy]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError('--ttl must be seconds or a duration like 30m, 12h, 30d, 1y');
+  const secs = Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86_400, y: 31_536_000 } as Record<string, number>)[m[2].toLowerCase()];
+  if (secs < 1 || secs > 31_536_000) throw new CliError('--ttl is between 1s and 1y');
+  return secs;
+}
 
 // Find a public URL on a sandbox row, whatever the API happens to name the field.
 function previewUrlOf(sb: any, port?: number): string | undefined {
