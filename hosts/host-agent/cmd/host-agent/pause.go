@@ -1480,6 +1480,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		})
 	}
 
+	// The final commits of the frozen volume epochs need nothing more of the
+	// VM: they run under the pause, the snapshot and the teardown, and
+	// volume_finish below only waits out what is left of them.
+	volPause.beginFlush()
 	timing.begin("hypervisor_pause")
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and

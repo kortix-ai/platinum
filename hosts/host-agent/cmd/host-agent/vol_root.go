@@ -79,6 +79,10 @@ func stopRootVolume(sandboxID string) error {
 		log.Printf("[host-agent] %s: root-volume stop: the freeze-commit of %d volume(s) missed its %s budget; killing the VM, then a crash-consistent commit", sandboxID, len(failed), n.freezeBudget)
 		return stopRootVolumeHungBy(sandboxID, fmt.Sprintf("the freeze-commit did not finish in %s", n.freezeBudget), t0.Add(hungStopBudget))
 	}
+	// The snap-ref clear is one control plane round trip that depends on
+	// nothing below: it runs under the kill and the close.
+	cleared := make(chan error, 1)
+	go func() { cleared <- rootStopClearSnapRefs(sandboxID) }()
 	if running {
 		stopVM(sandboxID)
 	}
@@ -88,7 +92,7 @@ func stopRootVolume(sandboxID string) error {
 	if err := removeSandboxLocalArtifacts(sandboxID); err != nil {
 		log.Printf("[host-agent] %s: root-volume stop: local cleanup: %v", sandboxID, err)
 	}
-	if err := postSnapRefsCleared(sandboxID); err != nil {
+	if err := <-cleared; err != nil {
 		log.Printf("[host-agent] %s: root-volume stop: snap-refs clear: %v", sandboxID, err)
 	}
 	log.Printf("[perf] %s rootVolumeStop sync=%dms commit=%dms kill=%dms close=%dms total=%dms failedCommits=%d",
@@ -143,6 +147,10 @@ func stopRootVolumeHungBy(sandboxID, why string, by time.Time) error {
 		time.Since(t0).Milliseconds(), len(failed), closeDone)
 	return nil
 }
+
+// rootStopClearSnapRefs is postSnapRefsCleared for the root-volume stop (a
+// test seam).
+var rootStopClearSnapRefs = func(sandboxID string) error { return postSnapRefsCleared(sandboxID) }
 
 // The normal path's bounds: the guest's own sync, then the freeze-commit.
 // Past either the stop takes the hung path, so a root-volume stop is bounded
