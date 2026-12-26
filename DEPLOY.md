@@ -550,14 +550,41 @@ use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
 ```
 PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
-  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict
+  PT_ADMIN_TOKEN=$ADMIN_TOKEN \
+  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict --drill-quarantine
 ```
 
-It needs every GPU idle, and two of them. It runs `nvidia-smi` and a CUDA kernel
-with a known answer on each card and on all at once, stop and start, the memory
-check above, an agent restart under a live GPU sandbox and a `kill -9` of one
-hypervisor. With `--strict` a skipped step fails the run; without it, one GPU is
-enough and a skip is printed.
+It needs every GPU idle, and two of them. If the organization has a GPU limit
+(`maxTotalGpus`), it must be at least the number of GPUs in the host. It checks:
+
+- `nvidia-smi` and a CUDA kernel with a known answer on each card and on all at once;
+- stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
+  one hypervisor;
+- the memory check above, and in the agent's journal that the built-in scrub
+  cleared at least 90% of every card between the two tenants;
+- `gpu_type` by name and by PCI id, kept over a stop and start, and refused for a
+  model that is not there. A host that mixes models skips this;
+- PyTorch from the `cuda-pytorch` template (`PT_GPU_PYTORCH_TPL` names another):
+  it sees every card and multiplies on each as on the CPU;
+- GPU time in usage and, when a price is set, what it costs;
+- the organization's GPU limit, on create and on start. It sets the limit to 1
+  with `PT_ADMIN_TOKEN` for a minute, then puts it back;
+- with `--drill-quarantine`: the scrub of one card is made to fail, and that card
+  alone leaves service until it is cleared. It restarts the host agent twice.
+
+With `--strict` a skipped step fails the run; without it, one GPU is enough and a
+skip is printed. A feature this version does not have, or a GPU price that is not
+set, is `NOT HERE`: it fails nothing, and the result line names it. Read that line:
+only `RESULT: PASSED` with nothing after it means that all of the above was proven.
+
+If the run is killed before its cleanup, unset the organization's `maxTotalGpus`
+(or restore its value), and after a drill run this on the host:
+
+```
+rm -f /run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf \
+  /run/pt-gpu-drill.env /usr/local/sbin/pt-gpu-scrub-drill
+systemctl daemon-reload && systemctl restart platinum-host-agent
+```
 
 ### What a GPU sandbox can do
 
