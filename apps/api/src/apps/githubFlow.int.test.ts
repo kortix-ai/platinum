@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
+import { fakeInstallationToken } from '../test/gitToken';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -38,6 +39,8 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 
 // ── github.com ─────────────────────────────────────────────────────────────
 const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
+/** The installation tokens it gave out. */
+const minted: string[] = [];
 /** Its git server answers 503. */
 let down = false;
 /** The App's own settings on GitHub. */
@@ -66,7 +69,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     if (!signedByUs(bearer)) return no(401);
     if (!p.endsWith('/access_tokens')) return Response.json({ account: { login: 'acme', type: 'Organization' } });
     expect(JSON.parse(String(init.body)).permissions).toEqual({ contents: 'read', metadata: 'read' });
-    const t = randomBytes(8).toString('hex'); tokens.add(t);
+    const t = fakeInstallationToken(APP.id); minted.push(t); tokens.add(t);
     return Response.json({ token: t, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   }
   if (p === `/${GRANTED}/info/refs` || p === `/${GRANTED}.git/info/refs`) {
@@ -76,6 +79,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
   }
   if (!tokens.has(bearer)) return no(401);
+  if (p === '/user') return Response.json({ login: 'ada' });
   if (p === '/installation/repositories') return Response.json({ repositories: [{ full_name: GRANTED, private: true, default_branch: 'main', clone_url: `https://github.com/${GRANTED}.git` }] });
   const c = /^\/repos\/acme\/web\/commits\/([0-9a-f]{40})$/.exec(p);
   return c ? Response.json({ commit: { message: git('show', '-s', '--format=%s', c[1]!) }, author: { login: 'ada' } }) : no(404);
@@ -141,8 +145,20 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   // Two apps of one repository, on two branches.
   const first = git('rev-parse', 'main'); git('branch', 'next');
   const source = { kind: 'git', repo: `https://github.com/${GRANTED}.git`, connection_id };
+  // The build prints the token it was given.
+  const token = minted.at(-1)!;
+  rig.builds.set('*', { log: `cloning with ${token}\nhttps://${token}@github.com/${GRANTED}\n` });
   const a = await rig.create('unused', 'main', { source }), b = await rig.create('unused', 'next', { source: { ...source, ref: 'next' } });
   expect([(await rig.ended(a.d)).commit.sha, (await rig.ended(b.d)).commit.sha]).toEqual([first, first]);
+  // The minted token reached the host as GitHub gave it, and no log or command keeps it.
+  const { template_id } = await rig.release(a.d);
+  expect(token.length).toBeGreaterThan(512);
+  expect(rig.built.get(template_id)).toMatchObject({ op: 'template.build_from_git', token });
+  expect((await rig.call('GET', `/${a.id}/deployments/${a.d}/logs`)).body.text).toContain('cloning with [REDACTED]\nhttps://[REDACTED]@github.com/acme/web\n');
+  const kept = await pg`SELECT (SELECT string_agg(l::text, '') FROM app_deployment_logs l WHERE l.deployment_id = ${a.d}) || (SELECT build_logs FROM templates WHERE id = ${template_id})
+    || (SELECT string_agg(c::text, '') FROM host_commands c WHERE c.payload->>'templateId' = ${template_id}) AS text`;
+  // Its last part is the signature: none of it is left either.
+  for (const part of [token, token.slice(-64)]) expect(kept[0]!.text).not.toContain(part);
 
   // The App is set up to send its pushes, and it says so.
   expect((await rig.call('GET', `/${a.id}`)).body.git_webhook.via_github_app).toBe(true);
@@ -203,6 +219,21 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   await rig.call('DELETE', `/connections/${connection_id}`);
   expect((await deliver(push)).body).toEqual({ ok: true, apps: [] });
   for (const x of [a, b]) { await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
+});
+
+dbTest('a token somebody gives, an app\'s own or a saved connection\'s, may be as long, and has a limit', async () => {
+  const token = fakeInstallationToken(), over = 'x'.repeat(4097), repo = `https://github.com/${GRANTED}`;
+  tokens.add(token);
+  const saved = await rig.call('POST', '/connections', { token });
+  expect([saved.status, saved.body.account_login]).toEqual([201, 'ada']);
+  for (const source of [{ kind: 'git', repo, token }, { kind: 'git', repo, connection_id: saved.body.id }]) {
+    const a = await rig.create('unused', 'own', { source }), d = await rig.ended(a.d);
+    expect([d.status, rig.built.get(d.template_id).token]).toEqual(['live', token]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  }
+  const refused = [await rig.call('POST', '/connections', { token: over }), await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo, token: over } })];
+  expect(refused.map((r) => [r.status, r.body.error])).toEqual([[400, 'token: a git access token has at most 4096 characters'], [400, 'source.token: a git access token has at most 4096 characters']]);
+  await rig.call('DELETE', `/connections/${saved.body.id}`);
 });
 
 dbTest('a delivery GitHub did not sign, or that says too little, starts nothing', async () => {

@@ -8,6 +8,7 @@ package main
 // shipped in the clear. redactCarry + logStreamer close that; these tests fence it.
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -130,5 +131,47 @@ func TestLogStreamerForceShipStraddleEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(all, "registry.internal/image done") {
 		t.Fatal("non-secret output around the credential was lost")
+	}
+}
+
+// fakeInstallationToken is a made-up GitHub App installation token of n
+// characters, as GitHub mints them since October 2026: ghs_<app id>_<JWT>.
+func fakeInstallationToken(n int) string {
+	head := "ghs_4242_" + base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`)) + ".eyJpc3MiOiJ4In0."
+	return head + strings.Repeat("S1g-_", n)[:n-len(head)]
+}
+
+// The app id and the dots of the JWT cut the token into runs the old pattern
+// was too long for, so a build that printed one streamed it in the clear.
+func TestRedactSecrets_GitHubInstallationToken(t *testing.T) {
+	for _, token := range []string{fakeInstallationToken(520), "ghs_" + strings.Repeat("a", 36), "ghp_" + strings.Repeat("B", 36)} {
+		for in, want := range map[string]string{
+			"using " + token + " now":                    "using <REDACTED> now",
+			"clone https://" + token + "@github.com/a/b": "clone https://<REDACTED>@github.com/a/b",
+			"TOKEN='" + token + "'":                      "TOKEN='<REDACTED>'",
+		} {
+			if got := redactSecrets(in); got != want {
+				t.Errorf("redactSecrets(%q) = %q, want %q", in, got, want)
+			}
+		}
+	}
+	for _, s := range []string{"ghs_short", "highs_and_lows", "gh_2.40.0_linux_amd64.tar.gz"} {
+		if got := redactSecrets(s); got != s {
+			t.Errorf("redactSecrets(%q) = %q: not a token", s, got)
+		}
+	}
+}
+
+// The longest git token a build is given (control plane GIT_TOKEN_MAX_CHARS), cut anywhere by a force-ship.
+func TestRedactCarryLongestTokenAcrossForceShipCut(t *testing.T) {
+	token := fakeInstallationToken(4096)
+	for _, cut := range []int{5, 40, 1030, 2048, 4090} {
+		var rc redactCarry
+		var got strings.Builder
+		got.Write(rc.push([]byte(strings.Repeat("x", 70_000)+" "+token[:cut]), true))
+		got.Write(rc.push([]byte(token[cut:]+" done\n"), false))
+		if want := strings.Repeat("x", 70_000) + " <REDACTED> done\n"; got.String() != want {
+			t.Errorf("cut at %d: %d bytes shipped, want %d with the token redacted whole", cut, got.Len(), len(want))
+		}
 	}
 }

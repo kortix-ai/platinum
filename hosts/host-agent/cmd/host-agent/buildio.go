@@ -1374,7 +1374,7 @@ func (b *atomicBool) get() bool { return atomic.LoadInt32(&b.v) == 1 }
 const (
 	buildOutputRingBytes = 1 << 20  // 1 MiB retained tail
 	maxIncompleteLine    = 64 << 10 // 64 KiB force-ship cap for an unbroken line
-	redactCarryBytes     = 1 << 10  // 1 KiB redaction carry (must exceed any secret token)
+	redactCarryBytes     = 8 << 10  // 8 KiB redaction carry (must exceed any secret token: a git token has up to 4096 characters, 5.5 KB as a Basic header)
 )
 
 // syncBuffer is a mutex-guarded, MEMORY-BOUNDED sink for a build's combined

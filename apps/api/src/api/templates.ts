@@ -47,6 +47,7 @@ import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, capture
 export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
+import { gitTokenField } from '../gitToken';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
@@ -1753,7 +1754,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       // Private-repo access token — travels the authenticated internal build
       // channel to the host, injected as x-access-token into the clone. Not
       // persisted on the template row; redacted from build logs on the host.
-      token:           z.string().min(1).max(512).optional(),
+      token:           gitTokenField().optional(),
       size_mb:         z.number().int().min(128).max(512000).default(8192),
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
