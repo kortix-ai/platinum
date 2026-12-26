@@ -50,11 +50,27 @@ def _admin(ctx):
     return (open(os.path.expanduser(p)).read().strip() or None) if p and os.path.exists(os.path.expanduser(p)) else None
 
 
-def _unit_options():
-    """{BUN_JSC_name: value} of the unit's `Environment=BUN_JSC_*=...` lines."""
-    with open(UNIT) as f:
-        text = f.read()
+# The unit's options, for a checkout that carries verify/giga alone (the pre-prod gate's candidate tree does: reading
+# the unit there raised FileNotFoundError and failed the 427c309d2 gate). test_cp_runtime_unit.py holds this equal to
+# the unit's lines, so it can't drift.
+UNIT_JSC_OPTIONS = {
+    "BUN_JSC_optimizedCodeAgingQuietSeconds": "86400",
+    "BUN_JSC_codeBlockAgingLeaseMultiplier": "17280",
+}
+
+
+def _parse_unit(text):
+    """{BUN_JSC_name: value} of a unit's `Environment=BUN_JSC_*=...` lines."""
     return dict(re.findall(r"^Environment=(BUN_JSC_\w+)=(\S+)\s*$", text, re.M))
+
+
+def _unit_options():
+    """The unit's JSC options: read from the unit when this checkout has it, else the copy above."""
+    try:
+        with open(UNIT) as f:
+            return _parse_unit(f.read())
+    except FileNotFoundError:
+        return dict(UNIT_JSC_OPTIONS)
 
 
 @check("cp.jsc_code_aging", "meta", kind="correctness", cost="light")
