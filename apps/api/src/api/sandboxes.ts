@@ -2407,6 +2407,33 @@ const appWakeOf = async (sbx: { id: string; orgId: string; templateId: string | 
   (hasAppId(sbx) ? (await import('../apps/sleep')).appWake(sbx) : null);
 
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
+/** How long a hot resume's start waits, once, for a lock its publication lost (sandboxStartClaim.ts retryLockMs). */
+const HOT_PUBLISH_LOCK_WAIT_MS = 2000;
+
+/**
+ * A fast hot resume's claim given back (flags.hot_resume_fast), to 'stopped'. Its pause's end report may have
+ * landed while the box was claimed: that report found it starting, so it cleared the mark and took the hold away
+ * but gave nothing back (endHotPause: the start would take the booking over). Going back to stopped without its
+ * mark, the box must not keep that room either, so it is given back here, in the same transaction, as the report
+ * would have given it back had the box been stopped. The row is locked first: a report still to come finds the
+ * mark (and gives the room back itself) or finds it gone (and gives nothing), never both.
+ */
+async function dropHotStartClaim(id: string, claim: StartClaim): Promise<boolean> {
+  const dropped = await db.transaction(async (tx: any) => {
+    const [row] = await tx.select({
+      hostId: sandboxes.hostId, hot: sandboxes.hotPausedUntil, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb,
+      burstRamMb: sandboxes.burstRamMb, diskGb: sandboxes.diskGb, gpus: sandboxes.gpus,
+    }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+    const ok = await transitionSandboxState(tx, id, { from: claim.state, to: 'stopped', claimToken: claim.token });
+    if (ok && row && !row.hot && row.hostId) {
+      await releaseCapacity(row.hostId, row.cpu, guestRamMb(row), row.diskGb, row.gpus ?? 0, tx);
+    }
+    return ok;
+  });
+  invalidateSbx(id);
+  return dropped;
+}
+
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
   const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
   invalidateSbx(id);
@@ -11828,7 +11855,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (hotFast && !terminal) { hotResumeFastCounts.noTerminal++; return hotOwnWay(); }
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
-      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal) : undefined;
+      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal, hotFast ? HOT_PUBLISH_LOCK_WAIT_MS : undefined) : undefined;
     const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
     const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
     const residentReady = residentFacts && residentBatch?.ready;
@@ -11865,7 +11892,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // decides (it books nothing for a hot box either). Nothing below may book this box.
     if (hotFast) {
       hotResumeFastCounts.notPublished++;
-      await dropStartClaim(id, claim, 'stopped');
+      await dropHotStartClaim(id, claim);
       handOffStartClaim(c);
       return hotOwnWay();
     }

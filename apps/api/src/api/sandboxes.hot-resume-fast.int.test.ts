@@ -21,6 +21,7 @@ import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { roundTrips } from '../test/roundTrips';
 import { hostsRoute, oneTripCompletionCounts } from './hosts';
+import { reconcileHostCapacity } from '../scheduler';
 import { hotResumeFastCounts, sandboxesRoute } from './sandboxes';
 import { K, __setConfigValueForTest } from '../config';
 import { flushAudit } from '../audit';
@@ -163,6 +164,21 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg, { state: 'ready' });
   await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${TPL}`;
+  // The host's end report of a pause landing right after a claim took the box (hotPause.ts endHotPause on a box
+  // already starting: the mark cleared, the hold taken away, nothing given back), in the claim's own transaction,
+  // for the boxes listed in hrf_end_after_claim. The claim's answer (RETURNING) is the row it wrote.
+  await pg.unsafe(`CREATE TABLE IF NOT EXISTS hrf_end_after_claim (id text PRIMARY KEY)`);
+  await pg.unsafe(`CREATE OR REPLACE FUNCTION hrf_end_after_claim() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+      IF OLD.state = 'stopped' AND NEW.state = 'starting' AND OLD.hot_paused_until IS NOT NULL
+         AND EXISTS (SELECT 1 FROM hrf_end_after_claim WHERE id = NEW.id) THEN
+        UPDATE sandboxes SET hot_paused_until = NULL WHERE id = NEW.id;
+        DELETE FROM host_recent_reservations WHERE sandbox_id = NEW.id;
+      END IF;
+      RETURN NULL;
+    END $f$`);
+  await pg.unsafe(`DROP TRIGGER IF EXISTS hrf_end_after_claim ON sandboxes`);
+  await pg.unsafe(`CREATE TRIGGER hrf_end_after_claim AFTER UPDATE OF state ON sandboxes FOR EACH ROW EXECUTE FUNCTION hrf_end_after_claim()`);
 });
 
 afterEach(() => {
@@ -175,6 +191,9 @@ afterEach(() => {
 
 afterAll(async () => {
   if (!pg) return;
+  await pg.unsafe(`DROP TRIGGER IF EXISTS hrf_end_after_claim ON sandboxes`).catch(() => {});
+  await pg.unsafe(`DROP FUNCTION IF EXISTS hrf_end_after_claim()`).catch(() => {});
+  await pg.unsafe(`DROP TABLE IF EXISTS hrf_end_after_claim`).catch(() => {});
   await pg`DELETE FROM audit_events WHERE resource_id = ANY(${sbxIds})`.catch(() => {});
   for (const id of sbxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
@@ -261,15 +280,40 @@ describe('a hot-paused box\'s resume: the fast path, the same outcome', () => {
     expect(hotOn).toBe(true); // it went out the fast way, noted for its one-trip report
   });
 
-  dbTest('a full host keeps its hot-paused box: no move, no booking', async () => {
+  dbTest('a full host keeps its hot-paused box: no move, no booking, as before', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      settings(on);
+      const host = await readyHost();
+      const { id } = await hotPaused(host);
+      await pg!`UPDATE hosts SET ram_allocated_mb = ram_total_mb WHERE id = ${host}`;
+      const { result: r, way } = await fastWay(() => resume(id));
+      out[String(on)] = { answer: answer(r, id, host), starts: await starts(id, host), alloc: await alloc(host) };
+      expect(way).toEqual(on ? { published: 1 } : {});
+    }
+    expect(out.false).toMatchObject({ answer: { status: 200, body: { state: 'starting', host_id: true } }, alloc: { ram: 262144 } });
+    expect(out.true).toEqual(out.false);
+  });
+
+  dbTest('its start loses a lock race (its pause\'s end report, a short transaction): it waits for it and goes out', async () => {
     settings(true);
     const host = await readyHost();
     const { id } = await hotPaused(host);
-    await pg!`UPDATE hosts SET ram_allocated_mb = ram_total_mb WHERE id = ${host}`;
-    const r = await resume(id);
-    expect(r).toMatchObject({ status: 200, body: { state: 'starting', host_id: host } });
-    expect((await starts(id, host))[0]).toMatchObject({ host: true });
-    expect((await alloc(host)).ram).toBe(262144);
+    // Another transaction holds the row for 300 ms: the claim (no key change) passes, the publication's NOWAIT
+    // lock does not, and its one retry waits for the lock instead of giving the claim back.
+    let locked!: () => void;
+    const taken = new Promise<void>((r) => { locked = r; });
+    const holder = pg!.begin(async (tx) => {
+      await tx`SELECT 1 FROM sandboxes WHERE id = ${id} FOR KEY SHARE`;
+      locked();
+      await Bun.sleep(300);
+    });
+    await taken;
+    const { result: r, way } = await fastWay(() => resume(id));
+    await holder;
+    expect(way).toEqual({ published: 1 });
+    expect(r).toMatchObject({ status: 200, body: { state: 'starting' } });
+    expect(await alloc(host)).toEqual({ cpu: 1, ram: 512, disk: 2 });
   });
 });
 
@@ -312,6 +356,51 @@ describe('the window ending, a crash, the host gone', () => {
       last_start: expect.objectContaining({ restore: 'memory' }) }, alloc: { cpu: 1, ram: 512, disk: 2 }, holds: [] });
     expect(out.true).toEqual(out.false);
     expect(out.true.row.last_start.hot).toBeUndefined();
+  });
+
+  dbTest('the window ends right after the claim, before its start goes out: the start goes out in place, counted once', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      settings(on);
+      const host = await readyHost();
+      const { id } = await hotPaused(host);
+      await pg!`INSERT INTO hrf_end_after_claim (id) VALUES (${id})`;
+      const { result: r, way } = await fastWay(() => resume(id));
+      expect(way).toEqual(on ? { published: 1 } : {});
+      const afterResume = { answer: answer(r, id, host), row: await rowOf(id), alloc: await alloc(host), holds: await holds(host), starts: await starts(id, host) };
+      const start = await claim(id, 'sandbox.start');
+      expect((await complete(host, { commandId: start.id, status: 'done', result: { restore: 'memory', ramRestored: true },
+        sandboxStateUpdate: { sandboxId: id, state: 'running' } })).status).toBe(200);
+      out[String(on)] = { afterResume, row: await rowOf(id), alloc: await alloc(host), holds: await holds(host) };
+    }
+    expect(out.false).toMatchObject({ afterResume: { answer: { status: 200, body: { state: 'starting' } }, row: { hot: false },
+      alloc: { cpu: 1, ram: 512, disk: 2 }, holds: [] }, row: { state: 'running', hot: false }, alloc: { cpu: 1, ram: 512, disk: 2 }, holds: [] });
+    expect(out.true).toEqual(out.false);
+  });
+
+  dbTest('the window ends right after the claim and its start then cannot go out: the claim goes back with the room', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      settings(on, { maxTotalCpu: 1, maxTotalRamMb: 1024, maxTotalDiskGb: 100 });
+      const host = await readyHost();
+      const { id } = await hotPaused(host);
+      const other = await runningBox(host); // the org's one vCPU is in use
+      await pg!`INSERT INTO hrf_end_after_claim (id) VALUES (${id})`;
+      const { result: r, way } = await fastWay(() => resume(id));
+      expect(way).toEqual(on ? { notPublished: 1 } : {});
+      out[String(on)] = { answer: answer(r, id, host), row: await rowOf(id), alloc: await alloc(host), holds: await holds(host) };
+      await reconcileHostCapacity();
+      out[String(on)].recomputed = await alloc(host);
+      await pg!`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${other}`;
+    }
+    // Before: the box goes back to stopped, its mark gone, still counted on its host until the next recompute.
+    expect(out.false).toMatchObject({ answer: { status: 429 }, row: { state: 'stopped', hot: false },
+      alloc: { cpu: 2, ram: 1024, disk: 4 }, holds: [], recomputed: { cpu: 1, ram: 512, disk: 2 } });
+    // Now its room goes back with the claim, at once: what the recompute does later before.
+    const { alloc: allocOn, ...on } = out.true;
+    const { alloc: _allocOff, ...off } = out.false;
+    expect(on).toEqual(off);
+    expect(allocOn).toEqual({ cpu: 1, ram: 512, disk: 2 });
   });
 
   dbTest('the VM lost to a host crash inside the window: a disk-only start, counted once', async () => {
@@ -366,6 +455,22 @@ describe('the window ending, a crash, the host gone', () => {
 });
 
 describe('who never takes it', () => {
+  dbTest('a browser (its claim restarts its lifetime clock): /resume\'s own way before any claim, the same outcome', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      settings(on);
+      const host = await readyHost();
+      const { id } = await hotPaused(host);
+      await pg!`UPDATE sandboxes SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('browser_lifetime',
+        jsonb_build_object('started_ms', 1)) WHERE id = ${id}`;
+      const { result: r, way } = await fastWay(() => resume(id));
+      expect(way).toEqual(on ? { noTerminal: 1 } : {});
+      out[String(on)] = { answer: answer(r, id, host), row: await rowOf(id), alloc: await alloc(host), holds: await holds(host), starts: await starts(id, host) };
+    }
+    expect(out.false).toMatchObject({ answer: { status: 200, body: { state: 'starting' } }, alloc: { cpu: 1, ram: 512, disk: 2 } });
+    expect(out.true).toEqual(out.false);
+  });
+
   dbTest('the control plane\'s own in-process resume (no client mark) and a host key: the old way', async () => {
     settings(true);
     const host = await readyHost();

@@ -17,6 +17,7 @@ import type { HeldStartOpening } from './sandboxStartOpening';
 import { residentHeldStartContext, mountPlacementForRows } from './vol/mounts';
 import type { ResidentReady } from './sandboxStartClaim';
 import { HOT_PAUSE_HOLD_MAX_S, hotPauseHeld } from './hotPause';
+import { LIFETIME_KEY } from './browsers/lifetimeKey';
 
 export async function prepareResidentTerminal(s: typeof sandboxes.$inferSelect & { envByRef: boolean; heldStartOpening?: HeldStartOpening }): Promise<((token: string) => Promise<SQL>) | undefined> {
   if (s.state !== 'stopped' || !s.hostId || s.worker || s.gpus || s.relocationOriginHostId
@@ -102,6 +103,9 @@ export async function prepareResidentTerminal(s: typeof sandboxes.$inferSelect &
 export async function prepareHotResidentTerminal(s: typeof sandboxes.$inferSelect & { envByRef: boolean; heldStartOpening?: HeldStartOpening }): Promise<((token: string) => Promise<SQL>) | undefined> {
   if (!hotPauseHeld(s) || !s.hostId || s.worker || s.gpus || s.relocationOriginHostId || s.heldStartOpening?.mounts.length
       || startAdmissionEnabled() || isGuestIpConflict(s.errorMessage)) return;
+  // A browser's claim restarts its lifetime clock in metadata (browsers/lifetimeKey.ts clockRestartSql), which
+  // this publication holds unchanged: it could never go out, so a browser goes /resume's own way before any claim.
+  if (s.metadata && typeof (s.metadata as Record<string, unknown>)[LIFETIME_KEY] === 'object') return;
   const pool = effectiveOrgPool(s.orgId, await regionSupply());
   const ready: ResidentReady = { metadata: s.metadata, envVersion: s.envVersion,
     hostId: s.hostId, cpu: s.cpu, ramMb: s.ramMb, diskGb: s.diskGb, vsockCid: s.vsockCid,
