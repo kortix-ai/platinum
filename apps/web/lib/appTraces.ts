@@ -17,6 +17,8 @@ export const ANY_TRACE: TraceFilter = { show: 'all', route: '', sort: 'slow', vm
 export const tracesFiltered = (f: TraceFilter): boolean => f.show !== 'all' || !!f.route;
 /** A request that took this long is a slow one. */
 export const SLOW_MS = 1000;
+/** A trace this young may still be on its way: its steps come in batches. */
+export const ARRIVING = 120_000;
 
 export type TracePage = {
   traces: Trace[];
@@ -83,4 +85,106 @@ export function fmtTook(ms: number): string {
   if (ms < 999.5) return `${ms < 9.95 ? Number(ms.toFixed(1)) : Math.round(ms)} ms`;
   const s = Math.round(ms / 1000);
   return ms < 59_995 ? `${(ms / 1000).toFixed(ms < 9995 ? 2 : 1)} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ''}`;
+}
+
+/* ── one trace: GET /v1/apps/:id/traces/:trace ────────────────────────────── */
+
+export const tracePath = (app: string, trace: string): string => `/v1/apps/${encodeURIComponent(app)}/traces/${encodeURIComponent(trace)}`;
+
+export type SpanEvent = { ms: number; name: string; attributes: [string, string][] };
+/** One step of a request. Times are ms after the first step began. */
+export type SpanStep = {
+  id: string; parent: string | null; name: string; kind: string; from: number; ms: number; error: boolean; message: string;
+  /** What it ran: the query or the address, when the SDK gave it. */
+  what: string;
+  attributes: [string, string][]; events: SpanEvent[]; entry: boolean; vm: string; release: number | null;
+};
+export type WholeTrace = { id: string; partial: boolean; /** Not all of its steps are here: there were too many. */ truncated: boolean; t: number; ms: number; spans: SpanStep[] };
+
+const WHAT = ['db.query.text', 'db.statement', 'url.full', 'http.url', 'url.path', 'http.target', 'messaging.destination.name', 'rpc.method'];
+const pairs = (o: any): [string, string][] => (o && typeof o === 'object' ? Object.entries(o).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v) ?? '']) : []);
+/** Null: not a trace. */
+export function wholeTrace(raw: any): WholeTrace | null {
+  if (!Array.isArray(raw?.spans) || !raw.spans.length) return null;
+  const t = raw.spans.reduce((n: number, s: any) => Math.min(n, num(s.start_ms) ?? n), Infinity), t0 = t === Infinity ? 0 : t;
+  const spans: SpanStep[] = raw.spans.map((s: any) => {
+    const attributes = pairs(s.attributes), has = new Map(attributes), start = num(s.start_ms) ?? t0;
+    return {
+      id: String(s.id), parent: s.parent || null, name: s.name || 'unnamed', kind: s.kind || '', from: start - t0, ms: Math.max(0, num(s.ms) ?? 0), error: s.error === true, message: s.message || '',
+      what: WHAT.map((k) => has.get(k)).find(Boolean) ?? '', attributes,
+      events: (Array.isArray(s.events) ? s.events : []).map((e: any) => ({ ms: (num(e.at_ms) ?? start) - t0, name: String(e.name ?? ''), attributes: pairs(e.attributes) })),
+      entry: s.entry === true, vm: s.vm || '', release: num(s.release) || null,
+    };
+  }).sort((a: SpanStep, b: SpanStep) => a.from - b.from || b.ms - a.ms);
+  return { id: String(raw.id), partial: raw.partial === true, truncated: raw.truncated === true, t: t0, ms: spans.reduce((n, s) => Math.max(n, s.from + s.ms), 0), spans };
+}
+
+/** A row of the steps: one step, or a step that ran again and again, folded into one. */
+export type StepRow = { key: string; depth: number; step: SpanStep; again: SpanStep[] | null };
+/** As many as this, side by side and the same but for their numbers, are one row. */
+const FOLD = 3;
+const sameAs = (s: SpanStep) => `${s.name}\n${s.what.replace(/'[^']*'/g, '?').replace(/\b[\da-f]{8,}(?:-[\da-f]+)*\b|\d+/gi, '?')}`;
+
+function childrenOf(spans: SpanStep[]) {
+  const ids = new Set(spans.map((s) => s.id)), under = new Map<string, SpanStep[]>(), roots: SpanStep[] = [];
+  for (const s of spans) {
+    if (!s.parent || s.parent === s.id || !ids.has(s.parent)) roots.push(s);
+    else if (under.has(s.parent)) under.get(s.parent)!.push(s); else under.set(s.parent, [s]);
+  }
+  return { under, roots };
+}
+/** The steps as they are shown: each under the one that began it. One whose parent has not arrived stands on its own. */
+export function stepRows(spans: SpanStep[], open: ReadonlySet<string>): StepRow[] {
+  const { under, roots } = childrenOf(spans), rows: StepRow[] = [], seen = new Set<string>();
+  const put = (steps: SpanStep[], depth: number) => {
+    const groups = new Map<string, SpanStep[]>();
+    for (const s of steps) { const k = sameAs(s); if (groups.has(k)) groups.get(k)!.push(s); else groups.set(k, [s]); }
+    for (const s of steps) {
+      if (seen.has(s.id)) continue;
+      const same = groups.get(sameAs(s))!, folded = same.length >= FOLD, key = `${s.id}×`;
+      if (!folded) one(s, depth);
+      else if (same[0] === s) {
+        rows.push({ key, depth, step: s, again: same });
+        if (open.has(key)) for (const x of same) one(x, depth + 1); else for (const x of same) hide(x);
+      }
+    }
+  };
+  const one = (s: SpanStep, depth: number) => { if (seen.has(s.id)) return; seen.add(s.id); rows.push({ key: s.id, depth, step: s, again: null }); put(under.get(s.id) ?? [], depth + 1); };
+  const hide = (s: SpanStep) => { if (seen.has(s.id)) return; seen.add(s.id); for (const c of under.get(s.id) ?? []) hide(c); };
+  put(roots, 0);
+  // Steps that name each other as their parent hang from nothing: shown all the same.
+  for (const s of spans) one(s, 0);
+  return rows;
+}
+
+/** The time at least one of them ran, inside `within`. */
+function covered(steps: SpanStep[], within: SpanStep | null = null): number {
+  let sum = 0, end = within ? within.from : -Infinity;
+  const last = within ? within.from + within.ms : Infinity;
+  for (const s of [...steps].sort((a, b) => a.from - b.from)) {
+    const from = Math.max(s.from, end), to = Math.min(s.from + s.ms, last);
+    if (to > from) { sum += to - from; end = to; }
+  }
+  return sum;
+}
+/** What to look at first: the step that failed, the one that ran again and again, or the one most of the time went to.
+ *  Null: nothing stands out. */
+export function whereItWent(t: WholeTrace): { name: string; says: string } | null {
+  const { under, roots } = childrenOf(t.spans), entry = t.spans.find((s) => s.entry) ?? roots[0];
+  if (entry.error) {
+    // The deepest one: those above it failed because it did.
+    let s = entry;
+    for (const seen = new Set([s.id]); ;) { const next = (under.get(s.id) ?? []).find((c) => c.error && !seen.has(c.id)); if (!next) break; seen.add(next.id); s = next; }
+    const why = s.message || s.events.find((e) => e.name === 'exception')?.attributes.find(([k]) => k === 'exception.message')?.[1] || '';
+    return { name: s === entry ? '' : s.name, says: `${s === entry ? 'It failed' : 'failed'}${why ? `: ${why}` : '.'}` };
+  }
+  if (t.partial || t.ms <= 0) return null;
+  const of = (ms: number) => `${fmtTook(ms)} of ${fmtTook(t.ms)}`;
+  const many = stepRows(t.spans, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!) })).sort((a, b) => b.ms - a.ms)[0];
+  if (many && many.ms >= t.ms * 0.3) {
+    const steps = many.r.again!, inTurn = steps.reduce((n, s) => n + s.ms, 0) <= many.ms * 1.05;
+    return { name: many.r.step.name, says: `ran ${steps.length} times${inTurn ? ', one after another' : ''}: ${of(many.ms)}.` };
+  }
+  const own = t.spans.filter((s) => s !== entry).map((s) => ({ s, ms: s.ms - covered(under.get(s.id) ?? [], s) })).sort((a, b) => b.ms - a.ms)[0];
+  return own && own.ms >= t.ms * 0.5 ? { name: own.s.name, says: `took ${of(own.ms)}.` } : null;
 }

@@ -8,14 +8,12 @@ import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
-import { fmtAt, fmtSpan, problemOf, rangeBackTo, RANGES, readSaved, vmName, type Problem, type Range, type Span } from '@/lib/appObserve';
-import { ANY_TRACE, fmtTook, SLOW_MS, tracePage, tracesFiltered, tracesPath, withMoreTraces, type Trace, type TraceFilter, type TracePage } from '@/lib/appTraces';
+import { fmtAt, fmtSpan, problemOf, rangeBackTo, RANGES, readSaved, vmName, type LogFilter, type Problem, type Range, type Span } from '@/lib/appObserve';
+import { ANY_TRACE, ARRIVING, fmtTook, SLOW_MS, tracePage, tracesFiltered, tracesPath, withMoreTraces, type Trace, type TraceFilter, type TracePage } from '@/lib/appTraces';
 import { errText, type App } from '@/lib/apps';
 import { useApps } from './parts';
+import { TraceDrawer } from './trace-drawer';
 import './traces.css';
-
-/** A trace this young may still be on its way: its steps come in batches. */
-const ARRIVING = 120_000;
 
 type Found = { key: string; page?: TracePage; problem: Problem | null; asking: boolean; further: boolean; /** With nothing found: is any trace kept at all? */ ever?: boolean };
 
@@ -73,7 +71,8 @@ function useTraces(app: string, filter: TraceFilter, range: Range, span: Span | 
   return { ...s, asking: s.asking || s.key !== key, more, retry: () => setTurn((n) => n + 1) };
 }
 
-export function Traces({ app, range, span, vm, onRange }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void }) {
+export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; range: Range; span: Span | null; vm: string; onRange: (r: Range) => void; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
+  const [open, setOpen] = useState<Trace | null>(null);
   const [filter, setFilter] = useState<TraceFilter>(ANY_TRACE), asked = { ...filter, vm };
   const { page, problem, asking, further, ever, more, retry } = useTraces(app.id, asked, range, span);
   const set = (f: Partial<TraceFilter>) => setFilter({ ...filter, ...f });
@@ -104,7 +103,7 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
         {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
       </p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
-        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} />)}
+        {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={setOpen} />)}
       </ul>}
       {!traces.length && page && !asking && <div className="ob-none tr-none">
         <p>{tracesFiltered(filter) ? 'No requests match.' : 'No requests in this time.'}</p>
@@ -112,15 +111,16 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
           : (span || RANGES[all] > RANGES[range]) && <Button size="sm" onClick={() => onRange(all)}>Show everything kept</Button>}
       </div>}
       {traces.length > 0 && page?.older && <Button size="sm" className="tr-more" loading={further} onClick={more}>Show more</Button>}
+      <TraceDrawer app={app} t={open} onClose={() => setOpen(null)} onLogs={onLogs} />
     </section>
   );
 }
 
-function Row({ t, now, longest }: { t: Trace; now: number; longest: number }) {
+function Row({ t, now, longest, onOpen }: { t: Trace; now: number; longest: number; onOpen: (t: Trace) => void }) {
   return (
     <li className="ap-row tr-row">
       <span className="tr-time tabular-nums">{fmtAt(t.t, now, true)}</span>
-      <span className="tr-title">{t.title || 'Unknown request'}</span>
+      <button type="button" className="tr-title ap-row-link" aria-haspopup="dialog" onClick={() => onOpen(t)}>{t.title || 'Unknown request'}</button>
       <span className="tr-status tabular-nums" data-bad={t.error || undefined}>{t.partial ? <Status>Partial</Status> : t.status ?? (t.error ? 'Failed' : '')}</span>
       <span className="tr-took tabular-nums">{t.ms != null && <><i data-slow={t.ms >= SLOW_MS || undefined} style={{ width: `${(t.ms / longest) * 60}%` }} aria-hidden />{fmtTook(t.ms)}</>}</span>
       <span className="tr-vm" title={t.vm}>{t.vm && vmName(t.vm)}</span>

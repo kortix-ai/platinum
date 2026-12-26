@@ -42,7 +42,7 @@ function Observed({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactN
         {filter.vm && !requests.off && <Chip clear="Show every VM" onClear={() => setFilter({ ...filter, vm: '' })}>VM {vmName(filter.vm)}</Chip>}
       </Bar>
       {!requests.off && <RequestCharts {...requests} range={range} picked={span} onPick={unsaved ? undefined : pick} />}
-      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={wide} />}
+      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={wide} onLogs={(f, during) => { setFilter({ ...NO_FILTER, ...f }); pick(during); }} />}
       {unsaved ? vmLog : (
         <ObserveLogs app={app} only={only} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={pick} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={wide} onVmLog={() => setInVm(true)}
           onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); pick([l.t - 30_000, l.t + 30_000]); }} />
