@@ -1,0 +1,118 @@
+// GET /v1/apps/:id/traces: the requests an app served, as its own OpenTelemetry
+// SDK tells of them. The newest first or the slowest, a page at a time.
+import { z } from 'zod';
+import { liveRelease } from '../../apps/deploys';
+import { NOT_SHOWN } from '../../apps/log';
+import type { AppRow } from '../../apps/state';
+import { query } from '../../telemetry/store';
+import { appSecrets } from '../apps';
+import { RANGE, asksForSecret, rangeOf, redactLines } from './logs';
+import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
+
+const MIN = 60_000, DAY = 24 * 60 * MIN;
+
+export type TraceRow = {
+  /** Its trace's id. One trace can hold several requests of an app: each has a `t` of its own. */
+  id: string;
+  t: string;
+  /** Null, as `route`, `status` and `ms`, while it is not known. */
+  name: string | null;
+  route: string | null;
+  status: number | null;
+  ms: number | null;
+  error: boolean;
+  spans: number;
+  vm: string;
+  release: number;
+  /** Steps of it are here and the request itself is not: it is not over, or its VM ended first. */
+  partial: boolean;
+};
+export type TraceList = {
+  traces: TraceRow[];
+  older: string | null;
+  kept_since: string;
+  capped: { since: string; until: string } | null;
+  routes: string[];
+};
+
+type Row = { at_us: number; trace: string; span: string; title: string; way: string; answer: number; took: number; failed: boolean; vm: string; release_seq: number; open_still: boolean };
+
+const Us = z.number().int().min(0).max(8.64e18);
+const Ms = z.number().int().min(0).max(8.64e15);
+/** Where a page ended: how long the last request took (for the slowest first), when it began, and which it was. */
+const Older = z.strictObject({ s: Ms, u: Ms, o: z.enum(['new', 'slow']), p: z.tuple([z.number().int().min(0), Us, z.string().max(32), z.string().max(16)]) });
+
+// These files load each other, and which is first is not theirs to say: what is made of the others' parts waits.
+const makeList = () => z.strictObject({
+  ...RANGE,
+  min_ms: z.string().regex(/^\d{1,8}$/, 'milliseconds').transform(Number).optional(),
+  errors: z.enum(['true', 'false']).optional(),
+  route: z.string().min(1).max(256).regex(/^[^\0]*$/, 'no NUL characters').optional(),
+  vm: VmZ.optional(),
+  release: ReleaseZ.optional(),
+  sort: z.enum(['new', 'slow']).default('new'),
+  limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().int().min(1).max(100)).default(50),
+  cursor: cursorZ(Older).optional(),
+});
+type List = z.infer<ReturnType<typeof makeList>>;
+let List: ReturnType<typeof makeList> | undefined;
+
+/** When the spans that began in a time range can have come, and nothing from before what is kept. */
+export const receivedIn = (since: number, until: number, kept: number) =>
+  ({ received_from: new Date(Math.max(kept, since - 10 * MIN)), received_until: new Date(until + DAY + MIN) });
+
+/** A time with its microseconds: two requests of one trace can begin in the same millisecond. */
+const isoOfUs = (us: number): string => `${isoOf(Math.floor(us / 1000)).slice(0, -1)}${String(us % 1000).padStart(3, '0')}Z`;
+
+/** `texts` without the secrets the app has now; those it had when they were stored are gone already. */
+export const withoutSecrets = (texts: string[], secrets: string[] | null): string[] =>
+  (secrets ? redactLines(texts.map((t) => t.replaceAll('\n', ' ')), secrets) : texts.map((t) => (t ? NOT_SHOWN.trim() : '')));
+
+async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceList> {
+  const now = Date.now(), kept = keptSince('traces', now);
+  const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: p.cursor.u } : rangeOf(p, now);
+  const secrets = appSecrets(app, await liveRelease(app)), sort = p.cursor?.o ?? p.sort;
+  const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept) };
+  const [took, us, trace, span] = p.cursor?.p ?? [Number.MAX_SAFE_INTEGER, until * 1000 + 1, '', ''];
+  let rows: Row[] = [], sizes = new Map<string, number>(), routes: string[] = [];
+  if (since < until && !asksForSecret(p.route ?? '', secrets)) {
+    rows = await query<Row>(app.orgId, sort === 'slow' ? 'traces_slow' : 'traces_new', {
+      ...of, vm: p.vm ?? '', release: p.release ?? 0, route: p.route ?? '', min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
+      at_us: us, at_trace: trace, at_span: span, limit: p.limit + 1,
+      // Neither its route nor how long it takes is known yet.
+      ...(sort === 'slow' ? { at_took: took } : {
+        with_open: p.route || p.min_ms ? 0 : 1,
+        // What a request started can go on for long after it.
+        request_from: new Date(Math.max(kept, since - DAY)),
+      }),
+    }, { signal });
+  }
+  const page = rows.slice(0, p.limit), last = page.at(-1);
+  if (last) {
+    const at = page.map((r) => r.at_us / 1000);
+    const found = await query<{ trace: string; spans: number }>(app.orgId, 'traces_size', { app: app.id, ids: [...new Set(page.map((r) => r.trace))], ...receivedIn(Math.min(...at) - DAY, Math.max(...at) + DAY, kept) }, { signal });
+    sizes = new Map(found.map((f) => [f.trace, f.spans]));
+  }
+  let capped: TraceList['capped'] = null;
+  if (!p.cursor) {
+    routes = (await query<{ way: string }>(app.orgId, 'traces_routes', of, { signal })).map((r) => r.way);
+    const [r] = await query<{ first_s: number; last_s: number; seen: number }>(app.orgId, 'spans_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
+    // What is over a day's limit is left out until the day ends.
+    if (r?.seen) capped = { since: isoOf(Math.max(r.first_s * 1000, since)), until: isoOf(nextDay(r.last_s * 1000)) };
+  }
+  const said = withoutSecrets([...page.map((r) => r.title), ...page.map((r) => r.way), ...routes], secrets);
+  return {
+    traces: page.map((r, i) => ({
+      id: r.trace, t: isoOfUs(r.at_us), name: r.open_still ? null : said[i]!, route: r.way ? said[page.length + i]! : null, status: r.answer || null, ms: r.open_still ? null : r.took / 1000,
+      error: r.failed, spans: sizes.get(r.trace) ?? 1, vm: r.vm, release: r.release_seq, partial: r.open_still,
+    })),
+    older: rows.length > page.length && last ? sealCursor({ s: since, u: until, o: sort, p: [last.took, last.at_us, last.trace, last.span] } satisfies z.infer<typeof Older>) : null,
+    kept_since: isoOf(kept), capped,
+    // One that is not shown as it is stored cannot be asked for.
+    routes: secrets ? routes.filter((r, i) => said[2 * page.length + i] === r) : [],
+  };
+}
+
+export async function tracesList(c: any): Promise<Response> {
+  return observe(c, (app, signal) => list(app, (List ??= makeList()).parse(c.req.query()), signal));
+}
