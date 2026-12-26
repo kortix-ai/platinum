@@ -561,6 +561,76 @@ const domain = defineCommand({
   subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
 });
 
+/* ── alerts ─────────────────────────────────────────────────────────────── */
+
+type Alert = { kind: string; on: boolean; threshold?: number | null; unit?: string | null; for_minutes?: number | null; email?: boolean; webhook?: boolean; state?: string };
+const UNIT: Record<string, string> = { percent: '%', ms: ' ms', per_second: '/s' };
+/** What sets an alert off: `above 5%, 5m`. Nothing for one that goes off at once. */
+const alertRule = (a: Alert): string => [a.threshold != null && `above ${a.threshold}${UNIT[a.unit ?? ''] ?? (a.unit ? ` ${a.unit}` : '')}`, a.for_minutes != null && `${a.for_minutes}m`].filter(Boolean).join(', ');
+const alertTold = (a: Alert): string => [a.email && 'email', a.webhook && 'webhook'].filter(Boolean).join(', ');
+const ALERT_COLS: Column[] = [
+  { key: 'kind' },
+  { key: 'state', color: (a) => (a.state === 'firing' ? paint.red : a.state === 'ok' ? paint.green : paint.dim) },
+  { key: 'when', get: (a) => alertRule(a) || '-' },
+  { key: 'tells', get: (a) => alertTold(a) || '-' },
+  { key: 'last', header: 'last fired', get: (a) => (a.last ? String(a.last).slice(0, 19).replace('T', ' ') : '-') },
+];
+const ALERT_KIND = { kind: { type: 'positional', required: true, description: 'Which one, from `pt app alert ls`, e.g. app_down' } } as const;
+const alertPath = (args: { id?: string; kind?: string }): string => `/v1/apps/${args.id}/alerts/${resourceIdSegment(String(args.kind).replaceAll('-', '_'), 'alert kind')}`;
+/** An address it does not know gets this code; an app or an alert that is not there says so in words of its own. */
+const orNoAlerts = (e: any): never => { throw e?.status === 404 && e.body?.code === 'not_found' ? new CliError('this server has no alerts for apps yet', 'update the server') : e; };
+const onOff = (flag: string, v: unknown): boolean | undefined => {
+  if (v === undefined || v === 'on' || v === 'off') return v === undefined ? undefined : v === 'on';
+  throw new CliError(`${flag} is on or off`);
+};
+
+const alertList = defineCommand({
+  meta: { name: 'ls', description: 'List the app\'s alerts: which are on, what sets them off and when they last did.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/alerts`).catch(orNoAlerts);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.alerts.map((a: Alert) => ({ ...a, last: r.events.find((e: any) => e.kind === a.kind)?.fired_at })), ctx.output, ALERT_COLS);
+  }),
+});
+const alertSet = defineCommand({
+  meta: { name: 'set', description: 'Turn an alert on or off, or change what sets it off and who is told.' },
+  args: {
+    ...GLOBAL_ARGS, ...APP_ID, ...ALERT_KIND,
+    on: { type: 'boolean', description: 'Turn it on' }, off: { type: 'boolean', description: 'Turn it off' },
+    above: { type: 'string', description: 'Go off above this number (percent, ms or requests a second)' },
+    for: { type: 'string', description: 'Only when it lasts this long: 1m, 2m, 5m, 10m, 15m or 30m' },
+    email: { type: 'string', description: 'on or off: email the organization\'s owners and admins' },
+    webhook: { type: 'string', description: 'on or off: send it to the organization\'s webhooks' },
+  },
+  run: handler(async (ctx, args) => {
+    if (args.on && args.off) throw new CliError('--on and --off: give one');
+    const above = args.above === undefined ? undefined : Number(args.above), minutes = args.for === undefined ? undefined : /^(\d+)m?$/.exec(args.for)?.[1];
+    if (above !== undefined && !Number.isFinite(above)) throw new CliError('--above must be a number');
+    if (args.for !== undefined && !minutes) throw new CliError('--for must be minutes, like 5m');
+    const body = Object.fromEntries(Object.entries({
+      on: args.on ? true : args.off ? false : undefined, threshold: above, for_minutes: minutes && Number(minutes), email: onOff('--email', args.email), webhook: onOff('--webhook', args.webhook),
+    }).filter(([, v]) => v !== undefined));
+    if (!Object.keys(body).length) throw new CliError('nothing to change', 'give --on, --off, --above, --for, --email or --webhook');
+    sayAlert(ctx, await ctx.client.put(alertPath(args), body).catch(orNoAlerts));
+  }),
+});
+const alertReset = defineCommand({
+  meta: { name: 'reset', description: 'Put an alert back to its default.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...ALERT_KIND },
+  run: handler(async (ctx, args) => sayAlert(ctx, await ctx.client.del(alertPath(args)).catch(orNoAlerts))),
+});
+/** The alert as it is now. */
+function sayAlert(ctx: Ctx, a: Alert): void {
+  const rule = alertRule(a), told = alertTold(a);
+  note(ctx, paint.green('✓') + ` ${a.kind} is ${a.on ? 'on' : 'off'}${a.on ? `${rule && ` (${rule})`}, ${told ? `tells by ${told}` : 'tells nobody'}` : ''}`);
+  if (ctx.output !== 'table') render(a, ctx.output);
+}
+const alert = defineCommand({
+  meta: { name: 'alert', description: 'See and set the app\'s alerts.' },
+  subCommands: { ls: alertList, list: alertList, set: alertSet, reset: alertReset },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -578,7 +648,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, rm, delete: rm,
+    domain, alert, rm, delete: rm,
   },
 });
 

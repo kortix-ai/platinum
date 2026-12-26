@@ -21,6 +21,10 @@ let broken: string[] = [];
 let stopped = false;
 let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
 const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
+const ALERTS = [
+  { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'firing' },
+  { kind: 'error_rate', on: false, is_default: true, threshold: 5, unit: 'percent', for_minutes: 5, email: true, webhook: false, state: 'off' },
+];
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -33,6 +37,9 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'not found', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/alerts')) return Response.json({ alerts: ALERTS, events: [{ id: 'ale_2', kind: 'app_down', fired_at: '2026-12-27T08:05:00.123Z' }, { id: 'ale_1', kind: 'app_down', fired_at: '2026-12-20T08:05:00Z' }], channels: { email: true, webhook: true } });
+    if (u.pathname.includes('/alerts/')) return Response.json({ ...ALERTS.find((a) => u.pathname.endsWith(a.kind)), ...body });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
     if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
     if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
@@ -235,6 +242,39 @@ describe('pt app', () => {
     await pt('domain', 'add', 'app_1', 'example.com..');
     expect(last('POST').body).toEqual({ hostname: 'example.com..' });
   });
+
+  test('alert ls shows what each one waits for and when it last went off; -o json is the whole answer', async () => {
+    const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_1');
+    expect(out).toMatch(/app_down +firing +2m +email, webhook +2026-12-27 08:05:00/);
+    expect(out).toMatch(/error_rate +off +above 5%, 5m +email +-/);
+    expect(JSON.parse((await pt('alert', 'ls', 'app_1')).out)).toMatchObject({ alerts: ALERTS, channels: { email: true } });
+  });
+
+  test('alert set sends only what was given, reset asks for the default, and both say how it is now', async () => {
+    const r = await pt('alert', 'set', 'app_1', 'error-rate', '--on', '--above', '2.5', '--for', '10m', '--webhook', 'on');
+    expect(last('PUT')).toEqual({ method: 'PUT', path: '/v1/apps/app_1/alerts/error_rate', body: { on: true, threshold: 2.5, for_minutes: 10, webhook: true } });
+    expect(r.err).toContain('error_rate is on (above 2.5%, 10m), tells by email, webhook');
+    expect((await pt('alert', 'set', 'app_1', 'app_down', '--off')).err).toContain('app_down is off');
+    expect(last('PUT').body).toEqual({ on: false });
+    expect((await pt('alert', 'set', 'app_1', 'app_down', '--email', 'off', '--webhook', 'off')).err).toContain('app_down is on (2m), tells nobody');
+    expect((await pt('alert', 'reset', 'app_1', 'error_rate')).err).toContain('error_rate is off');
+    expect(last('DELETE').path).toBe('/v1/apps/app_1/alerts/error_rate');
+  }, 30_000);
+
+  test('alert set refuses what it cannot read before any call, and says when the server has no alerts', async () => {
+    for (const [flags, says] of [
+      [[], 'nothing to change'], [['--on', '--off'], 'give one'], [['--above', 'high'], '--above must be a number'], [['--for', '90s'], '--for must be minutes'], [['--email', 'yes'], '--email is on or off'],
+    ] as const) {
+      const bad = await pt('alert', 'set', 'app_1', 'app_down', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+    old = true;
+    for (const args of [['ls', 'app_1'], ['set', 'app_1', 'app_down', '--on'], ['reset', 'app_1', 'app_down']]) {
+      const r = await pt('alert', ...args);
+      expect([args[0], r.code, r.err.includes('this server has no alerts for apps yet')]).toEqual([args[0], 1, true]);
+    }
+  }, 30_000);
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
     const bad = await pt('domain', 'verify', 'app_1', 'dom_1');
