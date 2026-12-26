@@ -456,6 +456,8 @@ test('no visits yet: empty charts and no error; what was not counted is said', a
     { requests: () => counted([], { total: { requests: 0, errors: 0, p95_ms: null }, releases: [] }) });
   await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted, \d\d:\d\d to \d\d:\d\d\./); },
     { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 } }) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted, since \d\d:\d\d\./); },
+    { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW + 3_600_000), requests: 1200 } }) });
 });
 
 test('a store that is down says so for the charts, and they come back by themselves; an API without them shows the log', async () => {

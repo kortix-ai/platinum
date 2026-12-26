@@ -6,7 +6,7 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/feedback';
-import { axisTop, fmtAt, fmtBytes, fmtMs, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
+import { axisTop, fmtAt, fmtBytes, fmtMs, fmtSpan, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
 import { Chart } from './chart';
 import { useSaved } from './use-saved';
 
@@ -48,7 +48,7 @@ export function RequestCharts({ data, asking, problem, reload, range, picked, on
         <Chart {...shared} points={counted} label="Traffic" fmt={fmtBytes} max={axisTop(most(points, (p) => p.out, (p) => p.in), 1000)} whole={{ values: [points.reduce((n, p) => n + p.out, 0), points.reduce((n, p) => n + p.in, 0)] }}
           series={[{ label: 'out', value: (p) => p.out }, { label: 'in', look: 'quiet', value: (p) => p.in }]} />
       </div>
-      {capped && <p className="ob-skipped ob-note">{many(capped.requests)} requests were not counted, {fmtAt(capped.since, to)} to {fmtAt(capped.until, to)}.</p>}
+      {capped && <p className="ob-skipped ob-note">{many(capped.requests)} requests were not counted, {capped.until == null ? `since ${fmtAt(capped.since, to)}` : fmtSpan([capped.since, capped.until], to)}.</p>}
       {problem && <p className="ob-note" role="status">{problem.says}</p>}
     </section>
   );

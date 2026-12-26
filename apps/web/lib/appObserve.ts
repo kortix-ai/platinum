@@ -43,20 +43,20 @@ export type Visits = {
   from: number; to: number; step: number; points: Visit[];
   total: { requests: number; errors: number; p95: number | null };
   releases: Array<{ number: number; t: number }>;
-  /** Visits there was no room to count. */
-  capped: { since: number; until: number; requests: number } | null;
+  /** Visits there was no room to count; `until` is null while that goes on. */
+  capped: { since: number; until: number | null; requests: number } | null;
 };
 export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
 export function visits(raw: any): Visits {
   const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
   const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
     .filter((p) => p.t).sort((a, b) => a.t - b.t);
-  const since = ms(raw?.capped?.since), to = ms(raw?.to) ?? 0;
+  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until), to = ms(raw?.to) ?? 0;
   return {
     points, from: ms(raw?.from) ?? 0, to, step: n(raw?.step_s) * 1000,
     total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
     releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
-    capped: since == null ? null : { since, until: ms(raw.capped.until) ?? to, requests: n(raw.capped.requests) },
+    capped: since == null ? null : { since, until: until != null && until < to ? until : null, requests: n(raw.capped.requests) },
   };
 }
 
