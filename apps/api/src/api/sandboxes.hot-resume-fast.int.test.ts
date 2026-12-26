@@ -127,7 +127,7 @@ async function hotPaused(hostId: string): Promise<{ id: string; capture: string 
   return { id, capture: cmd.id };
 }
 
-const resume = async (id: string, path: 'resume' | 'start' = 'resume') => {
+const resume = async (id: string, path: 'resume' | 'start' = 'resume'): Promise<{ status: number; body: any }> => {
   const res = await app.request(`/v1/sandboxes/${id}/${path}`, { method: 'POST' });
   return { status: res.status, body: await res.json() as any };
 };
@@ -206,7 +206,7 @@ describe('a hot-paused box\'s resume: the fast path, the same outcome', () => {
       // The host resumes the paused VM in place and says so.
       const start = await claim(id, 'sandbox.start');
       const before = oneTripCompletionCounts.committed;
-      const { result: done, rt: doneRt } = await roundTrips(() => complete(host, { commandId: start.id, status: 'done',
+      const { result: done, rt: doneRt } = await roundTrips(async () => complete(host, { commandId: start.id, status: 'done',
         result: { restore: 'memory', ramRestored: true, hotPause: true },
         sandboxStateUpdate: { sandboxId: id, state: 'running' } }));
       expect(done.status).toBe(200);
