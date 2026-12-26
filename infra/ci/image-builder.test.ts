@@ -47,9 +47,10 @@ case "$*" in *DockerRootDir*) echo '${root}' ;; *DriverStatus*) echo '${store} '
   return got;
 }
 
+const backend = 'type=gha,version=2,url_v2=https://results-receiver.actions.githubusercontent.com/';
 const GHA = {
-  from_api: 'type=gha,scope=platinum-api', to_api: 'type=gha,scope=platinum-api,mode=max,ignore-error=true',
-  from_web: 'type=gha,scope=platinum-web', to_web: 'type=gha,scope=platinum-web,mode=max,ignore-error=true',
+  from_api: `${backend},scope=platinum-api`, to_api: `${backend},scope=platinum-api,mode=max,ignore-error=true`,
+  from_web: `${backend},scope=platinum-web`, to_web: `${backend},scope=platinum-web,mode=max,ignore-error=true`,
 };
 const NONE = { from_api: '', to_api: '', from_web: '', to_web: '' };
 
