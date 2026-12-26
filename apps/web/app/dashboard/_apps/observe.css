@@ -1,0 +1,50 @@
+/* Observability (observe-*.tsx). The log keeps the frame of the other logs (.ap-log, apps.css). */
+
+.ob-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 20px; }
+.ob-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 4px 0 10px; background: var(--dx-select); font-size: 13px; white-space: nowrap; color: var(--dx-text); }
+.ob-chip code { font-family: var(--font-mono); font-size: 12px; }
+.ob-chip button { display: grid; place-items: center; width: 24px; height: 24px; }
+.ob-chip button:hover { background: var(--dx-hover); }
+.ob-chip button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+
+.ap-log-bar.ob-log-bar { flex-wrap: wrap; padding: 6px 6px 6px 12px; }
+.ob-log-bar .ap-log-find { flex: 1 1 220px; max-width: none; }
+.ob-vm { height: 34px; min-width: 130px; }
+.ob-log-bar:last-child { border-bottom: 0; }
+.ob-count { display: flex; justify-content: space-between; gap: 12px; min-height: 29px; padding: 5px 12px; border-bottom: 1px solid var(--dx-line); font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+
+.ap-log-box.ob-box { --ob-time: 62px; padding: 6px 0; transition: opacity 150ms ease; }
+.ap-log-box.ob-box[data-empty] { height: auto; min-height: 0; }
+.ap-log-box.ob-box[data-days] { --ob-time: 108px; }
+.ob-box[aria-busy='true'] { opacity: .55; }
+.ob-line { display: grid; grid-template-columns: var(--ob-time) 40px 52px minmax(0, 1fr); gap: 0 12px; padding: 1px 12px; cursor: pointer; }
+.ob-line:hover { background: var(--dx-tint); }
+.ob-line[data-open] { background: var(--dx-select); }
+.ob-line > :is(button, .ob-level, .ob-line-vm) { color: var(--dx-muted); white-space: nowrap; text-align: left; }
+.ob-line > button { align-self: start; }
+.ob-line > button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -1px; }
+.ob-text small { font: inherit; color: var(--dx-muted); }
+.ob-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ob-line[data-platform] .ob-text { color: var(--dx-muted); }
+.ob-line[data-level='error'] :is(.ob-text, .ob-level) { color: var(--dx-red); }
+.ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color: var(--dx-orange); }
+html.pt-boot-light .ob-line[data-level='error'] :is(.ob-text, .ob-level) { color: #c01f1e; }
+html.pt-boot-light .ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color: #a14e00; }
+.ob-line mark { background: color-mix(in srgb, var(--ui-accent) 35%, transparent); color: inherit; }
+.ob-detail { padding: 10px 12px 14px; border-bottom: 1px solid var(--dx-line); background: var(--dx-page); font-family: var(--font-sans); }
+.ob-detail dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, auto)); gap: 10px 24px; margin: 0 0 12px; font-size: 13px; }
+.ob-detail dt { font-size: 12px; color: var(--dx-muted); }
+.ob-detail dd { margin: 0; overflow-wrap: anywhere; }
+.ob-detail code { font-family: var(--font-mono); font-size: 12px; }
+.ob-more { margin: 10px 12px; font-family: var(--font-sans); }
+.ob-none { display: flex; flex-direction: column; gap: 14px; padding: 48px 16px; text-align: center; font-family: var(--font-sans); font-size: 13px; color: var(--dx-muted); }
+.ob-none p { margin: 0; }
+
+@media (max-width: 767px) {
+  .ob-bar > .ui-segmented { width: 100%; }
+  .ob-bar > .ui-segmented > .ui-segment { flex: 1; justify-content: center; padding: 0 4px; }
+  .ob-log-bar .ap-log-find { flex-basis: 100%; }
+  .ob-log-bar .ap-log-find input { font-size: 16px; }
+  .ob-line { grid-template-columns: auto auto 1fr; padding-block: 5px; }
+  .ob-text { grid-column: 1 / -1; }
+}

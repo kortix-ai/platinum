@@ -1505,6 +1505,7 @@ function useApi(onAuthFail) {
         const err = new Error(msg);
         err.status = r.status;
         err.body = body;
+        err.retryAfter = Number(r.headers.get('retry-after')) || undefined;   // seconds
         // A page that reports its own failure (lib/page-error.ts) skips the toast this one already showed.
         err.toasted = toasted;
         throw err;
@@ -9739,7 +9740,7 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
         orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
     }
   }

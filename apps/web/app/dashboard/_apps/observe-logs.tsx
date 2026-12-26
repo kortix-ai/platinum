@@ -1,0 +1,212 @@
+'use client';
+
+// An app's saved log lines, newest first: search them, read further back, open one to see where it came from, and
+// download what matches. A read that fails leaves what is shown, says so, and asks again.
+
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { CopySimple, DownloadSimple, MagnifyingGlass, Terminal, X } from '@phosphor-icons/react';
+import { Button, Segmented } from '@/components/ui/button';
+import { Alert } from '@/components/ui/feedback';
+import { NativeSelect } from '@/components/ui/field';
+import {
+  DOWNLOAD, filtered, fmtAt, fmtBytes, fmtSpan, logPage, logText, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, searchPath, vmName, vmRuns, withOlder, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
+} from '@/lib/appObserve';
+import { appsHref, errText, isAsleep, type App } from '@/lib/apps';
+import { useApps } from './parts';
+
+/* ── the search ───────────────────────────────────────────────────────────── */
+
+type Found = { key: string; page?: LogPage; problem: Problem | null; asking: boolean; further: boolean };
+export type LogSearch = Omit<Found, 'key'> & { more: () => void; retry: () => void };
+
+/** Asked for by hand, a read that meets a busy API waits for it this many times. */
+const TRIES = 5;
+
+/** The newest lines that match, and more of them on request. While another search is on its way, the last one's lines
+ *  stay (`asking`); should it fail they go, for they answer another question. */
+export function useLogSearch(app: string, filter: LogFilter, range: Range, span: Span | null): LogSearch {
+  const { api, ui } = useApps();
+  const key = JSON.stringify([app, filter, range, span]);
+  const [s, setS] = useState<Found>({ key, problem: null, asking: true, further: false });
+  const [again, setAgain] = useState(0);
+  const reads = useRef<AbortController>(null);
+  useEffect(() => {
+    // A new question ends the reads of the last one, so that they do not take its place at the API.
+    const mine = (reads.current = new AbortController()), { signal } = mine;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = async () => {
+      if (document.hidden) { timer = setTimeout(ask, 1000); return; }
+      try {
+        const page = logPage(await readSaved(api, searchPath(app, filter, { span, range, now: Date.now() }), signal));
+        if (!signal.aborted) setS({ key, page, problem: null, asking: false, further: false });
+      } catch (e) {
+        if (signal.aborted) return;
+        const problem = problemOf(e);
+        setS((v) => ({ key, page: v.key === key ? v.page : undefined, problem, asking: false, further: false }));
+        if (problem.again != null) timer = setTimeout(ask, problem.again);
+      }
+    };
+    setS((v) => ({ ...v, asking: true, further: false }));
+    ask();
+    return () => { mine.abort(); clearTimeout(timer); };
+  }, [key, again]);
+  const more = async () => {
+    if (!s.page?.older || s.further || s.key !== key) return;
+    const { signal } = reads.current!;
+    setS((v) => ({ ...v, further: true }));
+    try {
+      const next = logPage(await readSaved(api, searchPath(app, filter, { cursor: s.page.older }), signal, TRIES));
+      if (!signal.aborted) setS((v) => ({ ...v, page: v.page && withOlder(v.page, next), further: false }));
+    } catch (e) {
+      if (signal.aborted) return;
+      setS((v) => ({ ...v, further: false }));
+      ui.toast.error(`Could not look further back: ${errText(e)}`);
+    }
+  };
+  return { page: s.page, problem: s.problem, asking: s.asking || s.key !== key, further: s.further, more, retry: () => setAgain((n) => n + 1) };
+}
+
+/* ── the list ─────────────────────────────────────────────────────────────── */
+
+export function ObserveLogs({ app, filter, onFilter, range, span, search, onRange, onAround, onVmLog }: {
+  app: App; filter: LogFilter; onFilter: (f: LogFilter) => void; range: Range; span: Span | null; search: LogSearch;
+  onRange: (r: Range) => void; onAround: (l: LogLine) => void; onVmLog: () => void;
+}) {
+  const { api, ui } = useApps();
+  const [open, setOpen] = useState('');
+  const [saving, setSaving] = useState(false);
+  const { page, problem, asking } = search;
+  const now = Date.now(), from = span ? span[0] : now - RANGES[range], lines = page?.lines ?? [];
+  // It looked past the last line it found, and ran out of time before the range ended.
+  const lookedTo = page?.searchedTo != null && lines.length > 0 && page.searchedTo < lines[lines.length - 1].t - 1000 ? page.searchedTo : null;
+  const set = (f: Partial<LogFilter>) => { setOpen(''); onFilter({ ...filter, ...f }); };
+
+  const running = (app.vms ?? []).map((v) => v.id);
+  const retired = [...new Set([...lines.map((l) => l.vm), filter.vm])].filter((v) => v && !running.includes(v));
+  const up = !!app.currentDeploymentId && app.state !== 'stopped' && !isAsleep(app);
+
+  const saves = useRef<AbortController>(null);
+  useEffect(() => () => saves.current?.abort(), []);
+  const download = async () => {
+    setSaving(true);
+    try {
+      const { signal } = (saves.current = new AbortController()), during = { span, range, now: Date.now() };
+      const all = await readBack(async (cursor, limit) => logPage(await readSaved(api, searchPath(app.id, filter, cursor ? { cursor, limit } : { ...during, limit }), signal, TRIES)));
+      const url = URL.createObjectURL(new Blob([logText(all.lines)], { type: 'text/plain' }));
+      Object.assign(document.createElement('a'), { href: url, download: `${app.slug}.log` }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      if (all.cut) ui.toast.info(`There are more lines than a file holds: it has the newest ${all.lines.length.toLocaleString()}${all.cut === 'bytes' ? `, ${fmtBytes(DOWNLOAD.bytes)}` : ''}.`);
+    } catch (e) { if (!saves.current?.signal.aborted) ui.toast.error(`Could not download the logs: ${errText(e)}`); }
+    setSaving(false);
+  };
+  const copy = async (l: LogLine) => {
+    try { await navigator.clipboard.writeText(l.text); ui.toast.success('Line copied'); } catch { ui.toast.error('Could not copy the line. Select it and copy it yourself.'); }
+  };
+
+  return (
+    <section>
+      <div className="ap-hrow"><h2 className="ap-h">Logs</h2><div className="flex items-center gap-1">
+        {up && <Button variant="ghost" size="sm" onClick={onVmLog}><Terminal aria-hidden />The VM’s own log</Button>}
+        <Button icon variant="ghost" aria-label="Download these logs" title="Download these logs" loading={saving} disabled={!lines.length} onClick={download}><DownloadSimple aria-hidden /></Button>
+      </div></div>
+      {problem?.kind === 'down' ? <Alert className="mb-3" variant="warning" title="Saved logs are not available right now">Trying again…</Alert>
+        : problem?.kind === 'failed' ? <Alert className="mb-3" variant="warning" title="The saved logs could not be loaded" actions={<Button size="sm" onClick={search.retry}>Try again</Button>}>{problem.says}</Alert>
+        : page?.capped && <Alert className="mb-3" variant="warning" title={`Only part of the log is kept ${page.capped.until == null ? `since ${fmtAt(page.capped.since, now)}` : `from ${fmtSpan([page.capped.since, page.capped.until], now)}`}`}>{fmtBytes(page.capped.bytes)} left out.</Alert>}
+      <div className="ap-log">
+        <div className="ap-log-bar ob-log-bar">
+          <div className="ap-log-find">
+            <MagnifyingGlass size={14} aria-hidden />
+            <input value={filter.q} maxLength={256} placeholder="Search logs, VM or trace" aria-label="Search logs" spellCheck={false} autoComplete="off" onChange={(e) => set({ q: e.target.value })}
+              onKeyDown={(e) => { if (e.key === 'Escape' && filter.q) { e.stopPropagation(); set({ q: '' }); } }} />
+            {filter.q && <button type="button" aria-label="Clear search" onClick={() => set({ q: '' })}><X size={14} aria-hidden /></button>}
+          </div>
+          {filter.trace && <span className="ob-chip"><code>trace {filter.trace.slice(0, 8)}</code><button type="button" aria-label="Show every trace" onClick={() => set({ trace: '' })}><X size={14} aria-hidden /></button></span>}
+          <Segmented name="observe-level" label="Log level" value={filter.level || 'all'} onChange={(v) => set({ level: v === 'all' ? '' : (v as LogFilter['level']) })}
+            options={[{ value: 'all', label: 'All' }, { value: 'warn', label: 'Warnings' }, { value: 'error', label: 'Errors' }]} />
+          {(running.length > 1 || retired.length > 0) && (
+            <NativeSelect className="ob-vm" aria-label="VM" value={filter.vm} onChange={(e) => set({ vm: e.target.value })}>
+              <option value="">All VMs</option>
+              {running.length > 0 && <optgroup label="Running">{running.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
+              {retired.length > 0 && <optgroup label="Retired">{retired.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
+            </NativeSelect>
+          )}
+        </div>
+        {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div className="ob-count tabular-nums" role="status">
+          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : asking ? 'Searching…' : page ? `${count(lines.length)}${lines.length > 1 ? ', newest first' : ''}` : ''}</span>
+          {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
+        </div>}
+        {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div className="ap-log-box ob-box" tabIndex={0} role="log" aria-live="off" aria-label="Saved logs" aria-busy={asking} data-empty={!lines.length || undefined} data-days={now - from > 20 * 3_600_000 || undefined}>
+          {lines.map((l) => (
+            <Line key={l.id} l={l} q={filter.q.trim().toLowerCase()} now={now} open={open === l.id} onToggle={setOpen}>
+              {open === l.id && (
+                <div className="ob-detail">
+                  <dl>
+                    <div><dt>Time</dt><dd className="tabular-nums">{fmtAt(l.t, 0, true)}.{String(l.t % 1000).padStart(3, '0')}</dd></div>
+                    {l.vm && <div><dt>VM</dt><dd><code>{l.vm}</code> {vmRuns(app, l.vm) ? 'running' : 'retired'}</dd></div>}
+                    {l.release != null && <div><dt>Release</dt><dd><Release app={app} n={l.release} /></dd></div>}
+                    {l.trace && <div><dt>Trace</dt><dd><code>{l.trace}</code></dd></div>}
+                  </dl>
+                  <div className="flex flex-wrap gap-2">
+                    {l.trace && <Button size="sm" onClick={() => set({ ...NO_FILTER, trace: l.trace! })}>Only this trace</Button>}
+                    <Button size="sm" onClick={() => { setOpen(''); onAround(l); }}>30 seconds around it</Button>
+                    <Button size="sm" onClick={() => copy(l)}><CopySimple aria-hidden />Copy</Button>
+                  </div>
+                </div>
+              )}
+            </Line>
+          ))}
+          {!lines.length && !asking && <Nothing {...{ app, filter, range, span, search, from, now, onRange, onVmLog: up ? onVmLog : undefined }} onClear={() => set(NO_FILTER)} />}
+          {lines.length > 0 && page?.older && (
+            <Button size="sm" className="ob-more" loading={search.further} onClick={search.more}>
+              {lookedTo != null ? `Search before ${fmtAt(lookedTo, now)}` : 'Show earlier lines'}
+            </Button>
+          )}
+        </div>}
+      </div>
+    </section>
+  );
+}
+
+const count = (n: number) => `${n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)} M` : n.toLocaleString()} ${n === 1 ? 'line' : 'lines'}`;
+
+function Release({ app, n }: { app: App; n: number }) {
+  const d = app.deployments?.find((x) => x.seq === n);
+  return d ? <a className="ap-link" href={appsHref({ page: 'deployment', id: app.id, deployment: d.id })}>#{n}</a> : <>#{n}</>;
+}
+
+/** Why there is no line to show, and the way to one. */
+function Nothing({ app, filter, range, span, search: { page, problem, further, more }, from, now, onRange, onClear, onVmLog }: {
+  app: App; filter: LogFilter; range: Range; span: Span | null; search: LogSearch; from: number; now: number; onRange: (r: Range) => void; onClear: () => void; onVmLog?: () => void;
+}) {
+  const say = (text: string, ...acts: ReactNode[]) => <div className="ob-none"><p>{text}</p>{acts.some(Boolean) && <div className="flex justify-center gap-2">{acts}</div>}</div>;
+  const vm = onVmLog && <Button key="vm" size="sm" onClick={onVmLog}><Terminal aria-hidden />The VM’s own log</Button>;
+  if (!page) return say(problem?.says ?? '');
+  if (page.older) return say(page.searchedTo == null ? 'Nothing yet.' : `Nothing back to ${fmtAt(page.searchedTo, now)}.`, <Button key="more" size="sm" loading={further} onClick={more}>Keep searching</Button>);
+  const all = rangeBackTo(page.keptSince, now), wider = (span || RANGES[all] > RANGES[range]) && <Button key="all" size="sm" onClick={() => onRange(all)}>Search everything kept</Button>;
+  if (filtered(filter)) return say('No lines match.', <Button key="clear" size="sm" onClick={onClear}>Clear filters</Button>, wider);
+  return app.createdAt && Date.parse(app.createdAt) < from ? say('No output in this time.', wider) : say('No output yet.', vm);
+}
+
+const Line = memo(function Line({ l, q, now, open, onToggle, children }: { l: LogLine; q: string; now: number; open: boolean; onToggle: (id: string) => void; children: ReactNode }) {
+  // The whole row opens it, except to who is selecting its text; the time is the button that says so.
+  const press = () => { if (!window.getSelection()?.toString()) onToggle(open ? '' : l.id); };
+  return (
+    <>
+      <div className="ob-line" data-level={l.level} data-platform={l.platform || undefined} data-open={open || undefined} onClick={press}>
+        <button type="button" className="tabular-nums" aria-expanded={open} onClick={(e) => { e.stopPropagation(); onToggle(open ? '' : l.id); }}>{fmtAt(l.t, now, true)}</button>
+        <span className="ob-level">{l.level}</span>
+        <span className="ob-line-vm" title={l.vm}>{l.vm ? vmName(l.vm) : ''}</span>
+        <span className="ob-text">{marked(l.text, q)}{l.cut > 0 && <small> … {fmtBytes(l.cut)} cut</small>}</span>
+      </div>
+      {children}
+    </>
+  );
+}, (a, b) => a.l === b.l && a.q === b.q && !a.open && !b.open);
+
+function marked(text: string, q: string): ReactNode {
+  if (!q) return text;
+  const parts: ReactNode[] = [], low = text.toLowerCase();
+  let at = 0;
+  for (let i = low.indexOf(q); i >= 0; i = low.indexOf(q, i + q.length)) { parts.push(text.slice(at, i), <mark key={i}>{text.slice(i, i + q.length)}</mark>); at = i + q.length; }
+  return [...parts, text.slice(at)];
+}

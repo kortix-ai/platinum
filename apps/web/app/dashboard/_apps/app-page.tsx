@@ -1,6 +1,6 @@
 'use client';
 
-// One app: its header, and its tabs (Overview, Deployments, Logs, Variables, Settings), each at its own address.
+// One app: its header, and its tabs, each at its own address.
 // A deployment of this app (deployment-page.tsx) renders from here too, so moving between them keeps what is loaded
 // and any unsaved edits.
 
@@ -10,7 +10,7 @@ import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -18,14 +18,15 @@ import {
 import { DeploymentPage } from './deployment-page';
 import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
+import { ObservePage } from './observe-page';
 import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
 import { Variables, type EnvDraft } from './variables';
 
-const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
+const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
-  const { api } = useApps();
+  const { api, telemetry = false } = useApps();
   const { data: app, error, reload, change } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
     (a) => (a && (a.state === 'deploying' || a.deployments?.some((d) => isActive(d.status))) ? 2500 : 10_000));
   const actions = useAppActions(app, change);
@@ -42,9 +43,9 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
   const stale = error && <StaleNote error={error} retry={reload} />;
   if (route.page === 'deployment') return <>{stale}<DeploymentPage key={route.deployment} app={app} id={route.deployment} actions={actions} /></>;
 
-  // Files served as they are write no log and read no variables.
-  const tabs = runsInVm(app) ? APP_TABS : APP_TABS.filter((t) => t !== 'logs' && t !== 'variables');
-  const tab = tabs.find((t) => t === route.tab) ?? 'overview';
+  const tabs = appTabs(app, telemetry);
+  // Logs and Observability are one address for whoever kept the link: an app has one of the two.
+  const tab = tabs.find((t) => t === route.tab) ?? (route.tab === 'logs' || route.tab === 'observability' ? tabs.find((t) => t === 'logs' || t === 'observability') : null) ?? 'overview';
   return (
     <div className="ap-page">
       {stale}
@@ -59,6 +60,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
       {tab === 'overview' ? <Overview app={app} actions={actions} change={change} domains={domains} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
+          : tab === 'observability' ? <ObservePage app={app} vmLog={<RuntimeLogs app={app} actions={actions} />} />
             : tab === 'variables' ? <Variables app={app} form={env} />
               : <Settings app={app} form={settings} change={change} />}
     </div>
