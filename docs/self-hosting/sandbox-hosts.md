@@ -32,7 +32,7 @@ The one-command install prints an install command. To mint another, run the inst
 
 ```bash
 # on the control plane, in /opt/platinum/infra/compose
-ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/admin/hosts/bootstrap-tokens \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"label":"host-1","region":"eu-west"}'

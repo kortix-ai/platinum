@@ -102,13 +102,14 @@ DEFAULT_FILE="$(cd "$(dirname "$0")/.." && pwd)/host-tuning.tsv"
 # PT_TEARDOWN_YIELD and PT_TEARDOWN_IDLE_WEIGHT are read as on only at exactly
 # "1" (teardown_yield.go, teardown_idle.go), so 0 and 1 are the two meanings;
 # teardownYieldMaxDelay clamps PT_TEARDOWN_YIELD_MAX_MS to 250..60000.
+# PT_NET_NOSPAWN is read as on only at exactly "1" (net_nospawn.go).
 env_key() {
-  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT) return 0 ;; esac
+  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT|PT_NET_NOSPAWN) return 0 ;; esac
   return 1
 }
 env_value_ok() {  # $1=key $2=value
   case "$1" in
-    PT_CH_ZERO_PUNCH|PT_TEARDOWN_YIELD|PT_TEARDOWN_IDLE_WEIGHT) [[ "$2" =~ ^[01]$ ]] ;;
+    PT_CH_ZERO_PUNCH|PT_TEARDOWN_YIELD|PT_TEARDOWN_IDLE_WEIGHT|PT_NET_NOSPAWN) [[ "$2" =~ ^[01]$ ]] ;;
     PT_TEARDOWN_YIELD_MAX_MS) [[ "$2" =~ ^[1-9][0-9]{2,4}$ ]] && [ "$2" -ge 250 ] && [ "$2" -le 60000 ] ;;
     PT_TEMPLATE_EVICT_AFTER_HOURS) [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$2" -le 8760 ] ;;
     PT_CPU_GOVERNOR) [[ "$2" =~ ^(performance|schedutil|ondemand|conservative|powersave)$ ]] ;;
@@ -183,7 +184,7 @@ parse_file() {
         sysctl_value_ok "$key" "$value" || why="$key does not take '$value'"
         id="$ip $key"
       else
-        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
+        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_TEARDOWN_YIELD, PT_TEARDOWN_YIELD_MAX_MS, PT_TEARDOWN_IDLE_WEIGHT, PT_NET_NOSPAWN, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
       fi
     fi
     if [ -z "$why" ] && grep -qxF -- "$id" <<<"$seen"; then

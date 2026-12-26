@@ -56,13 +56,17 @@ func noteRestoreAttachFast(v *bool) {
 // (falling back to `ip` on any error), `ip link set ... master` without it.
 // how is "native" or "ip".
 func joinBridge(tap string) (how string, err error) {
-	if restoreAttachFast.Load() {
+	// PT_NET_NOSPAWN=1 (net_nospawn.go) asks for the native join on its own.
+	if restoreAttachFast.Load() || netNoSpawn() {
 		nerr := bridgeJoinNative(tap, bridgeName)
 		if nerr == nil {
+			netStepJoin.native.Add(1)
 			return "native", nil
 		}
+		netStepJoin.fellBack.Add(1)
 		log.Printf("[host-agent] %s: native bridge join failed (%v); joining with ip", tap, nerr)
 	}
+	netStepJoin.spawned.Add(1)
 	return "ip", bridgeJoinIP(tap, bridgeName)
 }
 

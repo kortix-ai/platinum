@@ -13005,6 +13005,53 @@
         }
       }
     },
+    "/v1/deploy/plan": {
+      "get": {
+        "operationId": "getV1DeployPlan",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "A public GitHub repository, `owner/name` or its github.com URL."
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "A branch or a tag. Without it, the default branch."
+            }
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The folder that holds `platinum.json`. Without it, the root."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/inference/models": {
       "get": {
         "operationId": "getV1InferenceModels",
