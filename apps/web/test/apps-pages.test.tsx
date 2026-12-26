@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
+import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
@@ -413,4 +414,27 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
       assert.match(node.textContent, /Payload URL/);
     });
   }
+});
+
+test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
+  const late = held(), asked: string[] = []; let org = 'org_a';
+  const api = { get: async (p: string) => {
+    asked.push(`${org} ${p}`);
+    if (p === '/v1/apps') return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
+    return p === '/v1/apps/app_1' ? (asked.length > 1 ? late.promise : APP) : p.includes('/metrics') ? { points: [] } : [];
+  } };
+  const ui: any = { confirm: null, toast: {}, fmtDate: String, SearchInput: () => null };
+  const pages = () => <OfOrg org={org}><AppsTab api={api} ui={ui} login="" /></OfOrg>;
+  await mount({}, null, async ({ text, show, settle }) => {
+    window.location.hash = '#apps/app_1';
+    await show(pages());
+    assert.match(text(), /shop/);
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    org = 'org_b'; await show(pages()); await settle();
+    assert.equal(window.location.hash, '#apps');
+    assert.match(text(), /blog/); assert.doesNotMatch(text(), /shop/);
+    await late.answer(APP); await settle();
+    assert.doesNotMatch(text(), /shop/);
+    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps'], 'the old app is not asked for again');
+  });
 });

@@ -27,7 +27,7 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './_apps/AppsTab';
+import { AppsTab, OfOrg } from './_apps/AppsTab';
 import { AppsSubnav } from './_apps/across';
 import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
@@ -9741,6 +9741,7 @@ function App() {
     } else {
       body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
         orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
+      body = h(OfOrg, { org: me.activeOrgId }, body);
     }
   }
   else if (tab === 'workers') {

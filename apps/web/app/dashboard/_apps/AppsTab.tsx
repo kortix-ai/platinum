@@ -4,7 +4,7 @@
 // own address in the hash (lib/apps.ts): the list, New app, one app, and one deployment. page.tsx mounts this only when
 // me.features.appsEnabled is on and hands over its API client and shared confirm, toast and search field.
 
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { AddIcon } from '@/components/add-icon';
 import { Skeleton } from '@/components/ui/feedback';
 import { appsHref, sourceLabel, type App } from '@/lib/apps';
@@ -26,6 +26,18 @@ export function AppsTab({ api, ui, login }: Ctx & { login: string }) {
       {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : route.page === 'deployments' ? <AllDeployments /> : route.page === 'github' ? <GithubAccounts /> : <AppPage key={route.id} route={route} />}
     </AppsProvider>
   );
+}
+
+/** The Apps pages of one organization. After a switch nothing of the last one stays on screen, and the address of its app
+ *  gives way to the list before anything asks for that app again. */
+export function OfOrg({ org, children }: { org: string; children: ReactNode }) {
+  const route = useAppsRoute(), [shown, setShown] = useState(org);
+  const foreign = shown !== org && 'id' in route;
+  useEffect(() => {
+    if (foreign) window.location.hash = appsHref({ page: 'list' });
+    else setShown(org);
+  }, [org, foreign]);
+  return foreign ? null : <Fragment key={org}>{children}</Fragment>;
 }
 
 const NewAppButton = () => <LinkButton variant="accent" href={appsHref({ page: 'new' })}><AddIcon />New app</LinkButton>;
