@@ -81,7 +81,12 @@ export type SamplePrices = {
   cpu: number; ram: number; storage: number; requests: number;
   /** Per GB-HOUR for an archived sandbox's disk. Absent = the ordinary storage price. */
   archivedStorage?: number;
+  /** Per GPU-HOUR, by model (gpuPricing.ts). Absent = GPUs are not priced. */
+  gpuHour?: GpuHourPrices;
 };
+
+/** The price of one GPU for one hour: `default`, and by PCI id for every model priced apart from it. */
+export type GpuHourPrices = { default: number; [pciId: string]: number };
 
 /**
  * How often an ARCHIVED sandbox's storage is settled, in seconds.
@@ -133,6 +138,16 @@ export function archivedSettleSecs(maxArrearsSecs: number): number {
 /** The per-GB-hour price this state's disk is billed at. */
 export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {
   return state === 'archived' ? (prices.archivedStorage ?? prices.storage) : prices.storage;
+}
+
+/**
+ * The per-GPU-hour price of a model (sandboxes.gpu_model, a PCI id); an unknown one is priced at the default.
+ * 0 = not priced: its GPU-seconds are only recorded.
+ */
+export function gpuPriceFor(model: string | null | undefined, prices: SamplePrices): number {
+  const table = prices.gpuHour;
+  if (!table) return 0;
+  return num(model && Object.hasOwn(table, model) ? table[model] : table.default);
 }
 
 /** The billable shape of a sandbox for one interval. */
@@ -427,6 +442,11 @@ export function meterRamMicros(qty: number, prices: SamplePrices): number {
 /** GiB-SECONDS against a per-GiB-HOUR price. The /3600 lives here and nowhere else. */
 export function meterStorageMicros(qty: number, prices: SamplePrices): number {
   return qty * prices.storage / 3600;
+}
+
+/** GPU-SECONDS against a per-GPU-HOUR price (gpuPriceFor), divided here as storage's is. */
+export function meterGpuMicros(qty: number, pricePerHour: number): number {
+  return qty * pricePerHour / 3600;
 }
 
 /**

@@ -1912,6 +1912,20 @@
       "when": 1798232000000,
       "tag": "0284_spawn_admit_pool_batch",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798326000000,
+      "tag": "0286_sandbox_gpu_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798326001000,
+      "tag": "0287_segment_gpu_price",
+      "breakpoints": true
     }
   ]
 }

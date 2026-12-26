@@ -30,6 +30,9 @@ const GPU_TYPES = new Map<string, readonly string[]>([
 ]);
 const NAME_OF = new Map([...GPU_TYPES].flatMap(([name, ids]) => ids.map((id) => [id, name] as const)));
 
+/** Every named type. */
+export const GPU_TYPE_NAMES: readonly string[] = [...GPU_TYPES.keys()];
+
 /** A type as a create may write it, lower-cased: a name, or a PCI id. */
 export const GPU_TYPE_RE = /^(?:[0-9a-f]{4}:[0-9a-f]{4}|[a-z0-9][a-z0-9-]{0,31})$/;
 
