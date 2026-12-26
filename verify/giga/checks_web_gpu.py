@@ -17,6 +17,7 @@ from core import check
 
 # Each GPU view and a rule only it has.
 VIEWS = (
+    ("GPU model picker of New sandbox", re.compile(r"\.gpu-sizes\b")),
     ("GPU column of the Sandboxes list", re.compile(r"\.gpu-tag\b")),
 )
 
