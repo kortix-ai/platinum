@@ -19,7 +19,7 @@ const open = async (features, rows) => {
 
 test('an org with GPU access sees the GPUs of each sandbox, by the name of the model', async () => {
   const t = await open({ gpuEnabled: true }, [
-    row('placed', { gpus: 2, gpuType: null, gpuModel: '10de:2330' }), row('asked', { gpus: 1, gpuType: 'l40s' }), row('any', { gpus: 4 }), row('cpu-only')]);
+    row('placed', { gpus: 2, gpuType: null, gpu_model: 'h100' }), row('asked', { gpus: 1, gpuType: 'l40s' }), row('any', { gpus: 4 }), row('cpu-only')]);
   const at = t.heads.indexOf('GPU');
   expect(at).toBe(3);
   expect(t.rows.map(r => r[at])).toEqual(['2× H100', '1× L40S', '4× GPU', '—']);
@@ -34,7 +34,7 @@ test('an org without GPU access and without a GPU sandbox has no GPU column', as
 });
 
 test('an org whose access was switched off still sees the GPU sandbox it kept', async () => {
-  const t = await open({}, [row('kept', { gpus: 1, gpuModel: '10de:26b9' })]);
+  const t = await open({}, [row('kept', { gpus: 1, gpu_model: '10de:26b9' })]);
   expect(t.rows[0][t.heads.indexOf('GPU')]).toBe('1× L40S');
 });
 
