@@ -3301,6 +3301,9 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero.', items: { type: 'object', properties: {
+  since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+}, required: ['since', 'until'] } };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -3635,10 +3638,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
     }, required: ['t', 'info', 'warn', 'error'] } },
     total: { type: 'integer' },
+    missing: TELEMETRY_MISSING,
     vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.', items: { type: 'object', properties: {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
-  }, required: ['step_s', 'buckets', 'total', 'vms'] }, ...OBSERVE_REFUSALS },
+  }, required: ['step_s', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },

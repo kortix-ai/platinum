@@ -6,6 +6,7 @@ import type { AppRow } from '../../apps/state';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { FILTERS, RANGE, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { type Missing, leftOut, missingOf } from './missing';
 import { isoOf } from './params';
 import { inTime, observe } from './read';
 
@@ -21,6 +22,8 @@ export type LogSummary = {
   /** Every bucket of the time asked for, the oldest first. */
   buckets: Array<{ t: string; info: number; warn: number; error: number }>;
   total: number;
+  /** When lines were left out, the oldest first: a bucket there holds fewer than were printed, and an empty one says nothing. */
+  missing: Missing[];
   /** The VMs these lines are of, whichever `vm` was asked for, the last to print first. */
   vms: Array<{ id: string; release: number | null; last_at: string }>;
 };
@@ -44,11 +47,13 @@ async function summary(app: AppRow, p: z.infer<typeof Summary>, signal: AbortSig
   // One after the other: an organization has two at a time, and the search is the other one.
   const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, step, ...filters }, { signal: by }));
   const vms = none ? [] : await inTime(time, signal, () => query<{ vm: string; release_seq: number; last_ms: number }>(app.orgId, 'logs_vms', { ...range, ...filters, vm: '', limit: VMS_MAX }, { signal: by }));
+  const missing = missingOf(await inTime(time, signal, () => leftOut(app, 'logs', range, step, by)), range);
   const at = new Map(counted.filter((r) => !r.whole).map((r) => [r.t_s, r]));
   return {
     step_s: step,
     buckets: starts.map((s) => { const r = at.get(s); return { t: isoOf(s * 1000), info: r?.info ?? 0, warn: r?.warn ?? 0, error: r?.error ?? 0 }; }),
     total: counted.find((r) => r.whole)?.total ?? 0,
+    missing,
     vms: vms.map((v) => ({ id: v.vm, release: v.release_seq || null, last_at: isoOf(v.last_ms) })),
   };
 }
