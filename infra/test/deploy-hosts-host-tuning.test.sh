@@ -65,12 +65,26 @@ mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 # ── the committed file ───────────────────────────────────────────────────────
 bash "$APPLY" --check "$TSV" >/dev/null || fail "the committed infra/host-tuning.tsv does not validate"
 pass "the committed infra/host-tuning.tsv validates"
-# us-node1 carries exactly the parity settings the OVH host runs; nothing else
-# (its CPU governor stays the kernel's: the direction is unmeasured on Zen 2).
+# us-node1 carries the parity settings the OVH host runs and retbleed=off for
+# its guests; nothing else (its CPU governor stays the kernel's: the direction
+# is unmeasured on Zen 2).
 node1=$(sed 's/#.*//' "$TSV" | awk '$1 == "23.29.127.142" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
-[ "$node1" = "PT_CH_ZERO_PUNCH=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
+[ "$node1" = "PT_CH_ZERO_PUNCH=1 PT_GUEST_CMDLINE_EXTRA=retbleed=off PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
   || fail "us-node1's committed rows are '$node1'"
-pass "us-node1 carries exactly the OVH parity rows"
+pass "us-node1 carries exactly the OVH parity rows and retbleed=off"
+# Applied as committed to us-node1's address on a host whose state the guard
+# accepts (Zen 2, SMT off in firmware, IBPB always-on, its own retbleed and
+# SRSO mitigated), retbleed=off joins the fleet profile's guest tokens; on the
+# same host with SMT on it does not.
+reset_host
+out=$(bash "$APPLY" 23.29.127.142 "$TSV" "$ENVF")
+grep -qx 'PT_GUEST_CMDLINE_EXTRA="8250.nr_uarts=1 initcall_blacklist=jent_mod_init retbleed=off"' "$ENVF" \
+  || fail "the committed file did not give us-node1's guests retbleed=off: $out"
+reset_host
+echo 1 > "$T/cpu/smt/active"
+out=$(bash "$APPLY" 23.29.127.142 "$TSV" "$ENVF")
+grep -q REFUSED <<<"$out" && grep -qxF "$FLEET_CMDLINE" "$ENVF" || fail "us-node1 with SMT on still got retbleed=off: $out"
+pass "the committed file gives us-node1's guests retbleed=off only while the host state holds"
 
 # ── a host the file does not name is not touched ─────────────────────────────
 reset_host

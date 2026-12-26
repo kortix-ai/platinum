@@ -27,3 +27,16 @@
 23.29.127.142  PT_CH_ZERO_PUNCH                    1    # zero writes become holes, as on OVH
 23.29.127.142  PT_TEMPLATE_EVICT_AFTER_HOURS       168  # idle templates kept a week, as on OVH (default 72)
 23.29.127.142  net.ipv4.tcp_slow_start_after_idle  0    # no cwnd reset after idle, as on OVH and the CPs
+
+# us-node1's guests boot without the guest kernel's Zen 2 retbleed defence (the
+# "untrained return thunk": an untraining sequence on every guest kernel entry
+# and a thunk on every return). 1-vCPU guests, us-node1 vs the OVH host:
+# getppid 190 vs 88 ns, fork+exec 467 vs 186 us. A guest is kept apart from
+# other guests and from the host by the HOST's state, which apply-host-tuning.sh
+# reads back before it adds the token: SMT off for good (forceoff or
+# notsupported), IBPB always-on, the host's own mitigations in place; else the
+# roll refuses the token and warns. Applies to EVERY cold boot on the host,
+# browsers included. The security argument and its review are on the PR that
+# added this row. Cold boots after the roll and templates re-captured on the
+# host only.
+23.29.127.142  PT_GUEST_CMDLINE_EXTRA              retbleed=off
