@@ -1635,16 +1635,22 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   }, []);
   // Server tells us if signups are open (env PT_SIGNUP_MODE). If closed
   // we hide the Sign-up tab + the "Create an account" link so users don't
-  // waste time typing into a dead end.
+  // waste time typing into a dead end. signupsOpen is false under a domain
+  // allowlist too (it means "a stranger can sign up"), but an allowlisted
+  // address still can: signupDomains keeps the form up and names who may.
   const [signupsOpen, setSignupsOpen] = useState(true);
+  const [signupDomains, setSignupDomains] = useState([]);
   const [accessEmail, setAccessEmail] = useState('');
   const [passwordResetEnabled, setPasswordResetEnabled] = useState(false);
+  const canSignUp = signupsOpen || signupDomains.length > 0;
   useEffect(() => {
     fetch(API + '/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
-      if (j) { setSignupsOpen(!!j.signupsOpen); setAccessEmail(j.accessEmail || ''); setPasswordResetEnabled(!!j.passwordResetEnabled); }
+      // A paused brake refuses allowlisted addresses as well, so it hides the form.
+      const domains = j && !j.signupsPaused && Array.isArray(j.signupDomains) ? j.signupDomains : [];
+      if (j) { setSignupsOpen(!!j.signupsOpen); setSignupDomains(domains); setAccessEmail(j.accessEmail || ''); setPasswordResetEnabled(!!j.passwordResetEnabled); }
       // If we landed on /dashboard#signup but signups are closed, fall back
       // to the sign-in form so the user isn't stranded on a hidden tab.
-      if (j && !j.signupsOpen && initialMode === 'signup' && !inviteCode) setMode('login');
+      if (j && !j.signupsOpen && !domains.length && initialMode === 'signup' && !inviteCode) setMode('login');
     }).catch(() => {});
   }, []);
 
@@ -1788,7 +1794,10 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
 
           h('div', { className: 'pt-login-head' },
             h('h1', { className: 'pt-login-title' }, mode === 'signup' ? 'Create your account' : 'Sign in to Platinum'),
-            mode === 'signup' && h('p', { className: 'pt-login-sub' }, 'We email you a link to verify the address.'),
+            mode === 'signup' && h('p', { className: 'pt-login-sub' },
+              !signupsOpen && signupDomains.length && !invitePreview
+                ? 'Sign-ups are open to ' + signupDomains.map(d => '@' + d).join(', ') + ' addresses. We email you a link to verify the address.'
+                : 'We email you a link to verify the address.'),
           ),
 
           h('form', {
@@ -1847,11 +1856,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
             ),
           ),
 
-          mode === 'login' && (signupsOpen || invitePreview) && h('p', { className: 'pt-login-switch' },
+          mode === 'login' && (canSignUp || invitePreview) && h('p', { className: 'pt-login-switch' },
             'New to Platinum? ',
             h('a', { href: '#signup', onClick: switchMode('signup') }, 'Create an account'),
           ),
-          mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'pt-login-note pt-login-closed' },
+          mode === 'login' && !canSignUp && !invitePreview && h('div', { className: 'pt-login-note pt-login-closed' },
             h('span', { className: 'pt-login-note-label' }, 'Sign-ups are closed'),
             accessEmail
               ? h(React.Fragment, null, 'To request access, email ',
