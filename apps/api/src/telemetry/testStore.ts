@@ -17,6 +17,8 @@ export const storeTest = haveStore ? test : ((name: string, _fn?: unknown, _ms?:
 
 export type TestStore = {
   database: string; ownerUrl: string; readUrl: string; writeUrl: string;
+  /** The role of the read login, and of the write login: what a policy or a right is given to. */
+  reader: string; writer: string;
   /** Any SQL as the owner, who sees every org. Returns the answer's text; `rows` parses it. */
   owner(sql: string): Promise<string>;
   rows<T = any>(sql: string): Promise<T[]>;
@@ -39,7 +41,7 @@ export async function testStore(o: { region?: string } = {}): Promise<TestStore>
   process.env.PT_TELEMETRY_READ_URL = readUrl; process.env.PT_TELEMETRY_WRITE_URL = writeUrl;
   const owner = (sql: string) => statement(ownerUrl, sql, { timeoutMs: 30_000 });
   return {
-    database, ownerUrl, readUrl, writeUrl, owner,
+    database, ownerUrl, readUrl, writeUrl, owner, reader: `${database}_reader`, writer: `${database}_writer`,
     rows: async (sql) => (await owner(`${sql} FORMAT JSONEachRow`)).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     insert: async (kind, rows) => {
       await statement(writeUrl, `INSERT INTO ${TABLES[kind]} FORMAT JSONEachRow`, {
@@ -48,9 +50,10 @@ export async function testStore(o: { region?: string } = {}): Promise<TestStore>
     },
     stop: async () => {
       for (const [k, v] of [['PT_TELEMETRY_READ_URL', before.read], ['PT_TELEMETRY_WRITE_URL', before.write]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-      const policies = (await owner(`SELECT concat(short_name, ' ON ', table) FROM system.row_policies WHERE database = currentDatabase() FORMAT TSVRaw`)).split('\n').filter(Boolean);
+      const policies = (await owner(`SELECT concat(short_name, ' ON ', if(table = '', concat(currentDatabase(), '.*'), table)) FROM system.row_policies WHERE database = currentDatabase() FORMAT TSVRaw`)).split('\n').filter(Boolean);
       for (const p of policies) await owner(`DROP ROW POLICY IF EXISTS ${p}`);
       await owner(`DROP USER IF EXISTS ${database}_read, ${database}_write`);
+      await owner(`DROP ROLE IF EXISTS ${database}_reader, ${database}_writer`);
       await owner(`DROP DATABASE IF EXISTS ${database}`);
     },
   };
