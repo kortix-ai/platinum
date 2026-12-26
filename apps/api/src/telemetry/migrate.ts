@@ -11,7 +11,7 @@ import { TEST_DAY, TEST_ORGS, VERSION_TABLE, selfTest } from './selfTest';
 
 export const SCHEMA_DIR = join(import.meta.dir, '../../clickhouse');
 const READER = 'telemetry_reader', WRITER = 'telemetry_writer';
-const NOT_ALLOWED = 497, WRONG_PASSWORD = 516, NOT_PARSED = 62;
+const WRONG_PASSWORD = 516, NO_SUCH_DATABASE = 81;
 
 export type SchemaFile = { version: number; name: string; sha256: string; statements: string[]; tables: string[] };
 
@@ -85,7 +85,7 @@ async function login(owner: Owner, url: string, role: string, signal?: AbortSign
   await owner(`CREATE USER IF NOT EXISTS ${name} ${identified}`);
   try { await statement(url, 'SELECT 1', { signal, timeoutMs: 10_000 }); }
   catch (e) {
-    if (!(e instanceof StoreError) || (e.code !== WRONG_PASSWORD && e.code !== 81 /* no right to the database yet */)) throw e;
+    if (!(e instanceof StoreError) || (e.code !== WRONG_PASSWORD && e.code !== NO_SUCH_DATABASE)) throw e;
     if (e.code === WRONG_PASSWORD) await owner(`ALTER USER ${name} ${identified}`);
   }
   await owner(`GRANT ${role} TO ${name}`);

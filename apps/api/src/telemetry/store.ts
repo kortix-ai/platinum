@@ -150,7 +150,7 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
     return text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as T);
   } catch (e) {
     if (!(e instanceof StoreError)) throw e;
-    if (e.code !== null && BROAD.has(e.code)) throw new TooBroad();
+    if (e.code !== null && BROAD.has(e.code) && !e.whole) throw new TooBroad();
     if (e.code !== null) console.warn(`[telemetry] query ${name}: ${e.message}`);
     throw new TelemetryUnavailable();
   } finally {
