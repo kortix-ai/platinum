@@ -2,7 +2,11 @@
 # Builds the GPU scrub image (./Dockerfile) on a GPU host and puts it where the
 # host agent looks for it:
 #
-#   build-image.sh [/var/platinum/data/builds/gpu-scrub.ext4]      (as root)
+#   build-image.sh [--if-used] [/var/platinum/data/builds/gpu-scrub.ext4]      (as root)
+#
+# /install.sh --gpu runs it, and so does every host roll before it restarts the
+# agent. --if-used is the roll's: do nothing on a host whose agent would not use
+# the image, one with no GPU on vfio-pci or with its own PT_GPU_SCRUB_CMD.
 #
 # On the host, not in CI: the image holds NVIDIA's driver files, which come from
 # the Ubuntu archive to each host and are not ours to hand out.
@@ -15,6 +19,15 @@
 #
 # BUILD_WITH: podman or docker (default: the one that is here).
 set -euo pipefail
+
+if [ "${1:-}" = --if-used ]; then
+  shift
+  env="${PT_HOST_ENV:-/etc/platinum/host.env}"
+  gpus="$(grep -l '^0x03' "${PT_GPU_SYSFS:-/sys}"/bus/pci/drivers/vfio-pci/*:*/class 2>/dev/null || true)"
+  # GPU_PCIS may name a device of another class.
+  if [ -z "$gpus" ] && ! grep -qE '^GPU_PCIS=.*[0-9a-fA-F]' "$env" 2>/dev/null; then exit 0; fi
+  if grep -qE '^PT_GPU_SCRUB_CMD=.*/' "$env" 2>/dev/null; then echo "gpu-scrub: this host has its own PT_GPU_SCRUB_CMD"; exit 0; fi
+fi
 
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-/var/platinum/data/builds/gpu-scrub.ext4}"

@@ -60,7 +60,7 @@ type gpuDevice struct {
 	group string // IOMMU group number: /dev/vfio/<group>
 	model string // PCI "vendor:device", e.g. "10de:2330"
 	state gpuState
-	owner string // sandbox id while assigned
+	owner string // sandbox id while assigned; its scrub VM's name while that runs
 	claim uint64 // the claim that holds it while assigned
 	// launched: a hypervisor was started with it. Until then the claim is its
 	// boot's alone to give back, and no process is expected to name the device.
@@ -89,7 +89,7 @@ var (
 	gpuProcRoot   = "/proc"
 	gpuPoll       = 100 * time.Millisecond
 	gpuRetryPause = time.Second
-	// An operator's scrub of one device's memory (PT_GPU_SCRUB_CMD). Under the
+	// One device's memory scrub (gpu_scrub_vm.go, or PT_GPU_SCRUB_CMD). Under the
 	// claim's wait: a device being cleared counts as capacity, and the create
 	// placed on it must outwait it.
 	gpuScrubTimeout = time.Minute
@@ -107,6 +107,7 @@ var bdfRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 // Every other waits for startGPUResets. Once, before register() reports a
 // capacity.
 func initGPUs() {
+	endOrphanScrubVMs()
 	awaitEarlierScrubs()
 	devs := discoverGPUs()
 	if len(devs) == 0 {
@@ -127,9 +128,6 @@ func initGPUs() {
 		}
 	}
 	gpuMu.Unlock()
-	if os.Getenv("PT_GPU_SCRUB_CMD") == "" {
-		log.Printf("[gpu] WARNING: PT_GPU_SCRUB_CMD is not set. A PCI reset does not promise to clear device memory: run verify/p1-wave11-gpu-sandbox-e2e.sh on this host before it serves more than one tenant (DEPLOY.md, GPU support)")
-	}
 }
 
 // checkGPULaunch proves this host can launch a VM with GPUs before it offers any.
@@ -397,6 +395,16 @@ func resetGPU(d *gpuDevice) error {
 	}
 	lock := waitGPULetGo(d)
 	defer lock.Close()
+	if err := resetGPUFunction(d); err != nil {
+		return err
+	}
+	if err := scrubGPU(d, lock); err != nil {
+		return fmt.Errorf("memory scrub: %w", err)
+	}
+	return nil
+}
+
+func resetGPUFunction(d *gpuDevice) error {
 	dev := gpuPath(d.bdf)
 	var err error
 	for i := 0; i < gpuResetAttempts; i++ {
@@ -414,22 +422,27 @@ func resetGPU(d *gpuDevice) error {
 		}
 		break
 	}
-	if err != nil {
-		return err
-	}
-	return scrubGPU(d, lock)
+	return err
 }
 
-// scrubGPU runs the operator's command to clear the device's memory
-// (PT_GPU_SCRUB_CMD, called with the PCI address). A non-zero exit quarantines
-// the device: memory that could not be cleared is another tenant's data.
+// scrubGPU clears the device's memory, or returns an error, which quarantines
+// it: memory that could not be cleared is another tenant's data. A scrub VM does
+// it (gpu_scrub_vm.go), and the device is reset once more behind it. An
+// operator's command (PT_GPU_SCRUB_CMD, called with the PCI address) replaces
+// both.
 //
 // The command inherits the device's lock. It outlives an agent that restarts
 // (the unit's KillMode=process), and the next agent then waits for it.
 func scrubGPU(d *gpuDevice, lock *os.File) error {
 	cmd := os.Getenv("PT_GPU_SCRUB_CMD")
 	if cmd == "" {
-		return nil
+		if err := scrubGPUInVM(d, lock); err != nil {
+			return err
+		}
+		if err := closeGPUNode(d); err != nil {
+			return err
+		}
+		return resetGPUFunction(d)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), gpuScrubTimeout)
 	defer cancel()
@@ -442,7 +455,7 @@ func scrubGPU(d *gpuDevice, lock *os.File) error {
 	c.WaitDelay = 5 * time.Second
 	out, err := c.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("memory scrub: %w: %s", err, tailString(strings.TrimSpace(string(out)), 300))
+		return fmt.Errorf("%w: %s", err, tailString(strings.TrimSpace(string(out)), 300))
 	}
 	return nil
 }
@@ -514,7 +527,7 @@ func grantGPUs(sandboxID string, chArgs []string, uid int, record func(node stri
 	for _, bdf := range bdfs {
 		group := ""
 		for _, d := range gpuDevices {
-			if d.bdf == bdf && d.state == gpuAssigned && d.owner == sandboxID {
+			if d.bdf == bdf && d.owner == sandboxID {
 				group = d.group
 			}
 		}

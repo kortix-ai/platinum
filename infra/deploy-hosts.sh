@@ -613,6 +613,19 @@ for H in "${HOSTS[@]}"; do
     { sudo timeout 300 bash /opt/platinum/infra/scripts/install-registry-mirror.sh 2>&1 || echo 'WARN: Docker mirror not installed or not refreshed (see above); rolling on without it'; } | sed 's/^/    /'
     # -- END docker-mirror (install) --
 
+    # -- BEGIN gpu-scrub --
+    # The image the agent clears GPU memory with between tenants (infra/gpu-scrub).
+    # Without it the agent restarted below would quarantine every GPU it resets,
+    # so a GPU host that cannot have one keeps the agent it runs. Nothing to do on
+    # any other host, or where the image is already of this version.
+    scrub_rc=0
+    scrub_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/gpu-scrub/build-image.sh --if-used 2>&1) || scrub_rc=\$?
+    [ -z \"\$scrub_out\" ] || printf '%s\\n' \"\$scrub_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$scrub_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no GPU scrub image (see above); the host agent was not restarted\"; exit 41
+    fi
+    # -- END gpu-scrub --
+
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.

@@ -37,6 +37,20 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
 
+test('--gpu builds the scrub image, once the guest kernel it must match is there', () => {
+  const at = INSTALL.lastIndexOf('if [', INSTALL.indexOf('bash infra/gpu-scrub/build-image.sh'));
+  expect(at).toBeGreaterThan(INSTALL.indexOf('stage "4b/10 guest kernel'));
+  expect(at).toBeLessThan(INSTALL.indexOf('stage "6/10'));
+  const block = INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$');
+  const run = (gpu: string, rc: number) => {
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nstage() { :; }; bash() { echo "bash $*"; return ${rc}; }\n${block}echo went on`], { env: { PT_GPU_PREP: gpu } });
+    return [r.exitCode, r.stdout.toString()];
+  };
+  expect(run('1', 0)).toEqual([0, 'bash infra/gpu-scrub/build-image.sh\nwent on\n']);
+  expect(run('1', 1)).toEqual([1, 'bash infra/gpu-scrub/build-image.sh\n']); // no image, no GPU host
+  expect(run('0', 1)).toEqual([0, 'went on\n']);
+});
+
 test('--gpu refused on a uid range that is not ours alone changes nothing; the check runs again before the GPU prep', () => {
   const cut = (from: number, to: string) => INSTALL.slice(from, INSTALL.indexOf(to, from) + to.length).replaceAll('\\$', '$').replaceAll('\\\\', '\\');
   const earlyAt = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then'), bootstrap = INSTALL.indexOf('bash infra/01-bootstrap.sh');

@@ -1409,6 +1409,13 @@ fi
 # routinely lose it via git/rsync/tar permission quirks.
 stage "5/10 hardening verify (lenient)"
 PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox bash infra/02-verify.sh || true
+# GPU hosts: the image the host-agent clears GPU memory with between tenants. On
+# this host, because it holds NVIDIA's driver, and after the guest kernel, which
+# the driver must match. The agent offers no GPU without it, so no image, no host.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "5b/10 GPU memory scrub image (takes some minutes)"
+  bash infra/gpu-scrub/build-image.sh
+fi
 
 ${vsockStage}# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later

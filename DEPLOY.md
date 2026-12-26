@@ -475,19 +475,36 @@ host, which this does not manage. Use PCIe cards.
 ### 2. Clear GPU memory between tenants
 
 When a sandbox stops, its GPU is reset by the kernel before anyone else can get
-it. A PCI reset does not promise to clear the card's memory. Set a command that
-does, and the agent runs it after every reset with the PCI address as its only
-argument. If it fails, or takes over a minute, the GPU is quarantined:
+it. A PCI reset does not promise to clear the card's memory, so the agent clears
+it: it starts a small VM of its own with that GPU, whose driver writes all the
+memory CUDA hands out, reads all of it back and reports. The GPU is reset once
+more and is free. If anything about that fails, or it takes over a minute, the
+GPU is quarantined: offered to nobody until the agent restarts, with the reason
+in the log and on the host's page. At most 4 GPUs are cleared at a time, each with 2 GiB of RAM.
+
+The VM boots `/var/platinum/data/builds/gpu-scrub.ext4`. `/install.sh --gpu` and
+every host deploy build it on the host, which needs the Ubuntu archive and some
+minutes. On a host set up by hand, and after a change of the guest kernel:
+
+```
+sudo bash /opt/platinum/infra/gpu-scrub/build-image.sh
+sudo systemctl restart platinum-host-agent
+```
+
+**Without that image every GPU is quarantined.** What it does not cover: memory
+the card's firmware and driver keep for themselves, which CUDA never hands out.
+A tenant who leaves a card in MIG mode gets it quarantined: turn MIG off by hand.
+
+To clear memory your own way, name a command. The agent then runs it instead of
+the VM, with the PCI address as its only argument, and quarantines the GPU if it
+fails or takes over a minute:
 
 ```
 PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env
 ```
 
 Step 5 marks a card's memory as one tenant and looks for the marks as the next.
-Marks found: the host needs this command. None found: the next tenant's CUDA
-programs cannot read them, which does not prove that the memory was cleared. A
-tenant is root in its sandbox and could load a driver that reads it raw. Set the
-command before you serve tenants that do not trust each other.
+Run it once on every new model of card.
 
 ### 3. Build the template
 

@@ -30,6 +30,8 @@ func newGPUTree(t *testing.T) *gpuTree {
 	t.Setenv("PT_GPU_SCRUB_CMD", "")
 	prevRoot := dataRoot
 	dataRoot = g.root // the devices' locks
+	prevScrub := scrubGPUInVM
+	scrubGPUInVM = func(*gpuDevice, *os.File) error { return nil } // gpu_scrub_vm_test.go has the real one
 	prev := []any{gpuSysfs, gpuVFIODir, gpuProcRoot, gpuGroupBusy, gpuPoll, gpuRetryPause, gpuDevices}
 	gpuLaunchErr = nil
 	prevRead, prevWrite := chACLRead, chACLWrite
@@ -55,7 +57,7 @@ func newGPUTree(t *testing.T) *gpuTree {
 		})
 		gpuSysfs, gpuVFIODir, gpuProcRoot = prev[0].(string), prev[1].(string), prev[2].(string)
 		gpuGroupBusy, gpuPoll, gpuRetryPause = prev[3].(func(string) bool), prev[4].(time.Duration), prev[5].(time.Duration)
-		gpuDevices, dataRoot = prev[6].([]*gpuDevice), prevRoot
+		gpuDevices, dataRoot, scrubGPUInVM = prev[6].([]*gpuDevice), prevRoot, prevScrub
 		chACLRead, chACLWrite, gpuLaunchErr = prevRead, prevWrite, nil
 	})
 	for _, d := range []string{"/sys/bus/pci/drivers/vfio-pci", "/sys/bus/pci/drivers/nvidia", "/vfio", "/proc"} {
@@ -707,7 +709,7 @@ func TestGPUFixtureIgnoresTheMachine(t *testing.T) {
 	g := newGPUTree(t)
 	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
 	startGPUs()
-	waitGPU(t, "A free, unscrubbed", func() bool { return gpuStateOf(gpuA) == "free" })
+	waitGPU(t, "A free", func() bool { return gpuStateOf(gpuA) == "free" })
 }
 
 // Many sandboxes racing for few devices: no device is ever in two hands.

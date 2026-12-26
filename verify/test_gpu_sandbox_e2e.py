@@ -242,7 +242,7 @@ class Script(unittest.TestCase):
             "no device": "exactly 1 GPU", "empty nvidia-smi": "nvidia-smi answered ''", "no cuda device": "same 1 GPU",
             "wrong answer": "at the same time: right answers", "wrong answer on one": "right answer in", "same card": "another card",
             "other host": "0 hypervisors", "other 503": "resource gpu", "disk lost": "disk is intact", "start fails": "/start → HTTP 503",
-            "no usage": "GPU-seconds", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
+            "no usage": "GPU-seconds", "residue": "memory scrub does not work", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
             "stop leaves the vm": "is left after its stop", "delete leaves the vm": "is left after its delete",
             "kill leaks a gpu": "is failed-start", "stop leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",

@@ -718,7 +718,7 @@ class Run:
         found = sum(r["marked"] for r in rows)
         if found:
             self.check("tenant B's CUDA program finds nothing of tenant A's", False,
-                       f"{found} of tenant A's records: this host needs PT_GPU_SCRUB_CMD (DEPLOY.md, GPU support)")
+                       f"{found} of tenant A's records: the host's memory scrub does not work (DEPLOY.md, GPU support)")
         elif ok and covered(rows, "tenant B read"):
             self.check("tenant B's CUDA program finds nothing of tenant A's", True)
         print("    What this shows: memory that CUDA hands to the next tenant, not cleared by it, holds none of the last tenant's marks.")

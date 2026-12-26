@@ -1,0 +1,230 @@
+package main
+
+// Clearing a GPU's memory between tenants, with a VM of our own.
+//
+// A PCI reset does not promise to clear device memory. So after its reset a
+// device goes to a short-lived VM that holds NVIDIA's driver and one program
+// (infra/gpu-scrub): it writes all the memory CUDA will hand out, reads all of it
+// back, prints a receipt and powers off. Only that receipt, checked here, makes
+// the device free. No image, a crash, a timeout, too little memory covered:
+// each quarantines it.
+//
+// The driver never runs on the host, and a scrub VM is confined as a tenant's is:
+// a uid of its own that may open this one device, no capabilities, a scope with a
+// memory cap, no network and no API socket. It is nobody's sandbox, though, and
+// the scans that adopt, count or kill hypervisors go by the program's name or by
+// its --api-socket. It has another name and no such flag.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	gpuScrubCPUs   = 2 // one per reader thread
+	gpuScrubRamMb  = 2048
+	gpuScrubPrefix = "PT-GPU-SCRUB "
+	// The name a scrub VM's hypervisor runs under. At most 15 bytes: the kernel
+	// cuts a process name there.
+	gpuScrubProgram = "pt-gpu-scrub-vm"
+	// What CUDA itself may hold of a device that is otherwise empty.
+	gpuScrubOverhead = 1 << 30
+)
+
+// gpuScrubSlots bounds how many scrub VMs run at once, so a host that lets go of
+// all its GPUs together does not lose 2 GiB of RAM for each.
+var gpuScrubSlots = make(chan struct{}, 4)
+
+func gpuScrubImage() string { return filepath.Join(dataRoot, "builds", "gpu-scrub.ext4") }
+
+// gpuScrubReceipt is what pt-gpu-scrub.c prints; sizes in bytes.
+type gpuScrubReceipt struct {
+	OK       bool   `json:"ok"`
+	Error    string `json:"error"`
+	Device   string `json:"device"`
+	UUID     string `json:"uuid"`
+	Total    uint64 `json:"total"`
+	Free     uint64 `json:"free"`
+	Scrubbed uint64 `json:"scrubbed"`
+	Verified uint64 `json:"verified"`
+	Ms       int64  `json:"ms"`
+}
+
+// scrubGPUInVM clears the device's memory in a scrub VM. A var: the pool's own
+// tests have no hypervisor.
+//
+// The VM inherits the device's lock, as an operator's command does: should this
+// agent stop, the next one ends the VM (endOrphanScrubVMs) and touches the device
+// only once it is gone. With no next agent its scope ends it.
+var scrubGPUInVM = func(d *gpuDevice, lock *os.File) error {
+	gpuMu.Lock()
+	err := gpuLaunchErr
+	gpuMu.Unlock()
+	if err != nil {
+		return err // no VM can be given a GPU here, this one neither
+	}
+	if _, err := os.Stat(gpuScrubImage()); err != nil {
+		return fmt.Errorf("no scrub image (%w): run /opt/platinum/infra/gpu-scrub/build-image.sh as root, then restart the host agent", err)
+	}
+	gpuScrubSlots <- struct{}{}
+	defer func() { <-gpuScrubSlots }()
+
+	name := "gpu-scrub-" + d.bdf
+	args := gpuScrubArgs(d.bdf)
+	gpuMu.Lock()
+	d.owner = name // what lets the launch below into the device (grantGPUs)
+	gpuMu.Unlock()
+	defer func() {
+		gpuMu.Lock()
+		d.owner = ""
+		gpuMu.Unlock()
+	}()
+	id, err := chPerVMPrepareLaunch(name, args)
+	if err != nil {
+		return err
+	}
+	// Whatever way this ends the uid is done: the reconcile kills anything still
+	// running as it and takes its access back.
+	defer chUIDs.launchFailed(id.UID)
+	exe, err := gpuScrubExec(id, args)
+	if err != nil {
+		return err
+	}
+
+	// The guest's console is the hypervisor's stdout, apart from its own messages:
+	// one of those in the middle of the receipt would spoil it.
+	var console, messages tailBuffer
+	cmd, err := startScoped(name, func() *exec.Cmd {
+		c := gpuScrubCmd(name, append(exe, args...))
+		c.Stdout, c.Stderr = &console, &messages
+		c.ExtraFiles = []*os.File{lock}
+		c.WaitDelay = 5 * time.Second
+		return c
+	}, nil)
+	if err != nil {
+		return err
+	}
+	chUIDs.bindPID(id.UID, cmd.Process.Pid)
+	timeout := time.AfterFunc(gpuScrubTimeout, func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	err = cmd.Wait()
+	if !timeout.Stop() {
+		err = fmt.Errorf("not done after %s", gpuScrubTimeout)
+	}
+	r, rerr := readGPUScrubReceipt(console.String(), d.model)
+	if err = errors.Join(err, rerr); err != nil {
+		// Here, not in the error: that goes to the control plane, which takes 500 bytes.
+		log.Printf("[gpu] %s scrub VM failed: %v; its console ends %q; its hypervisor said %q", d.bdf, err,
+			tailString(strings.TrimSpace(console.String()), 2000), tailString(strings.TrimSpace(messages.String()), 1000))
+		return err
+	}
+	log.Printf("[gpu] %s memory cleared: %d of %d MiB written and read back in %d ms (%s)",
+		d.bdf, r.Verified>>20, r.Total>>20, r.Ms, r.UUID)
+	return nil
+}
+
+// endOrphanScrubVMs kills the scrub VMs an earlier agent left. Their receipts have
+// no reader, and the devices are scrubbed again.
+func endOrphanScrubVMs() {
+	ents, _ := os.ReadDir(gpuProcRoot)
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		if comm, ok := procCommAt(gpuProcRoot, e.Name()); ok && comm == gpuScrubProgram {
+			log.Printf("[gpu] ending an earlier agent's scrub VM (pid %d)", pid)
+			chUIDKill(pid)
+		}
+	}
+}
+
+// readGPUScrubReceipt finds the one receipt on the console and returns an error
+// unless it says that this device's memory was cleared.
+func readGPUScrubReceipt(console, model string) (r gpuScrubReceipt, err error) {
+	found := 0
+	for _, line := range strings.Split(console, "\n") {
+		if body, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), gpuScrubPrefix); ok {
+			found++
+			if err := json.Unmarshal([]byte(body), &r); err != nil {
+				return r, fmt.Errorf("unreadable receipt: %w", err)
+			}
+		}
+	}
+	switch {
+	case found != 1:
+		return r, fmt.Errorf("%d receipts, want 1", found)
+	case !r.OK:
+		return r, errors.New(r.Error)
+	case r.Device != model:
+		return r, fmt.Errorf("the receipt is for a %q, this is a %s", r.Device, model)
+	case r.Scrubbed == 0 || r.Verified != r.Scrubbed || r.Scrubbed > r.Total || r.Scrubbed > r.Free:
+		return r, fmt.Errorf("the receipt does not add up: %+v", r)
+	case r.Scrubbed < r.Free-r.Free/100 || r.Total-r.Scrubbed > gpuScrubOverhead+r.Total/100:
+		return r, fmt.Errorf("only %d MiB cleared of %d (%d could be allocated)", r.Scrubbed>>20, r.Total>>20, r.Free>>20)
+	}
+	return r, nil
+}
+
+// gpuScrubArgs is the VM: the fleet's guest kernel, the image read-only as its
+// root, the one device, and a console.
+func gpuScrubArgs(bdf string) []string {
+	args := []string{
+		"--kernel", canonicalKernelPath(),
+		// Warnings and worse, so a driver that fails says why above the receipt.
+		"--cmdline", "console=ttyS0 loglevel=5 root=/dev/vda ro rootfstype=ext4 panic=0 clocksource=kvm-clock init=/usr/sbin/pt-gpu-scrub",
+		"--cpus", gpuCPUsArg(chCPUsArg(gpuScrubCPUs, nil), 1),
+		"--memory", chMemoryArg(gpuScrubRamMb, nil),
+		"--disk", "path=" + gpuScrubImage() + ",readonly=on,image_type=raw",
+		"--serial", "tty", "--console", "off",
+	}
+	return append(args, gpuDeviceArgs([]string{bdf})...)
+}
+
+// gpuScrubExec is what goes in front of args: the pin limit, the privilege drop,
+// and the hypervisor under gpuScrubProgram.
+func gpuScrubExec(id *chVMIdentity, args []string) ([]string, error) {
+	bin, err := capFreeCH()
+	if err != nil {
+		return nil, err
+	}
+	link := filepath.Join(filepath.Dir(bin), gpuScrubProgram)
+	if err := os.Symlink(filepath.Base(bin), link); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	return withPinLimit(append(chPrivDropPrefixAs(id), link), args, gpuScrubRamMb), nil
+}
+
+// gpuScrubCmd runs argv in a scope of its own, one that ends by itself should no
+// agent be left to end it.
+func gpuScrubCmd(name string, argv []string) *exec.Cmd {
+	if useSystemdRun() {
+		unit := fmt.Sprintf("pt-%s-%d", name, time.Now().UnixNano())
+		scope := append(vmScopeArgs(unit, gpuScrubCPUs, gpuScrubRamMb),
+			fmt.Sprintf("--property=RuntimeMaxSec=%d", int(gpuScrubTimeout.Seconds())+15), "--property=TimeoutStopSec=5")
+		argv = append(append(append([]string{"systemd-run"}, scope...), "--"), argv...)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = sandboxChildProcessEnv()
+	return cmd
+}
+
+// tailBuffer keeps the last 64 KiB written to it.
+type tailBuffer struct{ buf bytes.Buffer }
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.buf.Write(p)
+	b.buf.Next(max(0, b.buf.Len()-64<<10))
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string { return b.buf.String() }
