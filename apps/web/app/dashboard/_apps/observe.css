@@ -51,6 +51,20 @@ html.pt-boot-light .ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color:
 .ob-none { display: flex; flex-direction: column; gap: 14px; padding: 48px 16px; text-align: center; font-family: var(--font-sans); font-size: 13px; color: var(--dx-muted); }
 .ob-none p { margin: 0; }
 
+.ob > section + section { margin-top: 36px; }
+.ob-requests { transition: opacity 150ms ease; }
+.ob-requests[aria-busy='true'] { opacity: .55; }
+.ob-requests > .ap-chart .ap-plot { height: 190px; }
+/* The time read out is under the chart, so that the caption keeps its one row. */
+.ob-requests .ap-chart { position: relative; }
+.ob-requests figcaption { height: 22px; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
+.ob-requests .ap-chart-t { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); font-size: 11px; color: var(--dx-text); }
+.ob-charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px 32px; margin-top: 24px; }
+.ob-note { margin: 12px 0 0; font-size: 13px; color: var(--dx-muted); }
+.ob-note.ob-skipped { color: var(--dx-orange); }
+.ob[data-only] .ob-box:not([data-empty]) { height: max(360px, calc(100dvh - 400px)); }
+
+@media (max-width: 1199px) { .ob-charts { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 767px) {
   .ob-bar > .ui-segmented { width: 100%; }
   .ob-bar > .ui-segmented > .ui-segment { flex: 1; justify-content: center; padding: 0 4px; }

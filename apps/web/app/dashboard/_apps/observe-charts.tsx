@@ -1,0 +1,64 @@
+'use client';
+
+// The visits to an app over time, as our proxy saw them: how long the app took, how many came, how many failed and what
+// they carried. The charts read out the same moment. A static site has these too: no VM is asked for them.
+
+import { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/feedback';
+import { axisTop, fmtAt, fmtBytes, fmtMs, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
+import { Chart } from './chart';
+import { useSaved } from './use-saved';
+
+const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
+export const OVER: Record<Range, string> = { '1h': 'last hour', '6h': 'last 6 hours', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days' };
+
+/** With `on` false nothing is asked. `off`: this API has no such numbers. */
+export function useRequests(app: string, range: Range, vm: string, on: boolean) {
+  const { data, asking, problem, reload } = useSaved(JSON.stringify(['requests', app, range, vm]), on ? () => requestsPath(app, range, vm) : null, visits, () => EVERY[range]);
+  return { data, asking, problem, reload, off: !on || (problem?.kind === 'off' && !data) };
+}
+
+const many = (n: number) => (n < 10_000 ? n.toLocaleString() : Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n));
+const share = (v: number) => v > 0 && v < 0.05 ? '<0.1%' : `${v > 0 && v < 10 ? +v.toFixed(1) : Math.round(v)}%`;
+const errors = (n: number) => `${many(n)} ${n === 1 ? 'error' : 'errors'}`;
+const rate = (p: { requests: number; errors: number }) => (p.requests ? (100 * p.errors) / p.requests : null);
+const stepOf = (ms: number) => (ms >= 3_600_000 ? `${ms / 3_600_000} h` : `${ms / 60_000} min`);
+const most = (points: Visit[], ...of: Array<(p: Visit) => number | null>) => Math.max(0, ...points.flatMap((p) => of.map((f) => f(p) ?? 0)));
+
+export function RequestCharts({ data, asking, problem, reload, range, picked, onPick }: { data?: Visits; asking: boolean; problem: Problem | null; reload: () => void; range: Range; picked?: Span | null; onPick?: (s: Span) => void }) {
+  const [at, setAt] = useState<number | null>(null);
+  if (!data) {
+    if (asking) return <section aria-label="Requests" aria-busy><Skeleton height={236} /><div className="ob-charts"><Skeleton height={158} /><Skeleton height={158} /><Skeleton height={158} /></div></section>;
+    return <section aria-label="Requests"><Unread problem={problem} what="Requests" reload={reload} /></section>;
+  }
+  const { points, total, capped, from, to } = data, now = points.at(-1), per = `in ${stepOf(data.step)}`;
+  const shared = { points, from, to, over: OVER[range], at, onAt: setAt, picked, onPick, marks: data.releases.map((r) => ({ t: r.t, label: `#${r.number}` })) };
+  // The step that is still running has counted only a part: drawn, it would look like a drop.
+  const counted = now && points.length > 1 && now.t + data.step > to ? points.slice(0, -1) : points;
+  return (
+    <section aria-label="Requests" className="ob-requests" aria-busy={asking}>
+      <Chart {...shared} named label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
+        series={[{ label: 'p95', value: (p) => p.p95 }, { label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p99', look: 'dashed', value: (p) => p.p99 }]} />
+      <div className="ob-charts">
+        <Chart {...shared} points={counted} label="Requests" fmt={many} max={axisTop(most(points, (p) => p.requests), 10)} whole={{ values: [total.requests] }}
+          series={[{ value: (p) => p.requests }]} note={(p) => per + (p.wakes ? `, ${many(p.wakes)} woke the app` : '')} />
+        <Chart {...shared} label="Error rate" fmt={share} max={Math.min(100, axisTop(most(points, rate), 5))} whole={{ values: [rate(total)], note: errors(total.errors) }}
+          series={[{ value: rate }]} note={(p) => errors(p.errors)} />
+        <Chart {...shared} points={counted} label="Traffic" fmt={fmtBytes} max={axisTop(most(points, (p) => p.out, (p) => p.in), 1000)} whole={{ values: [points.reduce((n, p) => n + p.out, 0), points.reduce((n, p) => n + p.in, 0)] }}
+          series={[{ label: 'out', value: (p) => p.out }, { label: 'in', look: 'quiet', value: (p) => p.in }]} />
+      </div>
+      {capped && <p className="ob-skipped ob-note">{many(capped.requests)} requests were not counted, {fmtAt(capped.since, to)} to {fmtAt(capped.until, to)}.</p>}
+      {problem && <p className="ob-note" role="status">{problem.says}</p>}
+    </section>
+  );
+}
+
+/** Why there is nothing to draw. */
+export function Unread({ problem, what, reload }: { problem: Problem | null; what: string; reload: () => void }) {
+  return (
+    <div className="ap-nodata">{problem?.kind === 'down' ? `${what} are not available right now. Trying again…` : problem?.says}
+      {problem?.kind === 'failed' && <Button size="sm" className="ml-3" onClick={reload}>Try again</Button>}
+    </div>
+  );
+}
