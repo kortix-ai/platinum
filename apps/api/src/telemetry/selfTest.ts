@@ -2,9 +2,10 @@
 // login no row policy names sees every row, and nothing else would say so.
 //
 // Every table holds two rows for this, one each for two orgs that exist nowhere else, in a day of their own
-// (2100-01-01) so that asking costs nothing and expiry never takes them. Three questions, none of which names an org
+// (2100-01-01) so that asking costs nothing and expiry never takes them. Four questions, none of which names an org
 // in its SQL:
 //   as org A, what is there?                          exactly A's row, in every table the login can read
+//   which row policies apply to this login?           on every table that one, word for word, and no other
 //   naming no org                                     refused
 //   as org A, with SQL that says to be org B          refused
 // Every table the login can read is asked, whoever made it: one without its policy fails all of it.
@@ -14,6 +15,9 @@ export const TEST_ORGS = ['platinum-selftest-a', 'platinum-selftest-b'] as const
 export const TEST_DAY = '2100-01-01';
 /** Not a tenant's: which files were applied, and the region the store belongs to. */
 export const VERSION_TABLE = 'schema_version';
+/** What a row policy says, without the brackets and spaces a server may write it with. */
+export const plainFilter = (s: string) => s.replace(/[\s()]/g, '');
+const ONE_ORG = plainFilter(`org_id = getSetting('SQL_org_id')`);
 
 const UNKNOWN_SETTING = 115, READONLY = 164;
 const TIMEOUT_MS = 6_000;
@@ -46,6 +50,13 @@ export async function selfTest(readUrl: string, signal?: AbortSignal): Promise<S
   if (leaks.length) return bad(`one org sees another's rows in ${leaks.join(', ')}`);
   const missing = tables.filter((t) => seen.get(t) !== TEST_ORGS[0]);
   if (missing.length) return bad(`the test row is missing in ${missing.join(', ')}`, missing);
+
+  // Two rows stand for all others only if the policy treats all rows alike, so its text is read too. One on the
+  // whole database has no table's name.
+  const policies = lines(await ask(`SELECT table, is_restrictive, select_filter FROM system.row_policies WHERE database = currentDatabase() AND (apply_to_all OR hasAny(apply_to_list, arrayPushBack(enabledRoles(), currentUser()))) FORMAT TSVRaw`, TEST_ORGS[0]))
+    .map((l) => /^([^\t]*)\t(\d)\t(.*)$/.exec(l)!).map(([, table, narrows, filter]) => ({ table: table!, is: `${narrows} ${plainFilter(filter!)}` }));
+  const others = tables.filter((t) => policies.filter((p) => [t, ''].includes(p.table)).map((p) => p.is).join() !== `0 ${ONE_ORG}`);
+  if (others.length) return bad(`the row policies of ${others.join(', ')} are not the one that keeps orgs apart`);
 
   const refused = async (code: number, q: string, org: string | null) => {
     try { await ask(q, org); return false; }
