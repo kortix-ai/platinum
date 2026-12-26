@@ -9,16 +9,16 @@ giga.load_checks()
 
 
 class PreferHostsCheck(unittest.TestCase):
-    def test_registered_serial_heavy_fleet(self):
+    def test_registered_serial_destructive_fleet(self):
         c = REGISTRY["placement.sandbox_prefer_hosts"]
         self.assertTrue(c.serial)
-        self.assertEqual(c.cost, "heavy")
+        self.assertEqual(c.cost, "destructive")
         self.assertIn("fleet", c.needs)
 
     def test_lone_check_registered_and_its_shape_misses_the_snapshot(self):
         c = REGISTRY["placement.sandbox_prefer_hosts_lone"]
         self.assertTrue(c.serial)
-        self.assertEqual(c.cost, "heavy")
+        self.assertEqual(c.cost, "destructive")
         self.assertIn("fleet", c.needs)
         # The lane's kortix-twin minimum (4 vCPU / 8 GB, its warm snapshot's shape) gets 1 GiB more.
         self.assertEqual(lone_shape((4, 8192, 20)), (4, 9216, 20))
