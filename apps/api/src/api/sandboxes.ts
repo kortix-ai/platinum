@@ -11849,9 +11849,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A hot-paused box's start goes out behind its claim booking nothing (prepareHotResidentTerminal). One this
     // path cannot publish that way (a volume, a worker, its address refused, ...): /resume's own way, before
     // anything is claimed.
-    const terminal = hotFast
-      ? (is(db, PgDatabase) ? await prepareHotResidentTerminal(sbx).catch(() => undefined) : undefined)
-      : is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
+    const terminal = is(db, PgDatabase)
+      ? await (hotFast ? prepareHotResidentTerminal(sbx) : prepareResidentTerminal(sbx)).catch(() => undefined) : undefined;
     if (hotFast && !terminal) { hotResumeFastCounts.noTerminal++; return hotOwnWay(); }
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
