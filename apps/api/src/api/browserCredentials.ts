@@ -85,9 +85,28 @@ export const NOT_ENABLED = { error: 'saved logins are not enabled for this organ
 export const credentialsOn = (auth: AuthCtx) => credentialsEnabled(auth.orgId, auth.role === 'admin');
 const gate = (c: any, next: () => Promise<void>) => (credentialsOn(c.get('auth')) ? next() : c.json(NOT_ENABLED, 404));
 
+export function canManageBrowserCredentials(auth: AuthCtx): boolean {
+  if (auth.role === 'admin') return true;
+  if (auth.role === 'host' || auth.role === 'cache') return false;
+  if ((auth.orgRole || auth.userId) && auth.orgRole !== 'owner' && auth.orgRole !== 'admin') {
+    return false;
+  }
+  return true;
+}
+
+const requireSecretsManager = (c: any) => {
+  const auth = c.get('auth') as AuthCtx;
+  if (!canManageBrowserCredentials(auth)) {
+    return c.json({ error: 'owner or admin role required to manage saved logins', code: 'forbidden' }, 403);
+  }
+  return null;
+};
+
 export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .use('*', gate)
   .post('/', async (c) => {
+    const denied = requireSecretsManager(c);
+    if (denied) return denied;
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
       await audit(c, 'browser.credential_create', on(null, false));
@@ -110,6 +129,8 @@ export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }
   .get('/:id', (c) => answer(c, () => getCredential(c.get('auth'), c.req.param('id'))))
 
   .patch('/:id', async (c) => {
+    const denied = requireSecretsManager(c);
+    if (denied) return denied;
     const id = c.req.param('id');
     const parsed = UpdateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
@@ -131,6 +152,8 @@ export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }
   })
 
   .delete('/:id', async (c) => {
+    const denied = requireSecretsManager(c);
+    if (denied) return denied;
     const id = c.req.param('id');
     const res = await answer(c, () => deleteCredential(c.get('auth'), id));
     const out = await body(res);

@@ -2,6 +2,7 @@
 Description=Platinum shared-volume metad (FoundationDB) failure alert
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/fdb-box.env
 ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-sharedfs-metad-fdb

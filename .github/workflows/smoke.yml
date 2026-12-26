@@ -78,19 +78,23 @@ jobs:
 
       - name: Configure SSH to the control plane node(s)
         if: inputs.want_version != ''
+        env:
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ steps.target.outputs.known }}
+          TARGET_HOSTS: ${{ steps.target.outputs.hosts }}
         run: |
-          [ -n "${{ secrets.CP_DEPLOY_SSH_KEY }}" ] || {
+          [ -n "$DEPLOY_KEY" ] || {
             echo "::error::CP_DEPLOY_SSH_KEY is required for a version check"; exit 1;
           }
-          [ -n "${{ steps.target.outputs.known }}" ] || {
+          [ -n "$KNOWN_HOSTS" ] || {
             echo "::error::CP_KNOWN_HOSTS is required for a version check"; exit 1;
           }
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/cp_deploy
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/cp_deploy
           chmod 600 ~/.ssh/cp_deploy
-          printf '%s\n' "${{ steps.target.outputs.known }}" >> ~/.ssh/known_hosts
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
           : > ~/.ssh/config
-          for pair in ${{ steps.target.outputs.hosts }}; do
+          for pair in $TARGET_HOSTS; do
             alias="${pair%%=*}"; addr="${pair#*=}"
             usr=ubuntu; case "$addr" in *@*) usr="${addr%%@*}"; addr="${addr#*@}";; esac
             printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n  BatchMode yes\n' "$alias" "$addr" "$usr" >> ~/.ssh/config

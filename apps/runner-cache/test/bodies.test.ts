@@ -10,7 +10,8 @@
 import { afterEach, expect, test } from 'bun:test';
 import { rmSync } from 'node:fs';
 import { hs256Verifier, StaticBindings } from '../src/auth.ts';
-import { createRunnerCache, PASSTHROUGH_MAX, TWIRP_MAX } from '../src/server.ts';
+import { BLOCKLIST_MAX, createRunnerCache, PASSTHROUGH_MAX, TWIRP_MAX } from '../src/server.ts';
+import { Store, StoreError } from '../src/store.ts';
 import { TWIRP_PREFIX } from '../src/twirp.ts';
 import { acPush, binding, mintToken, TEST_JWT_SECRET, tmp, URL_KEY, VM_MAIN } from './helpers.ts';
 
@@ -143,4 +144,26 @@ test('bodies held at once are bounded for every caller together: past the budget
   await Bun.sleep(100);
   const after = await raw(port, [`POST ${path} HTTP/1.1`, 'host: 127.0.0.1', 'content-length: 2', 'connection: close'].join('\r\n'), Buffer.from('{}'));
   expect(after).toMatchObject({ status: 200 });
+});
+
+test('staging cumulative blocks beyond maxEntryBytes is rejected with 413', async () => {
+  const dir = tmp();
+  const store = new Store({ dir, maxEntryBytes: 1024 });
+  stops.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const mkBody = (n: number) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(n)); c.close(); } });
+  expect(await store.putBlock('u1', 'blk-1', mkBody(600), 600)).toBe(600);
+  // Retrying the same block id replaces its budget cleanly.
+  expect(await store.putBlock('u1', 'blk-1', mkBody(600), 600)).toBe(600);
+  // A second distinct block pushing cumulative staged bytes past maxEntryBytes is refused.
+  let err: unknown;
+  try {
+    await store.putBlock('u1', 'blk-2', mkBody(600), 600);
+  } catch (e) { err = e; }
+  expect(err).toBeInstanceOf(StoreError);
+  expect((err as StoreError).status).toBe(413);
+});
+
+test('blocklist body cap is defined and bounded', () => {
+  expect(BLOCKLIST_MAX).toBeGreaterThan(0);
+  expect(BLOCKLIST_MAX).toBeLessThanOrEqual(8 * 1024 * 1024);
 });

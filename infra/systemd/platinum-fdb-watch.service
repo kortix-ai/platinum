@@ -4,6 +4,7 @@ Description=Platinum FoundationDB watch (status json essentials and alerts; infr
 After=foundationdb.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # PT_SENTRY_DSN / PT_ONFAILURE_URL (the alert destinations) and
 # PT_FDB_PRIVATE_IP (to tell whether this box holds the cluster controller)

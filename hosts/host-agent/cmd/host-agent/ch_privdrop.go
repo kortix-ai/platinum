@@ -238,8 +238,8 @@ func chExecArgvAs(id *chVMIdentity) []string {
 			log.Printf("[host-agent] CH launch as uid %d: no capability-free copy of %s (%v); this launch will fail rather than run undropped", id.UID, chPrivDropSource, err)
 			return append(drop, chBinary)
 		}
-		log.Printf("[host-agent] CH privilege drop SKIPPED for this launch: no capability-free copy of %s: %v", chPrivDropSource, err)
-		return []string{chBinary}
+		log.Printf("[host-agent] CH privilege drop FAILED CLOSED for this launch: no capability-free copy of %s (%v); refusing undropped root launch", chPrivDropSource, err)
+		return append(drop, chBinary)
 	}
 	return append(drop, bin)
 }

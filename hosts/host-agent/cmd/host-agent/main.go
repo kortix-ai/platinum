@@ -697,35 +697,34 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	}
 	var b strings.Builder
 	b.WriteString(body)
-	// Stage the env contents on the host filesystem — debugfs `write` copies
-	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
-	// the sandbox lifecycle.
-	stagedPath := filepath.Join(jailDir, "env")
-	// Ensure the jail dir exists rather than assuming it. It IS created earlier
-	// in the create path (MkdirAll at the top of spawnVM), ~78 lines up — but on
-	// 2026-08-09 prod produced a run of
-	//
-	//   [failed_start] inject boot environment: stage env file:
-	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
-	//
-	// which means it was gone by the time we got here. The host was churning
-	// through failed creates at load 29 with sandboxes stuck in provisioning, so
-	// the likely author is a cleanup from a PREVIOUS attempt on the same sandbox
-	// removing the directory out from under the current one — the same shape as
-	// the CAS temp-file race fixed today.
-	//
-	// Re-creating is unconditionally safe: MkdirAll on an existing directory is
-	// a no-op, and the alternative is that a whole sandbox create dies because a
-	// directory we are about to write into went missing. This does not fix the
-	// race — the concurrent RemoveAll is still wrong and worth hunting — it
-	// stops that race from costing a customer their sandbox.
 	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
 	}
-	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
+	// Stage the env contents in a root-only sibling directory outside jailDir
+	// (sibling of vms/) so a compromised VMM owning jailDir cannot plant a
+	// symlink at <jail>/env to redirect root writes onto an arbitrary host file.
+	stageDir := filepath.Join(filepath.Dir(filepath.Dir(jailDir)), ".env-stage")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		return fmt.Errorf("stage env file: mkdir stage dir: %w", err)
+	}
+	_ = os.Chmod(stageDir, 0o700)
+	sf, err := os.CreateTemp(stageDir, "env-*")
+	if err != nil {
 		return fmt.Errorf("stage env file: %w", err)
 	}
+	stagedPath := sf.Name()
 	defer os.Remove(stagedPath)
+	if err := sf.Chmod(0o600); err != nil {
+		sf.Close()
+		return fmt.Errorf("stage env file: chmod: %w", err)
+	}
+	if _, err := sf.WriteString(b.String()); err != nil {
+		sf.Close()
+		return fmt.Errorf("stage env file: %w", err)
+	}
+	if err := sf.Close(); err != nil {
+		return fmt.Errorf("stage env file: close: %w", err)
+	}
 	// debugfs script: remove any prior file (idempotent — fresh overlay
 	// shouldn't have one, but pool-restore paths might), then write the
 	// staged file at /etc/pt-env. /etc always exists on every base image.
@@ -1507,8 +1506,8 @@ func main() {
 					continue
 				}
 				p := filepath.Join(dataRoot, "vms", e.Name(), "vsock.sock")
-				st, err := os.Stat(p)
-				if err != nil {
+				st, err := os.Lstat(p)
+				if err != nil || st.Mode()&os.ModeSocket == 0 {
 					continue
 				}
 				if st.Mode().Perm() != 0o660 {
@@ -1621,7 +1620,6 @@ func runSelfTestAndMarkReady() error {
 	builderCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
-		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var builderOk bool
 	for _, p := range builderCandidates {
@@ -2220,7 +2218,7 @@ func heartbeatLoop(ctx context.Context) {
 					if alive {
 						markBootReady(id) // a live box is permanently watchdog-exempt
 					}
-					pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: runtimeReason}}
+					pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: sanitizeGuestReason(runtimeReason)}}
 					if d != nil {
 						pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
 					}
@@ -3775,6 +3773,10 @@ func handle(ctx context.Context, c hostCommand) {
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if err := validateIdentifier("sandboxId", p.SandboxID); err != nil {
+			errMsg = fmt.Sprintf("archive: %v", err)
+			break
+		}
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
 		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
@@ -4194,6 +4196,10 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
 		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
+		if rerr := verifyRegularInJail(v.jailDir, "rootfs.ext4"); rerr != nil {
+			errMsg = fmt.Sprintf("backup rootfs check: %v", rerr)
+			break
+		}
 		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
 		// Cap concurrent archive+backup (shared gate) — a burst of captures must not
@@ -4611,7 +4617,12 @@ func handle(ctx context.Context, c hostCommand) {
 			p.SandboxID, s3Client.Bucket(), p.S3Key, nb, time.Since(t0).Milliseconds())
 		// Extract into a staging dir so we can validate before swapping into
 		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
-		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
+		stageDir, mkErr := os.MkdirTemp(bkDir, "restore-")
+		if mkErr != nil {
+			_ = os.Remove(bkPath)
+			errMsg = fmt.Sprintf("restore_from_backup stage dir: %v", mkErr)
+			break
+		}
 		// background=false: restore_from_backup is user-facing — the box does not
 		// come back until this rootfs is staged. Near-full speed, not the idle
 		// throttle that the 2026-10-13 idle-I/O change applied here (a co-resident
@@ -4781,6 +4792,18 @@ func handle(ctx context.Context, c hostCommand) {
 			TargetHost string `json:"targetHost"` // optional: ssh+rsync if non-empty
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if err := validateIdentifier("sandboxId", p.SandboxID); err != nil {
+			errMsg = fmt.Sprintf("transfer: %v", err)
+			break
+		}
+		if p.TargetPath == "" || !pathWithin(filepath.Clean(p.TargetPath), filepath.Join(dataRoot, "vms")) {
+			errMsg = fmt.Sprintf("transfer: invalid targetPath %q", p.TargetPath)
+			break
+		}
+		if p.TargetHost != "" && !validTransferHost(p.TargetHost) {
+			errMsg = fmt.Sprintf("transfer: invalid targetHost %q", p.TargetHost)
+			break
+		}
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
 		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
@@ -5812,10 +5835,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// Gate the chunk-upload (multi-GB rootfs → S3).
 		heavyOpsGate.acquire(true)
 		defer heavyOpsGate.release(true)
-		if p.TemplateID == "" || p.RootfsPath == "" {
-			errMsg = "chunkify: templateId + rootfsPath required"
-		} else if _, err := os.Stat(p.RootfsPath); err != nil {
-			errMsg = fmt.Sprintf("chunkify: rootfs %s not on this host: %v", p.RootfsPath, err)
+		if err := validateIdentifier("templateId", p.TemplateID); err != nil {
+			errMsg = fmt.Sprintf("chunkify: %v", err)
+		} else if p.RootfsPath == "" || !pathWithin(filepath.Clean(p.RootfsPath), filepath.Join(dataRoot, "templates")) {
+			errMsg = fmt.Sprintf("chunkify: rootfsPath %q outside templates dir", p.RootfsPath)
+		} else if st, err := os.Lstat(p.RootfsPath); err != nil || !st.Mode().IsRegular() {
+			errMsg = fmt.Sprintf("chunkify: rootfs %s not a regular file on this host: %v", p.RootfsPath, err)
 		} else if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra == nil {
 			errMsg = "chunkify: upload failed (S3 not configured or upload error — see host-agent logs)"
 			result = map[string]any{"templateId": p.TemplateID}
@@ -6372,10 +6397,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	var msFsck, msResize int64
 	grewTemplateClone := false // template_pregrow.go: scheduled below, after the journal
 	if diskGb > 0 {
-		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
+		targetBytes := int64(diskGb) * 1024 * 1024 * 1024
+		if fi, serr := os.Lstat(overlayPath); serr == nil && fi.Mode().IsRegular() && targetBytes > fi.Size() {
 			target := fmt.Sprintf("%dG", diskGb)
-			if out, err := exec.Command("truncate", "-s", target, overlayPath).CombinedOutput(); err != nil {
-				return "", fmt.Errorf("grow rootfs truncate %s: %w: %s", target, err, out)
+			if err := truncateRegularInJail(filepath.Dir(overlayPath), filepath.Base(overlayPath), targetBytes); err != nil {
+				return "", fmt.Errorf("grow rootfs truncate %s: %w", target, err)
 			}
 			// resize2fs is its OWN gate: it refuses a filesystem that needs
 			// checking ("Please run 'e2fsck -f' first") and changes nothing. So
@@ -8165,8 +8191,44 @@ func envOr(k, def string) string {
 // has duplicated it into the child, the parent copy should be closed
 // immediately. Waiting does not close a caller-supplied *os.File.
 func openLogShared(dir, name string) *os.File {
-	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	f, _ := openRegularInJail(dir, name, uint64(os.O_CREATE|os.O_APPEND|os.O_WRONLY), 0o644)
 	return f
+}
+
+// sanitizeGuestReason bounds and cleans untrusted guest-reported RuntimeReason
+// strings before forwarding them in heartbeats to the control plane.
+func sanitizeGuestReason(s string) string {
+	const maxLen = 256
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= maxLen {
+			break
+		}
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteRune(r)
+		} else if r == '\n' || r == '\t' {
+			b.WriteByte(' ')
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// validTransferHost checks that an rsync/ssh target host cannot inject flags
+// (no leading '-', whitespace, or shell/rsync delimiters).
+func validTransferHost(h string) bool {
+	if len(h) == 0 || len(h) > 253 || h[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':') {
+			return false
+		}
+	}
+	return true
 }
 
 func postJSON(path string, body, out any) error {
@@ -8554,7 +8616,7 @@ func diagnoseGuestBootFailure(jailDir string) string {
 	if jailDir == "" {
 		return ""
 	}
-	b, err := os.ReadFile(filepath.Join(jailDir, "console.log"))
+	b, err := readFileInJailCapped(jailDir, "console.log", 256<<10)
 	if err != nil || len(b) == 0 {
 		return ""
 	}
@@ -9445,11 +9507,11 @@ func restoreTarArgs(tarPath, destDir string, background bool) []string {
 		// Idle throttle — mirror of archiveTarArgs. ONLY for an extract nobody is
 		// waiting on: idle I/O class yields the disk entirely to co-resident boots,
 		// -T2 caps decompress CPU the same way the compress side is capped.
-		return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
+		return []string{"-n", "19", "ionice", "-c", "3", "tar", "--no-same-owner", "--no-same-permissions", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
 	}
 	// User-facing: best-effort (not idle) I/O at normal priority + all-core
 	// decompress + only a light nice. Fast for the waiting user, fair to boots.
-	return []string{"-n", "10", "ionice", "-c", "2", "-n", "4", "tar", "-I", "zstd -T0", "-xf", tarPath, "-C", destDir}
+	return []string{"-n", "10", "ionice", "-c", "2", "-n", "4", "tar", "--no-same-owner", "--no-same-permissions", "-I", "zstd -T0", "-xf", tarPath, "-C", destDir}
 }
 
 // transferRsyncArgs are the rsync arguments for a cross-host transfer of the

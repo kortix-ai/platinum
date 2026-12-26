@@ -18,7 +18,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import type { DeltaEvent, SessionEvent } from './protocol.ts';
 import { BlobError, MAX_BLOB_BYTES } from './blobs.ts';
-import { handleFiles } from './files.ts';
+import { handleFiles, readBoundedBody } from './files.ts';
 import type { Message } from './messages.ts';
 import { ClientError, type WorkerRuntime } from './runtime.ts';
 
@@ -84,10 +84,9 @@ export function createHandler(runtime: WorkerRuntime, token: string, opts: { ref
       return Response.json({ ...runtime.messages.page(before, limit, MESSAGES_PAGE_BYTES), last_event_seq: runtime.log.lastSeq });
     }
     if (req.method === 'POST' && url.pathname === '/v1/blobs') {
-      const declared = Number(req.headers.get('content-length') ?? 0);
-      if (declared > MAX_BLOB_BYTES) return json(413, { error: `over the ${MAX_BLOB_BYTES} bytes a blob may hold`, code: 'blob_too_large' });
       try {
-        const bytes = new Uint8Array(await req.arrayBuffer());
+        const bytes = await readBoundedBody(req, MAX_BLOB_BYTES);
+        if (bytes === null) return json(413, { error: `over the ${MAX_BLOB_BYTES} bytes a blob may hold`, code: 'blob_too_large' });
         if (!bytes.byteLength) return json(400, { error: 'the body is the blob, and it is empty', code: 'invalid_request' });
         return json(201, runtime.blobs.put(bytes, req.headers.get('content-type') || 'application/octet-stream'));
       } catch (e) {
@@ -108,7 +107,10 @@ export function createHandler(runtime: WorkerRuntime, token: string, opts: { ref
       return Response.json({ status: runtime.status, pending_event_ids: runtime.pendingEventIds, last_seq: runtime.log.lastSeq });
     }
     if (req.method === 'POST' && url.pathname === '/v1/events') {
-      const body: any = await req.json().catch(() => null);
+      const raw = await readBoundedBody(req, 16 * 1024 * 1024);
+      if (raw === null) return json(413, { error: 'events request body too large', code: 'payload_too_large' });
+      let body: any = null;
+      try { body = JSON.parse(new TextDecoder().decode(raw)); } catch { body = null; }
       if (!body || !Array.isArray(body.events) || body.events.length === 0 || body.events.length > 50) {
         return json(400, { error: 'body must be {"events": [...]} with 1 to 50 events', code: 'invalid_request' });
       }

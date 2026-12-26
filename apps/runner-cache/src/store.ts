@@ -80,6 +80,8 @@ export class Store {
   readonly maxEntryBytes: number;
   readonly s3: S3Tier | null;
   private log: (msg: string, fields?: Record<string, unknown>) => void;
+  /** Per-uploadId staged + in-flight block byte sizes, bounding total disk written before commit. */
+  private staged = new Map<string, { total: number; inFlight: number; items: Map<string, number> }>();
   /** Commit-path counters (exported as metrics). */
   readonly stats = { positionalCommits: 0, copiedCommits: 0, lateBlocks: 0 };
 
@@ -153,6 +155,11 @@ export class Store {
    */
   async create(a: Tenant & { ownerId: number; scope: string; key: string; version: string; leaseOwner: string; trusted: boolean; prov?: Provenance; now?: number }): Promise<Entry | null> {
     const now = a.now ?? Date.now();
+    const livePending = this.one<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM entries WHERE org_id = ? AND repo_id = ? AND state = 'pending' AND lease_exp > ?`,
+      [a.orgId, a.repoId, now],
+    )?.n ?? 0;
+    if (livePending >= 32) return null;
     const p = a.prov ?? {};
     const row = this.one<Entry>(`
       INSERT INTO entries (org_id, repo_id, owner_id, scope, key, version, state, upload_id, blob_id, lease_owner, lease_exp,
@@ -169,7 +176,10 @@ export class Store {
       p.headRepoId ?? null]);
     // A crashed writer's lease was taken over: its staged blocks are dead
     // (they belong to the old upload_id) and its finalize will find no row.
-    if (row?.prev_upload_id) rmSync(this.stagingDir(row.prev_upload_id), { recursive: true, force: true });
+    if (row?.prev_upload_id) {
+      this.staged.delete(row.prev_upload_id);
+      rmSync(this.stagingDir(row.prev_upload_id), { recursive: true, force: true });
+    }
     return row;
   }
 
@@ -181,18 +191,49 @@ export class Store {
 
   // ─── blob writes ─────────────────────────────────────────────────────────
 
-  private async writeAtomically(path: string, body: ReadableStream<Uint8Array> | null, expected: number | null): Promise<number> {
+  private stagedRec(uploadId: string) {
+    let rec = this.staged.get(uploadId);
+    if (!rec) { rec = { total: 0, inFlight: 0, items: new Map() }; this.staged.set(uploadId, rec); }
+    return rec;
+  }
+
+  private stagedBudget(uploadId: string, itemKey: string): number {
+    const rec = this.staged.get(uploadId);
+    if (!rec) return this.maxEntryBytes;
+    const existing = rec.items.get(itemKey) ?? 0;
+    return Math.max(0, this.maxEntryBytes - (rec.total - existing + rec.inFlight));
+  }
+
+  private reserveStaged(uploadId: string, itemKey: string, bytes: number): () => void {
+    const rec = this.stagedRec(uploadId);
+    const existing = rec.items.get(itemKey) ?? 0;
+    if (rec.total - existing + rec.inFlight + bytes > this.maxEntryBytes) {
+      throw new StoreError(413, 'entry too large');
+    }
+    rec.inFlight += bytes;
+    let released = false;
+    return () => { if (!released) { released = true; rec.inFlight -= bytes; } };
+  }
+
+  private recordStaged(uploadId: string, itemKey: string, bytes: number) {
+    const rec = this.stagedRec(uploadId);
+    const prev = rec.items.get(itemKey) ?? 0;
+    rec.total = rec.total - prev + bytes;
+    rec.items.set(itemKey, bytes);
+  }
+
+  private async writeAtomically(path: string, body: ReadableStream<Uint8Array> | null, expected: number | null, maxBytes = this.maxEntryBytes): Promise<number> {
+    if (expected !== null && expected > maxBytes) throw new StoreError(413, 'entry too large');
     const tmp = `${path}.${randomId()}.tmp`;
     let n = 0;
     try {
       const out = createWriteStream(tmp);
       if (body) {
-        const max = this.maxEntryBytes;
         await pipeline(
           (async function* () {
             for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
               n += chunk.byteLength;
-              if (n > max) throw new StoreError(413, 'entry too large');
+              if (n > maxBytes) throw new StoreError(413, 'entry too large');
               yield chunk;
             }
           })(),
@@ -214,7 +255,15 @@ export class Store {
   async putWhole(uploadId: string, body: ReadableStream<Uint8Array> | null, contentLength: number | null): Promise<number> {
     const dir = this.stagingDir(uploadId);
     mkdirSync(dir, { recursive: true });
-    return this.writeAtomically(join(dir, 'assembled'), body, contentLength);
+    const release = contentLength !== null && contentLength > 0 ? this.reserveStaged(uploadId, '__whole__', contentLength) : () => {};
+    try {
+      const budget = contentLength !== null && contentLength > 0 ? contentLength : this.stagedBudget(uploadId, '__whole__');
+      const n = await this.writeAtomically(join(dir, 'assembled'), body, contentLength, budget);
+      this.recordStaged(uploadId, '__whole__', n);
+      return n;
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -239,12 +288,28 @@ export class Store {
       if (sdk.index === 0) writeFileSync(join(dir, `B.${sdk.prefix}`), String(contentLength));
       if (B !== null) {
         if (sdk.index > 0 && contentLength > B) throw new StoreError(400, 'block larger than block 0');
-        const n = await this.writeAt(join(dir, 'positional'), sdk.index * B, body, contentLength);
-        writeFileSync(join(dir, 'blocks', `${sdk.prefix}.${sdk.index}.placed`), String(n));
-        return n;
+        const key = `p:${sdk.prefix}:${sdk.index}`;
+        const release = this.reserveStaged(uploadId, key, contentLength);
+        try {
+          const n = await this.writeAt(join(dir, 'positional'), sdk.index * B, body, contentLength);
+          this.recordStaged(uploadId, key, n);
+          writeFileSync(join(dir, 'blocks', `${sdk.prefix}.${sdk.index}.placed`), String(n));
+          return n;
+        } finally {
+          release();
+        }
       }
     }
-    return this.writeAtomically(join(dir, 'blocks', blockFile(blockId)), body, contentLength);
+    const key = `b:${blockId}`;
+    const release = contentLength !== null && contentLength > 0 ? this.reserveStaged(uploadId, key, contentLength) : () => {};
+    try {
+      const budget = contentLength !== null && contentLength > 0 ? contentLength : this.stagedBudget(uploadId, key);
+      const n = await this.writeAtomically(join(dir, 'blocks', blockFile(blockId)), body, contentLength, budget);
+      this.recordStaged(uploadId, key, n);
+      return n;
+    } finally {
+      release();
+    }
   }
 
   private async writeAt(path: string, offset: number, body: ReadableStream<Uint8Array> | null, expected: number): Promise<number> {
@@ -271,16 +336,28 @@ export class Store {
   async commitBlocks(uploadId: string, blockIds: string[]): Promise<number> {
     const dir = this.stagingDir(uploadId);
     if (!blockIds.length) throw new StoreError(400, 'empty blocklist');
+    if (blockIds.length > 50_000) throw new StoreError(400, 'too many blocks');
     const sdk = blockIds.map(sdkBlock);
     const positional = existsSync(join(dir, 'positional'));
     if (sdk.every(b => b) && sdk.every((b, i) => b!.index === i && b!.prefix === sdk[0]!.prefix)) {
-      return this.commitPositional(dir, sdk[0]!.prefix, blockIds);
+      const total = await this.commitPositional(dir, sdk[0]!.prefix, blockIds);
+      this.staged.delete(uploadId);
+      return total;
     }
     if (positional) throw new StoreError(400, 'blocklist order does not match the staged block indices');
     const blocks = blockIds.map(id => join(dir, 'blocks', blockFile(id)));
-    for (const b of blocks) if (!existsSync(b)) throw new StoreError(400, 'blocklist references a block that was never staged');
-    const total = blocks.reduce((s, b) => s + statSync(b).size, 0);
-    if (total > this.maxEntryBytes) throw new StoreError(413, 'entry too large');
+    const sizes = new Map<string, number>();
+    let total = 0;
+    for (const b of blocks) {
+      let sz = sizes.get(b);
+      if (sz === undefined) {
+        if (!existsSync(b)) throw new StoreError(400, 'blocklist references a block that was never staged');
+        sz = statSync(b).size;
+        sizes.set(b, sz);
+      }
+      total += sz;
+      if (total > this.maxEntryBytes) throw new StoreError(413, 'entry too large');
+    }
     const tmp = join(dir, `assembled.${randomId()}.tmp`);
     try {
       await pipeline(async function* () {
@@ -292,6 +369,7 @@ export class Store {
       throw e;
     }
     rmSync(join(dir, 'blocks'), { recursive: true, force: true });
+    this.staged.delete(uploadId);
     this.stats.copiedCommits++;
     return total;
   }
@@ -340,21 +418,27 @@ export class Store {
     const uploadId = e.upload_id;
     const fail = (message: string) => {
       this.run(`DELETE FROM entries WHERE id = ? AND upload_id = ? AND state = 'pending'`, [e.id, uploadId]);
+      this.staged.delete(uploadId);
       rmSync(this.stagingDir(uploadId), { recursive: true, force: true });
       return { ok: false as const, message };
     };
     if ((e.lease_exp ?? 0) <= now) return fail('upload lease expired');
     const assembled = join(this.stagingDir(uploadId), 'assembled');
-    const st = await stat(assembled).catch(() => null);
-    if (!st) return fail('upload incomplete: nothing was committed');
-    if (st.size !== a.sizeBytes) return fail(`size mismatch: uploaded ${st.size}, finalize says ${a.sizeBytes}`);
     const dest = this.blobPath(e);
     mkdirSync(join(dest, '..'), { recursive: true });
-    await rename(assembled, dest);
+    // Rename BEFORE stat so a concurrent upload cannot swap assembled after size verification.
+    try { await rename(assembled, dest); } catch { return fail('upload incomplete: nothing was committed'); }
+    const st = await stat(dest).catch(() => null);
+    if (!st) return fail('upload incomplete: nothing was committed');
+    if (st.size !== a.sizeBytes) {
+      await rm(dest, { force: true });
+      return fail(`size mismatch: uploaded ${st.size}, finalize says ${a.sizeBytes}`);
+    }
     const r = this.run(
       `UPDATE entries SET state = 'committed', size = ?, committed_at = ?, last_access_at = ?, upload_id = NULL, lease_owner = NULL, lease_exp = NULL
        WHERE id = ? AND upload_id = ? AND state = 'pending'`,
       [st.size, now, now, e.id, uploadId]);
+    this.staged.delete(uploadId);
     rmSync(this.stagingDir(uploadId), { recursive: true, force: true });
     if (r !== 1) {
       await rm(dest, { force: true });
@@ -498,7 +582,10 @@ export class Store {
   }
 
   private dropFiles(e: Entry) {
-    if (e.upload_id) rmSync(this.stagingDir(e.upload_id), { recursive: true, force: true });
+    if (e.upload_id) {
+      this.staged.delete(e.upload_id);
+      rmSync(this.stagingDir(e.upload_id), { recursive: true, force: true });
+    }
     rmSync(this.blobPath(e), { force: true });
   }
 
@@ -523,6 +610,7 @@ export class Store {
       if (this.one(`SELECT id FROM entries WHERE upload_id = ? AND state = 'pending'`, [id])) continue;
       const age = now - statSync(join(root, id)).mtimeMs;
       if (age < this.stagingGcMs) continue;
+      this.staged.delete(id);
       rmSync(join(root, id), { recursive: true, force: true });
       n++;
     }

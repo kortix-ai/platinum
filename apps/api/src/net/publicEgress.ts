@@ -112,6 +112,41 @@ export function isBlockedIp(ip: string): boolean {
   return false;
 }
 
+const DISALLOWED_HOST_V4: Array<[number, number]> = ([
+  ['0.0.0.0', 8],        // unspecified / "this network"
+  ['127.0.0.0', 8],      // loopback
+  ['169.254.0.0', 16],   // link-local / cloud IMDS
+  ['192.0.0.0', 24],     // IETF protocol assignments (incl. 192.0.0.192 metadata)
+  ['224.0.0.0', 4],      // multicast
+  ['240.0.0.0', 4],      // reserved / broadcast
+] as Array<[string, number]>).map(([a, bits]) => [v4Int(a)!, bits]);
+
+/**
+ * True for addresses a compute host may never register as its publicIp or have
+ * the control plane dial for edge-tls / vsock-rpc (loopback, link-local/IMDS,
+ * unspecified, multicast, reserved, or unparseable). Private VPC / tailnet
+ * addresses remain allowed for self-hosted/private-network deployments.
+ */
+export function isDisallowedHostIp(ip: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    const n = v4Int(ip);
+    if (n === null) return true;
+    return DISALLOWED_HOST_V4.some(([base, bits]) => (n >>> (32 - bits)) === (base >>> (32 - bits)));
+  }
+  let l = ip.toLowerCase();
+  const pct = l.indexOf('%'); if (pct >= 0) l = l.slice(0, pct);
+  const hx = v6Hextets(l);
+  if (!hx) return true;
+  const v4 = embeddedV4(hx);
+  if (v4) return isDisallowedHostIp(v4);
+  if (hx.every((h) => h === 0)) return true;                       // ::
+  if (hx[0] === 0 && hx[1] === 0 && hx[2] === 0 && hx[3] === 0
+    && hx[4] === 0 && hx[5] === 0 && hx[6] === 0 && hx[7] === 1) return true; // ::1
+  if ((hx[0] & 0xffc0) === 0xfe80) return true;                    // fe80::/10
+  if ((hx[0] & 0xff00) === 0xff00) return true;                    // ff00::/8
+  return false;
+}
+
 /** The endpoint may not be dialed: it names, or resolves to, a blocked address. */
 export class EgressRefused extends Error {
   constructor(public reason: 'blocked_address' | 'unresolvable' | 'bad_url', message: string) {

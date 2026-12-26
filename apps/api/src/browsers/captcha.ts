@@ -33,6 +33,8 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
+import { isOrgTombstoned } from '../orgTombstone';
+import { getOrgSuspension } from '../orgSuspension';
 import { z } from 'zod';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -619,6 +621,10 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
     return { id: null, status: 'failed', type: ch.type, code, error };
   };
   if (!captchaSolvingEnabled(b.orgId) || !solverConfigured()) return refuse('solver_unavailable', 'CAPTCHA solving is not enabled for this organization');
+  const { isOrgTombstoned } = await import('../orgTombstone');
+  if (await isOrgTombstoned(b.orgId)) return refuse('organization_deleted', 'this organization has been deleted');
+  const { getOrgSuspension } = await import('../orgSuspension');
+  if (await getOrgSuspension(b.orgId)) return refuse('organization_suspended', 'this organization is suspended');
   const price = captchaPrice(ch);
   if (!price) return refuse('captcha_unsupported', `${ch.type} is not solved on this installation`);
   let proxy: string | null = null;
@@ -812,6 +818,8 @@ export const captchaGuestRoute = new Hono()
     const auth = c.req.header('authorization') ?? '';
     const b = auth.startsWith('Bearer ') ? await browserForToken(auth.slice(7).trim()) : null;
     if (!b) return c.json({ error: 'invalid token', code: 'unauthorized' }, 401);
+    if (await isOrgTombstoned(b.orgId)) return c.json({ error: 'organization has been deleted', code: 'organization_deleted' }, 401);
+    if (await getOrgSuspension(b.orgId)) return c.json({ error: 'this organization is suspended', code: 'organization_suspended' }, 403);
     c.set('captchaBrowser' as never, b as never);
     await next();
   })

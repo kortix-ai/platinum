@@ -24,6 +24,10 @@ if ! [[ "$RANGE" =~ ^([0-9]{4,5})-([0-9]{4,5})$ ]] || (( BASH_REMATCH[1] < 1024 
   echo "ensure-direct-tcp-firewall: PT_TCP_PORT_RANGE must be <min>-<max> within 1024-65535, got '$RANGE'" >&2
   exit 2
 fi
+if (( BASH_REMATCH[1] <= 18048 && BASH_REMATCH[2] >= 18048 )); then
+  echo "ensure-direct-tcp-firewall: PT_TCP_PORT_RANGE '$RANGE' must not include vsock-rpc port 18048" >&2
+  exit 2
+fi
 RULE="tcp dport $RANGE accept comment \"$TAG\""
 
 if ! "$NFT" list chain inet platinum_filter input >/dev/null 2>&1; then
@@ -39,8 +43,13 @@ else
   while read -r handle; do
     [ -n "$handle" ] && "$NFT" delete rule inet platinum_filter input handle "$handle"
   done < <(grep -F "comment \"$TAG\"" <<<"$listing" | sed -n 's/.*# handle \([0-9]\+\).*/\1/p')
-  # insert = first in the chain, ahead of the closing `ct state new drop`.
-  "$NFT" insert rule inet platinum_filter input tcp dport "$RANGE" accept comment "\"$TAG\""
+  # Place after pt-direct-limit when present (keeping slots 1..9 intact), else insert at head.
+  last_direct="$(grep -F 'comment "pt-direct-limit' <<<"$listing" | sed -n 's/.*# handle \([0-9]\+\).*/\1/p' | tail -1 || true)"
+  if [ -n "$last_direct" ]; then
+    "$NFT" add rule inet platinum_filter input position "$last_direct" tcp dport "$RANGE" accept comment "\"$TAG\""
+  else
+    "$NFT" insert rule inet platinum_filter input tcp dport "$RANGE" accept comment "\"$TAG\""
+  fi
   echo "ensure-direct-tcp-firewall: input now accepts tcp $RANGE"
 fi
 

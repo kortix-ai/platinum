@@ -297,35 +297,25 @@ export async function uploadPaste(sandboxId: string, blob: Blob, ext: string): P
 }
 
 // ── xterm loader ─────────────────────────────────────────────────────────────
-// Load xterm + the fit addon from the CDN on demand (the dashboard uses the same
-// approach — sidesteps SSR `self`-at-eval crashes and keeps /tabs a plain client
-// page with no dynamic() wrapper). Cached; resolves once window.Terminal is ready.
+// Load xterm + the fit addon from the local bundle on demand (avoids SSR
+// `self`-at-eval crashes and eliminates unverified third-party CDN script loads
+// on the authenticated dashboard origin). Cached; resolves once window.Terminal
+// is ready.
 let xtermPromise: Promise<void> | null = null;
 export function loadXterm(): Promise<void> {
   if (typeof window === 'undefined') return Promise.resolve();
   if ((window as any).Terminal && (window as any).FitAddon) return Promise.resolve();
   if (xtermPromise) return xtermPromise;
-  xtermPromise = new Promise<void>((resolve, reject) => {
-    const cssId = 'xterm-css';
-    if (!document.getElementById(cssId)) {
-      const l = document.createElement('link');
-      l.id = cssId; l.rel = 'stylesheet';
-      l.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
-      document.head.appendChild(l);
-    }
-    const load = (src: string) => new Promise<void>((res, rej) => {
-      const s = document.createElement('script');
-      s.src = src; s.onload = () => res(); s.onerror = () => rej(new Error('load ' + src));
-      document.head.appendChild(s);
-    });
-    load('https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js')
-      .then(() => load('https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js'))
-      // WebGL renderer = crisp, pixel-aligned glyphs (block art / box-drawing render
-      // right; the DOM renderer smears them). Best-effort: if the CDN or GL context
-      // fails we still resolve and fall back to the DOM renderer.
-      .then(() => load('https://cdn.jsdelivr.net/npm/xterm-addon-webgl@0.16.0/lib/xterm-addon-webgl.js').catch(() => {}))
-      .then(() => resolve())
-      .catch(reject);
+  xtermPromise = Promise.all([
+    import('xterm'),
+    import('xterm-addon-fit'),
+    import('xterm/css/xterm.css' as any),
+  ]).then(([{ Terminal }, { FitAddon }]) => {
+    (window as any).Terminal = Terminal;
+    (window as any).FitAddon = { FitAddon };
+  }).catch((err) => {
+    xtermPromise = null;
+    throw err;
   });
   return xtermPromise;
 }

@@ -12,6 +12,7 @@ After=platinum-host-agent.service
 Wants=platinum-host-agent.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 ExecStart=/bin/bash /opt/platinum/infra/scripts/edge-env-sync.sh
 TimeoutStartSec=360

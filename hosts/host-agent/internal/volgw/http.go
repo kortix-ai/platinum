@@ -236,8 +236,8 @@ func refFromQuery(q map[string][]string, idKey string) (volimg.CommitRef, error)
 		}
 		ref.SizeBytes = n
 	}
-	if !strings.HasPrefix(ref.CommitID, "vc_") {
-		return ref, badRequest("a commit id is required")
+	if !volimg.ValidCommitID(ref.CommitID) {
+		return ref, badRequest("a valid commit id is required")
 	}
 	return ref, nil
 }
@@ -343,6 +343,10 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if commitID == "" {
 			commitID = q.Get("commit")
 		}
+		if commitID != "" && !volimg.ValidCommitID(commitID) {
+			err = badRequest("invalid commit id")
+			break
+		}
 		var res *WriteResult
 		res, err = g.Write(ctx, WriteReq{Org: org, Volume: vol, Base: base, CommitID: commitID, Path: p,
 			Overwrite: q.Get("overwrite") == "" || truthy(q.Get("overwrite")), Mode: mode}, r.Body)
@@ -358,6 +362,10 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if req.Org, req.Volume, err = g.authorize(r, req.Org, req.Volume, "write"); err != nil {
 			break
 		}
+		if (req.Base.CommitID != "" && !volimg.ValidCommitID(req.Base.CommitID)) || (req.CommitID != "" && !volimg.ValidCommitID(req.CommitID)) {
+			err = badRequest("invalid commit id")
+			break
+		}
 		var res *CommitOut
 		if res, err = g.Mutate(ctx, req); err == nil {
 			writeJSON(w, 200, res)
@@ -369,6 +377,10 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if req.Org, req.Volume, err = g.authorize(r, req.Org, req.Volume, "write"); err != nil {
+			break
+		}
+		if (req.Base.CommitID != "" && !volimg.ValidCommitID(req.Base.CommitID)) || (req.CommitID != "" && !volimg.ValidCommitID(req.CommitID)) {
+			err = badRequest("invalid commit id")
 			break
 		}
 		var res *PlanResp
@@ -402,6 +414,10 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if req.Org, req.Volume, err = g.authorize(r, req.Org, req.Volume, "write"); err != nil {
+				break
+			}
+			if req.CommitID != "" && !volimg.ValidCommitID(req.CommitID) {
+				err = badRequest("invalid commit id")
 				break
 			}
 			var res *UploadCommitResult

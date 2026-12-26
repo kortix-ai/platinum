@@ -19,7 +19,7 @@
 // Every VM is created with a hard TTL, so a scaler that dies mid-job still
 // leaks nothing.
 
-import { BuildkiteClient, type ScheduledJob } from './buildkite.ts';
+import { BuildkiteClient, wildcardMatch, type ScheduledJob } from './buildkite.ts';
 import {
   EXIT_ACQUIRE_REJECTED, EXIT_BOOTSTRAP_FAILED, EXIT_JOB_LOCKED, EXIT_NO_JOB, agentTagMap, bootstrapProcess,
 } from './bootstrap.ts';
@@ -65,8 +65,7 @@ export const SERVED_MEMORY_MS = 15 * 60_000;
 
 /** A glob where `*` matches any run of characters (`/` included). */
 function globMatch(glob: string, s: string): boolean {
-  const re = new RegExp('^' + glob.split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
-  return re.test(s);
+  return wildcardMatch(glob, s);
 }
 
 export interface PromoteDecision { promote: boolean; why: string }

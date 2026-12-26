@@ -58,7 +58,7 @@ export function computerTools(computer: Computer, cwd: string, names: Set<Builti
           return { isDirectory: () => r.exitCode === 0 };
         },
         readdir: async (p) => {
-          const r = await computer.exec(`ls -1A ${shellQuote(p)}`, '/', 10_000);
+          const r = await computer.exec(`ls -1A -- ${shellQuote(p)}`, '/', 10_000);
           if (r.exitCode !== 0) throw new Error(r.output.trim() || `cannot list ${p}`);
           return r.output.split('\n').filter(Boolean);
         },
@@ -81,8 +81,8 @@ export function computerTools(computer: Computer, cwd: string, names: Set<Builti
         const i = p.ignore_case ? ' -i' : '';
         const rgGlob = p.glob ? ` -g ${shellQuote(p.glob)}` : '';
         const grepGlob = p.glob ? ` --include=${shellQuote(p.glob)}` : '';
-        const cmd = `if command -v rg >/dev/null; then rg -n --no-heading${i}${rgGlob} -e ${shellQuote(p.pattern)} ${where}; ` +
-          `else grep -rnE${i}${grepGlob} -e ${shellQuote(p.pattern)} ${where}; fi`;
+        const cmd = `if command -v rg >/dev/null; then rg -n --no-heading${i}${rgGlob} -e ${shellQuote(p.pattern)} -- ${where}; ` +
+          `else grep -rnE${i}${grepGlob} -e ${shellQuote(p.pattern)} -- ${where}; fi`;
         const r = await computer.exec(cmd, cwd, 30_000, signal);
         // Exit 1 is "no matches" for both rg and grep.
         if (r.exitCode > 1) throw new Error(r.output.trim() || `grep failed with exit ${r.exitCode}`);
@@ -121,12 +121,64 @@ export function webFetchTool(): ToolDefinition<any, any> {
     description: 'Fetch a URL over HTTP(S) and return the response body as text (HTML tags are not stripped). Large bodies are cut.',
     parameters: Type.Object({ url: Type.String({ description: 'http:// or https:// URL' }) }),
     async execute(_id, p, signal) {
-      if (!/^https?:\/\//i.test(p.url)) throw new Error('url must start with http:// or https://');
-      const res = await fetch(p.url, { signal, redirect: 'follow' });
-      const body = await res.text();
-      return text(`HTTP ${res.status} ${res.headers.get('content-type') ?? ''}\n\n${clip(body, FETCH_MAX_BYTES)}`);
+      let cur = p.url;
+      const timeout = AbortSignal.timeout(30_000);
+      const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let res: Response | null = null;
+      for (let hops = 0; hops < 6; hops++) {
+        if (!/^https?:\/\//i.test(cur)) throw new Error('url must start with http:// or https://');
+        const u = new URL(cur);
+        if (isDisallowedFetchHost(u.hostname)) throw new Error(`refusing to fetch local or private host: ${u.hostname}`);
+        res = await fetch(cur, { signal: sig, redirect: 'manual' });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          await res.body?.cancel().catch(() => {});
+          if (!loc) break;
+          cur = new URL(loc, cur).toString();
+          continue;
+        }
+        break;
+      }
+      if (!res) throw new Error('no response');
+      const { text: body, truncated } = await readTextBounded(res.body, FETCH_MAX_BYTES);
+      const suffix = truncated ? `\n[cut at ${FETCH_MAX_BYTES} bytes]` : '';
+      return text(`HTTP ${res.status} ${res.headers.get('content-type') ?? ''}\n\n${body}${suffix}`);
     },
   });
+}
+
+function isDisallowedFetchHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '::' || h === '0.0.0.0') return true;
+  if (/^127\.|^10\.|^169\.254\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+  if (/^(fe[89ab]|fc|fd|::ffff:(?:127\.|10\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.))/i.test(h)) return true;
+  return false;
+}
+
+async function readTextBounded(stream: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (total + value.byteLength > maxBytes) {
+      const keep = Math.max(0, maxBytes - total);
+      if (keep > 0) chunks.push(value.subarray(0, keep));
+      total += keep;
+      truncated = true;
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return { text: new TextDecoder().decode(buf), truncated };
 }
 
 export function text(s: string) {

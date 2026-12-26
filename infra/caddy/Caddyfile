@@ -27,6 +27,7 @@
 {
 	# Operator contact for LE renewal notices.
 	# email ops@platinum.dev
+	admin off
 	auto_https disable_redirects
 }
 
@@ -81,6 +82,15 @@
 		# the front door too so a client-supplied pair never reaches app code.
 		header_up -X-Pt-Route
 		header_up -X-Pt-Route-Sig
+		header_up -X-Pt-Peer-Ip
+		header_up -X-Pt-Tcp
+		header_up -X-Pt-Tcp-Claim
+		header_up -X-Pt-Client
+		header_up -X-Pt-Dst
+		header_up -X-Pt-Proxy-Sig
+		header_up -X-Pt-Direct-Close
+		header_up -X-Pt-Edge-Verdict
+		header_up -X-Pt-Edge-Served
 
 		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
 		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has

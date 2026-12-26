@@ -13,6 +13,7 @@ RequiresMountsFor=/var/platinum/data
 OnFailure=platinum-sharedfs-metad-fdb-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=simple
 # /etc/platinum/sharedfs-metad-fdb.env (mode 0600), rendered by
 # infra/fdb/install-metad.sh from the current metad's env file:

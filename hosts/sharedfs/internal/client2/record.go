@@ -116,9 +116,14 @@ func decodeRecording(b []byte) ([]recItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(zr)
+	defer zr.Close()
+	const maxRecordingBytes = 32 << 20
+	raw, err := io.ReadAll(io.LimitReader(zr, maxRecordingBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxRecordingBytes {
+		return nil, fmt.Errorf("recording exceeds %d bytes", maxRecordingBytes)
 	}
 	lines := strings.Split(string(raw), "\n")
 	if len(lines) == 0 || lines[0] != recMagic {

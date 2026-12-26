@@ -1306,6 +1306,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(hostCommands).set({
           status: body.status, result: body.result, errorMessage: body.errorMessage, finishedAt,
           attempts: sql`${hostCommands.attempts} + 1`,
+          // Scrub transient secret fields inline on completion (0 extra DB round-trips).
+          payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins','repo']::text[]`,
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -2074,7 +2076,7 @@ async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; er
   // still consulted for keys minted before that column existed, but only when
   // the key actually carries a host scope, so an ordinary org key that happens
   // to be NAMED "host:…" cannot be used to block a real install.
-  const [liveKey] = await db.select({ id: apiKeys.id }).from(apiKeys).where(and(
+  const [liveKey] = await dbGlobal.select({ id: apiKeys.id }).from(apiKeys).where(and(
     isNull(apiKeys.revokedAt),
     or(
       eq(apiKeys.hostId, id),
@@ -2383,7 +2385,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The certificate the CP pins for this host's previews is written only by POST /:id/edge-tls,
     // which validates it and dials it (edgeTls.ts): no registration body (installing or final)
     // sets or replaces it.
-    if (body.metadata && typeof body.metadata === 'object') delete (body.metadata as Record<string, unknown>).edgeTls;
+    if (body.metadata && typeof body.metadata === 'object') {
+      delete (body.metadata as Record<string, unknown>).edgeTls;
+      delete (body.metadata as Record<string, unknown>).vsockCert;
+    }
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
@@ -2428,6 +2433,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (denied) {
         console.warn(`[host-auth] bootstrap token ${bs} refused for host id ${id} — ${denied.status}`);
         return c.json({ error: denied.error }, denied.status);
+      }
+    }
+    // Reject non-routable/loopback/metadata publicIp and prevent a host from
+    // claiming another active host's publicIp (which would allow vsock-cert SAN
+    // hijacking or CP SSRF via edge-tls / vsock-rpc).
+    if (auth?.role === 'host' && body.publicIp) {
+      const { isDisallowedHostIp } = await import('../net/publicEgress');
+      if (isDisallowedHostIp(body.publicIp)) {
+        console.warn(`[host-auth] ${id} tried to register disallowed publicIp ${body.publicIp} — 400`);
+        return c.json({ error: 'host publicIp must be a valid non-loopback/non-metadata IP address' }, 400);
+      }
+      const isTestDocIp = process.env.NODE_ENV === 'test'
+        && /^(?:192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)/.test(body.publicIp);
+      if (!isTestDocIp) {
+        const [collision] = await db.select({ id: hosts.id }).from(hosts).where(and(
+          eq(hosts.publicIp, body.publicIp),
+          ne(hosts.id, id),
+          ne(hosts.state, 'gone'),
+        )).limit(1);
+        if (collision?.id && collision.id !== id) {
+          console.warn(`[host-auth] ${id} tried to claim publicIp ${body.publicIp} owned by active host ${collision.id} — 409`);
+          return c.json({ error: `publicIp ${body.publicIp} is already registered to another active host` }, 409);
+        }
       }
     }
     // The host pool this enrollment joins (src/hostPools.ts) — read from the
@@ -2767,6 +2795,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!existing.includes(block)) {
       await fs.appendFile(caPath, (existing && !existing.endsWith('\n') ? '\n' : '') + block + '\n');
     }
+    // Pin this validated cert directly on THIS host's row so sealing-key
+    // verification binds strictly to this host's own anchor rather than
+    // scanning the fleet-wide vsock-ca.pem bundle.
+    await db.execute(sql`
+      UPDATE hosts
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('vsockCert', ${block}::text)
+       WHERE id = ${id}
+    `);
     const { reloadVsockProxyTLS } = await import('../invmAgent');
     reloadVsockProxyTLS(); // running CP re-reads the CA on next dial → host trusted live
     return c.json({ id, trusted: true });
@@ -4953,12 +4989,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // One instant for the finalize, so a statement behind it can tell that
     // this completion's finalize, not another's, wrote the row (landed below).
     const finishedAt = new Date();
+    // Scrub transient secret fields inline on finalization (0 extra DB round-trips).
+    // Build ops keep token/buildEnv briefly so buildLogsForCompletion / app build
+    // redaction can mask them out of buildLogs before scrubbing them itself.
+    const scrubPayload = isBuildOp(origCmd?.op)
+      ? sql`${hostCommands.payload} - ARRAY['envVars','secrets','chatgptLogins']::text[]`
+      : sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins','repo']::text[]`;
     const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
       status: body.status,
       result: body.result,
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      payload: scrubPayload,
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
@@ -6016,20 +6059,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (r.templateId && ratifiesTemplate) {
       const { templates } = await import('../db/schema');
       const isDone = body.status === 'done';
-      // Best-effort SHA-256 of the produced rootfs so the template's content_hash
-      // field is populated even when the build came in via the host-agent path.
-      let contentHash: string | undefined;
-      if (isDone && r.rootfsPath) {
-        // The rootfs file is created by the template-from-docker.sh script running
-        // as root, so the control-plane user usually can't open() it directly.
-        // Shell out to `sha256sum` via sudo (passwordless in our deploy) — that
-        // works regardless of file ownership.
-        try {
-          const out = Bun.spawnSync(['sudo', '-n', 'sha256sum', r.rootfsPath]).stdout.toString();
-          const m = out.match(/^([0-9a-f]{64})/);
-          if (m) contentHash = m[1];
-        } catch {}
-      }
+      // Accept only a hex-validated digest reported by the builder; never shell out
+      // via `sudo sha256sum` on an untrusted host-reported path (blocks the CP
+      // event loop and exposes a root file hash oracle).
+      const rawDigest = typeof r.rootfsSha256 === 'string' ? r.rootfsSha256
+        : typeof r.manifestSha256 === 'string' ? r.manifestSha256 : '';
+      const contentHash = isDone && /^[0-9a-f]{64}$/i.test(rawDigest) ? rawDigest.toLowerCase() : undefined;
       // Chunked-CAS manifest fields: host-agent uploads the rootfs to S3
       // as content-addressed 1 MiB chunks after a successful build, then
       // hands back the manifest key + size metadata here. We persist them
@@ -6044,7 +6079,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildLogs: buildLogsForCompletion(isDone, r.buildLogs, body.errorMessage),
         contentHash: contentHash ?? null,
       };
-      if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
+      const validManifestKey = typeof r.manifestS3Key === 'string'
+        && r.manifestS3Key.length > 0
+        && !r.manifestS3Key.includes('..')
+        && !r.manifestS3Key.startsWith('/')
+        && /(?:^|\/)templates\//.test(r.manifestS3Key);
+      if (isDone && validManifestKey) {
         updateSet.manifestS3Key  = r.manifestS3Key;
         // Record WHICH BUCKET the builder actually wrote to, rather than
         // leaving it NULL and letting every future reader resolve it against
@@ -6893,6 +6933,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const [host] = await db.select({
       publicIp: hosts.publicIp, internalIp: hosts.internalIp,
+      vsockCert: sql<string | null>`${hosts.metadata}->>'vsockCert'`,
       sealingPubkey: hosts.sealingPubkey, sealingSeq: hosts.sealingSeq,
       sealingTrustedAt: hosts.sealingTrustedAt,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -6905,10 +6946,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
     }
 
-    const caPath = vsockCaPath();
-    if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
-    const fsp = await import('node:fs/promises');
-    const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    // Prefer this host's own pinned cert stored on its row (immune to fleet-wide
+    // bundle poisoning). Fall back to vsock-ca.pem only for legacy hosts that
+    // have not re-published via /vsock-cert yet.
+    const pinnedCert = typeof host.vsockCert === 'string' ? host.vsockCert : '';
+    let bundlePem = pinnedCert;
+    if (!bundlePem) {
+      const caPath = vsockCaPath();
+      if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
+      const fsp = await import('node:fs/promises');
+      bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    }
     const anchors = anchorsForHost(
       bundlePem,
       [host.publicIp, host.internalIp, '127.0.0.1'].filter(Boolean) as string[],

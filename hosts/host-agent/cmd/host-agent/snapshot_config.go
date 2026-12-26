@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 )
 
 // rewriteSnapConfigForRestore patches a CH snapshot config.json for restore:
@@ -37,7 +39,13 @@ import (
 //
 // Atomic via tmp + rename. Idempotent.
 func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
-	b, err := os.ReadFile(cfgPath)
+	dir, base := filepath.Dir(cfgPath), filepath.Base(cfgPath)
+	rf, err := openRegularInJail(dir, base, uint64(os.O_RDONLY), 0)
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	b, err := io.ReadAll(io.LimitReader(rf, 4<<20))
+	rf.Close()
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
 	}
@@ -63,9 +71,28 @@ func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}
-	tmp := cfgPath + ".new"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
 		return fmt.Errorf("write tmp: %w", err)
 	}
-	return os.Rename(tmp, cfgPath)
+	tmp := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod tmp: %w", err)
+	}
+	if _, err := tmpFile.Write(out); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write tmp: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close tmp: %w", err)
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

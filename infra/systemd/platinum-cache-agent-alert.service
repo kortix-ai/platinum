@@ -5,6 +5,7 @@ Description=Platinum regional cache-agent failure alert
 # Storage, so it needs the same explicit signal as host-agent and edge-proxy.
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/cache-agent-alert.env
 ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert platinum-cache-agent

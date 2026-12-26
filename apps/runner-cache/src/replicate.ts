@@ -322,6 +322,9 @@ export class Replicator {
     try {
       try {
         for await (const chunk of this.s3.stream(e) as unknown as AsyncIterable<Uint8Array>) {
+          if (f.written + chunk.byteLength > f.size) {
+            throw new Error(`s3 object exceeds entry size ${f.size}`);
+          }
           let off = 0;
           while (off < chunk.byteLength) off += (await fh.write(chunk, off, chunk.byteLength - off)).bytesWritten;
           sha.update(chunk);

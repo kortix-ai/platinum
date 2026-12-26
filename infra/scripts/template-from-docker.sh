@@ -39,7 +39,14 @@ _PT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
+case "$IMAGE" in
+  -*|"") echo "invalid image ref: $IMAGE" >&2; exit 1 ;;
+esac
 NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
+if [[ ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || [[ "$NAME" == *".."* ]]; then
+  echo "invalid template name: $NAME" >&2
+  exit 1
+fi
 shift 2
 SIZE_MB=1024          # numeric, or "auto" to size from the built image
 MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
@@ -317,8 +324,8 @@ _kill_rfs_procs() {
 _rfs_modtree_unlink() {
   local base="$1"
   [ -n "$base" ] && [ -d "$base" ] && [ ! -L "$base" ] || return 0
-  find "$base/kernel" -type l -delete 2>/dev/null || true
-  find "$base" -mindepth 1 -maxdepth 1 -name 'modules.*' -type l -delete 2>/dev/null || true
+  find "$base/kernel" \( -type l -o -type b -o -type c -o -type p -o -type s \) -delete 2>/dev/null || true
+  find "$base" -mindepth 1 -maxdepth 1 -name 'modules.*' \( -type l -o -type b -o -type c -o -type p -o -type s \) -delete 2>/dev/null || true
   return 0
 }
 # The environment a chroot run gets: nothing of the build host's (the agent's
@@ -912,9 +919,9 @@ fi
 # init_module path.
 if [ "$KERNEL_MODULES" = "container" ]; then
   log "Embedding complete guest kernel module tree for nested containers"
-  cp -a "$HOST_MOD_DIR/." "$GUEST_MOD_DIR/"
+  cp -a --remove-destination "$HOST_MOD_DIR/." "$GUEST_MOD_DIR/"
   find "$GUEST_MODROOT" -maxdepth 1 -type f -name 'modules.*' -exec \
-    cp -a '{}' "$_pt_guest_modbase/" ';'
+    cp -a --remove-destination '{}' "$_pt_guest_modbase/" ';'
 fi
 
 # Inject our PID-1 init (works for any distro — replaces image's CMD/ENTRYPOINT)
@@ -1008,7 +1015,7 @@ pt_tmp_sweep() {
   [ "$(pt_tmp_used "$1")" -gt 80 ] 2>/dev/null || return 0
   pt_tmp_need=$(df -Pk "$1" | awk 'NR==2 {print int(($3 - $2 * 0.6) * 1024)}')
   find "$1" -xdev -mindepth 1 -type f -amin +60 -mmin +60 -cmin +60 \
-      ! -name "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
+      ! -path "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
     | sort -n \
     | awk -F '\t' -v need="$pt_tmp_need" 'freed >= need {exit}
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \

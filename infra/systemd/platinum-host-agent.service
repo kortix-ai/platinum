@@ -13,6 +13,9 @@ OnFailure=platinum-host-agent-alert.service
 
 [Service]
 Type=simple
+# Pin PATH so system binaries in /usr/sbin:/usr/bin:/sbin:/bin always resolve
+# ahead of /usr/local/bin and /usr/local/sbin is excluded entirely.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 # KillMode=process so a host-agent restart doesn't take down the cloud-hypervisor
 # child processes (each sandbox VM). recoverRunningVMs() on startup rediscovers
 # any CH that survived.

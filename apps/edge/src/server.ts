@@ -154,6 +154,7 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null, exp
   return {
     fullId: j.id,
     internalIp: j.internalIp,
+    ...(j.hostId !== undefined ? { hostId: j.hostId } : {}),
     ports: j.ports ?? [],
     orgId: j.orgId ?? '',
     state: j.state ?? 'running',
@@ -551,15 +552,15 @@ const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.se
         return edgeVerdict('Route lookup unavailable', 503, 'route-lookup-unavailable', { 'retry-after': '1' });
       }
       route = looked;
-      // Our own database knows every sandbox in the region, not only ours: one
-      // placed on another host is that host's to dial (hostBinding.ts). Refused
-      // before the gate, so it is never woken from here either.
-      if (route && !route.deleted && hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
-        console.log(`[edge] ${host} placed on ${route.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
-        if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');
-      }
     }
     if (!route || route.deleted) return notFound('no-such-sandbox');
+    // Enforce host binding on BOTH hint- and DB-sourced routes whenever hostId
+    // is present: a hint signed for Host 1 must never dial a co-resident
+    // tenant's identical 10.42.x.y address on Host 2.
+    if (route.hostId !== undefined && hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+      console.log(`[edge] ${host} placed on ${route.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
+      if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');
+    }
     // A raw TCP tunnel from the CP's ingress reaches tcp exposures only, and is
     // refused before the gate so it can never wake a sandbox for an http port.
     if (tcpTunnel && !isTcpExposure(route.exposures, parsed.port)) return notFound('port-not-tcp');
@@ -584,6 +585,10 @@ const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.se
     }
     route = gate.route;
     const justWoke = gate.justWoke;
+    if (route.hostId !== undefined && hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+      console.log(`[edge] ${host} woke on ${route.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
+      if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');
+    }
     // Dial a guest or nothing (upstreamPin.ts): a forged route must not turn
     // the edge into a way onto this host's loopback, gateway or metadata service.
     if (!isGuestUpstream(route.internalIp)) {
@@ -829,12 +834,25 @@ type Rejudged = { ok: true; route: Route; justWoke: boolean } | { ok: false; res
 async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<FreshRoute<ResumeRoute>>, port: number, token: string | null): Promise<Rejudged> {
   cache.delete(shortId);
   if (fresh === 'gone' || fresh.deleted) return { ok: false, response: await notFound('no-such-sandbox') };
+  if (fresh.hostId !== undefined && hostBindingOf(fresh.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+    console.log(`[edge] ${shortId} moved to ${fresh.hostId ?? 'no host'}, not ${EDGE_HOST_ID}: ${HOST_CHECK === 'enforce' ? 'refused' : 'served (EDGE_HOST_CHECK=audit)'}`);
+    if (HOST_CHECK === 'enforce') return { ok: false, response: await notFound('sandbox-not-on-this-host') };
+  }
   const now: Route = {
-    ...route, state: fresh.state, internalIp: fresh.internalIp ?? '', deleted: fresh.deleted,
+    ...route,
+    state: fresh.state,
+    internalIp: fresh.internalIp ?? '',
+    ...(fresh.hostId !== undefined ? { hostId: fresh.hostId } : {}),
+    ports: fresh.ports,
+    exposures: fresh.exposures,
+    deleted: fresh.deleted,
     autoResume: route.autoResume !== false && fresh.autoResume !== false,
   };
   const gate = await gatePreviewRequest({ route: now, port, token, verifyToken: verifyHmac, wake: (r) => wakeIfNeeded(shortId, r) });
   if (!gate.ok) return { ok: false, response: await notFound(gate.reason) };
+  if (gate.route.hostId !== undefined && hostBindingOf(gate.route.hostId, EDGE_HOST_ID) === 'elsewhere' && HOST_CHECK !== 'off') {
+    if (HOST_CHECK === 'enforce') return { ok: false, response: await notFound('sandbox-not-on-this-host') };
+  }
   if (!isGuestUpstream(gate.route.internalIp)) {
     console.error(`[edge] ${shortId} refused after recheck: upstream ${gate.route.internalIp} is not a guest address`);
     return { ok: false, response: edgeVerdict('Upstream refused', 502, 'upstream-not-guest') };

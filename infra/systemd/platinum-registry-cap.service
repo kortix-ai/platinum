@@ -9,6 +9,7 @@
 Description=Platinum Docker Hub mirror disk cap
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 Environment=MIRROR_ROOT=/var/platinum/data/registry-mirror MIRROR_CAP_PCT=10 MIRROR_TAG_MAX_AGE_HOURS=48
 Environment="MIRROR_GC=/bin/systemctl start platinum-registry-gc.service"

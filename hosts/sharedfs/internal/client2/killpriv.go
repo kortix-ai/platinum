@@ -48,6 +48,10 @@ func (r *killprivRaw) kill(cancel <-chan struct{}, h *fuse.InHeader) {
 	}
 	in := &fuse.SetAttrIn{}
 	in.InHeader = *h
+	// Kernel-mandated SUID/SGID strip after an authorized non-owner write:
+	// run as root so nodefperm's setattrCheck does not reject it with EPERM.
+	in.InHeader.Uid = 0
+	in.InHeader.Gid = 0
 	in.Valid = fuse.FATTR_MODE
 	in.Mode = m
 	var out fuse.AttrOut
@@ -70,7 +74,20 @@ func (r *killprivRaw) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Op
 
 func (r *killprivRaw) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
 	chown := in.Valid&(fuse.FATTR_UID|fuse.FATTR_GID) != 0
-	if (chown || in.Valid&fuse.FATTR_KILL_SUIDGID != 0) && in.Valid&fuse.FATTR_MODE == 0 {
+	killOnly := !chown && in.Valid&fuse.FATTR_KILL_SUIDGID != 0 && in.Valid&fuse.FATTR_MODE == 0
+	if killOnly {
+		// Authorize the caller's setattr (e.g., truncate) first, then strip
+		// SUID/SGID as root so non-owner truncates do not EPERM in nodefperm.
+		st := r.RawFileSystem.SetAttr(cancel, in, out)
+		if st.Ok() && out.Attr.Mode&syscall.S_IFMT == syscall.S_IFREG {
+			if m, ok := killedMode(out.Attr.Mode & 0o7777); ok {
+				r.kill(cancel, &in.InHeader)
+				out.Attr.Mode = (out.Attr.Mode &^ 0o7777) | m
+			}
+		}
+		return st
+	}
+	if chown && in.Valid&fuse.FATTR_MODE == 0 {
 		var a fuse.AttrOut
 		if st := r.RawFileSystem.GetAttr(cancel, &fuse.GetAttrIn{InHeader: in.InHeader}, &a); st.Ok() &&
 			a.Mode&syscall.S_IFMT == syscall.S_IFREG {

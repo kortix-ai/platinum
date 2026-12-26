@@ -278,7 +278,7 @@ type prefaultWatch struct {
 }
 
 func (w *prefaultWatch) done() bool {
-	f, err := os.Open(w.path)
+	f, err := openRegularInJail(filepath.Dir(w.path), filepath.Base(w.path), uint64(os.O_RDONLY), 0)
 	if err != nil {
 		return false
 	}

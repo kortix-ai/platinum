@@ -1955,7 +1955,12 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   // An invitation's id is its accept code, so the list of an org's invitations
   // is for its owners and admins only (as GET /v1/auth/orgs/invites): to any
   // member it handed out the code of a pending admin invite.
-  if ((m === 'GET' || m === 'HEAD') && new URL(c.req.url).pathname.endsWith('/organization/list-invitations')) {
+  const normSegs = (() => {
+    try { return decodeURIComponent(new URL(c.req.url).pathname).split('/').filter(Boolean); }
+    catch { return new URL(c.req.url).pathname.split('/').filter(Boolean); }
+  })();
+  const pathname = '/' + normSegs.join('/');
+  if ((m === 'GET' || m === 'HEAD') && pathname.endsWith('/organization/list-invitations')) {
     try {
       const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
       const orgId = c.req.query('organizationId') || a?.orgId;
@@ -1968,6 +1973,26 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
       }
     } catch { /* better-auth answers for itself */ }
     return next();
+  }
+  if ((m === 'GET' || m === 'HEAD') && normSegs.at(-2) === 'organization' && normSegs.at(-1) === 'get-full-organization') {
+    await next();
+    if (m === 'GET' && c.res && c.res.status === 200 && c.res.headers.get('content-type')?.includes('application/json')) {
+      try {
+        const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+        const body: any = await c.res.clone().json();
+        const orgId = body?.id || c.req.query('organizationId') || a?.orgId;
+        if (a?.userId && orgId && Array.isArray(body?.invitations) && body.invitations.length > 0) {
+          const rows = (await sql`SELECT role FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${a.userId} LIMIT 1`) as any[];
+          const roles = String(rows[0]?.role ?? '').split(',').map((r) => r.trim());
+          if (!rows[0] || (!roles.includes('owner') && !roles.includes('admin'))) {
+            const headers = new Headers(c.res.headers);
+            headers.delete('content-length');
+            c.res = new Response(JSON.stringify({ ...body, invitations: [] }), { status: c.res.status, headers });
+          }
+        }
+      } catch { /* leave response intact on parse errors */ }
+    }
+    return;
   }
   if (m === 'GET' || m === 'HEAD') return next();
   const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
@@ -2317,8 +2342,14 @@ app.use('/v1/*', async (c: any, next: any) => {
   // must not thereby obtain secrets:use (irreversible credential disclosure)
   // or inference spend. Non-OAuth '*' and account-level routes (resource null)
   // still fast-path, so there is no behaviour change for them.
+  if (auth.oauth && suspiciousScopePath(path)) {
+    return c.json({
+      error: 'request path must not contain percent-encoding or dot segments',
+      code: 'bad_request',
+    }, 400);
+  }
   if (auth.scopes.includes('*')) {
-    const starRes = auth.oauth ? pathToResource(path) : null;
+    const starRes = auth.oauth ? requiredScope(method, path).resource : null;
     if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
   }
   // Refuse a path this gate and Hono's router could read differently, BEFORE
@@ -2542,15 +2573,16 @@ app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 // 401 rather than being told anything about the org.
 const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: any) => {
   const m = c.req.method;
-  if (m === 'GET' || m === 'HEAD' || m === 'DELETE') return next();
+  if (m === 'GET' || m === 'HEAD') return next();
   let auth: AuthCtx | null = null;
   try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
-  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+  if (m !== 'DELETE' && auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
   // Suspension rides along for the same reason the tombstone does: this plane
   // routes around the /v1 middleware entirely, so a freeze that only lived there
-  // would be a freeze any tenant could step around by switching SDKs.
+  // would be a freeze any tenant could step around by switching SDKs. DELETE is
+  // blocked for suspended orgs too (matching /v1/* forensic preservation).
   if (auth && auth.role !== 'admin') {
     const susp = await getOrgSuspension(auth.orgId);
     if (susp) {
@@ -3555,19 +3587,15 @@ app.get('/metrics', async (c) => {
 // every manifest for backward compatibility; pinLocal is false for snapshots
 // the authenticated requesting host neither owns nor holds as a current replica.
 app.post('/internal/gc/chunk-manifests', async (c) => {
-  // liveManifestKeys() is already region-scoped to THIS control plane's
-  // datacenters (casGC.ts), which is what a host in this region needs: its
-  // local sweep is fail-closed, so handing it a manifest it cannot fetch —
-  // another region's template key, resolved against its own regional bucket —
-  // would abort that host's sweep every cycle and it would never reclaim disk
-  // again. Inert in a single-region fleet.
-  // Host identity comes only from the authenticated key binding populated by
-  // authMiddleware. Never accept it from a header/body/query parameter. If the
-  // credential is an admin, bootstrap token, or legacy unbound host key,
-  // localGcHostId returns null and liveManifestKeys retains the previous
-  // conservative all-non-archived pin set.
-  const hostId = localGcHostId(c.get('auth') as AuthCtx | undefined);
-  return c.json({ manifests: await liveManifestKeysForHost(hostId) });
+  const auth = c.get('auth') as AuthCtx | undefined;
+  const hostId = localGcHostId(auth);
+  if (auth?.role === 'host' && !hostId) {
+    return c.json({ error: 'bound host credential required for chunk-manifests' }, 403);
+  }
+  const manifests = await liveManifestKeysForHost(hostId);
+  // A host credential only needs the manifests it pins locally; withholding
+  // other hosts' snapshot manifest keys limits cross-tenant enumeration.
+  return c.json({ manifests: hostId ? manifests.filter((m) => m.pinLocal !== false) : manifests });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
@@ -4409,6 +4437,14 @@ const server = Bun.serve(scopeServe({
       // would be handed a shell.
       if (!terminalScopeAllowed(auth)) {
         return new Response('insufficient_scope: terminal requires sandboxes:write', { status: 403 });
+      }
+      if (auth.role !== 'admin') {
+        const susp = await getOrgSuspension(auth.orgId);
+        if (susp) return new Response('organization is suspended', { status: 403 });
+        if (await isOrgTombstoned(auth.orgId)) return new Response('organization has been deleted', { status: 410 });
+        if (isOverLimit(auth.orgId) || (auth.userId && isUserOverLimit(auth.orgId, auth.userId))) {
+          return new Response('usage limit reached', { status: 402 });
+        }
       }
       // Object-level confinement, for the same short-circuit reason as above: a
       // `sandbox:<id>` key passes the scope check (it IS a sandboxes:write-class

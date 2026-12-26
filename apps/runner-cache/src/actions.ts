@@ -229,6 +229,7 @@ export class ActionArchives {
         size += chunk.byteLength;
         if (size > this.o.maxArchiveBytes) { await w.end(); return fail('too large', 'rejected'); }
         w.write(chunk);
+        await w.flush();
       }
       await w.end();
       const why = await this.check(tmp);
@@ -250,11 +251,45 @@ export class ActionArchives {
 
   /** null if tar can list it and every entry is under one top-level directory (what the runner unwraps). */
   private async check(file: string): Promise<string | null> {
-    const p = Bun.spawn([this.o.tar, '-tzf', file], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' } });
-    const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()]);
+    const p = Bun.spawn([this.o.tar, '-tzf', file], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' } });
+    const LIST_MAX = 16 * 1024 * 1024;
+    let killed: string | null = null;
+    const timer = setTimeout(() => { killed = 'tar listing timed out'; p.kill('SIGKILL'); }, 30_000);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      const reader = p.stdout.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > LIST_MAX) {
+          killed = 'listing too large';
+          p.kill('SIGKILL');
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    const code = await p.exited;
+    if (killed) return killed;
     if (code !== 0) return 'not a gzip tar';
-    const tops = new Set(out.split('\n').filter(Boolean).filter(l => l !== 'pax_global_header').map(l => l.replace(/^\.\//, '').split('/')[0]));
-    tops.delete('');
+    const buf = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+    const out = new TextDecoder().decode(buf);
+    const tops = new Set<string>();
+    for (const raw of out.split('\n')) {
+      if (!raw || raw === 'pax_global_header') continue;
+      if (raw.startsWith('/')) return 'absolute path in archive';
+      const norm = raw.replace(/^\.\//, '');
+      const parts = norm.split('/');
+      if (parts.includes('..')) return 'path traversal in archive';
+      if (parts[0]) tops.add(parts[0]);
+    }
     return tops.size === 1 ? null : `${tops.size} top-level entries`;
   }
 
@@ -321,11 +356,16 @@ export class ActionArchives {
 
   private async resolve(name: string, ref: string): Promise<string | null> {
     const url = `${this.o.gitUpstream.replace(/\/+$/, '')}/${name}.git`;
-    const p = Bun.spawn([this.o.git, 'ls-remote', '--', url, `refs/tags/${ref}`, `refs/tags/${ref}^{}`, `refs/heads/${ref}`], {
+    const scheme = new URL(url).protocol.replace(/:$/, '').toLowerCase();
+    const p = Bun.spawn([this.o.git, '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', `protocol.${scheme}.allow=always`, 'ls-remote', '--', url, `refs/tags/${ref}`, `refs/tags/${ref}^{}`, `refs/heads/${ref}`], {
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' },
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: '/tmp',
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PROTOCOL_FROM_USER: '0',
+        GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true',
+      },
     });
-    const timer = setTimeout(() => p.kill(), 30_000);
+    const timer = setTimeout(() => p.kill('SIGKILL'), 30_000);
     const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
     clearTimeout(timer);
     if (code !== 0) throw new Error(`ls-remote exit ${code}: ${err.trim().slice(-200)}`);

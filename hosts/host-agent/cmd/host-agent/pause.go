@@ -848,7 +848,7 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 	}
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: v.gpus, Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+	if err := writeFileInJail(snapDir, "stop-meta.json", mb, 0o644); err != nil {
 		return err
 	}
 	if err := writeLocalStopCapture(snapDir, token); err != nil {
@@ -988,7 +988,7 @@ func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb, gpus int, cid
 	}
 	meta := stopSnapMeta{Rootfs: rootfs, Cpu: cpu, RamMb: ramMb, Gpus: gpus, Cid: cid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+	if err := writeFileInJail(snapDir, "stop-meta.json", mb, 0o644); err != nil {
 		return false, err
 	}
 	_ = os.Remove(ondemandMarkerPath(jailDir))
@@ -1006,8 +1006,9 @@ func reconcileStopMetaGPUs(sandboxID, jailDir string, gpus int) error {
 	if gpus <= 0 {
 		return nil
 	}
-	path := filepath.Join(jailDir, "stop-snap", "stop-meta.json")
-	b, err := os.ReadFile(path)
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	path := filepath.Join(snapDir, "stop-meta.json")
+	b, err := readFileInJailCapped(snapDir, "stop-meta.json", 1<<20)
 	if err != nil {
 		return fmt.Errorf("read stop-meta: %w", err)
 	}
@@ -1026,10 +1027,12 @@ func reconcileStopMetaGPUs(sandboxID, jailDir string, gpus int) error {
 	}
 	meta.Gpus = gpus
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(path+".tmp", mb, 0644); err != nil {
+	_ = os.Remove(path + ".tmp")
+	if err := writeFileInJail(snapDir, "stop-meta.json.tmp", mb, 0o644); err != nil {
 		return err
 	}
 	if err := os.Rename(path+".tmp", path); err != nil {
+		_ = os.Remove(path + ".tmp")
 		return err
 	}
 	log.Printf("[host-agent] sandbox %s: its stop-meta names no GPU; starting with the %d the control plane asks for", sandboxID, gpus)
@@ -1525,7 +1528,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, CpuMax: stopMetaCPUMax(sandboxID, v.cpu), Cid: v.vsockCid, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+	if err := writeFileInJail(snapDir, "stop-meta.json", mb, 0o644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
 		// a frozen guest.
 		return abandonStop(err, "the stop metadata write failed")
@@ -2151,12 +2154,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	}()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
-	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
+	mb, err := readFileInJailCapped(snapDir, "stop-meta.json", 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("read stop-meta: %w", err)
 	}
 	var meta stopSnapMeta
 	if err := json.Unmarshal(mb, &meta); err != nil {
+		return "", err
+	}
+	if err := validateStopSnapMetaNetwork(meta); err != nil {
 		return "", err
 	}
 	// Volume mounts of a memory image reopen at the same node paths before CH
@@ -2553,6 +2559,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// early is the conservative direction — a marker on a dead VM is
 	// harmless, a missing marker on a live ondemand VM is the bug. The
 	// in-memory resumedOndemand field below covers the no-restart case.
+	if fi, lerr := os.Lstat(ondemandMarkerPath(jailDir)); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(ondemandMarkerPath(jailDir))
+	}
 	if werr := os.WriteFile(ondemandMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}

@@ -7,6 +7,7 @@
 Description=Platinum Docker Hub mirror: remove layer links whose blob is gone
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
 Environment="REGISTRY_RESTART=/bin/systemctl restart platinum-registry-mirror"
@@ -22,6 +23,7 @@ EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
 # under it would bring the registry back as a concurrent writer.
 ExecCondition=/bin/sh -c '! systemctl is-active --quiet platinum-registry-gc.service'
 ExecStart=/bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh
-# Uploads of pulls that were cut off a day ago or longer.
-ExecStart=-/bin/sh -c 'exec find "$REGISTRY_V2/repositories" -path "*/_uploads/*" -prune -type d -mmin +1440 -exec rm -rf {} +'
+# Uploads of pulls that were cut off a day ago or longer. Run as platinum so a
+# symlink swapped under repositories/ cannot cause root rm -rf outside the mirror.
+ExecStart=-/bin/sh -c 'if [ "$(id -u)" -eq 0 ]; then id platinum >/dev/null 2>&1 || exit 0; exec setpriv --reuid=platinum --regid=platinum --clear-groups -- find "$REGISTRY_V2/repositories" -path "*/_uploads/*" -prune -type d -mmin +1440 -exec rm -rf {} +; fi; exec find "$REGISTRY_V2/repositories" -path "*/_uploads/*" -prune -type d -mmin +1440 -exec rm -rf {} +'
 ExecStart=/usr/bin/env MIRROR_TAG_MAX_AGE_HOURS=0 /bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh

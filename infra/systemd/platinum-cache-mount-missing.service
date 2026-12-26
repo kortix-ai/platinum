@@ -10,6 +10,7 @@ Description=Platinum cache data mount is missing
 ConditionPathIsMountPoint=!/var/platinum/cache
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/cache-agent-alert.env
 ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert cache-mount-missing

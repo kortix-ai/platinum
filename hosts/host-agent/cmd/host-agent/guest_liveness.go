@@ -121,7 +121,7 @@ var guestPingQuick = func(sandboxID string) bool {
 		return false
 	}
 	var pr guestResp
-	return readJSON(conn, &pr, 2*time.Second) == nil && pr.OK
+	return readJSONMax(conn, &pr, 2*time.Second, guestProbeReplyMax) == nil && pr.OK
 }
 
 // stopTakesHungPath decides, once per stop, whether the guest is hung, and

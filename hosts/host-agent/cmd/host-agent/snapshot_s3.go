@@ -349,14 +349,14 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
+	snapSubdir := filepath.Join(jailDir, "stop-snap")
 	for i, name := range sidecarNames() {
 		optional := i >= len(sidecarFileNames)
-		p := filepath.Join(jailDir, "stop-snap", name)
-		data, rerr := os.ReadFile(p)
+		data, rerr := readFileInJailCapped(snapSubdir, name, 16<<20)
 		if rerr != nil {
-			// File missing — skip it. Materialize will tolerate absence
-			// (loadAndResume only requires stop-meta.json; CH --restore
-			// uses config.json + state.json from the snapDir).
+			// File missing (or refused as symlink/non-regular) — skip it.
+			// Materialize will tolerate absence (loadAndResume only requires
+			// stop-meta.json; CH --restore uses config.json + state.json).
 			continue
 		}
 		hdr := &tar.Header{

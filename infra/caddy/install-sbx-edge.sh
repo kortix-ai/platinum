@@ -176,6 +176,15 @@ mkdir -p "$CONF"
 		# re-signs it (sandboxProxy.ts), but drop it at the front door too.
 		header_up -X-Pt-Route
 		header_up -X-Pt-Route-Sig
+		header_up -X-Pt-Peer-Ip
+		header_up -X-Pt-Tcp
+		header_up -X-Pt-Tcp-Claim
+		header_up -X-Pt-Client
+		header_up -X-Pt-Dst
+		header_up -X-Pt-Proxy-Sig
+		header_up -X-Pt-Direct-Close
+		header_up -X-Pt-Edge-Verdict
+		header_up -X-Pt-Edge-Served
 		# response_header_timeout outlasts the CP's own wait for the host edge
 		# (PROXY_RESPONSE_HEAD_TIMEOUT_S, 150 s, sandboxProxy.ts), which outlasts
 		# the edge's 100 s for the app to start answering. At 90 s this cut apps

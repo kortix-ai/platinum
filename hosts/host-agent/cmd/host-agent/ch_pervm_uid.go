@@ -900,7 +900,7 @@ func chArgsNamePath(chArgs []string, path string) bool {
 				Path string `json:"path"`
 			} `json:"disks"`
 		}
-		if b, err := os.ReadFile(filepath.Join(dir, "config.json")); err == nil && json.Unmarshal(b, &cfg) == nil {
+		if b, err := readFileInJailCapped(dir, "config.json", 4<<20); err == nil && json.Unmarshal(b, &cfg) == nil {
 			for _, d := range cfg.Disks {
 				if d.Path == path {
 					return true
@@ -933,20 +933,50 @@ type chRestoreSource struct {
 // chRestoreSources is every dir outside jail that a --restore in chArgs reads
 // files from, with those files: the targets of the restore dir's
 // state.json/memory-ranges/config.json when they resolve outside the jail.
+//
+// Only regular files inside <dataRoot>/snapshot-templates/ or
+// <dataRoot>/snapshots/ are permitted as shared restore sources; a jail's own
+// stop-snap directory never legitimately points outside its jail, so any
+// symlink planted there is refused rather than granted host POSIX ACLs.
 func chRestoreSources(jail string, chArgs []string) []chRestoreSource {
 	restoreDir := chRestoreDir(chArgs)
 	if restoreDir == "" {
+		return nil
+	}
+	if filepath.Base(filepath.Clean(restoreDir)) == "stop-snap" {
 		return nil
 	}
 	realJail, err := filepath.EvalSymlinks(jail)
 	if err != nil {
 		realJail = jail
 	}
+	realDataRoot, err := filepath.EvalSymlinks(dataRoot)
+	if err != nil {
+		realDataRoot = dataRoot
+	}
+	allowedRoots := []string{
+		filepath.Join(realDataRoot, "snapshot-templates"),
+		filepath.Join(realDataRoot, "snapshots"),
+	}
 	byDir := map[string][]string{}
 	var order []string
 	for _, f := range []string{"config.json", "state.json", "memory-ranges"} {
 		target, err := filepath.EvalSymlinks(filepath.Join(restoreDir, f))
 		if err != nil || pathWithin(target, realJail) {
+			continue
+		}
+		allowed := false
+		for _, root := range allowedRoots {
+			if pathWithin(target, root) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			log.Printf("[host-agent] WARN chRestoreSources: refusing external target %q outside snapshot roots", target)
+			continue
+		}
+		if st, serr := os.Lstat(target); serr != nil || !st.Mode().IsRegular() {
 			continue
 		}
 		d := filepath.Dir(target)
@@ -965,6 +995,24 @@ func chRestoreSources(jail string, chArgs []string) []chRestoreSource {
 func pathWithin(p, dir string) bool {
 	rel, err := filepath.Rel(dir, p)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && !filepath.IsAbs(rel)
+}
+
+// expectedCHUIDForJail returns the per-VM CH UID currently assigned to jailDir,
+// or -1 when per-VM UIDs are not active or no UID record matches. Used by
+// dialGuestVsockWithPause to verify SO_PEERCRED on vsock.sock (~200 ns).
+func expectedCHUIDForJail(jailDir string) int {
+	if !chPerVMEnabled() || jailDir == "" {
+		return -1
+	}
+	sbx := filepath.Base(filepath.Clean(jailDir))
+	chUIDs.mu.Lock()
+	defer chUIDs.mu.Unlock()
+	for uid, r := range chUIDs.recs {
+		if r != nil && r.Sandbox == sbx {
+			return uid
+		}
+	}
+	return -1
 }
 
 // sandboxOfAPISock is the sandbox whose jail holds apiSock, or "".

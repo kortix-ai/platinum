@@ -8,6 +8,7 @@ Wants=network-online.target
 OnFailure=platinum-alert-cron-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # DATABASE_URL lives in /etc/platinum.env; PT_ALERT_WEBHOOK_URL + thresholds in
 # /etc/platinum/alert.env. All optional-loaded so a missing file doesn't fail

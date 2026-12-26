@@ -4,6 +4,7 @@ Description=Platinum volume block sweep failure alert
 # failed state. Same helper and env files as platinum-cas-gc-alert.service.
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/alert.env

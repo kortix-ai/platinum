@@ -33,6 +33,7 @@ import { scopedVolumeIds } from '../volumeScope';
 import { scopeAllows } from '../scopes';
 import { orgVolumesEnabled, volumesAvailable } from '../config';
 import { getOrgSuspension } from '../orgSuspension';
+import { isOrgTombstoned } from '../orgTombstone';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { creditGateBlockReason } from '../billingGate';
@@ -554,7 +555,8 @@ export const PUBLIC_READ_CACHE_CONTROL = 'public, max-age=300';
 async function publicVolume(id: string): Promise<VolumeRecord | null> {
   if (!VOLUME_ID_RE.test(id)) return null;
   const [row] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, id)).limit(1);
-  const vol = row ? await resolveVolume(row.orgId, id) : null;
+  if (!row || await isOrgTombstoned(row.orgId)) return null;
+  const vol = await resolveVolume(row.orgId, id);
   return vol && configOf(vol).public_read === true ? vol : null;
 }
 
@@ -1939,6 +1941,10 @@ async function writableVolume(ctx: Ctx, opening = false) {
   // remember read the same one, not one more each.
   const vol = await ctx.volume();
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
+  const confined = scopedVolumeIds(a.scopes);
+  if (confined.length && !confined.includes(vol.id)) {
+    throw new S3Err(403, 'AccessDenied', 'this API key is not scoped to this volume');
+  }
   return vol;
 }
 

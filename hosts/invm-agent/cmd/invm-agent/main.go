@@ -388,7 +388,26 @@ func main() {
 			log.Printf("[invm-agent] accept: %v", err)
 			continue
 		}
+		if !isHostVsockPeer(c.RemoteAddr()) {
+			log.Printf("[invm-agent] rejecting non-host vsock peer %v", c.RemoteAddr())
+			_ = c.Close()
+			continue
+		}
 		go handle(c)
+	}
+}
+
+// isHostVsockPeer rejects local guest-to-guest AF_VSOCK connections (e.g.
+// VMADDR_CID_LOCAL via vsock_loopback) so unprivileged processes inside the VM
+// cannot reach PID 1's control channel. Non-vsock test transports pass through.
+func isHostVsockPeer(addr net.Addr) bool {
+	switch a := addr.(type) {
+	case *vsock.Addr:
+		return a != nil && a.ContextID == vsock.Host
+	case vsockAddr:
+		return a.cid == vsock.Host
+	default:
+		return true
 	}
 }
 

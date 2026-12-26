@@ -6,6 +6,7 @@ Wants=network-online.target
 OnFailure=platinum-cas-gc-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # Separate from platinum-cas-gc.service so that a manual start of that unit stays
 # a sweep, and so that a broken tick starts nothing. Why it cannot live inside the

@@ -15,6 +15,7 @@ Wants=network-pre.target
 DefaultDependencies=no
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/platinum/fdb-firewall.nft

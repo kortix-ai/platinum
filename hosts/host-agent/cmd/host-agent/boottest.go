@@ -47,6 +47,8 @@ import (
 	"math/rand"
 	"path/filepath"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 )
 
 // bootTestAttempts is how many independent boot cycles a freshly-built template
@@ -106,7 +108,10 @@ func bootTestTemplate(templateID, rootfsPath string) error {
 
 		cid := allocBootTestCid()
 		t0 := time.Now()
-		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil /*egress: a throwaway boot probe, never on the bridge for a tenant*/)
+		// Deny all outbound internet egress during boot testing of untrusted
+		// newly-built templates (only host-to-guest vsock readiness is needed).
+		denyAll := &egresspolicy.Wire{V: 2, Deny: []string{"0.0.0.0/0"}}
+		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, denyAll)
 		if err != nil {
 			// startVM failing outright (clone/tap/CH-start error) is usually
 			// environmental, not the rootfs — but still a failure to boot. Clean

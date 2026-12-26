@@ -35,6 +35,8 @@ export function relayGuestIp(req: Request): string | null {
  * peer anywhere else. `relay()` is the relay server, once it is listening.
  */
 export function clientAddressFor(relay: () => Server<unknown> | undefined) {
-  return (req: Request, server: Server<unknown>): string | null =>
-    server === relay() ? relayGuestIp(req) : server.requestIP(req)?.address ?? null;
+  return (req: Request, server: Server<unknown>): string | null => {
+    const r = relay();
+    return r !== undefined && server === r ? relayGuestIp(req) : server.requestIP(req)?.address ?? null;
+  };
 }

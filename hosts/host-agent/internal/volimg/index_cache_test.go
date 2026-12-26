@@ -26,13 +26,47 @@ func TestBuildIndexCachesPageCopies(t *testing.T) {
 	// A copy's capacity is its length, rounded up to a size class at most.
 	near := func(n, c int) bool { return c < n+n/4+64 }
 	for _, ref := range x.Root.Pages {
-		if p, ok := pageCache.get(ref.Sha.String()); ok && !near(len(p), cap(p)) {
+		if p, ok := pageCache.get(orgCacheKey("org_t", ref.Sha.String())); ok && !near(len(p), cap(p)) {
 			t.Fatalf("cached page of %d entries holds an array of %d", len(p), cap(p))
 		}
 	}
 	for _, ref := range x.Root.InoPages {
-		if p, ok := inoPageCache.get(ref.Sha.String()); ok && !near(len(p), cap(p)) {
+		if p, ok := inoPageCache.get(orgCacheKey("org_t", ref.Sha.String())); ok && !near(len(p), cap(p)) {
 			t.Fatalf("cached ino page of %d rows holds an array of %d", len(p), cap(p))
+		}
+	}
+}
+
+func TestOrgCacheKeyIsolatesTenants(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	vid := VidOf("vc_01J00000000000000000000002")
+	ops := []EntryOp{
+		{Entry: &Entry{Path: "secret.txt", Type: TypeFile, Mode: 0o600, Ino: 2, Nlink: 1, Vid: vid}},
+	}
+	idx, _, err := BuildIndex(ctx, st, "org_alpha", nil, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty store proves cache hit vs miss without hitting backing storage.
+	empty := NewMemStore()
+	if _, err := LoadIndexAt(ctx, empty, "org_alpha", "unused", idx.Sha); err != nil {
+		t.Fatalf("same org should hit decoded cache: %v", err)
+	}
+	if _, err := LoadIndexAt(ctx, empty, "org_beta", "unused", idx.Sha); err == nil {
+		t.Fatalf("different org must not read another org's cached index root")
+	}
+}
+
+func TestValidCommitID(t *testing.T) {
+	for _, ok := range []string{"vc_01J00000000000000000000001", "vc_abc-123_XYZ"} {
+		if !ValidCommitID(ok) {
+			t.Fatalf("expected valid commit id: %q", ok)
+		}
+	}
+	for _, bad := range []string{"", "vc_", "../org_other/commits/vc_1", "vc_1/../vc_2", "vc_1/sub", "not_a_commit", "vc_" + string(make([]byte, 70))} {
+		if ValidCommitID(bad) {
+			t.Fatalf("expected invalid commit id: %q", bad)
 		}
 	}
 }

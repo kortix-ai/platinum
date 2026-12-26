@@ -77,15 +77,14 @@ export function init(): void {
     activePriv = loadPriv(seedEnv);
     activePub  = createPublicKey(activePriv);
   } else {
+    if (process.env.PT_PRODUCTION === '1' && process.env.PT_SIG_ALLOW_EPHEMERAL !== '1') {
+      throw new Error('[snapshot-sig] PT_SIG_PRIVATE_KEY is required when PT_PRODUCTION=1 (set PT_SIG_ALLOW_EPHEMERAL=1 only for emergency break-glass)');
+    }
     // Ephemeral keypair so dev "just works"; log loud warning.
     const kp = generateKeyPairSync('ed25519');
     activePriv = kp.privateKey;
     activePub  = kp.publicKey;
-    if (process.env.PT_PRODUCTION === '1') {
-      console.error('[snapshot-sig] WARN: PT_SIG_PRIVATE_KEY not set — using ephemeral key. Restart will invalidate every signed snapshot. Pin a seed in prod.');
-    } else {
-      console.log('[snapshot-sig] dev mode — generated ephemeral signing key');
-    }
+    console.log('[snapshot-sig] dev mode — generated ephemeral signing key');
   }
   activeKid = kidOf(activePub!);
   knownPubs.set(activeKid, activePub!);
@@ -156,4 +155,51 @@ export function isRequired(): boolean {
   if (process.env.PT_SIG_REQUIRED === '1') return true;
   if (process.env.PT_SIG_REQUIRED === '0') return false;
   return process.env.PT_PRODUCTION === '1';
+}
+
+export type SnapshotSigRow = {
+  id: string;
+  sandboxId: string | null;
+  sizeBytes?: number | null;
+  manifestSignature?: string | null;
+};
+
+/**
+ * Centralized verification gate for every snapshot restore/clone/promote path.
+ * Uses only the already-loaded snapshot row (0 extra DB round-trips, ~50 us).
+ */
+export function verifySnapshotRow(
+  snap: SnapshotSigRow,
+  expectedSandboxId?: string,
+  context = 'restore',
+): { ok: true; manifestHash?: string } | { ok: false; error: string; detail?: string } {
+  const required = isRequired();
+  const sig = String(snap.manifestSignature ?? '');
+  if (!sig || sig === 'unsigned-v1') {
+    if (required) return { ok: false, error: 'snapshot is unsigned and PT_SIG_REQUIRED=1' };
+    console.warn(`[${context}] snapshot ${snap.id} has no signature (PT_SIG_REQUIRED=0); proceeding anyway`);
+    return { ok: true };
+  }
+  try {
+    const env = JSON.parse(sig) as SignatureEnvelope;
+    const sandboxId = expectedSandboxId ?? snap.sandboxId ?? '';
+    const v = verify({
+      v: 1,
+      sandbox_id: sandboxId,
+      snapshot_id: snap.id,
+      manifest_hash: env.manifest_hash,
+      size_bytes: snap.sizeBytes ?? 0,
+      ts: env.ts,
+    }, env);
+    if (!v.ok) {
+      if (required) return { ok: false, error: 'snapshot signature invalid', detail: v.reason };
+      console.warn(`[${context}] snapshot ${snap.id} signature invalid (${v.reason}); proceeding anyway`);
+      return { ok: true };
+    }
+    return { ok: true, manifestHash: env.manifest_hash };
+  } catch (e: any) {
+    if (required) return { ok: false, error: 'snapshot signature unparseable', detail: e?.message };
+    console.warn(`[${context}] snapshot ${snap.id} signature unparseable: ${e?.message}`);
+    return { ok: true };
+  }
 }

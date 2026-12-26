@@ -164,13 +164,17 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Configure SSH to the control plane node(s)
+        env:
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ steps.target.outputs.known }}
+          TARGET_HOSTS: ${{ steps.target.outputs.hosts }}
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/cp_deploy
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/cp_deploy
           chmod 600 ~/.ssh/cp_deploy
-          printf '%s\n' "${{ steps.target.outputs.known }}" >> ~/.ssh/known_hosts
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
           : > ~/.ssh/config
-          for pair in ${{ steps.target.outputs.hosts }}; do
+          for pair in $TARGET_HOSTS; do
             alias="${pair%%=*}"; addr="${pair#*=}"
             # addr may be "ip" (defaults to ubuntu) or "user@ip" — prod CP nodes
             # (e.g. pt-cp) are root-based, ubuntu-image hosts use ubuntu+sudo.

@@ -46,7 +46,7 @@
 # PT_ROOTLESS_CGROUP_PARENT, PT_ROOTLESS_RUNDIR.
 set -eu
 user=pt-builder
-home=/var/lib/pt-builder
+home=${PT_ROOTLESS_HOME:-/var/lib/pt-builder}
 etc=${PT_ROOTLESS_ETC:-/etc/pt-builder}
 subid=${PT_SUBID_DIR:-/etc}
 parent=${PT_ROOTLESS_CGROUP_PARENT:-/sys/fs/cgroup/pt.slice/pt-builds.slice}
@@ -66,7 +66,9 @@ valid_scope() {
   case $1 in *[!0123456789abcdef]*) return 1 ;; esac
 }
 pause_alive() {
-  p=$(cat "$rundir/libpod/tmp/pause.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+  f="$rundir/libpod/tmp/pause.pid"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  p=$(head -c 32 "$f" 2>/dev/null | tr -dc '0-9') && [ -n "$p" ] && kill -0 "$p" 2>/dev/null
 }
 shared=""
 [ -d "$parent" ] && shared="$parent/rootless"
@@ -107,8 +109,12 @@ command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die "no ne
 # /run is a tmpfs: tmpfiles.d recreates this at boot; recreate it here too.
 [ -d "$rundir" ] || install -d -m 0700 -o "$user" -g "$user" "$rundir"
 # rootless_storage_path and TMPDIR: podman stats both before it does anything.
+# Refuse symlinks and create as $user (never root install -d) so a symlink
+# planted inside $home cannot cause root to chown/chmod an arbitrary host path.
+[ ! -L "$home/storage" ] && [ ! -L "$home/tmp" ] || die "refusing symlink in $home"
 { [ -d "$home/storage" ] && [ -d "$home/tmp" ]; } \
-  || install -d -m 0700 -o "$user" -g "$user" "$home/storage" "$home/tmp" \
+  || setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
+       sh -c 'mkdir -p -m 0700 "$1" "$2"' pt-builder-dirs "$home/storage" "$home/tmp" \
   || die "cannot create $home/storage and $home/tmp"
 # podman re-execs itself into its user namespace and fails if it cannot chdir
 # back to a cwd pt-builder may not enter (root's, a 0750 home). Every path the

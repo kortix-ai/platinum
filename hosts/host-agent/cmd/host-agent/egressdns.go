@@ -130,7 +130,34 @@ func startEgressDNS() error {
 	return nil
 }
 
+const (
+	dnsUDPWorkers     = 64
+	dnsUDPQueueSize   = 512
+	dnsTCPMaxGlobal   = 256
+	dnsTCPMaxPerIP    = 16
+	dnsTCPMaxQueryLen = 4096
+)
+
+type dnsUDPJob struct {
+	entry dnsEntry
+	query []byte
+	from  net.Addr
+}
+
 func serveDNSUDP(pc net.PacketConn) {
+	jobs := make(chan dnsUDPJob, dnsUDPQueueSize)
+	for i := 0; i < dnsUDPWorkers; i++ {
+		go func() {
+			defer guard("egressDNSUDPWorker")
+			for job := range jobs {
+				if resp := answerDNS(job.entry, job.query, 512); resp != nil {
+					_, _ = pc.WriteTo(resp, job.from)
+				}
+			}
+		}()
+	}
+	defer close(jobs)
+
 	buf := make([]byte, 1500)
 	for {
 		n, from, err := pc.ReadFrom(buf)
@@ -149,15 +176,42 @@ func serveDNSUDP(pc net.PacketConn) {
 			continue // no policy on file: say nothing (fail closed)
 		}
 		q := append([]byte(nil), buf[:n]...)
-		go func() {
-			if resp := answerDNS(e, q, 512); resp != nil {
-				_, _ = pc.WriteTo(resp, from)
-			}
-		}()
+		select {
+		case jobs <- dnsUDPJob{entry: e, query: q, from: from}:
+		default:
+			// Standard UDP backpressure: drop overflow datagram instead of
+			// spawning unbounded goroutines under flood.
+		}
 	}
 }
 
 func serveDNSTCP(ln net.Listener) {
+	var (
+		mu     sync.Mutex
+		total  int
+		byPeer = make(map[string]int)
+	)
+	admit := func(ip string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if total >= dnsTCPMaxGlobal || byPeer[ip] >= dnsTCPMaxPerIP {
+			return false
+		}
+		total++
+		byPeer[ip]++
+		return true
+	}
+	release := func(ip string) {
+		mu.Lock()
+		total--
+		if n := byPeer[ip] - 1; n <= 0 {
+			delete(byPeer, ip)
+		} else {
+			byPeer[ip] = n
+		}
+		mu.Unlock()
+	}
+
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -167,16 +221,20 @@ func serveDNSTCP(ln net.Listener) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		ta, ok := c.RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			_ = c.Close()
+			continue
+		}
+		peerIP := ta.IP.String()
+		e, ok := dnsLookup(peerIP)
+		if !ok || !admit(peerIP) {
+			_ = c.Close()
+			continue
+		}
 		go func() {
+			defer release(peerIP)
 			defer c.Close()
-			ta, ok := c.RemoteAddr().(*net.TCPAddr)
-			if !ok {
-				return
-			}
-			e, ok := dnsLookup(ta.IP.String())
-			if !ok {
-				return
-			}
 			// A handful of queries per connection, then close: a guest must
 			// not pin a connection here.
 			for i := 0; i < 8; i++ {
@@ -185,7 +243,11 @@ func serveDNSTCP(ln net.Listener) {
 				if _, err := io.ReadFull(c, l[:]); err != nil {
 					return
 				}
-				q := make([]byte, binary.BigEndian.Uint16(l[:]))
+				qlen := int(binary.BigEndian.Uint16(l[:]))
+				if qlen == 0 || qlen > dnsTCPMaxQueryLen {
+					return
+				}
+				q := make([]byte, qlen)
 				if _, err := io.ReadFull(c, q); err != nil {
 					return
 				}

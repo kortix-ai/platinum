@@ -149,6 +149,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	//
 	// 1. Pause (crash-consistency window for the reflink; the pre-pause
 	//    guest sync above already flushed page cache).
+	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
+		return nil, fmt.Errorf("snapshot api socket check: %w", err)
+	}
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("pause: %w: %s", err, out)
 	}
@@ -160,6 +163,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	// millisecond queued here is a customer VM answering nothing. Ungated
 	// entirely before 2026-08-14 — a /fork's snapshot froze a live VM for as long
 	// as an unbounded number of concurrent reflinks made it take.
+	if err := verifyRegularInJail(v.jailDir, "rootfs.ext4"); err != nil {
+		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run()
+		go guestSyncClock(sandboxID)
+		return nil, fmt.Errorf("snapshot rootfs check: %w", err)
+	}
 	if out, _, _, err := runReflink("snapshot "+sandboxID, false, "cp", "--reflink=auto",
 		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
@@ -888,6 +896,9 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// then its writes block (the old agent's clone-hygiene identity step, a
 	// write, waits out its own ~25 s budget first). Recapture those templates,
 	// or roll forward, after such a rollback.
+	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
+		return nil, fmt.Errorf("template snapshot api socket check: %w", err)
+	}
 	fsFrozen := templateCaptureQuiesce(sandboxID, templateName,
 		func() (stopQuiesce, error) { return freezeGuestForStopSnapshot(sandboxID) },
 		func() error { return thawGuestFS(sandboxID) })
@@ -1524,7 +1535,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// never for a restore that records the template's list or its misses. Never fails the restore.
 	restoreMmapPrepare(sandboxID, jailDir, "snap", mmapBlocked, hot.Mode == "record" || hot.Refine)
 	// Provenance for the kill gate, written before the guest can fault.
-	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
+	if werr := writeFileInJail(jailDir, filepath.Base(uffdSessionMarkerPath(jailDir)), nil, 0o644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
 	tLaunch := time.Now()
@@ -1826,6 +1837,13 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		}
 		waitGuestNetSettled(sandboxID)
 	}
+	// The guest has proved it owns newIP: immediately withdraw the temporary
+	// baked template address binding so tenant code cannot source packets from
+	// bakedIP to bypass newIP's egress firewall, proxy redirects, or metering
+	// during the 60 s reconcile window.
+	if len(binds) > 1 {
+		removeTapBindings(tapName, binds[1:]...)
+	}
 	tSettled := time.Now()
 
 	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
@@ -2048,7 +2066,8 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 // failure as an explicit failed snapshot and resumes the guest instead of
 // publishing it.
 func stripSnapshotFSDevices(cfgPath string) (bool, error) {
-	b, err := os.ReadFile(cfgPath)
+	dir, base := filepath.Dir(cfgPath), filepath.Base(cfgPath)
+	b, err := readFileInJailCapped(dir, base, 4<<20)
 	if err != nil {
 		return false, fmt.Errorf("read snapshot config: %w", err)
 	}
@@ -2064,11 +2083,14 @@ func stripSnapshotFSDevices(cfgPath string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("encode snapshot config: %w", err)
 	}
-	tmp := cfgPath + ".fs-strip.new"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	tmpName := base + ".fs-strip.new"
+	tmp := filepath.Join(dir, tmpName)
+	_ = os.Remove(tmp)
+	if err := writeFileInJail(dir, tmpName, out, 0o600); err != nil {
 		return false, fmt.Errorf("write sanitized snapshot config: %w", err)
 	}
 	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
 		return false, fmt.Errorf("install sanitized snapshot config: %w", err)
 	}
 	return true, nil

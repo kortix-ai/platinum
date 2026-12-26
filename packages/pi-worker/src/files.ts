@@ -41,11 +41,54 @@ export function resolveFilePath(ctx: Omit<FilesContext, 'computer'>, raw: string
   return { path, root: root.path, writable: !root.read_only };
 }
 
+export async function readBoundedBody(req: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await req.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (total + value.byteLength > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+async function assertNoSymlinkComponents(c: Computer, root: string, target: string): Promise<void> {
+  if (target === root) return;
+  const rel = root === '/' ? target.slice(1) : target.slice(root.length + 1);
+  if (!rel) return;
+  let cur = root;
+  for (const seg of rel.split('/')) {
+    if (!seg) continue;
+    cur = cur === '/' ? `/${seg}` : `${cur}/${seg}`;
+    const st = await c.stat(cur);
+    if (!st) break;
+    if (st.type === 'symlink') {
+      throw new FilesError(403, 'outside_files', `${cur} is a symlink`);
+    }
+  }
+}
+
 export async function handleFiles(ctx: FilesContext, req: Request, url: URL): Promise<Response> {
   try {
     const { path, root, writable } = resolveFilePath(ctx, url.searchParams.get('path'));
     const c = ctx.computer;
     if (req.method === 'GET') {
+      await assertNoSymlinkComponents(c, root, path);
       const st = await c.stat(path);
       if (!st) return json(404, { error: `no such file or directory: ${path}`, code: 'not_found' });
       if (st.type === 'directory') return Response.json({ type: 'directory', path, entries: await c.list(path) });
@@ -57,14 +100,15 @@ export async function handleFiles(ctx: FilesContext, req: Request, url: URL): Pr
       if (!writable) return json(403, { error: `${root} is mounted read-only`, code: 'read_only' });
       if (req.method === 'DELETE') {
         if (path === root) return json(400, { error: `${root} itself cannot be deleted; delete what is in it`, code: 'invalid_path' });
+        await assertNoSymlinkComponents(c, root, posix.dirname(path));
         if (!(await c.stat(path))) return json(404, { error: `no such file or directory: ${path}`, code: 'not_found' });
         await c.remove(path);
         return json(200, { deleted: path });
       }
-      const declared = Number(req.headers.get('content-length') ?? 0);
-      if (declared > MAX_FILE_BYTES) return json(413, { error: `over the ${MAX_FILE_BYTES} bytes a file may hold here`, code: 'file_too_large' });
-      const body = Buffer.from(await req.arrayBuffer());
-      if (body.byteLength > MAX_FILE_BYTES) return json(413, { error: `over the ${MAX_FILE_BYTES} bytes a file may hold here`, code: 'file_too_large' });
+      const raw = await readBoundedBody(req, MAX_FILE_BYTES);
+      if (raw === null) return json(413, { error: `over the ${MAX_FILE_BYTES} bytes a file may hold here`, code: 'file_too_large' });
+      const body = Buffer.from(raw);
+      await assertNoSymlinkComponents(c, root, path);
       const st = await c.stat(path);
       if (st?.type === 'directory') return json(409, { error: `${path} is a directory`, code: 'is_directory' });
       await c.writeFile(path, body);

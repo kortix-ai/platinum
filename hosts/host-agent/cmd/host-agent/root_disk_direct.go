@@ -207,7 +207,8 @@ func applyRootDiskDirectToSnapConfig(c map[string]any) bool {
 // decides (applyRootDiskDirectToSnapConfig). A config already buffered is not
 // rewritten. Atomic via tmp + rename.
 func bufferRootDiskInSnapshot(cfgPath string) error {
-	b, err := os.ReadFile(cfgPath)
+	dir, base := filepath.Dir(cfgPath), filepath.Base(cfgPath)
+	b, err := readFileInJailCapped(dir, base, 4<<20)
 	if err != nil {
 		return fmt.Errorf("read snapshot config: %w", err)
 	}
@@ -226,21 +227,41 @@ func bufferRootDiskInSnapshot(cfgPath string) error {
 	}
 	// The same mode and owner as the file Cloud Hypervisor wrote: a resume's
 	// CH may run as another user than this agent (ch_pervm_uid.go).
-	fi, err := os.Stat(cfgPath)
+	// Open without following symlinks and stage via O_CREAT|O_EXCL + fchown/fchmod
+	// on the descriptor so a symlink planted inside stop-snap/ cannot redirect
+	// host-root writes or chowns outside the snapshot directory.
+	srcF, err := openRegularInJail(dir, base, uint64(os.O_RDONLY), 0)
 	if err != nil {
 		return fmt.Errorf("stat snapshot config: %w", err)
 	}
-	tmp := cfgPath + ".rootdisk.new"
-	if err := os.WriteFile(tmp, out, fi.Mode().Perm()); err != nil {
+	fi, err := srcF.Stat()
+	srcF.Close()
+	if err != nil {
+		return fmt.Errorf("stat snapshot config: %w", err)
+	}
+	tmpName := base + ".rootdisk.new"
+	tmp := filepath.Join(dir, tmpName)
+	_ = os.Remove(tmp)
+	tmpF, err := openRegularInJail(dir, tmpName, uint64(os.O_WRONLY|os.O_CREATE|os.O_EXCL), uint32(fi.Mode().Perm()))
+	if err != nil {
+		return fmt.Errorf("write snapshot config: %w", err)
+	}
+	if _, err := tmpF.Write(out); err != nil {
+		tmpF.Close()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("write snapshot config: %w", err)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		_ = os.Chown(tmp, int(st.Uid), int(st.Gid))
+		_ = tmpF.Chown(int(st.Uid), int(st.Gid))
 	}
-	if err := os.Chmod(tmp, fi.Mode().Perm()); err != nil {
+	if err := tmpF.Chmod(fi.Mode().Perm()); err != nil {
+		tmpF.Close()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod snapshot config: %w", err)
+	}
+	if err := tmpF.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write snapshot config: %w", err)
 	}
 	if err := os.Rename(tmp, cfgPath); err != nil {
 		_ = os.Remove(tmp)

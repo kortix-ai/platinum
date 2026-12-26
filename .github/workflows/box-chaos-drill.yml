@@ -53,7 +53,7 @@ jobs:
       TOOLCHAIN: 1.95.0
       CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Validate and configure host access
         env:
@@ -112,7 +112,7 @@ jobs:
         if: always()
         run: |
           [ -f "$RUNNER_TEMP/chaos-evidence.json" ] && cat "$RUNNER_TEMP/chaos-evidence.json" || echo "no evidence file"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: chaos-evidence-${{ inputs.environment }}

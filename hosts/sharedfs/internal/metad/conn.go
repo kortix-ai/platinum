@@ -43,6 +43,7 @@ type conn struct {
 	smu      sync.Mutex
 	inflight []*flight
 	sem      chan struct{}
+	renewSem chan struct{}
 
 	// mux (hostd) connection: one recall watcher per guest session
 	sessMu sync.Mutex
@@ -235,8 +236,11 @@ func (s *Server) serveConn(nc net.Conn) {
 	s.conns.Store(nc, c) // its volume's drop finds it (drop.go dropLocalSet)
 	if c.hello.Mux {
 		c.sem = make(chan struct{}, maxInflightMux)
+		c.renewSem = make(chan struct{}, 64)
 		s.stats.muxConns.Add(1)
 		defer s.stats.muxConns.Add(-1)
+	} else {
+		c.renewSem = make(chan struct{}, 4)
 	}
 	s.stats.conns.Add(1)
 	defer s.stats.conns.Add(-1)
@@ -398,7 +402,7 @@ func (c *conn) reader() {
 	}()
 	br := bufio.NewReaderSize(c.nc, 256<<10)
 	for {
-		typ, js, payload, err := wire.ReadFrame(br)
+		typ, js, payload, err := wire.ReadFrameUnverified(br)
 		if err != nil {
 			return
 		}
@@ -470,14 +474,19 @@ func (c *conn) reader() {
 		} else if req.DataLen > 0 {
 			req.Data = payload[:req.DataLen]
 		}
-		if errno, why := c.refuseOp(req.Op, req.Name2); errno != 0 { // the credential's scope (access.go)
+		if errno, why := c.refuseOp(req.Op, req.Name2, reqL.LockType); errno != 0 { // the credential's scope (access.go)
 			c.mu.Lock()
 			c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
 			c.mu.Unlock()
 			c.wake()
 			continue
 		}
-		if req.Op == wire2.ORenew { // lease fast lane: no window, no ordering (liveness.go)
+		if req.Op == wire2.ORenew { // lease fast lane: no window, no ordering (liveness.go), bounded concurrency
+			select {
+			case c.renewSem <- struct{}{}:
+			case <-c.closed:
+				return
+			}
 			go c.fastRenew(reqL, cid, ep, upID)
 			continue
 		}

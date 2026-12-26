@@ -223,11 +223,11 @@ func (c *conn) refresh(js []byte) error {
 // refuseOp: the errno a scoped session gets for op (naming the second
 // volume name2) instead of running it (0 = run it). The common case
 // (read/write scope, any op but fork/land) is two atomic loads.
-func (c *conn) refuseOp(op, name2 string) (int, string) {
+func (c *conn) refuseOp(op, name2, lockType string) (int, string) {
 	if c.acc.fork.Load() {
-		return c.refuseForkOp(op, name2)
+		return c.refuseForkOp(op, name2, lockType)
 	}
-	if c.acc.ro.Load() && !readOnlyOp(op) {
+	if c.acc.ro.Load() && !readOnlyOp(op, lockType) {
 		return wire2.EROFS, "the session's credential is read-only"
 	}
 	if op == wire2.OFork || op == wire2.OLand {
@@ -244,8 +244,8 @@ func (c *conn) refuseOp(op, name2 string) (int, string) {
 // refuseForkOp: refuseOp for a session of a fork credential: the reads, and
 // the fork (on its source, into its target) or the land (on its target, of
 // its source) it names. No other volume, no other write.
-func (c *conn) refuseForkOp(op, name2 string) (int, string) {
-	if readOnlyOp(op) {
+func (c *conn) refuseForkOp(op, name2, lockType string) (int, string) {
+	if readOnlyOp(op, lockType) {
 		return 0, ""
 	}
 	c.acc.mu.Lock()
@@ -282,7 +282,10 @@ func (c *conn) refuseSession(scid string) (int, string) {
 }
 
 // readOnlyOp: an op a read-only scope may send.
-func readOnlyOp(op string) bool {
+func readOnlyOp(op, lockType string) bool {
+	if op == wire2.OLock && lockType == wire2.LockWrite {
+		return false
+	}
 	switch op {
 	case wire2.OLookup, wire2.OGetattr, wire2.OReaddir, wire2.OGetChunks, wire2.OStatfs, wire2.OGetxattrs,
 		wire2.OPing, wire2.OVersions, wire2.OSnapshots, wire2.ORenew, wire2.OUnlease, wire2.OLock, wire2.OUnlock:
@@ -397,7 +400,7 @@ func (s *Server) chunkPutAccess(w http.ResponseWriter, r *http.Request) (replica
 	case replica && (!verified || cl.Vol != peerVol):
 		why = "a replica PUT carries the peer credential"
 	case !verified || cl.Vol == peerVol:
-	case cl.ReadOnly():
+	case cl.ReadOnly() || cl.Fork():
 		why = "the credential is read-only"
 	case cl.Org != "" && r.URL.Query().Get("o") == "":
 		why = "the credential's org has its own store (?o=)"
@@ -431,7 +434,7 @@ func (s *Server) legacyBlobOK(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return cl.Vol == peerVol || cl.Org == r.URL.Query().Get("o")
+	return cl.Vol == peerVol || (cl.Org != "" && cl.Org == r.URL.Query().Get("o"))
 }
 
 // writeCredAcks writes queued FCredOK frames (writer goroutine).

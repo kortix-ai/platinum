@@ -55,9 +55,9 @@ func Mount(cfg Config) error {
 	if c.exp("spin") && cfg.SpinRead == 0 {
 		cfg.SpinRead = 20 * time.Microsecond
 	}
-	mopts := []string{"default_permissions"}
+	mopts := []string{"nosuid", "nodev", "default_permissions"}
 	if c.exp("nodefperm") {
-		mopts = nil
+		mopts = []string{"nosuid", "nodev"}
 	}
 	opts := &fs.Options{
 		// Mode 000 is explicit. The bridge otherwise replaces it with 0644/0755.

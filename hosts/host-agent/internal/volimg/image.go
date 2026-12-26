@@ -185,11 +185,17 @@ var imageCache = newWeightedLRU[*ImageMap](imageCacheKiB, func(m *ImageMap) int 
 	return (n + 1023) >> 10
 })
 
+// orgCacheKey namespaces process-wide decoded metadata caches by org so a
+// caller scoped to orgA cannot read orgB's cached image/index metadata by SHA.
+func orgCacheKey(org, sha string) string {
+	return org + "\x00" + sha
+}
+
 // LoadImage loads image.json from dir (see RefDir) and all its segments in
 // parallel. When wantSha is non-empty the file must hash to it.
 func LoadImageAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (*ImageMap, error) {
 	if wantSha != "" {
-		if m, ok := imageCache.get(wantSha); ok {
+		if m, ok := imageCache.get(orgCacheKey(org, wantSha)); ok {
 			return m, nil
 		}
 	}
@@ -230,14 +236,14 @@ func LoadImageAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	rememberImage(sha, m)
+	rememberImage(org, sha, m)
 	return m, nil
 }
 
-// rememberImage caches a map under its image sha, so the next mutation on a
-// head this host just published loads nothing from S3.
-func rememberImage(sha string, m *ImageMap) {
-	imageCache.put(sha, m)
+// rememberImage caches a map under (org, image sha), so the next mutation on a
+// head this host just published loads nothing from S3 without crossing tenants.
+func rememberImage(org, sha string, m *ImageMap) {
+	imageCache.put(orgCacheKey(org, sha), m)
 }
 
 // LoadImage loads the image a CommitRef names.
@@ -265,6 +271,6 @@ func SaveImage(ctx context.Context, st BlockStore, org, dir string, m *ImageMap,
 	if err := st.PutFile(ctx, dir+"/image.json", raw); err != nil {
 		return "", err
 	}
-	rememberImage(sha, m)
+	rememberImage(org, sha, m)
 	return sha, nil
 }

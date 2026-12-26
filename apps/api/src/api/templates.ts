@@ -1745,6 +1745,19 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       if (sub) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['subdir'], message: sub });
       const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
+      try {
+        const u = new URL(b.repo);
+        const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        if (process.env.PT_WEBHOOK_ALLOW_PRIVATE !== '1') {
+          if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must target a public host' });
+          } else if (/^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|fc|fd|fe80:|::ffff:)/i.test(h)) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must not target a private, loopback, or metadata IP address' });
+          }
+        }
+      } catch {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must be a valid http(s) URL' });
+      }
     }).parse(await c.req.json());
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
@@ -2332,6 +2345,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    {
+      const { verifySnapshotRow } = await import('../snapshotSig');
+      const v = verifySnapshotRow(snap as any, snap.sandboxId ?? undefined, 'template-from-snapshot');
+      if (!v.ok) return c.json({ error: v.error, ...(v.detail ? { detail: v.detail } : {}), snapshot_id: snap.id }, 409);
+    }
     // A snapshot of a sealed browser's sandbox holds that profile's state (browsers/sealedSandbox.ts).
     const { browserSandboxSealed, sealedRefusal } = await import('../browsers/sealedSandbox');
     if (snap.sandboxId && await browserSandboxSealed(snap.sandboxId)) {

@@ -50,9 +50,16 @@ if [ -n "$PORT" ]; then
   raw="${EDGE_TRUSTED_PEERS-}"
   [ -n "${EDGE_TRUSTED_PEERS+x}" ] || raw="$(envval EDGE_TRUSTED_PEERS "$EDGE_ENV")"
   raw="${raw#\"}"; raw="${raw%\"}"; raw="${raw#\'}"; raw="${raw%\'}"
-  for p in ${raw//,/ }; do
-    if [[ "$p" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]; then PEERS+=("$p")
-    else echo "ensure-edge-cp-tls-firewall: EDGE_TRUSTED_PEERS entry '$p' is not an IPv4 address or CIDR: skipped (vsock_rpc still applies)"; fi
+  local_peers=()
+  IFS=', ' read -ra local_peers <<< "$raw"
+  for p in "${local_peers[@]}"; do
+    [ -n "$p" ] || continue
+    if [[ "$p" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]|[12][0-9]|3[0-2]))?$ ]] \
+      && (( BASH_REMATCH[1] <= 255 && BASH_REMATCH[2] <= 255 && BASH_REMATCH[3] <= 255 && BASH_REMATCH[4] <= 255 )); then
+      PEERS+=("$p")
+    else
+      echo "ensure-edge-cp-tls-firewall: EDGE_TRUSTED_PEERS entry '$p' is not an IPv4 address or CIDR: skipped (vsock_rpc still applies)"
+    fi
   done
 fi
 
@@ -89,10 +96,14 @@ else
   while read -r handle; do
     [ -n "$handle" ] && "$NFT" delete rule inet platinum_filter input handle "$handle"
   done < <(grep -F "comment \"$TAG" <<<"$listing" | sed -n 's/.*# handle \([0-9]\+\).*/\1/p')
-  # insert = first in the chain: the jump first, then the accept ahead of it.
-  # nft joins its arguments into one command line, so each rule goes as one argument (no eval).
+  # Place after pt-direct-limit when present (keeping slots 1..9 intact), else insert at head.
+  last_direct="$(grep -F 'comment "pt-direct-limit' <<<"$listing" | sed -n 's/.*# handle \([0-9]\+\).*/\1/p' | tail -1 || true)"
   for (( i=${#RULES[@]}-1; i>=0; i-- )); do
-    "$NFT" insert rule inet platinum_filter input "${RULES[$i]}"
+    if [ -n "$last_direct" ]; then
+      "$NFT" add rule inet platinum_filter input position "$last_direct" "${RULES[$i]}"
+    else
+      "$NFT" insert rule inet platinum_filter input "${RULES[$i]}"
+    fi
   done
   if [ -n "$PORT" ]; then echo "ensure-edge-cp-tls-firewall: :$PORT admitted from ${PEERS[*]:-} + vsock_rpc"
   else echo "ensure-edge-cp-tls-firewall: EDGE_CP_TLS_PORT unset: no rules"; fi

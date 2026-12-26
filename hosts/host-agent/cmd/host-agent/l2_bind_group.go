@@ -86,7 +86,7 @@ var l2BindQ struct {
 var l2BindRounds, l2BindBatched atomic.Int64
 
 func stageTapBindingsGrouped(tap string, binds []l2iso.Binding) {
-	r := &l2BindReq{tap: tap, binds: binds, adds: len(tapBindingAdds(binds)), done: make(chan struct{}), lead: make(chan struct{})}
+	r := &l2BindReq{tap: tap, binds: binds, adds: len(tapBindingAdds(tap, binds)), done: make(chan struct{}), lead: make(chan struct{})}
 	// Counted as a start from now until its round holds l2Mu, so a teardown
 	// cannot slip in at a round boundary ahead of it.
 	r.counted = l2Mu.queueStart()
@@ -182,7 +182,7 @@ func commitTapBindings(batch []*l2BindReq) {
 	}
 	var reqs []one
 	for _, r := range batch {
-		if adds := tapBindingAdds(r.binds); len(adds) > 0 {
+		if adds := tapBindingAdds(r.tap, r.binds); len(adds) > 0 {
 			reqs = append(reqs, one{r.tap, adds})
 		}
 	}

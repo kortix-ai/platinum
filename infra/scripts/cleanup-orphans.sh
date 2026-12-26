@@ -42,27 +42,39 @@ LIVE_NAMES=$(echo "SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/d
 [ -n "$LIVE_NAMES" ] || { echo "refusing: the live-template query returned nothing (DB unreachable?)"; exit 1; }
 # Always keep _kernel; never an actual template.
 LIVE_NAMES=$(printf "%s\n_kernel" "$LIVE_NAMES" | sort -u)
-echo "$LIVE_NAMES" > /tmp/pt-live-templates.txt
-echo "  $(wc -l < /tmp/pt-live-templates.txt | tr -d ' ') live template dirs to keep"
+# Fail closed if any template name contains unexpected characters (prevents
+# heredoc breakout or grep flag injection on fleet hosts).
+if printf '%s\n' "$LIVE_NAMES" | grep -vqE '^[A-Za-z0-9._-]+$'; then
+  echo "refusing: live template list contains an invalid directory name"
+  exit 1
+fi
+LIVE_TMP=$(mktemp)
+trap 'rm -f "$LIVE_TMP"' EXIT
+printf '%s\n' "$LIVE_NAMES" > "$LIVE_TMP"
+echo "  $(wc -l < "$LIVE_TMP" | tr -d ' ') live template dirs to keep"
 
 TOTAL_FREED=0
 for H in "${HOSTS[@]}"; do
   echo "  --- $H ---"
-  scp -q /tmp/pt-live-templates.txt "$H:/tmp/pt-live-templates.txt"
-  OUTPUT=$(ssh "$H" "sudo bash -s" <<'BASH'
+  OUTPUT=$(ssh "$H" "sudo APPLY=${APPLY:-0} bash -s" <<BASH
 set -u
-APPLY="${APPLY:-0}"
+APPLY="\${APPLY:-0}"
+KEEP_FILE=\$(mktemp /run/pt-live-templates.XXXXXX)
+trap 'rm -f "\$KEEP_FILE"' EXIT
+cat > "\$KEEP_FILE" <<'KEEP_EOF'
+$LIVE_NAMES
+KEEP_EOF
 freed=0
 count=0
 for d in /var/platinum/data/templates/*/; do
-  name=$(basename "$d")
-  if grep -qx "$name" /tmp/pt-live-templates.txt; then continue; fi
-  sz=$(du -sb "$d" 2>/dev/null | cut -f1 || echo 0)
-  count=$((count + 1))
-  freed=$((freed + sz))
-  if [ "$APPLY" = "1" ]; then rm -rf "$d"; fi
+  name=\$(basename "\$d")
+  if grep -qxF -- "\$name" "\$KEEP_FILE"; then continue; fi
+  sz=\$(du -sb "\$d" 2>/dev/null | cut -f1 || echo 0)
+  count=\$((count + 1))
+  freed=\$((freed + sz))
+  if [ "\$APPLY" = "1" ]; then rm -rf "\$d"; fi
 done
-echo "$count $freed"
+echo "\$count \$freed"
 BASH
 )
   read -r count freed <<<"$OUTPUT"

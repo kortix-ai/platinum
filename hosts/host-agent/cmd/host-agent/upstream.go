@@ -181,7 +181,7 @@ func upstreamTarget(p *egresspolicy.Policy, v egresspolicy.Verdict, host string,
 		return "", fmt.Errorf("resolve %s: %w", host, err)
 	}
 	for _, ip := range egresspolicy.FilterDialable(ips) {
-		if p.AllowsDomainAddress(ip) {
+		if p.DomainAddressOK(ip) {
 			return netip.AddrPortFrom(ip, uint16(port)).String(), nil
 		}
 	}

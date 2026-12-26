@@ -8,12 +8,15 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 const (
@@ -767,10 +770,29 @@ func validateStopSnapshotSidecar(snapDir string) (stopSnapMeta, error) {
 	if err := json.Unmarshal(b, &meta); err != nil {
 		return stopSnapMeta{}, fmt.Errorf("stop-meta.json: %w", err)
 	}
-	if meta.IP == "" || meta.Mac == "" || meta.Tap == "" || meta.Rootfs == "" || meta.Cpu < 0 || meta.RamMb < 0 {
-		return stopSnapMeta{}, errors.New("stop-meta.json is incompatible with a snapshot restore")
+	if err := validateStopSnapMetaNetwork(meta); err != nil {
+		return stopSnapMeta{}, err
 	}
 	return meta, nil
+}
+
+// validateStopSnapMetaNetwork rejects malformed IP/MAC/TAP fields in
+// stop-meta.json before they can reach ip-link deletion or nft -f - scripts.
+func validateStopSnapMetaNetwork(meta stopSnapMeta) error {
+	if meta.IP == "" || meta.Mac == "" || meta.Tap == "" || meta.Rootfs == "" || meta.Cpu < 0 || meta.RamMb < 0 {
+		return errors.New("stop-meta.json is incompatible with a snapshot restore")
+	}
+	ip, err := netip.ParseAddr(meta.IP)
+	if err != nil || !ip.Is4() || !netip.MustParsePrefix("10.42.0.0/16").Contains(ip) {
+		return fmt.Errorf("stop-meta.json: invalid guest IP %q", meta.IP)
+	}
+	if err := l2iso.ValidateTapName(meta.Tap); err != nil || !strings.HasPrefix(meta.Tap, "pt-") {
+		return fmt.Errorf("stop-meta.json: invalid tap %q", meta.Tap)
+	}
+	if err := l2iso.ValidateElem(l2iso.SetTapMAC, l2iso.Elem{Tap: meta.Tap, Val: meta.Mac}); err != nil {
+		return fmt.Errorf("stop-meta.json: invalid mac %q", meta.Mac)
+	}
+	return nil
 }
 
 func validateDiskOnlyStopSnapshot(snapDir string) error {
@@ -790,7 +812,10 @@ func validateDiskOnlyStopSnapshot(snapDir string) error {
 	if err := json.Unmarshal(b, &meta); err != nil {
 		return fmt.Errorf("stop-meta.json: %w", err)
 	}
-	if !meta.DiskOnly || meta.IP == "" || meta.Mac == "" || meta.Tap == "" || meta.Rootfs == "" || meta.Cpu < 0 || meta.RamMb < 0 {
+	if !meta.DiskOnly {
+		return errors.New("stop-meta.json is incompatible with a disk-only restore")
+	}
+	if err := validateStopSnapMetaNetwork(meta); err != nil {
 		return errors.New("stop-meta.json is incompatible with a disk-only restore")
 	}
 	return nil

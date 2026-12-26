@@ -93,7 +93,7 @@ export class LocalComputer implements Computer {
     const u = this.opts.runAs?.user;
     if (!u) return [args[0], args.slice(1)];
     const { uid, gid } = await this.userIds(u);
-    return ['setpriv', [`--reuid=${uid}`, `--regid=${gid}`, '--init-groups', '--', ...args]];
+    return ['setpriv', [`--reuid=${uid}`, `--regid=${gid}`, '--init-groups', '--no-new-privs', '--', ...args]];
   }
 
   /** Runs argv as the computer's user, with `input` on stdin; stdout as bytes, stderr as text. */

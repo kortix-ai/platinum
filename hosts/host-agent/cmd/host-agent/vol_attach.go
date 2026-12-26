@@ -654,15 +654,21 @@ func volEnsureNode(d vold.Device) error {
 		chownForRunningCH(apiSock, filepath.Dir(d.NodePath))
 		chownForRunningCH(apiSock, d.NodePath)
 	}()
+	volDir := filepath.Dir(d.NodePath)
+	if fi, err := os.Lstat(volDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("vol dir %s is not a real directory", volDir)
+		}
+	}
 	want := unix.Mkdev(d.Major, d.Minor)
 	var st unix.Stat_t
-	if err := unix.Stat(d.NodePath, &st); err == nil {
+	if err := unix.Lstat(d.NodePath, &st); err == nil {
 		if st.Mode&unix.S_IFMT == unix.S_IFBLK && uint64(st.Rdev) == want {
 			return nil
 		}
 		_ = os.Remove(d.NodePath)
 	}
-	if err := os.MkdirAll(filepath.Dir(d.NodePath), 0o700); err != nil {
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
 		return err
 	}
 	return unix.Mknod(d.NodePath, unix.S_IFBLK|0o600, int(want))
@@ -2620,6 +2626,11 @@ func (s *volPauseState) thaw() {
 // (same-host resume reopens them) and is reported unflushed.
 func (s *volPauseState) finish(snapDir string) []map[string]any {
 	if s == nil || len(s.mounts) == 0 {
+		// Unconditionally clear any pre-existing or CH-planted vol-meta.json so
+		// a sandbox without volumes cannot carry a forged manifest into resume.
+		if snapDir != "" {
+			_ = os.Remove(filepath.Join(snapDir, volMetaFile))
+		}
 		return nil
 	}
 	c := volClient()
@@ -2718,7 +2729,8 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 	})
 	if b, err := json.MarshalIndent(metas, "", " "); err == nil {
-		if err := os.WriteFile(filepath.Join(snapDir, volMetaFile), b, 0o644); err != nil {
+		_ = os.Remove(filepath.Join(snapDir, volMetaFile))
+		if err := writeFileInJail(snapDir, volMetaFile, b, 0o644); err != nil {
 			log.Printf("[host-agent] %s: write %s: %v", s.sandboxID, volMetaFile, err)
 		}
 	}
@@ -3066,7 +3078,7 @@ var volReopenRetryDelay = 2 * time.Second
 func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, why string) {
 	// The guest's share relays redial the moment it runs again.
 	volShareEnsureListener(sandboxID)
-	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	b, rerr := readFileInJailCapped(snapDir, volMetaFile, 4<<20)
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
 			// A stop that died between the memory snapshot and its volumes'
@@ -3107,7 +3119,29 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	// The checks that need no daemon come first, so a mount that cannot be
 	// restored here sends the start to a cold boot before anything is opened.
 	specs := make([]vold.MountSpec, len(metas))
+	// Snapshot the CP-authorized mount set (when present) so a compromised CH
+	// cannot forge vol-meta.json inside stop-snap/ to attach another tenant's
+	// volume or escalate a read-only mount to read-write.
+	volBootMu.Lock()
+	pendingStart, hasPendingStart := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	var pendingByID map[string]vold.VolMount
+	if hasPendingStart {
+		pendingByID = make(map[string]vold.VolMount, len(pendingStart))
+		for _, pm := range pendingStart {
+			pendingByID[pm.MountID] = pm
+		}
+	}
 	for i, m := range metas {
+		if validateIdentifier("mountId", m.Mount.MountID) != nil || (m.Mount.VolumeID != "" && validateIdentifier("volumeId", m.Mount.VolumeID) != nil) || (m.Mount.OrgID != "" && validateIdentifier("orgId", m.Mount.OrgID) != nil) {
+			return true, fmt.Sprintf("volume mount metadata contains invalid identifier")
+		}
+		if hasPendingStart {
+			pm, ok := pendingByID[m.Mount.MountID]
+			if !ok || pm.VolumeID != m.Mount.VolumeID || (pm.OrgID != "" && pm.OrgID != m.Mount.OrgID) || pm.ReadOnly != m.ReadOnly || pm.View != m.View {
+				return true, fmt.Sprintf("volume mount %s does not match control-plane start authorization", m.Mount.MountID)
+			}
+		}
 		if m.NotFrozen && (!m.ReadOnly || m.View) {
 			return true, fmt.Sprintf("volume mount %s was not frozen with the memory image", m.Mount.MountID)
 		}
@@ -3232,7 +3266,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 // holds (vold.DeviceNames: id vol-<mount>-g<gen>, node under the jail's vol/).
 // An unreadable config names none: the restore reports it.
 func volSnapshotDevices(snapDir string) []string {
-	b, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	b, err := readFileInJailCapped(snapDir, "config.json", 4<<20)
 	if err != nil {
 		return nil
 	}
@@ -3256,7 +3290,7 @@ func volSnapshotDevices(snapDir string) []string {
 
 // volReadMetas reads the vol-meta.json of a memory image (nil without one).
 func volReadMetas(snapDir string) []volMeta {
-	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	b, err := readFileInJailCapped(snapDir, volMetaFile, 4<<20)
 	if err != nil {
 		return nil
 	}
@@ -3412,7 +3446,7 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	if len(volSharesOf(sandboxID)) > 0 {
 		volShareBackground(func() { volShareRemountAndReport(sandboxID) })
 	}
-	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	b, err := readFileInJailCapped(snapDir, volMetaFile, 4<<20)
 	if err != nil {
 		return
 	}

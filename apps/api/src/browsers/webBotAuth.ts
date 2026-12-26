@@ -171,7 +171,12 @@ async function browserForToken(token: string): Promise<TokenBrowser | null> {
   if (!row?.hash) return null;
   const a = Buffer.from(row.hash, 'hex'), b = Buffer.from(hashToken(token), 'hex');
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  return browsersEnabled(row.orgId, false) ? { id: m[1], orgId: row.orgId, keyId: row.keyId, lineage: row.lineage } : null;
+  if (!browsersEnabled(row.orgId, false)) return null;
+  const { isOrgTombstoned } = await import('../orgTombstone');
+  if (await isOrgTombstoned(row.orgId)) return null;
+  const { getOrgSuspension } = await import('../orgSuspension');
+  if (await getOrgSuspension(row.orgId)) return null;
+  return { id: m[1], orgId: row.orgId, keyId: row.keyId, lineage: row.lineage };
 }
 
 const windows = new Map<string, { start: number; n: number }>();

@@ -508,7 +508,7 @@ func (s *Server) serveGuest(nc net.Conn) {
 	}
 	nc.SetReadDeadline(time.Now().Add(30 * time.Second))
 	br := bufio.NewReaderSize(nc, 16<<10)
-	typ, js, _, err := wire.ReadFrame(br)
+	typ, js, _, err := wire.ReadFrameUnverified(br)
 	if err != nil {
 		nc.Close()
 		return
@@ -566,7 +566,7 @@ func (s *Server) serveGuest(nc net.Conn) {
 func (g *gconn) reader(br *bufio.Reader) {
 	up := g.ss.up
 	for {
-		typ, js, pl, err := wire.ReadFrame(br)
+		typ, js, pl, err := wire.ReadFrameUnverified(br)
 		if err != nil {
 			return
 		}

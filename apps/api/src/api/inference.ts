@@ -1782,6 +1782,20 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .all('/*', async (c) => {
     const auth = c.get('auth');
     const method = c.req.method;
+    const rawUrl = new URL(c.req.url);
+    const rawPath = rawUrl.pathname;
+    const sub = rawPath.replace(/^\/v1\/inference/, '') || '/';
+    // Reject path traversal and restrict upstream passthrough to inference
+    // endpoints only (never upstream model load/unload or admin routes).
+    const lowerRaw = rawPath.toLowerCase();
+    if (lowerRaw.includes('..') || lowerRaw.includes('%2e') || lowerRaw.includes('%2f') || lowerRaw.includes('\\')) {
+      return c.json({ error: 'invalid inference path', code: 'invalid_path' }, 400);
+    }
+    const allowedPost = sub === '/chat/completions' || sub === '/completions' || sub === '/embeddings' || sub === '/responses';
+    const allowedGet = sub === '/models' || sub === '/models-raw' || /^\/models\/[A-Za-z0-9._:-]+$/.test(sub);
+    if (!((method === 'POST' && allowedPost) || ((method === 'GET' || method === 'HEAD') && allowedGet))) {
+      return c.json({ error: 'unsupported inference endpoint', code: 'not_found' }, 404);
+    }
     const tEntry = performance.now();
     // The body, read ONCE: after the paid gate, capped (inferenceJsonMaxBytes:
     // 413 payload_too_large past it, via apiOnError), and handed on as bytes to
@@ -1825,7 +1839,6 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const url = new URL(c.req.url);
     // Mounted at /v1/inference; forward the remainder under the upstream's /v1
     // (TabbyAPI serves /v1/chat/completions, /v1/completions, /v1/models, …).
-    const sub = url.pathname.replace(/^\/v1\/inference/, '') || '/';
     const target = `${base}/v1${sub}${url.search}`;
 
     const headers = new Headers();

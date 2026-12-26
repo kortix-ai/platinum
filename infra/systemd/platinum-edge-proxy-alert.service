@@ -8,6 +8,7 @@ Description=Platinum edge-proxy failure alert
 # behind. Mirrors platinum-host-agent-alert.service.
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/edge-proxy.env

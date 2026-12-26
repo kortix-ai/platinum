@@ -767,6 +767,10 @@ func (s *Server) httpHandler() http.Handler {
 		writeJSON(w, cs.UploadState(q))
 	})
 	mux.HandleFunc("GET /chunks/s3status", func(w http.ResponseWriter, r *http.Request) {
+		if !fromThisHost(r) {
+			http.Error(w, "this host only", 403)
+			return
+		}
 		writeJSON(w, s.orgs.S3Status(1000))
 	})
 	mux.HandleFunc("POST /cache/drop", func(w http.ResponseWriter, r *http.Request) {

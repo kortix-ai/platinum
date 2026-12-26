@@ -4,7 +4,8 @@
 // keyed by server + runner + job id. Mode 0600 in a 0700 directory: the minted
 // key is short-lived and scoped, but it is still a credential.
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 export type JobState = {
   version: 2;
@@ -42,9 +43,28 @@ export function newState(jobKey: string, auth: JobState['auth'] = 'key'): JobSta
   };
 }
 
+function assertPrivateDir(dir: string): void {
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`state dir ${dir} must be a real directory (not a symlink)`);
+  }
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`state dir ${dir} is owned by uid ${st.uid}, expected ${uid}`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    chmodSync(dir, 0o700);
+    const after = lstatSync(dir);
+    if ((after.mode & 0o077) !== 0) throw new Error(`state dir ${dir} has unsafe mode ${(after.mode & 0o777).toString(8)}`);
+  }
+}
+
 export function readState(dir: string, jobKey: string): JobState | null {
   let text: string;
-  try { text = readFileSync(statePath(dir, jobKey), 'utf8'); }
+  try {
+    assertPrivateDir(dir);
+    text = readFileSync(statePath(dir, jobKey), 'utf8');
+  }
   catch (e: any) { if (e?.code === 'ENOENT') return null; throw e; }
   const s = JSON.parse(text) as JobState;
   if (s?.version !== 2 || s.job_key !== jobKey) throw new Error(`state file ${statePath(dir, jobKey)} is not this job's`);
@@ -54,10 +74,10 @@ export function readState(dir: string, jobKey: string): JobState | null {
 /** Atomic: a stage killed mid-write leaves the previous state, never half a file. */
 export function writeState(dir: string, s: JobState): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { chmodSync(dir, 0o700); } catch { /* not ours to change; the file itself is 0600 */ }
+  assertPrivateDir(dir);
   const p = statePath(dir, s.job_key);
-  const tmp = `${p}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
+  const tmp = `${p}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
   renameSync(tmp, p);
 }
 

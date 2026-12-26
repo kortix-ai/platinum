@@ -523,7 +523,7 @@ export function matchProxyHost(hostHeader: string): boolean {
 // and a slightly stale answer just means one extra round-trip on the next
 // req when the cache flushes.
 type RouteRow = {
-  sbxId: string; publicIp: string | null; state: string | null;
+  sbxId: string; publicIp: string | null; hostId?: string | null; state: string | null;
   internalIp: string | null; orgId: string; userId: string | null;
   internalOrg: boolean;
   exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
@@ -810,7 +810,7 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
   let rows: any;
   try {
     rows = await sql`
-      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.host_id AS host_id, s.state AS state,
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, jsonb_build_object('exposures', s.metadata->'exposures') AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
@@ -832,6 +832,7 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
   const row: RouteRow | null = r ? {
     sbxId: r.sbx_id,
     publicIp: r.public_ip,
+    hostId: r.host_id ?? null,
     state: r.state,
     internalIp: r.internal_ip,
     orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
@@ -918,7 +919,9 @@ const toB64u = (u: Uint8Array) => {
 async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: string } | null> {
   if (!HINT_SECRET) return null;
   const j = {
-    id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
+    id: row.sbxId, internalIp: row.internalIp,
+    ...(row.hostId ? { hostId: row.hostId } : {}),
+    ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
     autoResume: row.autoResume,
     // Signed, so the host edge can tell the app its own name: the Host this CP has

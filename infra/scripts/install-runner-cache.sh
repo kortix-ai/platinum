@@ -40,8 +40,8 @@ SUBNET="10.42.0.0/16"
 TAG="pt-runner-cache"
 log() { echo "install-runner-cache: $*"; }
 
-if ! [[ "$PORT" =~ ^[0-9]{2,5}$ ]] || (( PORT < 1024 || PORT > 65535 )); then
-  echo "install-runner-cache: PT_RUNNER_CACHE_PORT must be 1024-65535, got '$PORT'" >&2; exit 2
+if ! [[ "$PORT" =~ ^[0-9]{2,5}$ ]] || (( PORT < 1024 || PORT > 65535 || PORT == 18048 )); then
+  echo "install-runner-cache: PT_RUNNER_CACHE_PORT must be 1024-65535 (excluding 18048), got '$PORT'" >&2; exit 2
 fi
 
 # The host's input chain: accept new connections from the guest subnet on the
@@ -59,7 +59,13 @@ firewall() {
   while read -r handle; do
     [ -n "$handle" ] && "$NFT" delete rule inet platinum_filter input handle "$handle"
   done < <(grep -F "comment \"$TAG\"" <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p')
-  "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  local last_direct
+  last_direct="$(grep -F 'comment "pt-direct-limit' <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' | tail -1 || true)"
+  if [ -n "$last_direct" ]; then
+    "$NFT" add rule inet platinum_filter input position "$last_direct" iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  else
+    "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  fi
   log "input now accepts tcp $PORT from $SUBNET on $BRIDGE"
 }
 
@@ -87,14 +93,17 @@ guest_ports() {
 deps() {
   [ -x "$BUN" ] || { echo "install-runner-cache: $BUN missing (infra/scripts/install-host-bun.sh)" >&2; exit 3; }
   install -d -o platinum -g platinum "$APP_DIR/node_modules"
-  chown -R platinum:platinum "$APP_DIR/node_modules"
+  chown -hR platinum:platinum "$APP_DIR/node_modules"
   sudo -u platinum "$BUN" install --cwd "$APP_DIR" --frozen-lockfile --production
 }
 
 env_file() {
   install -d -m 0750 "$(dirname "$CACHE_ENV")"
   touch "$CACHE_ENV"; chmod 0600 "$CACHE_ENV"; chown root:root "$CACHE_ENV" 2>/dev/null || true
-  set_key() { grep -q "^$1=" "$CACHE_ENV" || echo "$1=$2" >> "$CACHE_ENV"; }
+  set_key() {
+    case "$2" in *$'\n'*|*$'\r'*) echo "install-runner-cache: $1 contains newline" >&2; exit 2 ;; esac
+    grep -q "^$1=" "$CACHE_ENV" || echo "$1=$2" >> "$CACHE_ENV"
+  }
   if ! grep -q '^PT_RUNNER_CACHE_URL_KEY=' "$CACHE_ENV"; then
     set_key PT_RUNNER_CACHE_URL_KEY "$(openssl rand -base64 32)"
   fi

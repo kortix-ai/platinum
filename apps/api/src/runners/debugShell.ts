@@ -74,6 +74,7 @@ export async function shellTarget(auth: AuthCtx, sandboxId: string) {
 /** End the org's hold on a runner VM now: the next pass reaps it. False when no hold is keeping it. */
 export async function releaseHold(auth: AuthCtx, sandboxId: string): Promise<boolean> {
   if (!terminalScopeAllowed(auth)) throw new RunnerError(403, 'insufficient_scope', 'releasing a hold requires sandboxes:write');
+  if (!canManageRunners(auth)) throw new RunnerError(403, 'forbidden', 'only an org owner or admin can release a runner VM hold');
   const rows = await db.update(runnerVms).set({ holdUntil: new Date() })
     .where(and(eq(runnerVms.sandboxId, sandboxId), eq(runnerVms.orgId, auth.orgId), inArray(runnerVms.state, LIVE_STATES), gt(runnerVms.holdUntil, new Date())))
     .returning({ id: runnerVms.sandboxId });

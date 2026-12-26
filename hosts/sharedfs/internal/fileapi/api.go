@@ -288,6 +288,9 @@ func (a *API) auth(h http.HandlerFunc, write bool) http.HandlerFunc {
 			case write && cl.ReadOnly():
 				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential is read-only"})
 				return
+			case cl.Org != "" && r.URL.Query().Get("org") != "" && r.URL.Query().Get("org") != cl.Org:
+				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential does not cover this org"})
+				return
 			}
 			h(w, r)
 			return
@@ -760,7 +763,8 @@ func attrQuery(r *http.Request) (mtimeMs int64, mode uint32, err error) {
 		if err != nil || m > 0o7777 {
 			return 0, 0, aerr(400, "bad_request", "mode must be octal permission bits")
 		}
-		mode = uint32(m)
+		// Strip SUID/SGID bits so API writes cannot plant privileged binaries.
+		mode = uint32(m) & 0o1777
 	}
 	return mtimeMs, mode, nil
 }

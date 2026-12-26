@@ -91,12 +91,13 @@ gen_cert() {
   [ -n "$PUBIP" ] || { echo "setup-vsock-rpc: could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
   local san="" ip
   for ip in "${WANT_IPS[@]}"; do san="${san:+$san,}IP:$ip"; done
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
-    -subj '/CN=platinum-host-vsock-proxy' \
-    -addext 'basicConstraints=critical,CA:TRUE' \
-    -addext "subjectAltName=$san" \
-    -days 825
+  ( umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
+      -subj '/CN=platinum-host-vsock-proxy' \
+      -addext 'basicConstraints=critical,CA:TRUE' \
+      -addext "subjectAltName=$san" \
+      -days 825 )
   chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
   echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $san; reason: $1)"
 }

@@ -48,7 +48,7 @@ export function jwksVerifier(o: {
     async verify(token) {
       try {
         const { payload } = await jwtVerify(token, jwks, {
-          issuer: o.issuer, audience: o.audience, clockTolerance: o.skewS ?? 60, algorithms: ['RS256'],
+          issuer: o.issuer, audience: o.audience, clockTolerance: o.skewS ?? 60, algorithms: ['RS256'], requiredClaims: ['exp'],
         });
         return claimsOf(payload);
       } catch (e) {
@@ -72,7 +72,7 @@ export function hs256Verifier(secret: string): TokenVerifier {
   return {
     async verify(token) {
       try {
-        const { payload } = await jwtVerify(token, key, { algorithms: ['HS256'], clockTolerance: 60 });
+        const { payload } = await jwtVerify(token, key, { algorithms: ['HS256'], clockTolerance: 60, requiredClaims: ['exp'] });
         return claimsOf(payload);
       } catch {
         return null;

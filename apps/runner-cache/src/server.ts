@@ -99,6 +99,8 @@ const KEY_MAX = 512;
 // Results calls are small Twirp JSON; artifact and log bytes go to signed
 // storage URLs, never through here.
 export const PASSTHROUGH_MAX = 16 * 1024 * 1024;
+/** Azure Put Block List XML is a list of block ids; 4 MiB covers >50k blocks while staying bounded under BodyBudget. */
+export const BLOCKLIST_MAX = 4 * 1024 * 1024;
 /** Under run-job.sh's 2 s /healthz timeout, so a cold probe still answers in time. */
 const RESULTS_PROBE_MS = 1500;
 /**
@@ -159,7 +161,7 @@ class BodyBudget {
 }
 
 async function cancel(req: Request) { try { await req.body?.cancel(); } catch { /* gone */ } }
-const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length']);
+const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length', 'x-platinum-guest-ip', CHECKOUT_HEADER]);
 
 class RateLimiter {
   private w = new Map<string, { start: number; n: number }>();
@@ -293,7 +295,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     while (!d.allow && d.pending && Date.now() < deadline) {
       await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
       const ip = addressOf(req, server);
-      const fresh = ip ? await cfg.bindings.resolve(normalizeIp(ip), { fresh: true }) : null;
+      const fresh = ip ? await freshBinding(normalizeIp(ip)) : null;
       // Only the same VM, job and tenant: an answer about anything else is not this caller's.
       if (fresh && fresh.sandboxId === binding.sandboxId && fresh.orgId === binding.orgId && fresh.repoId === binding.repoId) binding = fresh;
       d = decide(binding);
@@ -425,7 +427,14 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
         metrics.inc('blob_bytes_in_total', n);
         metrics.inc('blocks_staged_total');
       } else if (comp === 'blocklist') {
-        await store.commitBlocks(uploadId, parseBlockList(await req.text()));
+        const read = await buffered.read(req, BLOCKLIST_MAX);
+        if (read === 'too_large') { metrics.inc('body_refused_total'); return azureError(413, 'RequestBodyTooLarge', 'blocklist too large'); }
+        if (read === 'busy') { metrics.inc('body_refused_total'); return azureError(503, 'ServerBusy', 'busy'); }
+        try {
+          await store.commitBlocks(uploadId, parseBlockList(new TextDecoder().decode(read.body)));
+        } finally {
+          read.release();
+        }
         metrics.inc('blocklists_total');
       } else if ((req.headers.get('x-ms-blob-type') ?? '').toLowerCase() === 'blockblob' || comp === null) {
         const n = await store.putWhole(uploadId, req.body, cl);
@@ -553,10 +562,13 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const grant = createHash('sha256').update(`${b.orgId}\0${b.sandboxId}\0${b.jobId}\0${b.repoId}\0${authz}`).digest('hex');
     if ((checkoutGrants.get(grant) ?? 0) > now) return null;
     const job = `${b.sandboxId}\0${b.jobId}`;
-    const tries = checkoutTries.get(job) ?? { n: 0, at: now };
-    if (tries.n >= CHECKOUT_TRIES) return { status: 403, why: 'too many checkout tokens tried for this job' };
+    if ((checkoutTries.get(job)?.n ?? 0) >= CHECKOUT_TRIES) return { status: 403, why: 'too many checkout tokens tried for this job' };
     const src = await cfg.git.source(tenantOf(b));
     if (!src) return { status: 404, why: 'not mirrored' };
+    // Re-read, check, and increment synchronously with no await in between so
+    // concurrent requests cannot bypass CHECKOUT_TRIES.
+    const tries = checkoutTries.get(job) ?? { n: 0, at: now };
+    if (tries.n >= CHECKOUT_TRIES) return { status: 403, why: 'too many checkout tokens tried for this job' };
     checkoutTries.set(job, { n: tries.n + 1, at: tries.at });
     sweep(checkoutTries, (v) => now - v.at > CHECKOUT_GRANT_MS);
     if (!(await cfg.gitCheckout.canRead(src.fullName, authz))) {
@@ -716,10 +728,11 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const ip = addressOf(req, server);
     while (!b.enriched && ip && Date.now() < deadline) {
       await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
-      const fresh = await cfg.bindings.resolve(normalizeIp(ip), { fresh: true });
+      const fresh = await freshBinding(normalizeIp(ip));
       // Only the same VM and tenant: an answer about anything else is not this caller's.
       if (fresh && fresh.sandboxId === b.sandboxId && fresh.orgId === b.orgId && fresh.repoId === b.repoId) b = fresh;
     }
+    if (!lintCacheAllowed(b)) { metrics.inc('eslint_not_opted_in_total'); await drain(req); return plain(403, 'repository not opted in'); }
     const t = tenantOf(b);
     try {
       if (isGet) {
@@ -743,6 +756,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       if (!Number.isSafeInteger(len) || len < 0) { await drain(req); return plain(411, 'content-length required'); }
       if (len > cfg.eslint.maxBytes) { await drain(req); return plain(413, 'too large'); }
       if (!rate.hit(`l:${tenantKey(t)}`, 120)) { metrics.inc('rate_limited_total'); await drain(req); return plain(429, 'slow down'); }
+      if (await diskLow()) { await drain(req); return plain(503, 'cache disk low'); }
       const read = await buffered.read(req, cfg.eslint.maxBytes);
       if (read === 'too_large') return plain(413, 'too large');
       if (read === 'busy') return plain(503, 'busy', { 'retry-after': '1' });
@@ -779,9 +793,21 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       const up = await fetch(`${o.upstream}${url.pathname}${url.search}`, {
         method: req.method, headers, body, redirect: 'manual', decompress: false, signal: AbortSignal.timeout(60_000),
       } as RequestInit);
-      // Buffered: a streamed answer whose source breaks would reach the client
-      // as a clean, short body. These answers are small.
-      const answer = req.method === 'HEAD' ? null : await up.arrayBuffer();
+      release();
+      release = () => {};
+      // Buffered with a hard cap: a streamed answer whose source breaks would
+      // reach the client as a clean, short body, and a runaway upstream cannot
+      // exhaust the cache's memory budget.
+      let answer: Uint8Array<ArrayBuffer> | null = null;
+      if (req.method !== 'HEAD') {
+        const upLen = up.headers.get('content-length');
+        if (upLen !== null && Number(upLen) > PASSTHROUGH_MAX) {
+          await up.body?.cancel().catch(() => {});
+          return new Response('upstream response too large\n', { status: 502 });
+        }
+        answer = await readStreamUpTo(up.body, PASSTHROUGH_MAX);
+        if (answer === null) return new Response('upstream response too large\n', { status: 502 });
+      }
       const out = new Headers();
       up.headers.forEach((v, k) => { if (!HOP.has(k)) out.append(k, v); });
       return new Response(answer, { status: up.status, statusText: up.statusText, headers: out });
@@ -855,6 +881,27 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
 }
 
 export type RunnerCache = ReturnType<typeof createRunnerCache>;
+
+async function readStreamUpTo(stream: ReadableStream<Uint8Array> | null, max: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (n + value.byteLength > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    n += value.byteLength;
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.byteLength; }
+  return out;
+}
 
 function parseRange(h: string | null, size: number): { start: number; end: number } | null | 'invalid' {
   if (!h) return null;

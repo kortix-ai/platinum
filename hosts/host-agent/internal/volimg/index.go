@@ -33,7 +33,7 @@ func EmptyIndex(st BlockStore, org string) *Index {
 // to it.
 func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (*Index, error) {
 	if wantSha != "" {
-		if x, ok := rootCache.get(wantSha); ok {
+		if x, ok := rootCache.get(orgCacheKey(org, wantSha)); ok {
 			return &Index{st: st, org: org, Root: x.Root, Sha: x.Sha, Raw: x.Raw}, nil
 		}
 	}
@@ -50,7 +50,7 @@ func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 		return nil, err
 	}
 	x := &Index{st: st, org: org, Root: root, Sha: sha, Raw: raw}
-	rootCache.put(sha, x)
+	rootCache.put(orgCacheKey(org, sha), x)
 	return x, nil
 }
 
@@ -201,7 +201,8 @@ func (x *Index) heldBytes() int {
 
 func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	sha := x.Root.Pages[i].Sha.String()
-	if p, ok := pageCache.get(sha); ok {
+	ck := orgCacheKey(x.org, sha)
+	if p, ok := pageCache.get(ck); ok {
 		return p, nil
 	}
 	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
@@ -212,13 +213,14 @@ func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	pageCache.put(sha, p)
+	pageCache.put(ck, p)
 	return p, nil
 }
 
 func (x *Index) loadInoPage(ctx context.Context, i int) ([]InoRow, error) {
 	sha := x.Root.InoPages[i].Sha.String()
-	if p, ok := inoPageCache.get(sha); ok {
+	ck := orgCacheKey(x.org, sha)
+	if p, ok := inoPageCache.get(ck); ok {
 		return p, nil
 	}
 	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
@@ -229,7 +231,7 @@ func (x *Index) loadInoPage(ctx context.Context, i int) ([]InoRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	inoPageCache.put(sha, p)
+	inoPageCache.put(ck, p)
 	return p, nil
 }
 
@@ -629,7 +631,7 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 			// millions of paths in one page made merged that long. Cached
 			// as a window, it kept all of them (and their paths) alive
 			// after the build, for as long as the page stayed cached.
-			pageCache.put(ref.Sha.String(), slices.Clone(chunk))
+			pageCache.put(orgCacheKey(org, ref.Sha.String()), slices.Clone(chunk))
 		}
 		oi = oj
 		// A page rebuilt is progress: a warm base's pages come from the
@@ -648,7 +650,7 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 	}
 	raw := root.Encode()
 	x := &Index{st: st, org: org, vol: base.vol, Root: root, Raw: raw, Sha: Sum(raw).String()}
-	rootCache.put(x.Sha, x)
+	rootCache.put(orgCacheKey(org, x.Sha), x)
 	return x, uploads, nil
 }
 
@@ -888,7 +890,7 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 			ref := InoPageRef{FirstIno: chunk[0].Ino, Sha: Sum(raw)}
 			uploads = append(uploads, pendingPage{raw: raw})
 			out = append(out, ref)
-			inoPageCache.put(ref.Sha.String(), slices.Clone(chunk)) // a window of merged, as above
+			inoPageCache.put(orgCacheKey(base.org, ref.Sha.String()), slices.Clone(chunk)) // a window of merged, as above
 		}
 		for i := range merged {
 			n := 14 + len(merged[i].Path)

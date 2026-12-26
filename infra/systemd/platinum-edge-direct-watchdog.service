@@ -7,6 +7,7 @@ Description=Platinum edge direct listener watchdog (restart a hung or failed dir
 After=platinum-edge-direct.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/edge-proxy.env

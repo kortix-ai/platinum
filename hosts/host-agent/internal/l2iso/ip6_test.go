@@ -299,9 +299,12 @@ func TestValidUplink(t *testing.T) {
 
 func TestAntispoofIP6Rules(t *testing.T) {
 	rules := AntispoofRules(ModeEnforce)
-	src, nd := rules[5], rules[6]
+	src, ext, nd := rules[5], rules[6], rules[7]
 	if !strings.Contains(src, "ip6 saddr != { ::, fe80::/10 }") || !strings.Contains(src, "meta iifname . ip6 saddr != @"+SetTapIP6) {
 		t.Fatalf("IPv6 source rule must bind to tap_ip6 and leave link-local/DAD open: %q", src)
+	}
+	if !strings.Contains(ext, "ip6 nexthdr { 0, 43, 44, 60 }") {
+		t.Fatalf("IPv6 ND extension-header guard missing: %q", ext)
 	}
 	if !strings.Contains(nd, "icmpv6 type nd-neighbor-advert") || !strings.Contains(nd, "meta iifname . icmpv6 taddr != @"+SetTapIP6) {
 		t.Fatalf("a neighbour advertisement must only claim the TAP's own address: %q", nd)

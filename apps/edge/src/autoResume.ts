@@ -11,6 +11,7 @@
 export type ResumeRoute = {
   fullId: string;
   internalIp: string | null;
+  hostId?: string | null;
   ports: number[];
   orgId: string;
   state: string;
@@ -123,9 +124,11 @@ export function makeAutoResume(deps: AutoResumeDeps) {
       }
       lastPollStatus.delete(fullId);
       const d: any = await r.json();
+      const hostId = d.hostId ?? d.host_id;
       return {
         fullId: d.id,
         internalIp: d.internalIp ?? d.internal_ip ?? null,
+        ...(hostId !== undefined ? { hostId } : {}),
         ports: d.exposedPorts ?? d.exposed_ports ?? [],
         orgId: d.orgId ?? d.org_id,
         state: d.state,

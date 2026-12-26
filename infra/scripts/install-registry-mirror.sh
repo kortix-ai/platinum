@@ -66,8 +66,8 @@ registry_sha256() {
 }
 log() { echo "install-registry-mirror: $*"; }
 
-if ! [[ "$PORT" =~ ^[0-9]{2,5}$ ]] || (( PORT < 1024 || PORT > 65535 )); then
-  echo "install-registry-mirror: PT_REGISTRY_MIRROR_PORT must be 1024-65535, got '$PORT'" >&2; exit 2
+if ! [[ "$PORT" =~ ^[0-9]{2,5}$ ]] || (( PORT < 1024 || PORT > 65535 || PORT == 18048 )); then
+  echo "install-registry-mirror: PT_REGISTRY_MIRROR_PORT must be 1024-65535 (excluding 18048), got '$PORT'" >&2; exit 2
 fi
 
 # The host's input chain: accept new connections from the guest subnet on the
@@ -85,7 +85,13 @@ firewall() {
   while read -r handle; do
     [ -n "$handle" ] && "$NFT" delete rule inet platinum_filter input handle "$handle"
   done < <(grep -F "comment \"$TAG\"" <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p')
-  "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  local last_direct
+  last_direct="$(grep -F 'comment "pt-direct-limit' <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' | tail -1 || true)"
+  if [ -n "$last_direct" ]; then
+    "$NFT" add rule inet platinum_filter input position "$last_direct" iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  else
+    "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  fi
   log "input now accepts tcp $PORT from $SUBNET on $BRIDGE"
 }
 
@@ -135,6 +141,7 @@ env_files() {
   local k
   for k in REGISTRY_PROXY_USERNAME REGISTRY_PROXY_PASSWORD; do
     [ -n "${!k:-}" ] || continue
+    case "${!k}" in *$'\n'*|*$'\r'*) echo "install-registry-mirror: $k contains newline" >&2; exit 2 ;; esac
     sed -i "/^$k=/d" "$MIRROR_ENV"
     echo "$k=${!k}" >> "$MIRROR_ENV"
   done

@@ -279,7 +279,7 @@ func TestBatchedBindingsCommitInTheKernel(t *testing.T) {
 		for i := 1; i <= 3; i++ {
 			tap := fmt.Sprintf("pt-k%d", i)
 			ip := fmt.Sprintf("10.42.7.%d", i)
-			gs, err := nativeBindingGroups(tap, tapBindingAdds([]l2iso.Binding{{IP: ip, MAC: fmt.Sprintf("02:42:0a:2a:07:%02x", i)}}))
+			gs, err := nativeBindingGroups(tap, tapBindingAdds(tap, []l2iso.Binding{{IP: ip, MAC: fmt.Sprintf("02:42:0a:2a:07:%02x", i)}}))
 			if err != nil {
 				done <- err
 				return

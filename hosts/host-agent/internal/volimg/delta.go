@@ -888,7 +888,7 @@ func (d *deltaRun) warmPages(plan []int) (before func(pi int), stop func()) {
 	plan = pagePlan(plan)
 	cold := 0
 	for _, pi := range plan {
-		if _, ok := pageCache.get(d.base.Root.Pages[pi].Sha.String()); !ok {
+		if _, ok := pageCache.get(orgCacheKey(d.base.org, d.base.Root.Pages[pi].Sha.String())); !ok {
 			if cold++; cold == 2 {
 				break
 			}

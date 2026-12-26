@@ -8,6 +8,7 @@ Description=Platinum edge proxy watchdog (restart a hung edge; no control plane,
 After=platinum-edge-proxy.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # PT_SENTRY_DSN / PT_ONFAILURE_URL for the alert, as platinum-edge-proxy-alert.service reads them.
 EnvironmentFile=-/etc/platinum/host.env

@@ -206,11 +206,15 @@ trim() {
   read -r size avail < <(fs_bytes "$DATA_DIR")
   if (( avail * 100 >= size * FREE_PCT )); then return 0; fi
   local need=$(( size * TRIM_PCT / 100 - avail )) freed=0 n=0 t s p
-  while IFS=' ' read -r t s p; do
+  local -a drop_cmd=(rm -f --)
+  if [ "$(id -u)" -eq 0 ] && [ -n "${OWNER:-}" ] && [ "$OWNER" != "root" ]; then
+    drop_cmd=(sudo -u "$OWNER" -- rm -f --)
+  fi
+  while IFS=' ' read -r -d '' t s p; do
     (( freed < need )) || break
-    rm -f -- "$p" "$p.head"
+    "${drop_cmd[@]}" "$p" "$p.head"
     freed=$((freed + s)); n=$((n + 1))
-  done < <(find "$DATA_DIR" -mindepth 2 -type f ! -name '*.head' ! -path "$DATA_DIR/_*" ! -path "$DATA_DIR/lost+found/*" -printf '%A@ %s %p\n' | sort -n)
+  done < <(find "$DATA_DIR" -mindepth 2 -type f ! -name '*.head' ! -path "$DATA_DIR/_*" ! -path "$DATA_DIR/lost+found/*" -printf '%A@ %s %p\0' | sort -zn)
   log "trim: removed $n files, $((freed / 1024 / 1024)) MiB, from $DATA_DIR"
 }
 
@@ -229,7 +233,16 @@ firewall() {
   while read -r handle; do
     [ -n "$handle" ] && "$NFT" delete rule inet platinum_filter input handle "$handle"
   done < <(grep -F "comment \"$TAG\"" <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p')
-  "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  if [ "$PORT" = "18048" ]; then
+    echo "install-apt-proxy: PORT must not be vsock-rpc port 18048" >&2; exit 2
+  fi
+  local last_direct
+  last_direct="$(grep -F 'comment "pt-direct-limit' <<<"$listing" | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' | tail -1 || true)"
+  if [ -n "$last_direct" ]; then
+    "$NFT" add rule inet platinum_filter input position "$last_direct" iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  else
+    "$NFT" insert rule inet platinum_filter input iifname "$BRIDGE" ip saddr "$SUBNET" tcp dport "$PORT" ct state new accept comment "\"$TAG\""
+  fi
   log "input now accepts tcp $PORT from $SUBNET on $BRIDGE"
 }
 

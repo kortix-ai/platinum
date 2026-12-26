@@ -55,7 +55,7 @@ func noteRootfsDamage(jailDir, findings string) {
 	if len(findings) > rootfsRepairFindingsMax {
 		findings = findings[:rootfsRepairFindingsMax]
 	}
-	if err := os.WriteFile(rootfsRepairMarkerPath(jailDir), []byte(findings), 0o644); err != nil {
+	if err := writeFileInJail(jailDir, rootfsRepairMarker, []byte(findings), 0o644); err != nil {
 		log.Printf("[rootfs-repair] %s: could not record the damage for the next cold boot: %v", filepath.Base(jailDir), err)
 		return
 	}
@@ -65,7 +65,7 @@ func noteRootfsDamage(jailDir, findings string) {
 // rootfsRepairPending reports whether a repair is owed, with the recorded
 // findings (bounded for a log line).
 func rootfsRepairPending(jailDir string) (string, bool) {
-	b, err := os.ReadFile(rootfsRepairMarkerPath(jailDir))
+	b, err := readFileInJailCapped(jailDir, rootfsRepairMarker, rootfsRepairFindingsMax)
 	if err != nil {
 		return "", false
 	}

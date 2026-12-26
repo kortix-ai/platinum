@@ -813,7 +813,7 @@ func volShareDetachedFromImage(sandboxID, snapDir string) string {
 // volShareImage is the attachments a memory image has mounted (nil when it
 // has none, or the record is unreadable).
 func volShareImage(snapDir string) []volShareAtt {
-	b, err := os.ReadFile(filepath.Join(snapDir, volShareSnapFile))
+	b, err := readFileInJailCapped(snapDir, volShareSnapFile, 4<<20)
 	if err != nil {
 		return nil
 	}

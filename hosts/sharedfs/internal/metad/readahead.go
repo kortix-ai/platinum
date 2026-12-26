@@ -166,7 +166,7 @@ func (s *ChunkStore) fetchWhole(pk volfmt.SHA, rs []volfmt.ChunkRef) {
 			s.landFrame(id, nil, err)
 			continue
 		}
-		if r.Off+uint64(r.Stored) > uint64(len(body)) {
+		if r.Off > uint64(len(body)) || uint64(r.Stored) > uint64(len(body))-r.Off {
 			s.landFrame(id, nil, errors.New("pack shorter than its recipe says"))
 			continue
 		}
@@ -189,6 +189,9 @@ func (s *ChunkStore) fetchWhole(pk volfmt.SHA, rs []volfmt.ChunkRef) {
 			continue
 		}
 		seen[r.Off] = true
+		if r.Off > uint64(len(body)) || uint64(r.Stored) > uint64(len(body))-r.Off {
+			continue
+		}
 		if fr, err := volfmt.DecodeFrame(r, body[r.Off:r.Off+uint64(r.Stored)]); err == nil {
 			s.frames.put(id, fr)
 			s.ra.extraFrames.Add(1)
@@ -210,6 +213,10 @@ func (s *ChunkStore) fetchRanges(refs []volfmt.ChunkRef) {
 			id := frameID{r.Pack, r.Off}
 			if err != nil {
 				s.landFrame(id, nil, err)
+				continue
+			}
+			if r.Off < pr.Off || r.Off-pr.Off > uint64(len(body)) || uint64(r.Stored) > uint64(len(body))-(r.Off-pr.Off) {
+				s.landFrame(id, nil, errors.New("pack range shorter than its recipe says"))
 				continue
 			}
 			fr, ferr := volfmt.DecodeFrame(r, body[r.Off-pr.Off:r.Off-pr.Off+uint64(r.Stored)])

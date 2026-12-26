@@ -7,6 +7,7 @@ Description=Platinum host-agent failure alert
 # the poll heartbeat covers "up but not polling".
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/host.env
 # POST to a Better Stack incident/alert webhook via a helper script. No-op when

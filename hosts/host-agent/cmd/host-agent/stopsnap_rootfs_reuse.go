@@ -116,7 +116,7 @@ func recordEvictedStopCapture(jailDir, snapDir string) error {
 
 func readEvictedStopCapture(jailDir string) (evictedStopCapture, error) {
 	var rec evictedStopCapture
-	b, err := os.ReadFile(evictedStopCapturePath(jailDir))
+	b, err := readFileInJailCapped(jailDir, filepath.Base(evictedStopCapturePath(jailDir)), 1<<20)
 	if err != nil {
 		return rec, err
 	}

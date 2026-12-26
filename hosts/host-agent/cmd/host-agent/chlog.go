@@ -47,19 +47,22 @@ const (
 
 // capCHLog cuts the log at path back to keepHead bytes once it exceeds max.
 // The VMM writes with O_APPEND, so its next write lands at the new end: the
-// cut needs no coordination with the running process.
+// cut needs no coordination with the running process. Uses openRegularInJail
+// so a symlink planted inside a CH-owned jail can never redirect truncation.
 func capCHLog(path string, max, keepHead int64) bool {
-	fi, err := os.Stat(path)
+	f, err := openRegularInJail(filepath.Dir(path), filepath.Base(path), uint64(os.O_RDWR|os.O_APPEND), 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil || fi.Size() <= max {
 		return false
 	}
-	if err := os.Truncate(path, keepHead); err != nil {
+	if err := f.Truncate(keepHead); err != nil {
 		return false
 	}
-	if f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0); err == nil {
-		fmt.Fprintf(f, chLogTruncateNote, max, keepHead)
-		f.Close()
-	}
+	_, _ = fmt.Fprintf(f, chLogTruncateNote, max, keepHead)
 	return true
 }
 
@@ -94,7 +97,7 @@ func chLogTail(jailDir string, n int64) string {
 	if jailDir == "" {
 		return ""
 	}
-	f, err := os.Open(filepath.Join(jailDir, chLogName))
+	f, err := openRegularInJail(jailDir, chLogName, uint64(os.O_RDONLY), 0)
 	if err != nil {
 		return ""
 	}

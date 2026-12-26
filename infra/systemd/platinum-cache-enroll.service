@@ -9,6 +9,7 @@ Wants=network-online.target
 ConditionPathExists=/etc/platinum/cache-enroll-token
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # Bounded, not unbounded: up to 60 minutes of plan polling (enforced inside
 # the script, not by systemd) plus a generous margin for disk formatting and

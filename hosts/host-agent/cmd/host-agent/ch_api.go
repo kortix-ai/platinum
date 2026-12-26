@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -34,8 +35,22 @@ func chAPIRequestBody(apiSock string, timeout time.Duration, method, endpoint st
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			jailDir := filepath.Dir(apiSock)
+			if err := verifySocketInJail(jailDir, filepath.Base(apiSock)); err != nil {
+				return nil, err
+			}
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", apiSock)
+			conn, err := d.DialContext(ctx, "unix", apiSock)
+			if err != nil {
+				return nil, err
+			}
+			if uid := expectedCHUIDForJail(jailDir); uid >= 0 {
+				if err := verifyUnixPeerUID(conn, uid); err != nil {
+					conn.Close()
+					return nil, fmt.Errorf("ch api peer verification failed: %w", err)
+				}
+			}
+			return conn, nil
 		},
 	}
 	defer tr.CloseIdleConnections()

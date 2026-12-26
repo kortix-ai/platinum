@@ -86,7 +86,9 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
     case 'fs.write': {
       const p = allowedPath(policy, a.path, true);
       mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, Buffer.from(String(a.b64 ?? ''), 'base64'), { mode: a.mode ?? 0o644 });
+      // Strip special mode bits (setuid/setgid/sticky); keep only rwx perms.
+      const rawMode = typeof a.mode === 'number' && Number.isFinite(a.mode) ? (a.mode & 0o777) : 0o644;
+      writeFileSync(p, Buffer.from(String(a.b64 ?? ''), 'base64'), { mode: rawMode || 0o644 });
       return { path: p };
     }
     case 'fs.mkdir': {
@@ -141,6 +143,9 @@ type Linked = Pick<Box, 'id' | 'name'>;
 
 /** The pid of a box's link. Named by API address and box id: two profiles can each have a box called `main`. */
 export function pidFile(apiUrl: string, id: string): string {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(id) || id === '.' || id === '..') {
+    throw new Error(`invalid box id: ${id}`);
+  }
   const api = createHash('sha256').update(apiUrl.replace(/\/+$/, '')).digest('hex').slice(0, 12);
   return join(cfgDir(), `box-link-${api}-${id}.pid`);
 }
@@ -271,8 +276,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   let t: Transport | null = null;
   const headers = () => ({ 'x-pt-preview-token': t!.token, 'x-pt-link-secret': t!.secret });
 
+  const MAX_FORWARDED_PORTS = 64;
   const forward = (boxPort: number) => {
-    if (listeners.has(boxPort)) return;
+    if (!Number.isInteger(boxPort) || boxPort < 1024 || boxPort > 65535 || boxPort === AGENT_PORT) return;
+    if (listeners.has(boxPort) || listeners.size >= MAX_FORWARDED_PORTS) return;
     const onConn = (sock: Socket) => {
       if (!t) { sock.destroy(); return; }   // between two connections to the box
       sock.setNoDelay(true);

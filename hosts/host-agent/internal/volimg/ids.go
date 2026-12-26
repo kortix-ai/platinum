@@ -116,6 +116,22 @@ func TrashKey(org string, kind Kind, sha string) string {
 // PlatformOrg is the pseudo-org holding the canonical empty images.
 const PlatformOrg = "_platform"
 
+// ValidCommitID reports whether id is a single safe commit identifier segment
+// ("vc_" followed by 1..61 ASCII alphanumeric/underscore/hyphen characters) with
+// no path separators or traversal components.
+func ValidCommitID(id string) bool {
+	if !strings.HasPrefix(id, "vc_") || len(id) < 4 || len(id) > 64 {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // CommitDir is the commit directory of a volume commit.
 func CommitDir(org, volumeID, commitID string) string {
 	return org + "/" + volumeID + "/commits/" + commitID

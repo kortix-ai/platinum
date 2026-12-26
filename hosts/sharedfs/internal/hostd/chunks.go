@@ -43,6 +43,8 @@ type chunkCache struct {
 }
 
 type centry struct {
+	key  string
+	org  string
 	sha  string
 	size int64
 }
@@ -90,14 +92,39 @@ func shaHex(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (c *chunkCache) path(sha string) string { return filepath.Join(c.dir, sha[:2], sha) }
+func validOrg(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 128 || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
 
-func (c *chunkCache) get(sha string) []byte {
+func chunkCacheKey(org, sha string) string { return org + "\x00" + sha }
+
+func (c *chunkCache) path(org, sha string) string {
+	dir := "_base"
+	if org != "" {
+		dir = org
+	}
+	return filepath.Join(c.dir, dir, sha[:2], sha)
+}
+
+func (c *chunkCache) get(org, sha string) []byte {
 	if c.dir == "" {
 		return nil
 	}
+	key := chunkCacheKey(org, sha)
 	c.mu.Lock()
-	e := c.idx[sha]
+	e := c.idx[key]
 	if e != nil {
 		c.lru.MoveToFront(e)
 	}
@@ -105,12 +132,12 @@ func (c *chunkCache) get(sha string) []byte {
 	if e == nil {
 		return nil
 	}
-	b, err := os.ReadFile(c.path(sha))
+	b, err := os.ReadFile(c.path(org, sha))
 	if err != nil { // the guest verifies the sha itself
 		c.mu.Lock()
-		if e2 := c.idx[sha]; e2 == e {
+		if e2 := c.idx[key]; e2 == e {
 			c.lru.Remove(e)
-			delete(c.idx, sha)
+			delete(c.idx, key)
 			c.bytes -= e.Value.(*centry).size
 		}
 		c.mu.Unlock()
@@ -119,23 +146,24 @@ func (c *chunkCache) get(sha string) []byte {
 	return b
 }
 
-func (c *chunkCache) has(sha string) bool {
+func (c *chunkCache) has(org, sha string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.idx[sha] != nil
+	return c.idx[chunkCacheKey(org, sha)] != nil
 }
 
-func (c *chunkCache) put(sha string, b []byte) {
+func (c *chunkCache) put(org, sha string, b []byte) {
 	if c.dir == "" || int64(len(b)) > c.max {
 		return
 	}
+	key := chunkCacheKey(org, sha)
 	c.mu.Lock()
-	if c.idx[sha] != nil {
+	if c.idx[key] != nil {
 		c.mu.Unlock()
 		return
 	}
 	c.mu.Unlock()
-	p := c.path(sha)
+	p := c.path(org, sha)
 	os.MkdirAll(filepath.Dir(p), 0o755)
 	tmp := fmt.Sprintf("%s.tmp%d", p, time.Now().UnixNano())
 	if os.WriteFile(tmp, b, 0o644) != nil || os.Rename(tmp, p) != nil {
@@ -144,18 +172,18 @@ func (c *chunkCache) put(sha string, b []byte) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.idx[sha] != nil {
+	if c.idx[key] != nil {
 		return
 	}
-	c.idx[sha] = c.lru.PushFront(&centry{sha, int64(len(b))})
+	c.idx[key] = c.lru.PushFront(&centry{key: key, org: org, sha: sha, size: int64(len(b))})
 	c.bytes += int64(len(b))
 	for c.bytes > c.max && c.lru.Len() > 0 {
 		e := c.lru.Back()
 		ce := e.Value.(*centry)
 		c.lru.Remove(e)
-		delete(c.idx, ce.sha)
+		delete(c.idx, ce.key)
 		c.bytes -= ce.size
-		os.Remove(c.path(ce.sha))
+		os.Remove(c.path(ce.org, ce.sha))
 		c.s.st.cacheEvict.Add(1)
 	}
 }
@@ -223,8 +251,8 @@ func orgQuery(r *http.Request) string {
 }
 
 // fetch: one upstream GET per sha (and org) at a time.
-func (c *chunkCache) fetch(sha, q string) ([]byte, int, error) {
-	fk := sha + q
+func (c *chunkCache) fetch(org, sha, q string) ([]byte, int, error) {
+	fk := chunkCacheKey(org, sha)
 	c.mu.Lock()
 	if f := c.flight[fk]; f != nil {
 		c.mu.Unlock()
@@ -246,7 +274,7 @@ func (c *chunkCache) fetch(sha, q string) ([]byte, int, error) {
 			} else {
 				f.data = b
 				c.s.st.upFetchBytes.Add(int64(len(b)))
-				c.put(sha, b)
+				c.put(org, sha, b)
 			}
 		}
 	}
@@ -262,18 +290,19 @@ func (c *chunkCache) handler() http.Handler {
 	st := &c.s.st
 	mux.HandleFunc("GET /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
-		if !validSha(sha) {
-			http.Error(w, "bad sha", 400)
+		org := r.URL.Query().Get("o")
+		if !validSha(sha) || !validOrg(org) {
+			http.Error(w, "bad sha or org", 400)
 			return
 		}
-		b := c.get(sha)
+		b := c.get(org, sha)
 		if b != nil {
 			st.cacheHits.Add(1)
 		} else {
 			st.cacheMisses.Add(1)
 			var code int
 			var err error
-			b, code, err = c.fetch(sha, orgQuery(r))
+			b, code, err = c.fetch(org, sha, orgQuery(r))
 			if err != nil {
 				http.Error(w, err.Error(), 503)
 				return
@@ -291,7 +320,12 @@ func (c *chunkCache) handler() http.Handler {
 	})
 	mux.HandleFunc("HEAD /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
-		if validSha(sha) && c.has(sha) {
+		org := r.URL.Query().Get("o")
+		if !validOrg(org) {
+			http.Error(w, "bad org", 400)
+			return
+		}
+		if validSha(sha) && c.has(org, sha) {
 			w.WriteHeader(200)
 			return
 		}
@@ -304,8 +338,9 @@ func (c *chunkCache) handler() http.Handler {
 	})
 	mux.HandleFunc("PUT /chunk/{sha}", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.PathValue("sha")
-		if !validSha(sha) {
-			http.Error(w, "bad sha", 400)
+		org := r.URL.Query().Get("o")
+		if !validSha(sha) || !validOrg(org) {
+			http.Error(w, "bad sha or org", 400)
 			return
 		}
 		b, err := io.ReadAll(io.LimitReader(r.Body, dedupe.MaxStored+1))
@@ -331,7 +366,7 @@ func (c *chunkCache) handler() http.Handler {
 		}
 		if resp.StatusCode/100 == 2 {
 			st.chunkPuts.Add(1)
-			c.put(sha, b) // bare or enveloped: either is a valid stored form
+			c.put(org, sha, b) // bare or enveloped: either is a valid stored form
 		}
 		w.WriteHeader(resp.StatusCode)
 		w.Write(rb)

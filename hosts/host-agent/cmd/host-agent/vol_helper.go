@@ -132,7 +132,9 @@ func volEnsureHelperListener(sandboxID string) {
 	// CH connects to this socket; nothing else on the host needs it. Under
 	// PT_CH_UID that connector is the dedicated user, so hand it the socket: to
 	// the running CH's own uid on a hotplug, the configured user before a launch.
-	_ = os.Chmod(path, 0o600)
+	// Use openat2(RESOLVE_NO_SYMLINKS) + Fchmodat on the socket inode so a
+	// compromised CH owning the jail dir cannot race-swap the socket for a symlink.
+	_ = fchownChmodSocketInJail(filepath.Dir(path), filepath.Base(path), -1, 0o600)
 	chownForRunningCH(jailAPISock(sandboxID), path)
 	h := &volHelperListener{ln: ln, path: path, tokens: 10, last: time.Now()}
 	volHelpers[sandboxID] = h
@@ -184,6 +186,12 @@ func (h *volHelperListener) serve(sandboxID string) {
 
 func (h *volHelperListener) handle(sandboxID string, conn net.Conn) {
 	defer conn.Close()
+	if uid := expectedCHUIDForJail(filepath.Dir(h.path)); uid >= 0 {
+		if err := verifyUnixPeerUID(conn, uid); err != nil {
+			log.Printf("[host-agent] %s: volHelper peer rejected: %v", sandboxID, err)
+			return
+		}
+	}
 	defer h.leave()
 	switch h.enter() {
 	case 1:
