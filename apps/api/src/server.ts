@@ -201,7 +201,7 @@ import { createRegionsFor } from './createRegion';
 import { imageCreateCallerOf } from './imageCreateRegion';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
-import { startWebhookRetryLoop } from './webhookEmitter';
+import { startWebhookRetention, startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId, readSweepReport } from './casGC';
@@ -3903,6 +3903,8 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// webhook_deliveries is global too: the same leader deletes its old history.
+startWebhookRetention(() => globalLeader.isLeader());
 // The referral program: every cash ledger write (purchase, top-up, refund,
 // chargeback) accrues its referrer's earning right after it commits
 // (referralHook.ts), and the home-region leader's sweep releases held earnings

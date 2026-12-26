@@ -1,22 +1,23 @@
 // HMAC-signed webhook deliveries for cluster events.
 //
-// Two pieces:
+// Three pieces:
 //   1. fireWebhook() — called from lifecycle paths. Writes a 'pending' row to
 //      webhook_deliveries, attempts POST, updates the row with the result.
 //      Out-of-band so it never blocks the caller.
 //   2. startWebhookRetryLoop() — every RETRY_TICK_MS, scans webhook_deliveries
 //      for failed-but-eligible rows and retries them with exponential backoff.
 //      After MAX_ATTEMPTS, marks dead_letter so the panel shows it.
+//   3. startWebhookRetention() — deletes deliveries older than
+//      DELIVERY_RETENTION_DAYS that no attempt can still touch.
 //
-// History persists in the table forever (caller deletes when needed); the
-// dashboard renders deliveries.
+// The dashboard renders deliveries, so it shows that many days of history.
 
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
-import { ulid } from 'ulid';
+import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
 import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
@@ -432,6 +433,56 @@ export async function deliverToHook(
     }).catch(() => {});
   }
   return dlvId;
+}
+
+// ── retention ───────────────────────────────────────────────────────────────
+
+export const DELIVERY_RETENTION_DAYS = 30;
+export const DELIVERY_PRUNE_BATCH = 1000;
+const DELIVERY_PRUNE_EVERY_MS = 10 * 60_000;
+/** How long one prune keeps taking batches; the next one takes the rest. */
+const DELIVERY_PRUNE_BUDGET_MS = 10_000;
+
+/** Its own timer, so neither a delivery nor the retry loop waits for it. `isLeader` is checked per tick. */
+export function startWebhookRetention(isLeader: () => boolean): void {
+  setInterval(() => {
+    if (!isLeader()) return;
+    pruneWebhookDeliveries().catch((e) => console.warn(`[webhooks] delivery prune: ${(e as Error).message}`));
+  }, DELIVERY_PRUNE_EVERY_MS).unref();
+}
+
+/**
+ * Delete finished deliveries past the retention, in batches of DELIVERY_PRUNE_BATCH, until a
+ * batch comes back short or the budget is spent. Returns how many rows went.
+ *
+ * No index leads with created_at, but every id is 'whd_' + ULID (deliverToHook, the only insert),
+ * so ids sort by time and the primary key reads the old ones. created_at still decides: an id that
+ * sorts early never deletes a recent row.
+ *
+ * Only the terminal states go (webhookDeliveryState.ts). 'pending' and 'failed' rows still have an
+ * attempt coming, and so does a dead letter a user retried, which is 'failed' again. The row lock
+ * re-checks that on the row's latest version, and SKIP LOCKED passes over a row that a manual
+ * retry or another control plane's prune holds.
+ */
+export async function pruneWebhookDeliveries(budgetMs = DELIVERY_PRUNE_BUDGET_MS): Promise<number> {
+  const end = Date.now() + budgetMs;
+  const before = `whd_${encodeTime(Date.now() - DELIVERY_RETENTION_DAYS * 86_400_000, 10)}`;
+  let total = 0;
+  for (;;) {
+    const rows = await dbGlobal.execute(sql`
+      DELETE FROM ${webhookDeliveries} WHERE id = ANY(ARRAY(
+        SELECT id FROM ${webhookDeliveries}
+         WHERE id < ${before}
+           AND created_at < now() - make_interval(days => ${DELIVERY_RETENTION_DAYS})
+           AND status IN ('success', 'dead_letter')
+         ORDER BY id
+         LIMIT ${DELIVERY_PRUNE_BATCH}
+         FOR UPDATE SKIP LOCKED))
+      RETURNING id
+    `) as unknown as unknown[];
+    total += rows.length;
+    if (rows.length < DELIVERY_PRUNE_BATCH || Date.now() >= end) return total;
+  }
 }
 
 let retryStarted = false;

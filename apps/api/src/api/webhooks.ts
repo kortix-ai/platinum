@@ -286,10 +286,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // endpoint is up. Mirrors GitHub/Stripe's "recent deliveries" panel.
   // Filters: ?status=pending|success|failed|dead_letter, ?limit=N (max 200).
   //
-  // Bounded like GET /v1/audit: history is kept forever, so an unbounded
-  // ?offset and a count(*) over every row of a busy hook on every page were
-  // both a scan of its whole history. The offset stops at
-  // DELIVERIES_OFFSET_MAX, the count at DELIVERIES_COUNT_CAP + 1 rows
+  // Bounded like GET /v1/audit: a busy hook has many rows in the
+  // DELIVERY_RETENTION_DAYS kept, so an unbounded ?offset and a count(*) over
+  // every row on every page were both a scan of its whole history. The offset
+  // stops at DELIVERIES_OFFSET_MAX, the count at DELIVERIES_COUNT_CAP + 1 rows
   // (total_exact says whether total is exact), and has_more comes from reading
   // one row past the page.
   .get('/:id/deliveries', async (c) => {
