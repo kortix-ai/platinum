@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "builtin-cuda-template",
+  "pr": 5063,
+  "commit": "6ea4470134632f3ca782cd147ce347bc38005a2c",
+  "claim": "A sandbox with GPUs and no template boots the published PyTorch template, and an organization without GPU access is listed 0 GPU templates.",
+  "metrics": [
+    {
+      "name": "global GPU templates listed to an organization without GPU access, one published",
+      "unit": "templates",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T231324-3ee226) and of this head (run 20261226T231323-8c3920) on one database"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/gpuTemplate.int.test.ts",
+      "kind": "integration",
+      "command": "bun test src/gpuTemplate.int.test.ts (6 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 of 6 fail on main's sources: the global template is listed to every organization, cuda-pytorch answers template_not_found, and a create with GPUs boots pt-base"
+    },
+    {
+      "id": "apps/api/scripts/gpu-template.test.ts",
+      "kind": "unit",
+      "command": "bun test scripts/gpu-template.test.ts (7 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/sandbox-default-template.test.ts",
+      "kind": "unit",
+      "command": "bun test test/sandbox-default-template.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 of 5 fail on main's source: pt sandbox create names the GPU template with and without --gpus"
+    },
+    {
+      "id": "apps/web/test/spawn-sandbox-modal-runtime.test.mjs",
+      "kind": "unit",
+      "command": "bun test test/spawn-sandbox-modal-runtime.test.mjs (9 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "1 of 9 fails on main's source: the form preselects the GPU template"
+    },
+    {
+      "id": "verify/giga/checks_gpu_template.py::gpu.builtin_template",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T231323-8c3920)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T231324-3ee226, main 4a5b5d9c1)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6ea4470134632f3ca782cd147ce347bc38005a2c",
+      "result": "pass",
+      "detail": "gpu.builtin_template 1 pass, 0 fail, 0 skip against a control plane of this head; also 1 pass against Development, which runs main and has no GPU template published",
+      "source": "giga runs 20261226T231323-8c3920 (local) and 20261226T231325-4083f8 (Development)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the global publish by scripts/gpu-template.ts",
+      "why": "it needs an environment's admin token, so an operator runs it; with a plain key the upload to Development passed and the build was refused, 429 org_template_quota_exceeded"
+    },
+    {
+      "what": "a sandbox with a GPU from the published template",
+      "why": "no GPU host was available"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the gate is not mandatory per PR and its lane has no GPU host; the release gate runs the giga check of this PR"
+    }
+  ],
+  "rollback": "Revert the PR; no migration. A template already published stays usable by its name, and an operator deletes it with DELETE /v1/templates/:id."
+}
