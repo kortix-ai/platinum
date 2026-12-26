@@ -23,6 +23,8 @@
 // previous ready build at once while the new one builds in the background
 // (templates.ts resolveImageSpecToTemplate), so nobody waits a build for it.
 //
+// The browser templates' names carry the number too (browsers/image.ts recipeHash).
+//
 // BUMP GUEST_CONTRACT whenever template-from-docker.sh changes what lands in a
 // guest. The guard test (guestContract.test.ts) fails when the script's bytes
 // change and GUEST_CONTRACT_SCRIPT_SHA256 was not updated alongside: update the
@@ -47,7 +49,10 @@
 // default templates so they get all four. Merged after every prod host ran the
 // template-from-docker.sh carrying both (Production roll 44863286187, 5435fe12a,
 // 8/8 hosts), so the rebuild cannot bake the old one.
-export const GUEST_CONTRACT = 6;
+// 7 (2026-12-21, #4786): invm-agent and pt-ka hold about 110 MB less of a guest's
+// memory. The host's binaries, not the script: a host without them builds 7 with
+// the old ones, and nothing rebuilds that. Merge only once every host has them.
+export const GUEST_CONTRACT = 7;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
