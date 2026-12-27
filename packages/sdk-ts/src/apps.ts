@@ -133,6 +133,8 @@ export interface AppInfo {
   health_allow_auth: boolean;
   /** The command run once for each release before it serves; null: none. */
   release_cmd: string[] | null;
+  /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
+  start_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -221,6 +223,9 @@ export interface AppCreateOptions {
   /** A command run once for each release before it serves (a database migration, say), in a VM of its own: the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
   release_cmd?: string[] | null;
+  /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
+   *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_cmd?: string[] | null;
 }
 
 export interface AppUpdateOptions {
@@ -247,6 +252,10 @@ export interface AppUpdateOptions {
   /** A command run once for each release before it serves (a database migration, say), in a VM of its own: the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
   release_cmd?: string[] | null;
+  /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
+   *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
+   *  yet refuses it (400, `not available yet`). */
+  start_cmd?: string[] | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -487,7 +496,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd',
+  'volumes', 'release_cmd', 'start_cmd',
 ]);
 
 export class AppsClient {
