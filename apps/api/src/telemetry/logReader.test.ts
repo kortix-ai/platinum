@@ -208,6 +208,15 @@ test('an org whose VMs all print faster than is read has what is read stored, no
   for (let i = 0; i < 10; i++) expect(w.lines(`sbx_${i}`).length).toBeGreaterThan(0);
 });
 
+test('one VM that prints a little less than an org may have a second loses no line', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`;
+  await w.pass(r, 100_000, () => { if (w.now % 1_000 === 0) g.print(row.repeat(700)); });
+  await w.pass(r, 10_000);
+  await r.settle(true);
+  expect(w.usage).toEqual([]);
+  expect(w.lines('s')).toHaveLength(70_000);
+}, 30_000);
+
 test('another box goes on from what the store has without a gap, while a batch still waits on the first', async () => {
   const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
   g.print(text(numbered(0, 100)));

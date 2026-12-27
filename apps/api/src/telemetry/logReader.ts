@@ -64,8 +64,8 @@ export type Deps = {
 export const FEED_MS = 30_000;
 /** One look at a VM, with all it asks of the guest. */
 const LOOK_MS = 6_000;
-/** The next look: after lines came, and at most when none do; and in a VM's first half minute. */
-const DATA_MS = 2_000, QUIET_MS = 10_000, SOON_MS = 1_000, NEW_MS = 30_000;
+/** The next look: while more waits than was read, after lines came, and at most when none do; and in a VM's first half minute. */
+const MORE_MS = 500, DATA_MS = 2_000, QUIET_MS = 10_000, SOON_MS = 1_000, NEW_MS = 30_000;
 /** A VM that failed three times in a row. */
 const FAILED_MS = 60_000;
 /** An unfinished line is taken as it is after this. */
@@ -273,7 +273,7 @@ export class LogReader {
     const moved = t.next > from;
     if (moved) v.waiting = !full && at + r.bytes.length > t.next ? began : 0;
     v.want = full && !moved ? READ_MAX : Math.min(READ_MAX, Math.max(READ_MIN, r.size - t.next));
-    this.later(v, grant, began, moved);
+    this.later(v, grant, began, moved, moved && r.size - t.next >= READ_MIN);
     if (!moved) return null;
 
     did.cost = t.cost;
@@ -298,9 +298,9 @@ export class LogReader {
     };
   }
   /** When this VM is looked at again. */
-  private later(v: Vm, grant: Grant, began: number, moved: boolean): void {
+  private later(v: Vm, grant: Grant, began: number, moved: boolean, more = false): void {
     v.every = began - v.since < NEW_MS ? SOON_MS : moved ? DATA_MS : Math.min(QUIET_MS, v.every * 1.5);
-    v.nextAt = grant.over ? this.budget.again(began) : began + v.every;
+    v.nextAt = grant.over ? this.budget.again(began) : began + (more ? MORE_MS : v.every);
     if (v.waiting && !grant.over) v.nextAt = Math.min(v.nextAt, Math.max(began + SOON_MS, v.waiting + LINE_MS));
   }
 
