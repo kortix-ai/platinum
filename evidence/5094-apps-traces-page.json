@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-page",
   "pr": 5094,
-  "commit": "1ac2d1a72fa567b3a1e159f01283801b11e94820",
+  "commit": "9d75736675325602b096ed3d090e595e17f8aa0d",
   "claim": "The Observability page lists an app's traced requests: 5 of 5 that were stored are shown, where before it listed none.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "1ac2d1a72fa567b3a1e159f01283801b11e94820",
+      "commit": "9d75736675325602b096ed3d090e595e17f8aa0d",
       "result": "pass",
-      "detail": "web.apps_pages passed in 6.5 s (run 20261227T090805-00ce2c) on a production build of this commit's pages, which the check had built from the same content before.",
+      "detail": "web.apps_pages passed in 45.3 s (run 20261227T095009-05d921) on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
