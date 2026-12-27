@@ -37,18 +37,21 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
 
-test('--gpu builds the scrub image, once the guest kernel it must match is there', () => {
+test('--gpu builds the scrub image, once the guest kernel it must match is there, and only then puts the agent that runs it in place', () => {
   const at = INSTALL.lastIndexOf('if [', INSTALL.indexOf('bash infra/gpu-scrub/build-image.sh'));
   expect(at).toBeGreaterThan(INSTALL.indexOf('stage "4b/10 guest kernel'));
   expect(at).toBeLessThan(INSTALL.indexOf('stage "6/10'));
-  const block = INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$');
+  // A host that is installed again keeps its agent when there is no image: the unit restarts what is there.
+  const agent = 'install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent\n';
+  expect(INSTALL.split('/usr/local/bin/host-agent\n').length - 1).toBe(1); // nowhere else
+  const block = INSTALL.slice(at, INSTALL.indexOf(agent, at) + agent.length).replaceAll('\\$', '$');
   const run = (gpu: string, rc: number) => {
-    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nstage() { :; }; bash() { echo "bash $*"; return ${rc}; }\n${block}echo went on`], { env: { PT_GPU_PREP: gpu } });
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nstage() { :; }; bash() { echo "bash $*"; return ${rc}; }; install() { echo "new agent"; }\n${block}echo went on`], { env: { PT_GPU_PREP: gpu, INSTALL_DIR: '/i' } });
     return [r.exitCode, r.stdout.toString()];
   };
-  expect(run('1', 0)).toEqual([0, 'bash infra/gpu-scrub/build-image.sh\nwent on\n']);
+  expect(run('1', 0)).toEqual([0, 'bash infra/gpu-scrub/build-image.sh\nnew agent\nwent on\n']);
   expect(run('1', 1)).toEqual([1, 'bash infra/gpu-scrub/build-image.sh\n']); // no image, no GPU host
-  expect(run('0', 1)).toEqual([0, 'went on\n']);
+  expect(run('0', 1)).toEqual([0, 'new agent\nwent on\n']);
 });
 
 test('--gpu refused on a uid range that is not ours alone changes nothing; the check runs again before the GPU prep', () => {

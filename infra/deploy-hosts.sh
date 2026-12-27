@@ -376,13 +376,6 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    pt-sharedfs \$sfs_ver staged; swapped in after the agent gate\"
     fi
-    # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
-    # in lockstep with the source tree under /opt/platinum, otherwise the
-    # running daemon stays on an older build (silent drift) while every
-    # template rebuild bakes the new invm-agent into the rootfs.
-    if [ -s /tmp/pt-staging/dist/host-agent ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
-    fi
     # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the
     # GUEST decompress ~15 MB into ~66 MB on its single vCPU at EVERY boot —
     # measured 720 ms to guest-ready versus 552 ms for the identical kernel
@@ -614,15 +607,16 @@ for H in "${HOSTS[@]}"; do
     # -- END docker-mirror (install) --
 
     # -- BEGIN gpu-scrub --
-    # The image the agent clears GPU memory with between tenants (infra/gpu-scrub).
-    # Without it the agent restarted below would quarantine every GPU it resets,
-    # so a GPU host that cannot have one keeps the agent it runs. Nothing to do on
-    # any other host, or where the image is already of this version.
+    # The image the new agent clears GPU memory with between tenants
+    # (infra/gpu-scrub). Without it that agent would quarantine every GPU it
+    # resets, so a GPU host that cannot have one keeps the agent it runs, and that
+    # agent its own image. Nothing to do on any other host, or where this version
+    # is already there.
     scrub_rc=0
     scrub_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/gpu-scrub/build-image.sh --if-used 2>&1) || scrub_rc=\$?
     [ -z \"\$scrub_out\" ] || printf '%s\\n' \"\$scrub_out\" | tail -40 | sed 's/^/    /'
     if [ \"\$scrub_rc\" != 0 ]; then
-      echo \"    GATE FAIL: no GPU scrub image (see above); the host agent was not restarted\"; exit 41
+      echo \"    GATE FAIL: no GPU scrub image (see above); the host agent was not replaced\"; exit 41
     fi
     # -- END gpu-scrub --
 
@@ -846,6 +840,15 @@ for H in "${HOSTS[@]}"; do
     echo \"\$restart_epoch\" | sudo tee /run/pt-roll-restart-epoch >/dev/null 2>&1 || true
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
+    # -- BEGIN agent-binary --
+    # The unit's ExecStart=/usr/local/bin/host-agent, in lockstep with the source
+    # tree under /opt/platinum. Only now, with every gate above passed and what it
+    # needs in place: the unit has Restart=always, so a binary put here earlier is
+    # what runs after any crash, also on a host whose roll stopped halfway.
+    if [ -s /tmp/pt-staging/dist/host-agent ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
+    fi
+    # -- END agent-binary --
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).

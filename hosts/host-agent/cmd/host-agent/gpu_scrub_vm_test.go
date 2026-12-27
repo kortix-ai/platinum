@@ -3,16 +3,20 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-const goodScrub = `{"ok":true,"device":"10de:2330","uuid":"GPU-1","total":85899345920,"free":85362475008,"scrubbed":85358280704,"verified":85358280704,"ms":9000}`
+const goodScrub = `{"ok":true,"version":"` + gpuScrubVersion + `","device":"10de:2330","uuid":"GPU-1","total":85899345920,"free":85362475008,"scrubbed":85358280704,"verified":85358280704,"zeroed":85358280704,"ms":9000}`
 
 var realScrubGPUInVM = scrubGPUInVM
 
@@ -170,10 +174,15 @@ func TestGPUScrubReceipt(t *testing.T) {
 		{"cut short", line()[:80], "unreadable receipt"},
 		{"another GPU's", line("10de:2330", "10de:2331"), `the receipt is for a "10de:2331"`},
 		{"not all read back", line(`"verified":85358280704`, `"verified":85356183552`), "does not add up"},
+		{"zeros not all there", line(`"zeroed":85358280704`, `"zeroed":85356183552`), "does not add up"},
+		{"no word of zeros", line(`"zeroed":85358280704,`, ""), "does not add up"},
+		{"another version's", line(gpuScrubVersion, "0123456789abcdef"), `version "0123456789abcdef", this agent wants ` + gpuScrubVersion},
 		{"nothing", line("85358280704", "0"), "does not add up"},
 		{"more than there is", line(`"total":85899345920`, `"total":8589934592`), "does not add up"},
-		// 2% of what could be allocated was not.
-		{"part of what was free", line("85358280704", "83655225344"), "only 79779 MiB cleared"},
+		// 1 GiB may be left out of any card, and 2 MiB more may not.
+		{"1 GiB left", line("85358280704", "84825604096"), ""},
+		{"more left", line("85358280704", "84823506944"), "only 80894 MiB cleared of 81920"},
+		{"1.7 GiB left of 180 GiB", line("85899345920", "193273528320", "85362475008", "192736657408", "85358280704", "191448154112"), "only 182579 MiB cleared of 184320"},
 		// All that was free, on a GPU with 8 GiB taken.
 		{"much was not free", line("85358280704", "77309411328", "85362475008", "77309411328"), "only 73728 MiB cleared"},
 	} {
@@ -199,29 +208,77 @@ func TestGPUIsNotScrubbedWhereNoVMCanHaveIt(t *testing.T) {
 	}
 }
 
-// A host that lets go of all its GPUs at once does not start a VM for each.
-func TestGPUScrubsAreBounded(t *testing.T) {
-	g := newScrubHost(t, "while [ ! -e $G/go ]; do sleep 0.01; done\n"+receiptLine(goodScrub))
-	t.Cleanup(func() { _ = os.WriteFile(g.root+"/go", nil, 0o644) })
-	for i := 1; i <= 7; i++ {
+// The image is the one built from this tree, by its own script's account.
+func TestGPUScrubVersion(t *testing.T) {
+	out, err := exec.Command("bash", "../../../../infra/gpu-scrub/build-image.sh", "--version").Output()
+	if err != nil || strings.TrimSpace(string(out)) != gpuScrubVersion {
+		t.Fatalf("infra/gpu-scrub is version %q (%v), gpuScrubVersion is %s: they change together", out, err, gpuScrubVersion)
+	}
+}
+
+// A sandbox that takes all eight GPUs of a host the moment another lets go of
+// them gets them: the claim outwaits their scrubs. Times are a sixtieth of the
+// real ones, and each scrub takes most of what it may.
+func TestEightGPUsAreHandedOverInOneClaim(t *testing.T) {
+	g := newScrubHost(t, "sleep 0.85\n"+receiptLine(goodScrub))
+	scrub, wait, poll := gpuScrubTimeout, gpuClaimWait, gpuPoll
+	gpuScrubTimeout, gpuClaimWait, gpuPoll = scrub/60, wait/60, poll/10
+	t.Cleanup(func() { gpuScrubTimeout, gpuClaimWait, gpuPoll = scrub, wait, poll })
+	for i := 1; i <= 8; i++ {
 		g.device(fmt.Sprintf("0000:%02x:00.0", i), "0x030200", fmt.Sprint(i), "vfio-pci", "flr")
 	}
-	running := func() int { m, _ := filepath.Glob(g.root + "/ran.*"); return len(m) }
 	startGPUs()
-	waitGPU(t, "4 scrub VMs", func() bool { return running() == 4 })
-	time.Sleep(100 * time.Millisecond)
-	if n := running(); n != 4 {
-		t.Fatalf("%d scrub VMs at once", n)
-	}
-	g.must(os.WriteFile(g.root+"/go", nil, 0o644))
-	waitGPU(t, "all free", func() bool {
-		for _, d := range gpuReport() {
-			if d["state"] != "free" {
-				return false
-			}
+	for _, sandbox := range []string{"sbx_a", "sbx_b", "sbx_c"} { // the first waits for the resets at start
+		t0 := time.Now()
+		claim, got, err := claimGPUs(sandbox, 8)
+		if err != nil || len(got) != 8 {
+			t.Fatalf("%s after %s: %v %v", sandbox, time.Since(t0), got, err)
 		}
-		return true
-	})
+		if d := time.Since(t0); d < 800*time.Millisecond {
+			t.Fatalf("%s got GPUs after %s, before a scrub can be over", sandbox, d)
+		}
+		releaseGPUs(claim)
+	}
+	waitGPU(t, "all free", func() bool { return gpuCapacity() == 8 && strings.Count(fmt.Sprint(gpuReport()), "state:free") == 8 })
+}
+
+// What the control plane places on leaves room for a scrub VM on every GPU at
+// once, each at its scope's ceiling.
+func TestGPUScrubMemoryIsKeptFromSandboxes(t *testing.T) {
+	g := newGPUTree(t)
+	if n := gpuScrubReserveMb(); n != 0 {
+		t.Fatalf("%d MiB kept on a host without GPUs", n)
+	}
+	for i := 1; i <= 8; i++ {
+		g.device(fmt.Sprintf("0000:%02x:00.0", i), "0x030200", fmt.Sprint(i), "vfio-pci", "flr")
+	}
+	startGPUs()
+	if n := gpuScrubReserveMb(); n != 8*2560 {
+		t.Fatalf("%d MiB kept for 8 GPUs", n)
+	}
+	registered := make(chan map[string]any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case registered <- body:
+		default:
+		}
+		http.Error(w, "enough", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	prev := cpURL
+	cpURL = srv.URL
+	t.Cleanup(func() { cpURL = prev })
+	_, _ = register()
+	_, ram, _ := hostCapacity()
+	if got := (<-registered)["ramTotalMb"]; got != float64(ram-8*2560) {
+		t.Fatalf("registered %v MiB of %d", got, ram)
+	}
+	t.Setenv("PT_GPU_SCRUB_CMD", "/usr/local/sbin/x")
+	if n := gpuScrubReserveMb(); n != 0 {
+		t.Fatalf("%d MiB kept on a host that starts no scrub VM", n)
+	}
 }
 
 // On a real host the VM is in a scope that ends it even with no agent there, and
@@ -232,10 +289,13 @@ func TestGPUScrubScope(t *testing.T) {
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true})
 	cmd := gpuScrubCmd("gpu-scrub-"+gpuA, []string{"/usr/bin/prlimit", "x"})
 	argv := strings.Join(cmd.Args, " ")
-	for _, want := range []string{"systemd-run --scope ", " --unit=pt-gpu-scrub-" + gpuA + "-", " --slice=pt-vms.slice ", " --property=MemoryMax=4352M ", " --property=RuntimeMaxSec=75 ", " -- /usr/bin/prlimit x"} {
+	for _, want := range []string{"systemd-run --scope ", " --unit=pt-gpu-scrub-" + gpuA + "-", " --slice=pt-vms.slice ", " --property=MemoryMax=2560M ", " --property=RuntimeMaxSec=75 ", " -- /usr/bin/prlimit x"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("no %q in %s", want, argv)
 		}
+	}
+	if strings.Count(argv, "Memory") != 1 {
+		t.Errorf("more than one memory limit in %s", argv)
 	}
 	if strings.Contains(strings.Join(cmd.Env, " "), "must-not-reach-ch") {
 		t.Error("the agent's credentials reach the scrub VM")

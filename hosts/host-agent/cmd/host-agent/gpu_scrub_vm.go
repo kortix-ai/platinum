@@ -5,7 +5,7 @@ package main
 // A PCI reset does not promise to clear device memory. So after its reset a
 // device goes to a short-lived VM that holds NVIDIA's driver and one program
 // (infra/gpu-scrub): it writes all the memory CUDA will hand out, reads all of it
-// back, prints a receipt and powers off. Only that receipt, checked here, makes
+// back, once with a pattern and once with zeros, prints a receipt and powers off. Only that receipt, checked here, makes
 // the device free. No image, a crash, a timeout, too little memory covered:
 // each quarantines it.
 //
@@ -31,32 +31,55 @@ import (
 )
 
 const (
-	gpuScrubCPUs   = 2 // one per reader thread
-	gpuScrubRamMb  = 2048
+	// gpuScrubVersion is the one image this agent runs: what infra/gpu-scrub/build-image.sh
+	// --version prints for the tree the agent is built from (TestGPUScrubVersion).
+	gpuScrubVersion = "69251a63ab7fea72"
+
+	gpuScrubCPUs  = 2 // one per reader thread
+	gpuScrubRamMb = 2048
+	// The scope's ceiling: the guest's RAM, and room for the hypervisor. This much
+	// for every GPU is kept from the RAM the control plane places on
+	// (gpuScrubReserveMb), so all of a host's GPUs may be cleared at once.
+	gpuScrubMaxMb  = gpuScrubRamMb + 512
 	gpuScrubPrefix = "PT-GPU-SCRUB "
 	// The name a scrub VM's hypervisor runs under. At most 15 bytes: the kernel
 	// cuts a process name there.
 	gpuScrubProgram = "pt-gpu-scrub-vm"
-	// What CUDA itself may hold of a device that is otherwise empty.
-	gpuScrubOverhead = 1 << 30
+	// The most of a device's memory, as CUDA counts it, that a scrub may leave out:
+	// what the driver and the scrub's own CUDA context hold while it runs. The same
+	// for every size of card, as those do not grow with it, so 1.3% of an 80 GB card
+	// and 0.6% of a 180 GB one.
+	gpuScrubMaxLeft = 1 << 30
 )
 
-// gpuScrubSlots bounds how many scrub VMs run at once, so a host that lets go of
-// all its GPUs together does not lose 2 GiB of RAM for each.
-var gpuScrubSlots = make(chan struct{}, 4)
+func gpuScrubImage() string {
+	return filepath.Join(dataRoot, "builds", "gpu-scrub-"+gpuScrubVersion+".ext4")
+}
 
-func gpuScrubImage() string { return filepath.Join(dataRoot, "builds", "gpu-scrub.ext4") }
+// gpuScrubReserveMb is the RAM this host keeps from sandboxes for its scrub VMs.
+// A GPU host's RAM is not overcommitted (scheduler.ts ramAllocRatioFor), so what
+// register leaves out is there when every GPU is let go of at once.
+func gpuScrubReserveMb() int {
+	if os.Getenv("PT_GPU_SCRUB_CMD") != "" {
+		return 0
+	}
+	gpuMu.Lock()
+	defer gpuMu.Unlock()
+	return len(gpuDevices) * gpuScrubMaxMb
+}
 
 // gpuScrubReceipt is what pt-gpu-scrub.c prints; sizes in bytes.
 type gpuScrubReceipt struct {
 	OK       bool   `json:"ok"`
+	Version  string `json:"version"`
 	Error    string `json:"error"`
 	Device   string `json:"device"`
 	UUID     string `json:"uuid"`
 	Total    uint64 `json:"total"`
 	Free     uint64 `json:"free"`
 	Scrubbed uint64 `json:"scrubbed"`
-	Verified uint64 `json:"verified"`
+	Verified uint64 `json:"verified"` // read back as the pattern
+	Zeroed   uint64 `json:"zeroed"`   // then read back as zeros
 	Ms       int64  `json:"ms"`
 }
 
@@ -76,8 +99,6 @@ var scrubGPUInVM = func(d *gpuDevice, lock *os.File) error {
 	if _, err := os.Stat(gpuScrubImage()); err != nil {
 		return fmt.Errorf("no scrub image (%w): run /opt/platinum/infra/gpu-scrub/build-image.sh as root, then restart the host agent", err)
 	}
-	gpuScrubSlots <- struct{}{}
-	defer func() { <-gpuScrubSlots }()
 
 	name := "gpu-scrub-" + d.bdf
 	args := gpuScrubArgs(d.bdf)
@@ -165,11 +186,13 @@ func readGPUScrubReceipt(console, model string) (r gpuScrubReceipt, err error) {
 		return r, fmt.Errorf("%d receipts, want 1", found)
 	case !r.OK:
 		return r, errors.New(r.Error)
+	case r.Version != gpuScrubVersion:
+		return r, fmt.Errorf("the scrub image is version %q, this agent wants %s", r.Version, gpuScrubVersion)
 	case r.Device != model:
 		return r, fmt.Errorf("the receipt is for a %q, this is a %s", r.Device, model)
-	case r.Scrubbed == 0 || r.Verified != r.Scrubbed || r.Scrubbed > r.Total || r.Scrubbed > r.Free:
+	case r.Scrubbed == 0 || r.Verified != r.Scrubbed || r.Zeroed != r.Scrubbed || r.Scrubbed > r.Total || r.Scrubbed > r.Free:
 		return r, fmt.Errorf("the receipt does not add up: %+v", r)
-	case r.Scrubbed < r.Free-r.Free/100 || r.Total-r.Scrubbed > gpuScrubOverhead+r.Total/100:
+	case r.Total-r.Scrubbed > gpuScrubMaxLeft:
 		return r, fmt.Errorf("only %d MiB cleared of %d (%d could be allocated)", r.Scrubbed>>20, r.Total>>20, r.Free>>20)
 	}
 	return r, nil
@@ -209,7 +232,8 @@ func gpuScrubExec(id *chVMIdentity, args []string) ([]string, error) {
 func gpuScrubCmd(name string, argv []string) *exec.Cmd {
 	if useSystemdRun() {
 		unit := fmt.Sprintf("pt-%s-%d", name, time.Now().UnixNano())
-		scope := append(vmScopeArgs(unit, gpuScrubCPUs, gpuScrubRamMb),
+		// Not vmScopeArgs' ceiling, twice the RAM: that is for memory snapshots.
+		scope := append(vmScopeArgs(unit, gpuScrubCPUs, 0), fmt.Sprintf("--property=MemoryMax=%dM", gpuScrubMaxMb),
 			fmt.Sprintf("--property=RuntimeMaxSec=%d", int(gpuScrubTimeout.Seconds())+15), "--property=TimeoutStopSec=5")
 		argv = append(append(append([]string{"systemd-run"}, scope...), "--"), argv...)
 	}

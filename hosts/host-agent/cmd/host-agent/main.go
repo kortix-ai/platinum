@@ -1716,6 +1716,7 @@ func runSelfTestAndMarkReady() error {
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
+	ram -= gpuScrubReserveMb()
 	body := map[string]any{
 		"id":              hostID,
 		"region":          region,

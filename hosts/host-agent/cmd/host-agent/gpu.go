@@ -89,11 +89,12 @@ var (
 	gpuProcRoot   = "/proc"
 	gpuPoll       = 100 * time.Millisecond
 	gpuRetryPause = time.Second
-	// One device's memory scrub (gpu_scrub_vm.go, or PT_GPU_SCRUB_CMD). Under the
-	// claim's wait: a device being cleared counts as capacity, and the create
-	// placed on it must outwait it.
+	// One device's memory scrub (gpu_scrub_vm.go, or PT_GPU_SCRUB_CMD).
 	gpuScrubTimeout = time.Minute
-	gpuClaimWait    = 90 * time.Second
+	// A device being cleared counts as capacity, and the create placed on it must
+	// outwait it: one scrub, and a reset on each side of it. Devices are cleared
+	// side by side, so the wait is the same for one GPU and for all of a host's.
+	gpuClaimWait = gpuScrubTimeout + 30*time.Second
 )
 
 const (
