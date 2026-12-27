@@ -121,7 +121,7 @@ dbTest('what a host, a build or our own code said of a failure is in our logs, a
 
     // An app that does not answer, in a VM that does and cannot be stopped.
     const c = await live();
-    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: RAW }), vmAnswers: async () => true, stopVm: async () => ({ status: 502, body: { error: RAW }, retryAfterS: null }) });
+    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: RAW }), vmAnswers: async () => true, stopVm: async () => ({ status: 409, body: { error: RAW }, retryAfterS: null }) });
     await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
     await until(c.id, /restart/);
     expect(lines(c.id).at(-1)).toBe('the app did not answer its health check, and its VM could not be restarted now (try 1 of 5)');

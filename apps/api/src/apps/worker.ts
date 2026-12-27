@@ -41,7 +41,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, hasVolumes, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
+import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -614,11 +614,11 @@ type Look = { v: VmRow } | { v: VmRow; failed: Failure };
 
 /**
  * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
- * down, or has fewer than it should. So it waits for room as long as it takes. A deploy of anything else ends, and says
- * why, while what was there serves. So does one with a volume, which can be what it waits for.
+ * down, or has fewer than it should. So it waits for room, or for a volume that is still closing, as long as it takes.
+ * A deploy of anything else ends, and says why, while what was there serves.
  */
 const waitsForRoom = (d: DeploymentRow, app: AppRow): boolean =>
-  (d.status === 'live' || (!!d.restoreOf && !d.rollbackOf && d.restoreOf === app.currentDeploymentId)) && !hasVolumes(d, app);
+  d.status === 'live' || (!!d.restoreOf && !d.rollbackOf && d.restoreOf === app.currentDeploymentId);
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path.
@@ -842,16 +842,20 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
   return serves;
 }
 
-/** A VM of the live release did not come up: another is tried in its place, after a wait that grows. How long that is. */
+/**
+ * A VM of the live release did not come up: another is tried in its place, after a wait that grows. How long that is.
+ * One whose app we could not ask is no word against the app: another may be on a host we reach, but that never takes
+ * the last try.
+ */
 async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
   const why = storable(failed.message, c.d), ms = backoffMs(v.restarts);
-  const next = { restarts: v.restarts + 1, nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
+  const next = { restarts: Math.min(v.restarts + 1, HEALTH.maxRecoveries - (failed.why === 'unreachable' ? 1 : 0)), nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
   const done = await withVms(v.appId, async (tx) => {
     await c.hold(tx);
     return v.sandboxId ? replaceVm(tx, v, next) : !!await setVm(v, next, tx);
   });
   if (!done) return TUNING.pollMs;
-  console.warn(`[apps] ${v.appId}: a VM did not come up (${v.restarts + 1}/${HEALTH.maxRecoveries}): ${why}`);
+  console.warn(`[apps] ${v.appId}: a VM did not come up (${next.restarts}/${HEALTH.maxRecoveries}): ${why}`);
   platformLine({ orgId: c.d.orgId, id: v.appId }, `${v.id}:${next.nextRestartAt.getTime()}`, { what: 'vm_failed', why: failed.why ?? failed.code, try: { n: next.restarts, of: HEALTH.maxRecoveries } }, { vm: v.sandboxId, release: c.d.seq });
   return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
 }

@@ -18,6 +18,8 @@
 // the last, and after MAX_RECOVERIES the app stays degraded until its owner
 // acts. Being healthy for SETTLED_MS gives the allowance back. A host this
 // control plane cannot reach says nothing about the app, so it changes nothing.
+// Nor does a platform that cannot do it now, for want of room or because a part
+// of it is away: that is asked again for as long as it takes, and counts as none.
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { appAuthority } from '../appDomain';
 import { appsEnabled, cfgBool, K } from '../config';
@@ -27,7 +29,7 @@ import { SANDBOX_STATES } from '../sandboxState';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
-import { platform, sleepPolicy, type Platform, type VmState } from './platform';
+import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
 import { platformLine, type Wrong } from './platformLines';
@@ -52,6 +54,8 @@ export const HEALTH = {
   firstBackoffMs: 120_000,
   maxBackoffMs: 30 * 60_000,
   maxRecoveries: 5,
+  /** What the platform cannot do now is asked for again this often (as by worker.ts TUNING.roomMs). */
+  waitMs: 60_000,
   settledMs: 10 * 60_000,
 };
 
@@ -222,14 +226,13 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     const since = rt.unhealthySince ?? now;
     const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
-    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail, restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
-    if (sick) await recover(seen, now, async () => {
+    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
+    if (sick) await recover(seen, d, now, async () => {
       if (await wanted(app.id, d) !== 'up') return NOT_OURS;
       const r = await on.stopVm(d, id);
-      if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
-      return r.status < 400 ? null : refusal(r, d);
-    }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', d.seq);
+      return r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress' ? NOT_OURS : r;
+    }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
     return;
   }
   const now = clock(), away = leftBehind(app, d, vm);
@@ -254,21 +257,21 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   // Of several VMs one is made again for the release there is, never a new one (replace). An app with one:
   // nothing left to bring back: only a new deploy helps, so none of its recoveries is spent, and it says so.
   const lost = gone && !coming && !rt.perVm && await mustNotRestore(d, app);
-  const detail = lost ? new RestoreRefused().message : away ? `${HOST_LOST}${coming ? '; another VM is on its way' : ''}${coming?.errorMessage ? `, and waits: ${coming.errorMessage}` : ''}`
+  const wrong = lost ? new RestoreRefused().message : away ? `${HOST_LOST}${coming ? '; another VM is on its way' : ''}${coming?.errorMessage ? `, and waits: ${coming.errorMessage}` : ''}`
     : gone ? 'the VM no longer exists' : `the VM is ${vm.state}`;
-  if (!await conclude(seen, { health: 'unhealthy', detail, checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null })) return;
+  if (!await conclude(seen, { health: 'unhealthy', detail: coming ? wrong : stillSaid(rt.detail, wrong), checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null })) return;
   if (lost || coming) return;
   const start = async () => {
     const r = await (gone ? bootAgain(app, d, rt, away) : startLive(app, d, rt));
-    if (r === NOT_OURS) return r;
-    if (r && r.status >= 400) return refusal(r, d);
-    if (!gone) await conclude(seen, { health: 'unknown', unhealthySince: null });
-    return null;
+    if (r !== NOT_OURS && !gone && !(r && r.status >= 400)) await conclude(seen, { health: 'unknown', unhealthySince: null });
+    return r;
   };
-  await recover(seen, now, start, gone ? 'boot' : 'start', away ? 'host_lost' : gone ? 'gone' : 'down', d.seq);
+  await recover(seen, d, now, start, gone ? 'boot' : 'start', away ? 'host_lost' : gone ? 'gone' : 'down', wrong);
 }
 
 const HOST_LOST = 'the host of its VM is lost';
+/** What is `wrong`, with what the last recovery from it was refused with (recover), for as long as the same is wrong. */
+const stillSaid = (was: string | null, wrong: string): string => (was?.startsWith(`${wrong}, and `) ? was : wrong);
 /**
  * Whether this VM is down on a host that the platform has given up, or was told to stop there, which nothing will ever
  * answer: the platform moves only what runs or starts (reconciler.ts). It is not started there again: another takes its
@@ -424,22 +427,35 @@ function offPolicy(app: AppRow, vm: VmState): boolean {
 
 /** The VM went down before a recovery reached it, or its owner acted on the app since: what they asked for is the next look's. */
 const NOT_OURS: unique symbol = Symbol('not ours');
-/** Run one bounded recovery, if one is allowed now. */
-async function recover(seen: Seen, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, by: 'restart' | 'start' | 'boot', wrong: Wrong, release: number): Promise<void> {
+/** Said of a recovery that has to wait, and of one that was refused. */
+const WAITS = { restart: 'its restart waits', start: 'its start waits', boot: 'another VM waits' };
+const REFUSED = { restart: 'its VM could not be restarted', start: 'it could not be started', boot: 'another VM could not be made' };
+/** Run one bounded recovery from what is `wrong` (`said`: in the words the app shows), if one is allowed now. */
+async function recover(seen: Seen, d: DeploymentRow, now: Date, act: () => Promise<LoopbackResult | null | typeof NOT_OURS>, by: keyof typeof WAITS, wrong: Wrong, said: string): Promise<void> {
   const { v } = seen, { appId } = v, done = v.restarts;
   if (done >= HEALTH.maxRecoveries || (v.nextRestartAt && v.nextRestartAt > now)) return;
   // Counted before it runs: a recovery that takes this process down with it still counts.
   // So is the start that a stop is to be followed by: who keeps the app's health can change during the stop (vms.ts
   // rowsDecide), and what is concluded after it is then lost.
   const stops = by === 'restart', what = { restart: 'restarted', start: 'started', boot: 'booted again' }[by];
-  if (!await conclude(seen, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)), ...(stops ? { restart: 'start' as const } : {}) })) return;
-  const why = await act();
+  if (!await conclude(seen, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)), ...(stops ? { restart: 'start' as const } : { detail: said }) })) return;
+  const r = await act();
   const asBefore = stops ? { restart: v.restart, detail: v.detail } : {};
   // Not a recovery then, and nothing for the next look to start.
-  if (why === NOT_OURS) { await conclude(seen, { restarts: done, nextRestartAt: v.nextRestartAt, ...asBefore }); return; }
+  if (r === NOT_OURS) { await conclude(seen, { restarts: done, nextRestartAt: v.nextRestartAt, ...asBefore }); return; }
+  const no = r && r.status >= 400 ? r : null, why = no && refusal(no, d);
+  // Beside what is wrong, but where that may be the network between the VM and here: no alert goes by that one (alerts.ts).
+  const but = (how: string) => (said === NOTHING_ANSWERS ? said : `${said}, and ${how}: ${why}`);
+  if (no && refusalOf(no, 'boot_failed') instanceof NotYet) {
+    const detail = but(WAITS[by]);
+    // Once for the whole wait.
+    if (detail !== v.detail) console.warn(`[apps] ${appId}: unhealthy, ${WAITS[by]}: ${why}`);
+    await conclude(seen, { restarts: done, nextRestartAt: new Date(now.getTime() + HEALTH.waitMs), ...asBefore, detail });
+    return;
+  }
   console.warn(`[apps] ${appId}: unhealthy, ${why ? `could not be ${what}: ${why}` : `${what} (${done + 1}/${HEALTH.maxRecoveries})`}`);
-  platformLine(seen.app, `${v.id}:${now.getTime()}`, { what: 'recovery', wrong, by, asked: !why, try: { n: done + 1, of: HEALTH.maxRecoveries } }, { vm: v.sandboxId, release });
-  if (why) await conclude(seen, { ...asBefore, ...(v.detail === NOTHING_ANSWERS ? {} : { detail: why }) });
+  platformLine(seen.app, `${v.id}:${now.getTime()}`, { what: 'recovery', wrong, by, asked: !why, try: { n: done + 1, of: HEALTH.maxRecoveries } }, { vm: v.sandboxId, release: d.seq });
+  if (why) await conclude(seen, { ...asBefore, detail: but(REFUSED[by]) });
   else if (stops) await conclude(seen, { detail: null, restart: 'start', unhealthySince: null, health: 'unknown' });
 }
 
