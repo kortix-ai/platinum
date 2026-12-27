@@ -96,18 +96,17 @@ function soon(ms: number): void {
 }
 const left = (k: Kind) => waiting.get(k)!.length > 0;
 
-/** A round: the oldest message of each kind, one after the other. So a kind that never runs dry, or that the process has no
- *  room for, does not keep the others waiting. */
+/** A round: the oldest message of each kind, one after the other. So a kind that never runs dry, that the process has no
+ *  room for or that gets no answer in time does not keep the others waiting. */
 async function send(): Promise<void> {
-  const { signal } = end;
+  const { signal } = end, before = failures;
   for (const kind of KINDS) {
     const queue = waiting.get(kind)!, m = queue[0];
     if (!m) continue;
     m.sent = true;
     const res = await call(`/v1/rows/${kind}`, m.lines.join('\n'), { 'x-message': String(m.n) }, ANSWER_MS, signal);
     if (signal.aborted) return;
-    if (!res) { failures++; return; }
-    if (res.status >= 500) { failures++; await res.body?.cancel(); continue; }
+    if (!res || res.status >= 500) { failures = before + 1; await res?.body?.cancel(); continue; }
     if (!res.ok) { lose(kind, m.lines.length); console.warn(`[telemetry] ${m.lines.length} ${kind} rows were not understood (HTTP ${res.status}) and are lost`); }
     void res.body?.cancel();
     failures = 0;

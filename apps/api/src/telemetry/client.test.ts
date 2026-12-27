@@ -87,6 +87,22 @@ test('a kind that never runs dry leaves the others their turn', async () => {
   expect([order.indexOf('samples') <= 2, order.indexOf('usage') <= 2, order.indexOf('samples') >= 0, order.indexOf('usage') >= 0]).toEqual([true, true, true, true]);
 }, 20_000);
 
+test('a kind that gets no answer again and again leaves the others their turn, and waits on as it was', async () => {
+  // For the client a redirect is what a timeout is: the call ends with no answer.
+  answer = (path) => (path === '/v1/rows/requests' ? Response.redirect('http://t/') : Response.json({}));
+  listen();
+  offer('requests', [count(1)]);
+  for (let i = 0; i < 2; i++) {
+    offer('samples', [{ org_id: 'org_1', app_id: 'app_1', minute: '2026-12-27T00:00:00Z', sandbox_id: 's', release: 1 }]);
+    await until(() => rows('samples').length === i + 1);
+  }
+  answer = () => Response.json({});
+  const tried = got.filter((g) => g.path === '/v1/rows/requests').length;
+  await until(() => processStatus()!.waiting_bytes === 0, 12_000);
+  const all = got.filter((g) => g.path === '/v1/rows/requests');
+  expect([tried > 0, all.length, new Set(all.map((g) => g.headers.get('x-message'))).size]).toEqual([true, tried + 1, 1]);
+}, 30_000);
+
 test('a row about an earlier minute holds back that minute, from any place in the queue', async () => {
   answer = () => Response.json({ error: 'memory' }, { status: 503 });
   listen();
