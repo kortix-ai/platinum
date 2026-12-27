@@ -1075,6 +1075,14 @@ class Browser1(BaseModel):
     profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
 
 
+class App(BaseModel):
+    """
+    Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.
+    """
+    id: str
+    slug: str
+
+
 class BillingEvent(BaseModel):
     """
     One settled charge. Immutable: use `id` as the idempotency key.
@@ -1090,6 +1098,7 @@ class BillingEvent(BaseModel):
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
     browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
+    app: App | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
 
 
 class BillingEventPage(BaseModel):
