@@ -164,6 +164,56 @@
               "string",
               "null"
             ]
+          },
+          "notices": {
+            "type": "array",
+            "description": "What was told of it.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "channel": {
+                  "type": "string",
+                  "enum": [
+                    "email",
+                    "webhook"
+                  ]
+                },
+                "of": {
+                  "type": "string",
+                  "enum": [
+                    "fired",
+                    "resolved"
+                  ]
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "to": {
+                  "type": "integer",
+                  "description": "How many it is for."
+                },
+                "sent": {
+                  "type": "integer",
+                  "description": "How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went."
+                },
+                "skipped": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired."
+                }
+              },
+              "required": [
+                "channel",
+                "of",
+                "at",
+                "to",
+                "sent",
+                "skipped"
+              ]
+            }
           }
         },
         "required": [
@@ -175,7 +225,8 @@
           "resolution",
           "value",
           "limit",
-          "detail"
+          "detail",
+          "notices"
         ]
       },
       "RunnerSpec": {
@@ -12170,7 +12221,24 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "description": "Default 1h."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "What this VM used, one that is gone too."
             }
           }
         ],
@@ -12186,16 +12254,17 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs: do not read one as the other.",
+                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.",
                   "properties": {
                     "points": {
                       "type": "array",
+                      "description": "The oldest first. A time nothing was measured in, as while the app was asleep, has none.",
                       "items": {
                         "type": "object",
                         "properties": {
                           "t": {
                             "type": "integer",
-                            "description": "Epoch seconds."
+                            "description": "Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it."
                           },
                           "cpu_pct": {
                             "type": [
@@ -12221,14 +12290,38 @@
                               "null"
                             ],
                             "description": "What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept."
+                          },
+                          "disk_used_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`."
+                          },
+                          "disk_limit_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The size of that disk."
                           }
                         },
                         "required": [
                           "t",
                           "cpu_pct",
-                          "mem_mb"
+                          "mem_mb",
+                          "disk_used_mb",
+                          "disk_limit_mb"
                         ]
                       }
+                    },
+                    "step_s": {
+                      "type": "integer",
+                      "description": "Seconds between two points, while the app runs."
+                    },
+                    "disk_unavailable": {
+                      "type": "boolean",
+                      "description": "How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it."
                     },
                     "mem_limit_mb": {
                       "type": [
@@ -12244,6 +12337,8 @@
                   },
                   "required": [
                     "points",
+                    "step_s",
+                    "disk_unavailable",
                     "mem_limit_mb",
                     "vms"
                   ]
@@ -12251,8 +12346,41 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`."
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
           }
         }
       }
@@ -12516,6 +12644,268 @@
                     "releases",
                     "missing",
                     "capped"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/telemetry": {
+      "get": {
+        "operationId": "getV1AppsIdTelemetry",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "day": {
+                      "type": "object",
+                      "description": "The UTC day that `stored`, `left_out` and the limits are of.",
+                      "properties": {
+                        "since": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "until": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "since",
+                        "until"
+                      ]
+                    },
+                    "signals": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "signal": {
+                            "type": "string",
+                            "enum": [
+                              "logs",
+                              "requests",
+                              "samples"
+                            ],
+                            "description": "`samples`: CPU, memory and disk of the VMs."
+                          },
+                          "kept_days": {
+                            "type": "integer"
+                          },
+                          "kept_since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "stored": {
+                            "type": "object",
+                            "properties": {
+                              "app": {
+                                "type": "object",
+                                "properties": {
+                                  "rows": {
+                                    "type": "integer"
+                                  },
+                                  "bytes": {
+                                    "type": "integer",
+                                    "description": "As JSON, with the names of its fields."
+                                  }
+                                },
+                                "required": [
+                                  "rows",
+                                  "bytes"
+                                ]
+                              },
+                              "org": {
+                                "type": "object",
+                                "properties": {
+                                  "rows": {
+                                    "type": "integer"
+                                  },
+                                  "bytes": {
+                                    "type": "integer",
+                                    "description": "As JSON, with the names of its fields."
+                                  }
+                                },
+                                "required": [
+                                  "rows",
+                                  "bytes"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "app",
+                              "org"
+                            ]
+                          },
+                          "limit": {
+                            "type": "object",
+                            "description": "What one day may hold: of one app, and of all apps of the organization in this region.",
+                            "properties": {
+                              "app": {
+                                "type": "object",
+                                "properties": {
+                                  "rows": {
+                                    "type": "integer"
+                                  },
+                                  "bytes": {
+                                    "type": "integer",
+                                    "description": "As JSON, with the names of its fields."
+                                  }
+                                },
+                                "required": [
+                                  "rows",
+                                  "bytes"
+                                ]
+                              },
+                              "org": {
+                                "type": "object",
+                                "properties": {
+                                  "rows": {
+                                    "type": "integer"
+                                  },
+                                  "bytes": {
+                                    "type": "integer",
+                                    "description": "As JSON, with the names of its fields."
+                                  }
+                                },
+                                "required": [
+                                  "rows",
+                                  "bytes"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "app",
+                              "org"
+                            ]
+                          },
+                          "left_out": {
+                            "type": "array",
+                            "description": "What was not stored, the most bytes first.",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "reason": {
+                                  "type": "string",
+                                  "description": "`app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment."
+                                },
+                                "since": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "until": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "rows": {
+                                  "type": "integer",
+                                  "description": "0 for text that was passed over unread."
+                                },
+                                "bytes": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "reason",
+                                "since",
+                                "until",
+                                "rows",
+                                "bytes"
+                              ]
+                            }
+                          },
+                          "resumes_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time",
+                            "description": "Over a limit of the day: until then only part is stored, or nothing."
+                          }
+                        },
+                        "required": [
+                          "signal",
+                          "kept_days",
+                          "kept_since",
+                          "stored",
+                          "limit",
+                          "left_out",
+                          "resumes_at"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "day",
+                    "signals"
                   ]
                 }
               }

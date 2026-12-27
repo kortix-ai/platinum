@@ -18,7 +18,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -36,7 +36,7 @@ import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, reco
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { GitHubError } from '../github/client';
-import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
+import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
@@ -60,7 +60,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
-import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
+import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
@@ -80,7 +80,9 @@ import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 import { logsSearch } from './observe/logs';
 import { logsSummary } from './observe/logSummary';
+import { appMetrics } from './observe/metrics';
 import { appRequests } from './observe/requests';
+import { appTelemetry } from './observe/usage';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -539,6 +541,8 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
     for (;;) {
       const seen = (await newestRelease(app.id, db))?.id;
       const commit = await commitOfPush(app, payload, branch, until, repo);
+      // After a rename, another repository can get the name that is in the app's address: then the app is built from that one.
+      if (repo && commit.repo && commit.repo.repositoryId !== repo.repositoryId) return c.json({ ok: true, ignored: BUILT_ELSEWHERE });
       const answer = await act(app.id, async (x): Promise<Response | null> => {
         // The commit is of the repository that was pushed to.
         const now = pushTo(x.app, payload, app.source);
@@ -568,12 +572,21 @@ export function pushPayload(read: { head: string; complete: boolean }, list = '"
 /** owner/name of a github.com address, as GitHub compares them. */
 const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
 
-/** The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs. */
-async function appsOfPush(installationId: number, fullName: string): Promise<AppRow[]> {
-  const rows = await db.select({ app: apps }).from(apps).innerJoin(gitConnections, and(
+/**
+ * The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs.
+ * After a rename GitHub sends the new name, while an app keeps the address with the old one, from which GitHub still
+ * leads to the repository. So an app is found by the repository's number too: the last that GitHub gave for that address,
+ * looked for in the app's 20 newest releases.
+ */
+async function appsOfPush(installationId: number, fullName: string, repositoryId: number | undefined): Promise<AppRow[]> {
+  const rows = await db.select({ app: apps, number: sqlExpr<string | null>`(
+      SELECT d.commit->'repo'->>'repositoryId' FROM (SELECT * FROM app_deployments WHERE app_id = ${apps.id} ORDER BY seq DESC LIMIT 20) d
+       WHERE d.source->>'repo' = ${apps.source}->>'repo' AND d.commit->'repo' IS NOT NULL ORDER BY d.seq DESC LIMIT 1)`,
+  }).from(apps).innerJoin(gitConnections, and(
     eq(gitConnections.id, sqlExpr`${apps.source}->>'connection_id'`), eq(gitConnections.orgId, apps.orgId),
   )).where(and(isNull(apps.deletedAt), isNull(apps.previewOf), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
-  return rows.map((r) => r.app).filter((a) => a.source.kind === 'git' && gitHubName(a.source.repo) === fullName.toLowerCase() && appsEnabled(a.orgId));
+  return rows.filter(({ app: a, number }) => a.source.kind === 'git' && appsEnabled(a.orgId)
+    && (gitHubName(a.source.repo) === fullName.toLowerCase() || number === String(repositoryId))).map((r) => r.app);
 }
 
 // PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
@@ -599,7 +612,7 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
   if (!Number.isSafeInteger(installation) || typeof repo !== 'string') return saysTooLittle();
   const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
-  const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
+  const results = await Promise.all((await appsOfPush(installation, repo, from?.repositoryId)).map(async (app) => {
     try {
       const r = await deployPush(c, app, payload, false, from);
       return { app: app.id, status: r.status, ...await r.json() as object };
@@ -612,9 +625,10 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   return c.json({ ok: results.every((r) => r.status < 500), apps: results }, results.some((r) => r.status >= 500) ? 500 : 200);
 }
 
+const BUILT_ELSEWHERE = 'the app is built from something else now';
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
 function pushTo(app: AppRow, payload: any, from: AppSource = app.source): ReturnType<typeof pushTarget> {
-  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: 'the app is built from something else now' };
+  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: BUILT_ELSEWHERE };
   if (!autoDeploys(app)) return { ignored: app.autoDeployHold ? 'auto-deploy is paused since a rollback' : 'auto-deploy is off' };
   if (app.stoppedAt) return { ignored: 'the app is stopped' };
   return pushTarget(payload, app.source.ref);
@@ -1414,25 +1428,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/traces', (c) => tracesList(c))
   .get('/:id/traces/:trace', (c) => traceRead(c))
 
-  // CPU and memory of the live VM: the samples its host already reports, kept by
-  // the minute for an hour and by the quarter hour for a day (apps/monitor.ts).
-  .get('/:id/metrics', async (c) => {
-    const g = gate(c); if (g) return g;
-    const { app } = await loadApp(c);
-    if (!app) return c.json({ error: 'app not found' }, 404);
-    const range = c.req.query('range') ?? '1h';
-    if (range !== '1h' && range !== '24h') return c.json({ error: 'range must be 1h or 24h', code: 'bad_request' }, 400);
-    const [rt] = await db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
-    const vms = await servingVms(app), up = vms.filter((v) => v.state === 'running');
-    const of = (up.length ? up : vms).map((v) => v.id);
-    const sizes = of.length ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(inArray(sandboxes.id, of)).limit(of.length) : [];
-    return c.json({
-      points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)),
-      // The ceiling mem_mb is measured against, over the VMs that run now, as their hosts report it; a VM's size until its has.
-      mem_limit_mb: sizes.length ? sizes.reduce((sum, vm) => sum + (liveUtil(vm)?.mem_limit_mb ?? vm.ramMb), 0) : null,
-      vms: up.length,
-    });
-  })
+  // CPU, memory and disk of the app's VMs: the samples their hosts already report.
+  .get('/:id/metrics', (c) => appMetrics(c))
 
   // Best-effort log tail from inside the guest: of a healthy VM, or of the one that is named. That is an address of its
   // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
@@ -1440,6 +1437,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/requests', (c) => appRequests(c))
+  .get('/:id/telemetry', (c) => appTelemetry(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

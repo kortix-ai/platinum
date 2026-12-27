@@ -307,6 +307,17 @@ describe('a deploy failed', () => {
     await remove(a.id);
   });
 
+  dbTest('nobody is told that a preview is down or that its deploy failed, while the app beside it is told of both', async () => {
+    const [a, b] = [await live('previewed'), await live('beside')];
+    for (const x of [a, b]) { await fails(x.id); await leftDown(x.id); rig.answers.set(x === a ? 'previewed' : 'beside', { status: 500 }); }
+    const previewOf = (of: string | null) => pg`UPDATE apps SET preview_of = ${of}, preview_repository = ${of && 700}, preview_number = ${of && 12} WHERE id = ${a.id}`;
+    await previewOf(b.id);
+    await every30s(0, 3 * MIN);
+    expect([await events(a.id), (await events(b.id)).map((e) => e.kind).sort()]).toEqual([[], ['app_down', 'deploy_failed']]);
+    await previewOf(null);
+    for (const x of [a, b]) await remove(x.id);
+  });
+
   dbTest('two that failed between two looks are both told of; one that a newer release made good is written down as over, whatever the clocks say', async () => {
     const a = await live('fast');
     const [d1, d2] = [await fails(a.id), await fails(a.id)];
@@ -412,8 +423,8 @@ describe('a deploy failed', () => {
 dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
   const a = await live('kept');
   const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;
-  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, notify_at)
-    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${notifyAt})`;
+  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, resolved_at, notify_at)
+    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${at(-ago)}, ${notifyAt})`;
   const ids = async () => (await events(a.id)).map((e) => (e.id as string).split('_')[0]!);
   await put('old', 31 * day); await put('owed', 33 * day, new Date()); await put('new', day);
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at) VALUES (${name('open')}, ${a.id}, ${rig.org}, 'app_down', ${at(-32 * day)})`;

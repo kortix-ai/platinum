@@ -323,3 +323,73 @@ def requests_metrics(ctx):
         if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
             raise Fail("release 2 never ran and has requests")
         return p.how.replace("lines", "visits")
+
+
+@check("apps.metrics_history", "lifecycle", kind="correctness", cost="light", serial=True)
+def metrics_history(ctx):
+    """What an app's VMs used comes back over 6 hours and a month: CPU on average, memory added up, the fullest disk, and one VM alone."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "requests")
+        b = apps.call("GET", f"/{empty['id']}/metrics?range=6h")
+        if b["points"] or b["step_s"] != 300:
+            raise Fail(f"an app that never ran has measurements: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        if p.direct:
+            row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "release": 1, "disk_total_mb": 1000}
+            rows = [row | {"sandbox_id": p.vm, "cpu_pct": 10, "mem_mb": 100, "mem_limit_mb": 512, "disk_used_mb": 400}, row | {"sandbox_id": p.vm + "2", "cpu_pct": 30, "mem_mb": 200, "mem_limit_mb": 512, "disk_used_mb": 700}]
+            for _ in range(2):  # an insert whose answer was lost is sent again
+                _store(ctx, "app_vm_samples", rows)
+
+        def read(query):
+            return apps.call("GET", f"/{p.app['id']}/metrics?{query}")
+        all_ = _until("a measurement of the app", lambda: (lambda r: r if r["points"] and r["points"][-1]["mem_mb"] else None)(read("range=6h")), 240, 5)["points"][-1]
+        if p.direct:
+            got = {k: all_[k] for k in ("cpu_pct", "mem_mb", "vms", "mem_limit_mb", "disk_used_mb", "disk_limit_mb")}
+            if got != {"cpu_pct": 20, "mem_mb": 300, "vms": 2, "mem_limit_mb": 1024, "disk_used_mb": 700, "disk_limit_mb": 1000}:
+                raise Fail(f"two VMs, at 10 and 30 % CPU with 100 and 200 MB and disks 400 and 700 of 1000 MB full, read as {got}")
+        elif not all_["mem_limit_mb"] or all_["mem_mb"] > all_["mem_limit_mb"]:
+            raise Fail(f"memory in use does not fit its limit: {all_}")
+        one = read(f"range=30d&vm={p.vm}")
+        if not one["points"] or one["points"][-1]["vms"] != 1:
+            raise Fail(f"one VM alone over a month: {str(one)[:300]}")
+        if read("range=30d&vm=sbx_none")["points"]:
+            raise Fail("a VM the app never had has measurements")
+        return p.how.replace("lines", "samples")
+
+
+@check("apps.telemetry_usage", "lifecycle", kind="correctness", cost="light", serial=True)
+def telemetry_usage(ctx):
+    """An app's page can say how long its logs and metrics are kept, what it stored today of how much, and what was left out and until when."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "requests")
+
+        def read(app):
+            b = apps.call("GET", f"/{app['id']}/telemetry")
+            return b["day"], {s["signal"]: s for s in b["signals"]}
+        day, of = read(empty)
+        if set(of) != {"logs", "requests", "samples"} or any(s["stored"]["app"]["rows"] or s["left_out"] or s["resumes_at"] for s in of.values()):
+            raise Fail(f"an app that never ran has used some of its day: {str(of)[:300]}")
+        if (of["logs"]["kept_days"], of["requests"]["kept_days"]) != (7, 31) or any(s["limit"]["app"]["bytes"] <= 0 or s["limit"]["org"]["bytes"] < s["limit"]["app"]["bytes"] for s in of.values()):
+            raise Fail(f"how long it is kept, or how much of it: {str(of)[:300]}")
+        p = Printing(ctx, apps, empty)
+        if not p.direct:
+            apps.visit(p.app, "/")
+            now = _until("what the app stored today", lambda: (lambda s: s if s["requests"]["stored"]["app"]["rows"] else None)(read(p.app)[1]), 480, 10)  # it is told every 5 minutes
+            for name, s in now.items():
+                if s["limit"] != of[name]["limit"] or any(s["stored"][w][k] > s["limit"][w][k] for w in ("app", "org") for k in ("rows", "bytes")):
+                    raise Fail(f"{name}: more was stored than the limit of a day, or the limit changed: {str(s)[:300]}")
+                if s["resumes_at"] and (s["resumes_at"] != day["until"] or not any(x["reason"].endswith("_day") for x in s["left_out"])):
+                    raise Fail(f"{name}: it resumes at {s['resumes_at']} and no limit of the day was reached: {str(s)[:300]}")
+            return "rows came from the app's own visits; no app reaches a day's limit here, so what an answer says once one is reached was not seen"
+        row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "signal": "logs", "writer": uuid.uuid4().hex, "flush": 1}
+        rows = [row | {"row": 0, "reason": "stored", "rows": 10, "bytes": 1000}, row | {"row": 1, "reason": "app_day", "rows": 4, "bytes": 400}]
+        for _ in range(2):  # an insert whose answer was lost is sent again
+            _store(ctx, "app_usage", rows)
+        logs = _until("what was stored to be told", lambda: (lambda s: s if s["stored"]["app"]["rows"] else None)(read(p.app)[1]["logs"]), STORED_S, 2)
+        left = [(x["reason"], x["rows"], x["bytes"]) for x in logs["left_out"]]
+        if logs["stored"]["app"] != {"rows": 10, "bytes": 1000} or left != [("app_day", 4, 400)] or logs["resumes_at"] != day["until"]:
+            raise Fail(f"10 lines stored and 4 left out over the day's limit read as {str(logs)[:400]}")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/telemetry?range=1h", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how.replace("lines", "rows")

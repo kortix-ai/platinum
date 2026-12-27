@@ -12,7 +12,7 @@ setDefaultTimeout(60_000);
 const pg = intPg(4), rig = new Rig(pg);
 const INSTALLATION = 71_204_120, SECRET = 'commit-repo', BY_APP = `gc_app_${process.pid}`, BY_TOKEN = `gc_pat_${process.pid}`;
 const SOURCE = { kind: 'git' as const, repo: 'https://github.com/acme/web', connection_id: BY_APP };
-const [ONE, TWO, THREE, FOUR, FIVE] = ['1', '2', '3', '4', '5'].map((c) => c.repeat(40)) as [string, string, string, string, string];
+const [ONE, TWO, THREE, FOUR, FIVE, SIX] = ['1', '2', '3', '4', '5', '6'].map((c) => c.repeat(40)) as [string, string, string, string, string, string];
 
 const emitter = { ...await import('../webhookEmitter') };
 mock.module('../webhookEmitter', () => ({ ...emitter, assertDeliverableUrl: async (u: string) => [new URL(u).hostname] })); // no DNS
@@ -21,6 +21,8 @@ mock.module('../webhookEmitter', () => ({ ...emitter, assertDeliverableUrl: asyn
 type Repo = { id: number; commits: string[] };
 /** The repository that acme/web is the address of, its branch at its last commit, and every one by its number. */
 let web: Repo = { id: 1, commits: [ONE] };
+/** The name it was given since, if any: from acme/web GitHub then leads there. */
+let renamed = '';
 const numbered = new Map<number, Repo>();
 const pass = (to: Repo) => { web = to; numbered.set(to.id, to); };
 /** What its API was asked of repositories, and what it answers instead, by path. */
@@ -31,6 +33,7 @@ const line = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s;
 function github(u: URL, init: RequestInit): Response | Promise<Response> {
   const p = u.pathname;
   if (u.hostname === 'github.com') {
+    if (renamed && p.startsWith('/acme/web/')) return new Response(null, { status: 301, headers: { location: `/${renamed}${p.slice('/acme/web'.length)}${u.search}` } });
     const at = web.commits.at(-1);
     return new Response(`${line('# service=git-upload-pack\n')}0000${line(`${at} HEAD\0symref=HEAD:refs/heads/main\n`)}${line(`${at} refs/heads/main\n`)}0000`);
   }
@@ -86,7 +89,7 @@ beforeAll(async () => {
   const { handleGitPush, handleGithubAppWebhook } = await import('../api/apps');
   hooks.post('/app', handleGithubAppWebhook).post('/own/:id', handleGitPush);
 });
-beforeEach(() => { numbered.clear(); pass({ id: 1, commits: [ONE] }); instead.clear(); asked.length = 0; });
+beforeEach(() => { numbered.clear(); pass({ id: 1, commits: [ONE] }); renamed = ''; instead.clear(); asked.length = 0; });
 afterAll(async () => {
   spy.mockRestore();
   if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); }
@@ -121,6 +124,38 @@ dbTest('an address given to another repository: each release keeps the number of
   instead.set('/repos/acme/web', () => Response.json({ id: 3 }));
   expect((await byHand(a)).commit).toEqual({ sha: TWO, branch: 'main', message: null, author: null });
   await gone(a);
+});
+
+dbTest('a push to a renamed repository deploys what is built from its old address, until another one has that', async () => {
+  /** What becomes of a push to acme/site, the repository of that number. */
+  const site = async (before: string, after: string, id: number | null = 1) =>
+    (await deliver('/app', SECRET, push(before, after, { repository: { id, full_name: 'acme/site', default_branch: 'main' } }))).apps;
+  const made = async (apps: any[]) => { expect(apps.map((x) => [x.app, x.deploying])).toEqual([[a.id, true]]); return (await rig.ended(apps[0].deployment.id)).commit; };
+  const a = await rig.create('unused', 'renamed', { source: SOURCE });
+  await rig.ended(a.d);
+  renamed = 'acme/site'; web.commits.push(TWO);
+  expect(await made(await site(ONE, TWO))).toEqual({ sha: TWO, branch: 'main', message: 'as pushed', author: 'ada', repo: at(1) });
+
+  // Which repository a release is of may be missing: the one before it says so.
+  instead.set('/repos/acme/web', () => no(503)); web.commits.push(THREE, FOUR);
+  expect(await made(await site(TWO, THREE))).toEqual({ sha: FOUR, branch: 'main', message: 'commit 4', author: 'ada' });
+  instead.clear(); web.commits.push(FIVE);
+  expect([await site(FOUR, FIVE, 2), await site(FOUR, FIVE, null)]).toEqual([[], []]);
+  expect((await made(await site(FOUR, FIVE))).repo).toEqual(at(1));
+
+  // acme/web is made again, and is another repository: its pushes are the app's now, and those to acme/site are not.
+  const first = web;
+  renamed = ''; pass({ id: 2, commits: [ONE] }); first.commits.push(SIX);
+  const b = await rig.create('unused', 'second', { source: SOURCE });
+  await rig.ended(b.d);
+  expect(await site(FIVE, SIX)).toEqual([{ app: a.id, status: 200, ok: true, ignored: 'the app is built from something else now' }]);
+  expect((await byApp(a, push(SIX, ONE))).repo).toEqual(at(2));
+  expect(await site(FIVE, SIX)).toEqual([]);
+
+  // Nor does a number count that an app had from an address it is no longer built from.
+  await rig.ended((await rig.call('PATCH', `/${a.id}`, { source: { ...SOURCE, repo: 'https://github.com/acme/api' } })).body.deployment.id);
+  expect((await site(FIVE, SIX, 2)).map((x: any) => x.app)).toEqual([b.id]);
+  await Promise.all([gone(a), gone(b)]);
 });
 
 dbTest('what GitHub does not say is left out, and the deploy goes on', async () => {

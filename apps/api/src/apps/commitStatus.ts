@@ -10,7 +10,8 @@
 // and a new leader, which cannot know what the one before it sent, asks about all that it finds.
 //
 // Only a release that has GitHub's own number of its repository can have a status (schema.ts DeployCommit). A rollback
-// and a recovery have none: they go back to what has said already how it did.
+// and a recovery have none: they go back to what has said already how it did. Nor has a preview's: the app and its
+// previews can be at one commit, and the status is about the app.
 import { sql } from 'drizzle-orm';
 import { encodeTime } from 'ulid';
 import { cfgBool, K } from '../config';
@@ -72,7 +73,7 @@ const releases = async (): Promise<Release[]> => await db.execute(sql`
          CASE d.status WHEN 'superseded' THEN jsonb_path_query_array(d.steps, '$[*] ? (@.name == "switch")') ELSE '[]' END AS steps,
          d.created_at > now() - make_interval(secs => ${STATUS.deployingMs / 1000}) AS recent, d.commit->>'sha' AS sha, d.commit->'repo' AS repo
     FROM app_deployments d JOIN apps a ON a.id = d.app_id
-   WHERE d.id >= ${`dpl_${encodeTime(Date.now() - STATUS.windowMs, 10)}`} AND d.started_at IS NOT NULL AND d.restore_of IS NULL
+   WHERE d.id >= ${`dpl_${encodeTime(Date.now() - STATUS.windowMs, 10)}`} AND d.started_at IS NOT NULL AND d.restore_of IS NULL AND a.preview_of IS NULL
      AND EXISTS (SELECT 1 FROM git_connections g WHERE g.org_id = d.org_id AND g.kind = 'github_app_installation' AND g.deleted_at IS NULL
        AND to_jsonb(g.installation_id) = d.commit->'repo'->'installationId')
    ORDER BY d.id DESC LIMIT ${STATUS.releases + 1}`) as unknown as Release[];
