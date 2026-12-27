@@ -10,7 +10,7 @@ const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.expor
 mock.module('../config', () => ({ ...config, cfgString: (k: string) => (k === config.K.GITHUB_APP_ID ? '1' : k === config.K.GITHUB_APP_PRIVATE_KEY ? pem : '') }));
 const { connectionRepos } = await import('./github');
 
-let has: string[] = [], pages: number[] = [], down = false, atOnce = 0, most = 0;
+let has: string[] = [], pages: number[] = [], down = false, cut = 0, atOnce = 0, most = 0;
 const spy = spyOn(globalThis, 'fetch').mockImplementation((async (to: any) => {
   const u = new URL(String(to)), app = u.pathname === '/installation/repositories';
   if (u.pathname === '/app/installations/7/access_tokens') return Response.json({ token: 't', expires_at: new Date(Date.now() + 3_600_000) });
@@ -20,6 +20,8 @@ const spy = spyOn(globalThis, 'fetch').mockImplementation((async (to: any) => {
   pages.push(page);
   most = Math.max(most, ++atOnce); await Bun.sleep(1); atOnce--;
   if (down) return Response.json({ message: 'unavailable' }, { status: 503 });
+  // The connection is lost on the way: the start of a list, and nothing that says it is not whole.
+  if (cut === page) return new Response(app ? `{"total_count":${has.length},"repositories":[{"full_name":"acme/r0` : '[{"full_name":"acme/r0', { headers: { 'content-type': 'application/json' } });
   const rows = has.slice((page - 1) * 100, page * 100).map((full_name) => ({ full_name, private: true, default_branch: 'main', clone_url: `https://github.com/${full_name}.git` }));
   const at = (n: number, rel: string) => `<${u.origin}${u.pathname}?per_page=100&page=${n}>; rel="${rel}"`;
   return Response.json(app ? { total_count: has.length, repositories: rows } : rows, { headers: page < last ? { link: `${at(page + 1, 'next')}, ${at(last, 'last')}` } : {} });
@@ -31,7 +33,7 @@ const pat = () => ({ id: `gc_${++n}`, kind: 'pat', tokenEnc: encryptJson({ pat: 
 const app = () => ({ id: `gc_${++n}`, kind: 'github_app_installation', installationId: 7 }) as any;
 const many = (count: number) => Array.from({ length: count }, (_, i) => `acme/r${i}`);
 const names = (r: { repos: { full_name: string }[] }) => r.repos.map((x) => x.full_name);
-beforeEach(() => { has = []; pages = []; down = false; most = 0; });
+beforeEach(() => { has = []; pages = []; down = false; cut = 0; most = 0; });
 
 for (const [kind, conn] of [['a token', pat], ['the GitHub App', app]] as const) {
   test(`${kind}: one page a request, and the cursor reaches every repository`, async () => {
@@ -61,6 +63,15 @@ for (const [kind, conn] of [['a token', pat], ['the GitHub App', app]] as const)
     const asked = pages.length;
     expect(names(await connectionRepos(c, { q: 'billing-', cursor: 21 }))).toEqual(['acme/Billing-API']);
     expect(pages.length).toBe(asked);
+  });
+
+  test(`${kind}: an answer that breaks off is no empty page, and is asked for again`, async () => {
+    has = many(250);
+    const c = conn(), no = "GitHub's answer has no list of repositories";
+    cut = 1; await expect(connectionRepos(c)).rejects.toThrow(no);
+    cut = 2; await expect(connectionRepos(c, { q: 'r199' })).rejects.toThrow(no); // where it is
+    cut = 0; expect(names(await connectionRepos(c, { q: 'r199' }))).toEqual(['acme/r199']);
+    expect(pages).toEqual([1, 1, 2, 3, 2]); // only that one: the others came whole
   });
 }
 

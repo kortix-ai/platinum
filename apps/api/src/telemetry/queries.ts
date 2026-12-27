@@ -9,6 +9,7 @@
 
 import { LOG_QUERIES } from './queries/logs';
 import { REQUEST_QUERIES } from './queries/requests';
+import { SAMPLE_QUERIES } from './queries/samples';
 import { USAGE_QUERIES } from './queries/usage';
 import { TRACE_QUERIES } from './queries/traces';
 
@@ -31,6 +32,7 @@ ORDER BY signal, reason`,
   },
   ...LOG_QUERIES,
   ...REQUEST_QUERIES,
+  ...SAMPLE_QUERIES,
   ...USAGE_QUERIES,
   ...TRACE_QUERIES,
 } satisfies Record<string, Query>;
