@@ -20,6 +20,8 @@
 #                                               (host-agent prefault_sched_idle.go)
 #   PT_SCOPE_BUS_PREWARM                0 | 1   the agent opens its PID 1 scope connection before it reports ready
 #                                               (chscope_native_warm.go; a restart's first burst no longer stalls 5 s)
+#   PT_CH_PREFAULT_THREADS              0..8    a restore's background prefault on N threads (CH patch 0014;
+#                                               prefault_threads.go): us-node1's 807 ms window vs 202 on OVH
 #   PT_GUEST_CMDLINE_EXTRA              one token per row: retbleed=off | spectre_v2=off | spectre_v2_user=off
 #                                               added to the host's own value, which keeps the fleet profile's
 #                                               tokens; only on a host whose own mitigations hold (see the script)
