@@ -109,7 +109,8 @@ dbTest('what a host, a build or our own code said of a failure is in our logs, a
     expect((await rig.ended(b.d)).status).toBe('failed');
     await until(b.id, /release 1/);
     // The way to the app broke, maybe after the app had the request: nobody knows, and nothing says that it was or was not asked.
-    __setAppsPlatformForTests({ probe: async () => ({ kind: 'unreachable', detail: RAW }) });
+    // Its own log is not asked for: this VM has no agent, and that call would be tried again for 12 s.
+    __setAppsPlatformForTests({ probe: async () => ({ kind: 'unreachable', detail: RAW }), appLog: async () => '' });
     const e = await rig.create('web:1', 'x'), end = await rig.ended(e.d);
     expect(end.status).toBe('failed');
     await until(e.id, /release 1/);
