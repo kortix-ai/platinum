@@ -3678,15 +3678,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
   }, required: ['id', 'slug'] }, '404': ref('ApiError') },
-  'GET /v1/apps/{id}/logs/search': { '200': { type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
+  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
     searched_to: { type: 'string', format: 'date-time' },
+    tail: { type: ['string', 'null'], description: 'Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`.' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
     capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
     }, required: ['since', 'until', 'bytes'] } },
-  }, required: ['lines', 'older', 'searched_to', 'kept_since', 'capped'] }, ...OBSERVE_REFUSALS },
+  }, required: ['lines', 'older', 'searched_to', 'tail', 'kept_since', 'capped'] }, { type: 'object', description: 'With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.', properties: {
+    lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
+    tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
+    more: { type: 'boolean', description: 'There are others already: ask again at once.' },
+    skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
+  }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4261,6 +4267,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     ...LOG_FILTERS,
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
+    q('tail', 'string', false, { description: '`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`.' }),
   ],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
