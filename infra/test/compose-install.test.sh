@@ -87,8 +87,10 @@ PW=$(envv PT_ADMIN_PASSWORD "$CREDS"); K1=$(envv PT_TOKEN "$CREDS")
 [ "$(mode "$CREDS")" = 600 ] && [ "$(mode "$ENVF")" = 600 ] && pass "admin.env and .env are mode 600" || fail "modes $(mode "$CREDS") $(mode "$ENVF")"
 printf '%s' "$OUT" | grep -q "sudo bash -s -- htok_1 https://api.test.example eu-west" \
   && pass "it prints the host enrollment command" || fail "no host command"
+[ "$(envv COMPOSE_PROFILES "$ENVF")" = s3,drives ] && [ -n "$(envv PT_SHAREDFS_FILES_TOKEN "$ENVF")" ] \
+  && pass "Drives come with the bundled store" || fail "profiles $(envv COMPOSE_PROFILES "$ENVF")"
 leak=""
-for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRETS_KEY PT_S3_SECRET_KEY PT_VSOCK_PROXY_TOKEN; do
+for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRETS_KEY PT_S3_SECRET_KEY PT_VSOCK_PROXY_TOKEN PT_SHAREDFS_FILES_TOKEN; do
   v=$(envv "$k" "$ENVF"); [ -n "$v" ] && printf '%s' "$OUT" | grep -qF "$v" && leak="$leak $k"
 done
 [ -z "$leak" ] && pass "no .env secret appears in the output" || fail "printed:$leak"
