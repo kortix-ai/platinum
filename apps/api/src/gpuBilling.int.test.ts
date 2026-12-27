@@ -13,6 +13,7 @@ import { mergeCapSegmentsChunk } from './billingSegmentMerge';
 import { treeSpentMicros } from './sandboxBudget';
 import { __resetPolicyForTest, __setPolicyForTest, K, loadConfig } from './config';
 import { flushAudit } from './audit';
+import { db } from './db/client';
 import { billingSamplerCounters } from './billingSamplerCounters';
 
 const H100 = '10de:2330', UNLISTED = '10de:ffff';
@@ -224,6 +225,52 @@ for (const m of MODES) {
       expect([w.compute, w.storage]).toEqual([true, terminal ? 100_000 : 86_400]);
     }
   });
+
+  for (const terminal of [true, false]) {
+    dbTest(`${m}: a ${terminal ? 'delete' : 'stop'} whose second part fails keeps nothing of the first, and the retry charges the whole interval once`, async () => {
+      await mode(m);
+      const { id } = await running(1, H100);
+      const from = new Date(Date.now() - 100_000_000), at = (secs: number) => new Date(from.getTime() + secs * 1000);
+      await pg`UPDATE sandboxes SET started_at = ${from}, created_at = ${from}, billable_since = ${from} WHERE id = ${id}`;
+      await pg`UPDATE sandboxes SET gpu_model = ${H100} WHERE id = ${id}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${id}`;
+      setPrices([EPOCH, { default: 0 }], [at(50_000), { default: 0, h100: 3_600_000 }]);
+      const state = async () => JSON.stringify([
+        await pg`SELECT * FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`, await segments(id), await events(id), await settled(),
+      ]);
+      const forgiven = () => billingSamplerCounters().forgivenSecs;
+      const spec = { sandboxId: id, orgId: ORG, userId: 'u_gpu', cpu: 1, ramMb: 512, diskGb: 2 };
+      const flush = (tx?: any) => finalizeInterval({ spec, endAt: at(100_000), computeUntil: true, terminal, tx });
+      const [owed, counted] = [await state(), forgiven()];
+
+      // The database refuses the second part's watermark update, the one that reaches the end of the interval.
+      const fn = `gpu_part_${id.replace(/\W/g, '').toLowerCase()}`;
+      await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'second part refused'; END $$;
+        CREATE TRIGGER ${fn} BEFORE UPDATE ON sandbox_billing_watermark FOR EACH ROW
+          WHEN (NEW.sandbox_id = '${id}' AND NEW.billed_through >= '${at(100_000).toISOString()}') EXECUTE FUNCTION ${fn}()`);
+      try {
+        await expect(flush()).rejects.toThrow();
+        expect([await state(), forgiven()]).toEqual([owed, counted]);
+        // A stop catches the failure and commits its own work: nothing of the first part may go with it.
+        await db.transaction(async (tx) => { await flush(tx).then(() => { throw new Error('settled'); }, () => {}); });
+        expect([await state(), forgiven()]).toEqual([owed, counted]);
+      } finally {
+        await pg.unsafe(`DROP FUNCTION ${fn}() CASCADE`);
+      }
+      // A transaction that settles and then rolls back wrote nothing off either.
+      await db.transaction(async (tx) => { expect((await flush(tx)).computeSecs).toBe(86_400); throw new Error('rolled back'); }).catch((e) => { if (e.message !== 'rolled back') throw e; });
+      expect([await state(), forgiven()]).toEqual([owed, counted]);
+
+      const r = await flush();
+      const u = await getSandboxUsage(ORG, id, from.getTime() - 1000);
+      expect([r.computeSecs, r.storageSecs, u.cpu_seconds]).toEqual([86_400, 86_400, 86_400]);
+      expect(u.cost_breakdown_usd.gpu).toBeCloseTo(36.4, 5);
+      expect(Math.abs((await settled()).debit - u.cost_usd * 1e6)).toBeLessThanOrEqual(2);
+      expect(forgiven() - counted).toBe(terminal ? 2 * 13_600 : 13_600);
+      expect((await flush()).computeSecs).toBe(0);
+      expect(forgiven() - counted).toBe(terminal ? 2 * 13_600 : 13_600);
+    });
+  }
 
   dbTest(`${m}: after the prices go back to 0, priced time still reads at what it was charged`, async () => {
     await mode(m);
