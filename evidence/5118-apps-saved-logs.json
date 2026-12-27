@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-saved-logs",
   "pr": 5118,
-  "commit": "6fef5f6d15a188917ec2248d6b06d700ff75d852",
-  "claim": "The lines an app prints are kept after its VM is deleted: a line was in the saved log 6.4 s after it was printed and still there after a redeploy; without this change there was none.",
+  "commit": "cecd0fdb55653c19486793f43819d75be9e69055",
+  "claim": "The lines an app prints are kept after its VM is deleted: a line was in the saved log 1.2 s after it was printed and still there after a redeploy; without this change there was none.",
   "metrics": [
     {
       "name": "saved lines that hold the word an app was made to print, found after a redeploy deleted its VM",
@@ -12,31 +12,31 @@
       "after": 2,
       "n": 1,
       "where": "local",
-      "source": "apps.logs_outlive_vm, runs before 20261227T001646-41114a and after 20261227T012351-9c07fc (one request makes the app print the word in 2 lines): bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+      "source": "apps.logs_outlive_vm, runs before 20261227T001646-41114a and after 20261227T024740-06e901 (one request makes the app print the word in 2 lines): bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
     },
     {
       "name": "time from printed to stored of a line a second from each of 200 VMs, p50, while 60 VMs print 4 MiB/s each",
       "unit": "ms",
-      "after": 1478,
-      "n": 3892,
+      "after": 781,
+      "n": 3997,
       "where": "local",
-      "source": "21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs; on a 16-CPU Linux build machine: p99 1,649 ms, max 1,658 ms"
+      "source": "the slower of 2 runs of 21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs; on a 16-CPU Linux build machine: p99 1,750 ms, max 1,837 ms"
     },
     {
       "name": "log text of the 60 loud VMs stored in that run",
       "unit": "MiB",
-      "after": 36.6,
-      "n": 150374,
+      "after": 36.1,
+      "n": 148507,
       "where": "local",
       "source": "rows and text bytes in app_logs after it: 21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs; on a 16-CPU Linux build machine; the limits are 1 MiB/s of an org and 4 MiB/s on a box"
     },
     {
       "name": "most memory the telemetry process used in that run",
       "unit": "MiB",
-      "after": 209,
+      "after": 217,
       "n": 1,
       "where": "local",
-      "source": "memory of the process polled during it, at most 29% of one core: 21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs; on a 16-CPU Linux build machine; its unit is capped at 512 MiB"
+      "source": "memory of the process polled during it, at most 33% of one core: 21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs; on a 16-CPU Linux build machine; its unit is capped at 512 MiB"
     },
     {
       "name": "VMs whose logs are read, of 5,003 that run",
@@ -64,13 +64,40 @@
       "n": 70000,
       "where": "local",
       "source": "logReader.test.ts, the test of one VM that prints a little less than an org may have, on f2af5cce5 and on this commit"
+    },
+    {
+      "name": "longest time from printed to stored of a line of a quiet VM that found the process's memory taken by loud ones",
+      "unit": "ms",
+      "before": 5564,
+      "after": 1722,
+      "n": 3,
+      "where": "local",
+      "source": "the same load with each refusal printed: 1 line refused in 4 runs on fcc139a42, and 3 in 8 runs on this commit, where no line took longer than 1,668, 1,716 and 1,722 ms; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "first lines lost of an emptied log that is written on at its old place after a change of leader, of 2 printed",
+      "unit": "lines",
+      "before": 1,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "logReader.test.ts, the test of another box that reads on before the app has printed again, on d0086f69a and on this commit"
+    },
+    {
+      "name": "bytes of a log of 258 that the saved progress covers, after a call that the day's limit cut short and 10 later lines",
+      "unit": "bytes",
+      "before": 70,
+      "after": 258,
+      "n": 1,
+      "where": "local",
+      "source": "logReader.test.ts, the test of lines the day has no room for once they are handed on; before is 5804f358b, the code before it, where the progress stays at the start of that call"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_apps_telemetry.py::apps.logs_outlive_vm",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm on the stack that eval names: PASS in 124.1 s, the line kept after 6.4 s, its secret shown as [REDACTED] (run 20261227T012351-9c07fc)",
+      "command": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm on the stack that eval names: PASS in 112.8 s, the line kept after 1.2 s, its secret shown as [REDACTED] (run 20261227T024740-06e901)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, a kept line was not there after 90 s (run 20261227T001646-41114a)"
@@ -78,18 +105,18 @@
     {
       "id": "apps/api/src/telemetry/logReader.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 25 pass. New: a log that is emptied or replaced, more VMs than one list holds, gaps the store never confirms",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 29 pass. New: another reader after a log was emptied, how much may be missing before a restart, lines the day has no room for once they are handed on, and lines that find no memory left",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on ae1ac753b the test of an emptied log fails: the 2 lines printed after it was emptied are not stored; on f2af5cce5 the test of one busy VM fails with 52,308 of 70,000 lines"
+      "without_change": "on d0086f69a the test of another reader fails: the first line after the log was emptied is not stored; there the line about a restart always said up to 10 s, also where the log was looked at every ten minutes; on fcc139a42 a line that found no memory left is stored 5 s later, and the test asks for less than 3.5"
     },
     {
       "id": "apps/api/src/telemetry/logs.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 4 pass. The process as a program against a store container: killed with SIGKILL twice, the store away, then another box in its place: 600 of 600 lines, none shown twice, no secret in any file on its disk",
+      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 6 pass. The process as a program against a store container: killed with SIGKILL twice, the store away, another box in its place: 600 of 600 lines, none shown twice, no secret in any file on its disk; a log emptied before a change of leader; a call that a day's limit cuts short",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the bound on a stop taken out, the test of a store that never answers fails: the stop took 10,018 ms where it asks for less than 10,000; the unit allows 15 s for all"
+      "without_change": "on d0086f69a the test of the emptied log waits in vain for the lines after it; on 5804f358b, the code before it, the saved progress stays at the start of a call that is cut short"
     },
     {
       "id": "apps/api/src/apps/logFeed.int.test.ts",
@@ -132,10 +159,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "6fef5f6d15a188917ec2248d6b06d700ff75d852",
+      "commit": "cecd0fdb55653c19486793f43819d75be9e69055",
       "result": "pass",
-      "detail": "Lines of release 1 found by search after release 2 replaced it and its VM was deleted. isolation.int 24, walls.int 3, migrate.int 13, schema 5, process 31, process.int 9, client 14 and store 11 pass on the same code.",
-      "source": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T012351-9c07fc"
+      "detail": "Lines of release 1 found by search after release 2 replaced it and its VM was deleted. isolation.int 24, walls.int 3, migrate.int 13, schema 5, spans.int 2, process.int 9, client 18 and store 11 pass on the same code.",
+      "source": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T024740-06e901"
     }
   ],
   "not_measured": [
@@ -165,7 +192,11 @@
     },
     {
       "what": "a log that is emptied and filled past the place that was read, between two looks",
-      "why": "only its size is known, so it is read on from there; two looks are at most 10 s apart"
+      "why": "only its size is known, so it is read on from there"
+    },
+    {
+      "what": "an app that writes on after its log was emptied at a place that is an exact multiple of 4,096 bytes",
+      "why": "that place looks like the end of a block that was given back to the disk, so the rest of its first line is passed over; one place in 4,096 is such"
     }
   ],
   "rollback": "Unset PT_TELEMETRY_WRITE_URL and deploy: the process is removed and nothing is read. Or revert the PR. No control-plane table changes; app_log_progress in the store takes nothing more and empties itself after 8 days."
