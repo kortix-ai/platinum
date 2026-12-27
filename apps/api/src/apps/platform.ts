@@ -189,6 +189,8 @@ async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
+      // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
+      appId: d.appId,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);

@@ -11,15 +11,16 @@ SETTLED_S = 240  # the feed holds a charge back until it is two minutes old
 @check("apps.charge_names_app", "billing", kind="correctness", cost="light", serial=True)
 def charge_names_app(ctx):
     """The usage per sandbox and the charges feed name the app its VMs ran for, the one a deploy replaced too, and no
-    app for a sandbox of another kind. The feed is read as far as it carries these sandboxes: some deployments settle
-    compute as periods, which the usage per sandbox reports and the feed does not."""
+    app for a sandbox its owner made from the app's own image and tagged as its VM. The feed is read as far as it carries
+    these sandboxes: some deployments settle compute as periods, which the usage per sandbox reports and the feed does
+    not."""
     since = int(time.time() * 1000) - 60_000
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         serving = lambda: apps.call("GET", f"/{a['id']}")["currentSandboxId"]
-        apps.live(a["id"], a["deployment"]["id"])
+        image = apps.live(a["id"], a["deployment"]["id"])["templateId"]
         first = serving()
-        other, _ = ctx.create(metadata={"app_id": a["id"]})  # says so itself, and is not one of the app's VMs
+        other, _ = ctx.create(template=image, metadata={"app_id": a["id"], "platinum_app_id": a["id"]})
         apps.live(a["id"], apps.call("POST", f"/{a['id']}/deploy")["deployment"]["id"])
         second = serving()
         if first == second:

@@ -3,7 +3,7 @@
 // Run: bun test src/apps/charges.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { Hono } from 'hono';
-import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeOrg, makeSandbox } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -65,25 +65,24 @@ dbTest('every VM of an app, its release command\'s too, names it: while it runs,
   expect(await named(rig.org, vms)).toEqual([app, app, app]);
 });
 
-dbTest('nothing else names an app: another sandbox, one made from an app\'s image, one that only says so, a copy of a VM, another organization\'s, a build', async () => {
+dbTest('nothing else names an app, whatever its caller says of it: a sandbox made from the app\'s own image with all that an app\'s VM has in its metadata, another organization\'s, a VM from before the mark, a build', async () => {
   const a = await rig.create('web:1', 'v1');
   expect((await rig.ended(a.d)).status).toBe('live');
   const [{ id: vm, template_id: image }] = await rig.vms();
-  const other = await makeTemplate(pg);
-  await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${other}`;
+  const metadataOf = async (id: string) => (await pg`SELECT metadata FROM sandboxes WHERE id = ${id}`)[0]!.metadata;
+  const forged = await rig.sandbox('POST', '/', { template: image, metadata: { ...await metadataOf(vm), platinum_app_id: a.id } });
+  expect([forged.status, await metadataOf(forged.body.id)]).toEqual([201, { persistent: true, app_id: a.id }]);
   const org = await makeOrg(pg);
   try {
-    const made = async (orgId: string, templateId: string, metadata: Record<string, string>) => {
-      const id = await makeSandbox(pg, { orgId, templateId });
-      await pg`UPDATE sandboxes SET metadata = ${pg.json(metadata)} WHERE id = ${id}`;
+    const made = async (orgId: string, metadata: Record<string, unknown>) => {
+      const id = await makeSandbox(pg, { orgId, templateId: image });
+      await pg`UPDATE sandboxes SET metadata = ${pg.json(metadata as any)} WHERE id = ${id}`;
       return id;
     };
-    const mine = [await made(rig.org, other, {}), await made(rig.org, image, {}), await made(rig.org, other, { app_id: a.id }),
-      await made(rig.org, image, { app_id: a.id, clonedFrom: vm }), await made(rig.org, image, { app_id: a.id, forkedFrom: vm })];
-    const theirs = await made(org, image, { app_id: a.id });
-    await charge(rig.org, [vm, ...mine, null]);
+    const before = await made(rig.org, { persistent: true, app_id: a.id }), theirs = await made(org, await metadataOf(vm));
+    await charge(rig.org, [vm, forged.body.id, before, null]);
     await charge(org, [theirs]);
-    expect(await named(rig.org, [vm, ...mine])).toEqual([{ id: a.id, slug: a.slug }, null, null, null, null, null]);
+    expect(await named(rig.org, [vm, forged.body.id, before])).toEqual([{ id: a.id, slug: a.slug }, null, null]);
     expect(await named(org, [theirs])).toEqual([null]);
     const { events } = (await read('/events?include=app&event_type=template.build')).body;
     expect(events.map((e: any) => e.app)).toEqual([null]);
