@@ -22,7 +22,7 @@ import { appAuthority } from '../appDomain';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { RestoreRefused, asItIs, liveRelease, makeDue, mustNotRestore, rebuild, releaseConfig, wanted, type Tx } from './deploys';
+import { RestoreRefused, asItIs, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
@@ -255,6 +255,8 @@ const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult | null | typeof NOT_OURS> {
   if (await wanted(app.id, d) !== 'up') return NOT_OURS;
+  // It would start the app before its volumes are mounted, and what is on its way will not.
+  if (await startsEarly(d, app) && await pendingRelease(app.id, db)) return NOT_OURS;
   const r = await on.startVm(d, v.sandboxId);
   // It never ran, so there is no disk to start again from.
   if (r.body?.code === 'sandbox_not_startable') return bootAgain(app, d, v);

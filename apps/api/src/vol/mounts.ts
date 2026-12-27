@@ -3135,6 +3135,8 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
 
 /** The in-VM agent capability that serves vol_mount (contract section 9). */
 export const GUEST_VOL_CAP = 'vol1';
+/** This VM's image starts its program once the volumes named in PT_APP_AFTER are mounted (invm-agent volwait.go). */
+export const GUEST_AWAIT_CAP = 'vol1.await';
 
 /**
  * How long an observation that a template's guest lacks 'vol1' is believed.

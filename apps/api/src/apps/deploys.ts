@@ -15,6 +15,7 @@ import { maskEnv } from './env';
 import { resolveCommit } from './git';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
+import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
@@ -115,8 +116,8 @@ export class SourceMoving extends Error { constructor() { super('the app was giv
 
 /** A release that is not to be restored: why, and what to do instead. */
 export class RestoreRefused extends Error {
-  constructor() {
-    super('this release has a release command, and neither its VM nor its image is left. Built again it could be other code, which the command never ran for. Deploy the app again: that builds it and runs the command.');
+  constructor(why = 'neither its VM nor its image is left') {
+    super(`this release has a release command, and ${why}. Built again it could be other code, which the command never ran for. Deploy the app again: that builds it and runs the command.`);
   }
 }
 /**
@@ -136,6 +137,21 @@ export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeo
   if (!d.sandboxId || d.vmRetiredAt) return true;
   const [vm] = await ex.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, d.sandboxId)).limit(1);
   return vm?.state !== 'running' || !!vm.deletedAt;
+}
+
+/** Whether a release mounts anything. */
+export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(mountsOf(d.source, releaseConfig(d, a)) ?? {}).length > 0;
+/** An image that starts the app once its volumes are mounted, by what its first VM said (worker.ts mayRun). */
+export const WAITS_FOR_VOLUMES = sql<boolean>`COALESCE(${templates.guestCaps} ? ${GUEST_AWAIT_CAP}, false)`;
+/**
+ * Whether the image of `d` would start the app before its volumes are mounted, as those do that were built before
+ * images could wait. Whoever asks for such a release again gets it built again. Not so the platform itself, bringing
+ * back an app that is down: that image is what it has.
+ */
+export async function startsEarly(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
+  if (!d.templateId || !hasVolumes(d, a)) return false;
+  const [t] = await ex.select({ waits: WAITS_FOR_VOLUMES }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
+  return t?.waits === false;
 }
 
 type QueueOpts = {
@@ -274,11 +290,12 @@ export async function makeDue(deploymentId: string): Promise<void> {
   wake();
 }
 
-/** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
-export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
-  if (app.stoppedAt || app.currentDeploymentId !== d.id) return null;
-  return await pendingRelease(appId, tx) ?? await queue({ by, trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
-});
+/** The live release `d` again, in VMs of its own. A deploy under way brings its own. */
+export const restoreLive = async ({ app, tx, queue }: Acting, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow> =>
+  await pendingRelease(app.id, tx) ?? await queue({ by, trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
+/** Boot release `d` again, its VM lost, if the app should still run it. */
+export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> =>
+  act(appId, async (x) => (x.app.stoppedAt || x.app.currentDeploymentId !== d.id ? null : restoreLive(x, d, by)));
 
 /**
  * A release of the app as it was edited. The same code as before: an edited
@@ -316,6 +333,8 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
+  const early = !!o.restore && !!o.by && !adopted && await startsEarly(o.restore, app, tx);
+  if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
   const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
@@ -325,7 +344,7 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
     // changes nothing about the app: its policy stays what the owner last set, in place.
     config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
-    templateId: o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
+    templateId: early ? null : o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
   }).returning();
   if (adopted) await tx.update(appVms).set({ deploymentId: d!.id, state: 'checking', stateAt: sql`now()`, drainUntil: null }).where(eq(appVms.sandboxId, adopted));

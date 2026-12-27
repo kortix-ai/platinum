@@ -7,7 +7,8 @@
 //   the host edge    a TCP server on the host's address that checks the signed
 //                    route hint, wakes a stopped VM through /resume when the
 //                    hint allows it, and answers as the app in that VM would;
-//   the guest agent  for the release command only: it "runs" as releaseCmds says.
+//   the guest agent  for the release command, which it "runs" as releaseCmds says,
+//                    and for what it and its image can do (caps).
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -40,6 +41,8 @@ export class Rig {
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
+  /** What the agent in a VM says it and its image can do; an error: it does not answer. */
+  caps: string[] | Error = ['vol1', 'vol1.await'];
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
@@ -52,6 +55,7 @@ export class Rig {
   wakes: { sandboxId: string; status: number; code: string | null }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
+  private askGuest: import('./platform').Platform['guestCaps'] | null = null;
   private agent: ReturnType<typeof setInterval> | null = null;
   private working: Promise<void> | null = null;
   private buildsStarted = new Map<string, number>();
@@ -77,6 +81,10 @@ export class Rig {
     this.api.route('/', appsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
+    // On the platform itself, so that a test which stands in for more of it keeps this.
+    const { platform } = await import('./platform');
+    this.askGuest = platform.guestCaps;
+    platform.guestCaps = async () => { if (this.caps instanceof Error) throw this.caps; return this.caps; };
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
     this.agent = setInterval(() => {
       this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
@@ -86,6 +94,7 @@ export class Rig {
   async down(): Promise<void> {
     if (this.agent) clearInterval(this.agent);
     await this.working;
+    if (this.askGuest) (await import('./platform')).platform.guestCaps = this.askGuest;
     (await import('./worker')).__setAppsPlatformForTests(null);
     await this.edge?.stop(true);
     const { K, resetConfig } = await import('../config');
