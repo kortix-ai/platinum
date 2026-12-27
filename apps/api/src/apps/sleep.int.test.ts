@@ -476,7 +476,7 @@ dbTest('a secret in what a VM or its host says of a failed wake, start, stop or 
   expect(await after({ probe: { kind: 'no_answer', detail: said }, vmAnswers: true })).toBe(kept);
   // Unhealthy for long: the recovery's stop is refused.
   await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '5 minutes' WHERE app_id = ${a.id}`;
-  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, vmAnswers: true, stopVm: no })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, vmAnswers: true, stopVm: no })).toBe(`hung, and its VM could not be restarted: ${kept}`);
   // The owner's restart is.
   expect(await after({ stopVm: no }, async () => {
     await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${a.id}`;
@@ -486,7 +486,7 @@ dbTest('a secret in what a VM or its host says of a failed wake, start, stop or 
   await monitorPass();
   await idle(a.vm);
   await after({ startVm: no }, () => rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null }));
-  expect(await after({ startVm: no })).toBe(kept);
+  expect(await after({ startVm: no })).toBe(`the VM is stopped, and it could not be started: ${kept}`);
   expect((await runtime(a.id)).restarts).toBeLessThan(HEALTH.maxRecoveries);
   await remove(a.id);
 });

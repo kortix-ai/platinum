@@ -97,16 +97,16 @@ export const RELEASE_VM_TTL_S = 20 * 60;
  */
 const VOLUME_NOT_YET = new Set(['volume_in_use', 'volume_flushing', 'volume_busy', 'base_changed']);
 
-/** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
-function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'boot_failed'): never {
+/** What a refused call means: wait and repeat (NotYet), or it is refused for good, and a deploy fails as `code`. */
+export function refusalOf(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'boot_failed'): NotYet | Refused {
   const why = refusalText(r);
   const body = r.body?.code as string | undefined;
-  if (body === 'insufficient_credits') throw new Refused('quota', why, 'Add credits under Billing, then deploy again.');
-  if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') throw new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
+  if (body === 'insufficient_credits') return new Refused('quota', why, 'Add credits under Billing, then deploy again.');
+  if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') return new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
   // Paced, no capacity right now, the database or a host away, a volume on its way out: nothing is wrong with the app.
   const volumeFreeInS = r.status === 409 && VOLUME_NOT_YET.has(body ?? '') && r.body.retry_after > 0 ? Number(r.body.retry_after) : null;
-  if (r.status === 429 || r.status >= 500 || volumeFreeInS) throw new NotYet(why, Math.min((r.retryAfterS ?? volumeFreeInS ?? 5) * 1000, 60_000));
-  throw new Refused(code, why, sizeHint(r.body));
+  if (r.status === 429 || r.status >= 500 || volumeFreeInS) return new NotYet(why, Math.min((r.retryAfterS ?? volumeFreeInS ?? 5) * 1000, 60_000));
+  return new Refused(code, why, sizeHint(r.body));
 }
 
 const onGitHub = (repo: string): boolean => { try { return new URL(repo).origin === 'https://github.com'; } catch { return false; } };
@@ -221,7 +221,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
     },
   });
   if (r.body?.code === 'owner_gone') throw new VmNotWanted();
-  if (r.status >= 400) refuse(r, vm.refusedAs);
+  if (r.status >= 400) throw refusalOf(r, vm.refusedAs);
   return r.body.id as string;
 }
 
@@ -271,7 +271,7 @@ export const platform = {
       // there or refuses (NO_DOCKERFILE in worker.ts), and never plans the build with nixpacks.
       r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile ?? 'Dockerfile', token });
     }
-    if (r.status >= 400) refuse(r, 'build_failed');
+    if (r.status >= 400) throw refusalOf(r, 'build_failed');
     return r.body.id as string;
   },
 

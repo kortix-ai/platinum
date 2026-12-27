@@ -1,6 +1,7 @@
 // An app whose host is lost: a new VM on another host, by the real verdict
 // (reconciler.ts), the real monitor and deploy worker, over a real Postgres
-// (apps/testRig.ts). The hosts are stood in for.
+// (apps/testRig.ts). The hosts are stood in for. And what no host can do now,
+// which an app waits for.
 // Run: bun test src/apps/lostHost.int.test.ts
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
 import { Hono } from 'hono';
@@ -41,6 +42,7 @@ afterEach(async () => {
   Object.assign(TUNING, was);
   reconciler.__setListeningSinceForTest(null);
   (await import('./worker')).__setAppsPlatformForTests(null);
+  (await import('./monitor')).__setMonitorPlatformForTests(null);
   for (const { id } of await pg`SELECT id FROM apps WHERE org_id = ${rig.org} AND deleted_at IS NULL`) {
     await rig.call('DELETE', `/${id}`); await rig.settled(id, 10_000).catch(() => {});
   }
@@ -76,6 +78,17 @@ async function live(release: string, extra: Record<string, unknown> = {}): Promi
 async function open(): Promise<void> {
   rig.full.delete(other);
   await rig.until('the other host to take VMs', async () => (await pg`SELECT 1 FROM hosts WHERE id = ${other} AND state = 'ready'`).length);
+}
+/** From here no host takes a VM. */
+async function noRoom(): Promise<void> {
+  rig.full.add(rig.host); rig.full.add(other);
+  await rig.until('no host to take VMs', async () => !(await pg`SELECT 1 FROM hosts WHERE id = ANY(${[rig.host, other]}) AND state = 'ready'`).length);
+}
+/** A shared volume of the organization: any host can mount it, beside whatever else does. */
+async function sharedVolume(): Promise<string> {
+  const id = `vol_${ulid()}`;
+  await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${id}, ${rig.org}, ${id.toLowerCase().replace('_', '-')}, 1, 'available', 'vol', 'vold', 'sharedfs')`;
+  return id;
 }
 /** What the reconciler does about these VMs on each of its passes. */
 const verdict = async (...vms: string[]) => { for (const vm of vms) await reconciler.reconcileLostHostSandboxes(vm); };
@@ -142,8 +155,7 @@ describe('an app on a host that is lost', () => {
 
   dbTest('with a volume it keeps its VM: a second one on its disk would be worse than being down', async () => {
     // A shared one: another host could mount it too, so nothing but the rule keeps a second VM from it.
-    const vol = `vol_${ulid()}`;
-    await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${vol}, ${rig.org}, 'lost-host', 1, 'available', 'vol', 'vold', 'sharedfs')`;
+    const vol = await sharedVolume();
     const a = await live('x', { volumes: { '/data': { volume: vol } } });
     expect(await pg`SELECT 1 FROM volume_mounts WHERE sandbox_id = ${a.vm} AND volume_id = ${vol}`).toHaveLength(1);
     await open();
@@ -151,7 +163,8 @@ describe('an app on a host that is lost', () => {
     await verdict(a.vm);
     for (const m of [0, 3, 10, 30]) await monitorPass(at(m * MIN));
     expect([await releases(a.id), (await vmRow(a.vm)).deleted_at, (await rig.vms()).map((v) => v.id)]).toEqual([1, null, [a.vm]]);
-    expect(await runtime(a.id)).toMatchObject({ restarts: 4, health: 'unhealthy' });
+    // Its host is asked for it again and again: that is no fault of the app's, and none of its tries.
+    expect(await runtime(a.id)).toMatchObject({ restarts: 0, health: 'unhealthy', detail: expect.stringMatching(/^the VM is stopped, and its start waits: ./) });
     // Its host is back: so is it, with what it had.
     await back([a.vm]);
     await monitorPass(at(120 * MIN));
@@ -256,23 +269,32 @@ describe('no room on any other host', () => {
     expect(alert.map((e) => [e.kind, e.resolved_at])).toEqual([['app_down', null]]);
     expect(alert[0]!.detail).toStartWith('the host of its VM is lost');
     expect((await rig.visit(a.slug)).status).toBe(503);
+    Object.assign(TUNING, { bootMaxMs: 10 * MIN });
+    rig.holdBoots = true;
     await open();
+    await rig.until('its VM to be made', async () => (await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id} AND seq = 2 AND error_message IS NULL`).length);
+    await monitorPass(at(t));
+    expect((await runtime(a.id)).detail).toBe('the host of its VM is lost; another VM is on its way');
+    rig.holdBoots = false;
     await rig.until('it to serve from the other host', async () => { const s = await serving(a.id); return s.length === 1 && s[0].host === other; });
     expect(await releases(a.id)).toBe(2);
   });
 
-  dbTest('one VM of two waits as long, and its place is not given up', async () => {
-    const a = await live('x');
+  for (const what of ['without a volume', 'with one']) dbTest(`one VM of two waits as long, and its place is not given up: ${what}`, async () => {
+    const a = await live('x', what === 'with one' ? { volumes: { '/data': { volume: await sharedVolume() } } } : {});
     await pg`UPDATE apps SET replicas = 2 WHERE id = ${a.id}`;
     await monitorPass();
     await rig.until('two VMs', async () => (await serving(a.id)).length === 2);
     const vms = (await serving(a.id)).map((v) => v.vm);
     Object.assign(TUNING, { bootMaxMs: 300, roomMs: 150 });
-    await rig.loseHost(rig.host);
-    await verdict(...vms);
+    // Lost with their host, but for an app with a volume, which stays with it: those were deleted.
+    if (what === 'with one') { await noRoom(); await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ANY(${vms})`; }
+    else { await rig.loseHost(rig.host); await verdict(...vms); }
     for (let t = 0; t <= 120 * MIN; t += 10 * MIN) { await monitorPass(at(t)); await Bun.sleep(200); }
     const waits = await pg`SELECT restarts, sandbox_id, error FROM app_vms WHERE app_id = ${a.id} AND state = 'starting'`;
-    expect(waits.map((v) => [v.restarts, v.sandbox_id])).toEqual([[0, null], [0, null]]);
+    // One that was deleted counts as the one recovery it is.
+    const tries = what === 'with one' ? 1 : 0;
+    expect(waits.map((v) => [v.restarts, v.sandbox_id])).toEqual([[tries, null], [tries, null]]);
     expect(waits[0]!.error).toMatch(/capacity|room/i);
     await open();
     await rig.until('two on the other host', async () => { const s = await serving(a.id); return s.length === 2 && s.every((v) => v.host === other); });
@@ -327,6 +349,165 @@ describe('no room on any other host', () => {
     expect((await rig.ended(waits.id)).status).toBe('cancelled');
     await open();
     expect((await rig.ended(next)).status).toBe('live');
+  });
+});
+
+describe('what the platform cannot do now is no failed try of the app\'s', () => {
+  const clock = (t: number) => (t < 2 * MIN ? 10_000 : MIN);
+  /** Every start and stop the health checks ask for, answered by `say` or, without it, by the platform. */
+  async function asks(say?: () => { status: number; body: any } | null): Promise<() => number> {
+    const [{ __setMonitorPlatformForTests }, { platform }] = await Promise.all([import('./monitor'), import('./platform')]);
+    let n = 0;
+    const act = (real: typeof platform.startVm) => async (...args: Parameters<typeof real>) => { n++; const r = say?.(); return r ? { retryAfterS: null, ...r } : real(...args); };
+    __setMonitorPlatformForTests({ startVm: act(platform.startVm), stopVm: act(platform.stopVm) });
+    return () => n;
+  }
+
+  dbTest('no room to start a stopped VM again: asked for once a minute, its owner is told why, and it is up as soon as there is', async () => {
+    const [{ alertsPass }, { flushAudit }] = await Promise.all([import('./alerts'), import('../audit')]);
+    const a = await live('x'), asked = await asks();
+    await alertsPass();
+    await flushAudit();
+    const [{ now: from }] = await pg`SELECT now()` as any;
+    await noRoom();
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vm}`;
+    let t = 0;
+    for (; t < 120 * MIN; t += clock(t)) { await monitorPass(at(t)); await alertsPass(at(t)); }
+    const why = 'the VM is stopped, and its start waits: host saturated';
+    // At every look, and not only at the one that asked.
+    expect(await runtime(a.id)).toMatchObject({ health: 'unhealthy', restarts: 0, detail: expect.stringContaining(why) });
+    expect(asked()).toBe(120);
+    expect((await pg`SELECT kind, detail, resolved_at FROM app_alert_events WHERE app_id = ${a.id}`).map((e) => [e.kind, e.detail.startsWith(why), e.resolved_at])).toEqual([['app_down', true, null]]);
+    await flushAudit();
+    expect([...await pg`SELECT action FROM audit_events WHERE org_id = ${rig.org} AND created_at >= ${from}`]).toEqual([]);
+    rig.full.delete(rig.host);
+    await rig.until('its host to have room', async () => (await pg`SELECT 1 FROM hosts WHERE id = ${rig.host} AND state = 'ready'`).length);
+    await monitorPass(at(t));
+    expect((await runtime(a.id)).detail).toBe('the VM is stopped');
+    await rig.until('the same VM to run', async () => (await vmRow(a.vm)).state === 'running');
+    await monitorPass(at(t + 10_000));
+    expect(await runtime(a.id)).toMatchObject({ health: 'healthy', detail: null });
+    expect(await releases(a.id)).toBe(1);
+  });
+
+  dbTest('which refusals are a wait, and which end after five tries: those say why for good', async () => {
+    const a = await live('x');
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vm}`;
+    const answers: [number, Record<string, unknown>, 'waits' | 'ends'][] = [
+      [503, { code: 'capacity', retry_after: 5 }, 'waits'], [500, {}, 'waits'], [429, { code: 'rate_limited' }, 'waits'], [409, { code: 'volume_flushing', retry_after: 5 }, 'waits'],
+      [402, { code: 'insufficient_credits' }, 'ends'], [429, { code: 'pool_exceeded' }, 'ends'], [403, { code: 'cpu_limit_exceeded' }, 'ends'], [409, { code: 'volume_in_use' }, 'ends'], [400, { code: 'bad_request' }, 'ends'],
+    ];
+    const got: unknown[] = [];
+    for (const [status, body] of answers) {
+      await pg`UPDATE app_runtime SET restarts = 0, next_restart_at = NULL, detail = NULL, health = 'healthy' WHERE app_id = ${a.id}`;
+      const asked = await asks(() => ({ status, body: { error: 'as it said', ...body } }));
+      for (let t = 0; t < 90 * MIN; t += MIN) await monitorPass(at(t));
+      const { restarts, detail } = await runtime(a.id);
+      got.push([status, body.code ?? null, asked(), restarts, detail]);
+    }
+    expect(got).toEqual(answers.map(([status, body, is]) => [status, body.code ?? null, ...(is === 'waits' ? [90, 0, 'the VM is stopped, and its start waits: as it said'] : [HEALTH.maxRecoveries, HEALTH.maxRecoveries, 'the VM is stopped, and it could not be started: as it said'])]));
+  });
+
+  for (const n of [1, 2]) dbTest(`a sick VM that cannot be restarted now is asked for again, and that it was restarted counts once: ${n} of them`, async () => {
+    const a = await live('sick');
+    if (n > 1) {
+      await pg`UPDATE apps SET replicas = ${n} WHERE id = ${a.id}`;
+      await monitorPass();
+      await rig.until('all its VMs', async () => (await serving(a.id)).length === n);
+      await rig.settled(a.id);
+    }
+    const vms = (await serving(a.id)).map((v) => v.vm), all = async (state: string) => (await pg`SELECT 1 FROM sandboxes WHERE id = ANY(${vms}) AND state = ${state}`).length === n;
+    const rows = async () => (n > 1 ? pg`SELECT restarts, health, detail, restart FROM app_vms WHERE app_id = ${a.id}` : pg`SELECT restarts, health, detail FROM app_runtime WHERE app_id = ${a.id}`).then((r) => r.map((v) => ({ restart: null, ...v })));
+    rig.answers.set('sick', { status: 500 });
+    let no = true;
+    const asked = await asks(() => (no ? { status: 503, body: { error: 'the database is away' } } : null));
+    let t = 0;
+    for (; t <= 30 * MIN; t += MIN) await monitorPass(at(t));
+    expect(asked()).toBe(30 * n);
+    expect(await rows()).toEqual(Array(n).fill({ restarts: 0, restart: null, health: 'unhealthy', detail: '/ answered 500, and its restart waits: the database is away' }));
+    no = false;
+    await monitorPass(at(t));
+    await rig.until('it to be down', () => all('stopped'));
+    rig.answers.clear();
+    await monitorPass(at(t + 10_000));
+    await rig.until('it to run', () => all('running'));
+    await monitorPass(at(t + 20_000));
+    expect(await rows()).toEqual(Array(n).fill({ restarts: 1, restart: null, health: 'healthy', detail: null }));
+  });
+
+  dbTest('with a volume and one VM, that is made again once there is room, by the release that began to', async () => {
+    const a = await live('x', { volumes: { '/data': { volume: await sharedVolume() } } });
+    Object.assign(TUNING, { bootMaxMs: 300, roomMs: 150 });
+    await noRoom();
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.vm}`;
+    for (let t = 0; t <= 120 * MIN; t += 10 * MIN) { await monitorPass(at(t)); await Bun.sleep(100); }
+    const d = (await pg`SELECT status, error_message FROM app_deployments WHERE app_id = ${a.id} AND seq = 2`)[0]!;
+    expect([d.status, d.error_message, await releases(a.id)]).toEqual(['booting', expect.stringMatching(/capacity|room/i), 2]);
+    await open();
+    await rig.until('it to serve from the other host', async () => { const s = await serving(a.id); return s.length === 1 && s[0].host === other; });
+    expect(await releases(a.id)).toBe(2);
+  });
+
+  for (const [what, seen, tries] of [
+    ['cannot be asked is replaced, more and more slowly, and never given up on', { kind: 'unreachable', detail: 'the VM\'s host did not answer' }, [1, 2, 3, 4, 4, 4, 4]],
+    ['answers badly is replaced five times, and that is the end', { kind: 'answered', status: 500 }, [1, 2, 3, 4, 5]],
+  ] as const) dbTest(`a new VM whose app ${what}`, async () => {
+    const [{ __setAppsPlatformForTests }, { platform }] = await Promise.all([import('./worker'), import('./platform')]);
+    const a = await live('x');
+    Object.assign(TUNING, { healthMaxMs: 100 });
+    let bad = true;
+    __setAppsPlatformForTests({ probe: (vm, o) => (bad && vm !== a.vm ? Promise.resolve(seen) : platform.probe(vm, o)), appLog: async () => '' });
+    await pg`UPDATE apps SET replicas = 2 WHERE id = ${a.id}`;
+    const row = async () => (await pg`SELECT id, restarts, extract(epoch from next_restart_at - now())::int / 60 AS wait, sandbox_id FROM app_vms WHERE app_id = ${a.id} AND state = 'starting' AND sandbox_id IS NULL`)[0] as any;
+    const got: unknown[] = [];
+    for (let was = ''; got.length < tries.length;) {
+      await monitorPass();
+      const r = await rig.until(`try ${got.length + 1} to be over`, async () => { const x = await row(); return x && x.id !== was && x.restarts > 0 && x; });
+      got.push([r.restarts, r.wait]); was = r.id;
+      if (got.length === tries.length) bad = false;
+      await pg`UPDATE app_vms SET next_restart_at = now() WHERE id = ${r.id}`;
+    }
+    expect(got).toEqual(tries.map((n, i) => [n, Math.min(2 ** (i + 1), 30)]));
+    await monitorPass();
+    if (tries.length > HEALTH.maxRecoveries) { await rig.until('two VMs', async () => (await serving(a.id)).length === 2); return; }
+    await Bun.sleep(500);
+    expect([(await row()).restarts, (await serving(a.id)).length]).toEqual([HEALTH.maxRecoveries, 1]);
+  });
+
+  dbTest('an app from before is treated as before: up, stopped by its owner, given up on, or between two tries', async () => {
+    const [up, off, over, between] = [await live('up'), await live('off'), await live('over'), await live('between')];
+    expect((await rig.call('POST', `/${off.id}/stop`)).status).toBe(200);
+    await rig.until('it to stop', async () => (await vmRow(off.vm)).state === 'stopped');
+    // As they were left when a refusal took a try, and its reason was all that was said.
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ANY(${[over.vm, between.vm]})`;
+    const left = (id: string, restarts: number, next: string, detail: string) => pg`UPDATE app_runtime SET health = 'unhealthy', detail = ${detail}, unhealthy_since = now() - interval '1 hour', restarts = ${restarts}, next_restart_at = now() + ${next}::interval WHERE app_id = ${id}`;
+    await left(over.id, 5, '-1 minute', 'the VM is stopped');
+    await left(between.id, 3, '10 minutes', 'host saturated — cannot start sandbox right now');
+    const [{ now: from }] = await pg`SELECT now()` as any;
+    const sent = async () => (await pg`SELECT sandbox_id, op FROM host_commands WHERE sandbox_id = ANY(${[up, off, over, between].map((a) => a.vm)}) AND created_at >= ${from}`).map((c) => [c.sandbox_id, c.op]);
+    for (const m of [0, 5, 9]) await monitorPass(at(m * MIN));
+    expect(await sent()).toEqual([]);
+    for (const m of [11, 13]) { await monitorPass(at(m * MIN)); await rig.until('it to run', async () => (await vmRow(between.vm)).state === 'running'); }
+    expect(await sent()).toEqual([[between.vm, 'sandbox.start']]);
+    const now = await Promise.all([up, off, over, between].map(async (a) => { const r = await runtime(a.id); return [r.health, r.restarts, r.detail]; }));
+    expect([now[0], now[2], now[3]]).toEqual([['healthy', 0, null], ['unhealthy', 5, 'the VM is stopped'], ['healthy', 4, null]]);
+    expect((await rig.call('GET', `/${off.id}`)).body.state).toBe('stopped');
+  });
+
+  dbTest('apps that wait take no turn from one that deploys', async () => {
+    const [{ __setAppsPlatformForTests }, { NotYet, platform }] = await Promise.all([import('./worker'), import('./platform')]);
+    const waiting: Awaited<ReturnType<typeof live>>[] = [];
+    for (let i = 0; i < 2 * TUNING.perProcess; i++) waiting.push(await live(`w${i}`));
+    const ids = new Set(waiting.map((a) => a.id));
+    let refused = 0;
+    __setAppsPlatformForTests({ createVm: async (app, ...rest) => { if (!ids.has(app.id)) return platform.createVm(app, ...rest); refused++; throw new NotYet('no room', 1000); } });
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ANY(${waiting.map((a) => a.vm)})`;
+    await monitorPass();
+    await rig.until('all of them to wait', async () => refused >= ids.size);
+    const from = Date.now(), b = await rig.create('web:1', 'b');
+    expect((await rig.ended(b.d)).status).toBe('live');
+    console.log(`[measured] a deploy beside ${ids.size} apps that wait, ${TUNING.perProcess} at a time: ${Date.now() - from} ms, ${refused} refusals`);
+    expect(Date.now() - from).toBeLessThan(10_000);
   });
 });
 
