@@ -66,6 +66,7 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
+import { gitTokenField } from '../gitToken';
 import { imageRefZ } from '../imageRef';
 import { MAX_STATIC_BUNDLE_BYTES, isForeignUpload, uploadKey, uploadKeyField } from '../apps/siteUpload';
 import { bucketKey } from '../apps/siteStore';
@@ -93,7 +94,7 @@ const SourceZ = z.discriminatedUnion('kind', [
     dockerfile: z.string().min(1).max(256).optional(),
     // Private-repo access token (write-only). Encrypted at rest immediately;
     // the plaintext never touches the DB or any response.
-    token: z.string().min(1).max(512).nullish(),
+    token: gitTokenField().nullish(),
     // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
     // at build time. Preferred over an inline token.
     connection_id: z.string().min(1).max(64).optional(),
@@ -230,7 +231,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, alerts: _alerts, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -958,7 +959,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const body = z.object({
       name: z.string().max(128).optional(),
-      token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
+      token: gitTokenField(),                     // PAT (fine-grained github_pat_ or classic ghp_)
     }).parse(await c.req.json());
     let login = '';
     try { login = (await patAccount(body.token)).login; }
