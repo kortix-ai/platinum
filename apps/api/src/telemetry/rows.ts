@@ -28,7 +28,14 @@ export type SampleRow = Of & {
   egress_hour?: string | null; egress_hour_bytes?: number | null;
 };
 export type UsageRow = Of & { minute: string; signal: 'logs' | 'requests' | 'samples' | 'spans'; reason: string; rows: number; bytes: number };
-/** app_spans comes with the traces: its columns are its own file's. */
-export type SpanRow = Of & Record<string, unknown>;
+export type SpanRow = Of & {
+  /** By our clock, and by the app's (with microseconds). */
+  received: string; started: string;
+  trace_id: string; span_id: string; parent_id?: string; entry?: boolean; name: string; kind: 'internal' | 'server' | 'client' | 'producer' | 'consumer';
+  duration_us: number; error?: boolean; message?: string; route?: string; status?: number; sandbox_id: string; release: number;
+  attributes?: Record<string, string>; events?: string;
+  /** One trace in so many was kept then. */
+  one_of?: number;
+};
 
 export type RowOf = { logs: LogRow; requests: RequestRow; samples: SampleRow; spans: SpanRow; usage: UsageRow };
