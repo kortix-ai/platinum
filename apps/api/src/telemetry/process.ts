@@ -17,7 +17,7 @@ import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
-import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
+import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MARK_MS, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, NOT_MISSING, type RowOf, TABLES } from './rows';
 import { STORED_TABLE, STORE_ORG } from './selfTest';
 import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
@@ -599,7 +599,7 @@ export async function openTelemetry(o: Options) {
   every(5_000, async function firstUse() { if (!books.known) await others(); });
   every(o.saveMs ?? 5_000, async function save() { await books.save(); await sweep(); });
   every(o.tellMs ?? TELL_MS, async function usage() { await tell(); });
-  every(o.markMs ?? 15_000, mark);
+  every(o.markMs ?? MARK_MS, mark);
 
   let server: { stop(force?: boolean): Promise<void> | void } | null = null;
   let lanes: Promise<unknown> = Promise.resolve();

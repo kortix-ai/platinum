@@ -66,6 +66,8 @@ export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, 
 export const TELL_MS = 60_000, TELL_STORED_EVERY = 5;
 /** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
 export const STOP_MS = 8_000;
+/** How often it says how far the store is, and how long a control plane goes by one answer to that. */
+export const MARK_MS = 15_000, MARK_KEPT_MS = 5_000;
 
 // ── the log reader (logReader.ts) ──
 /** Most of one line kept, and what a line counts as beside its text: its row says where, when and whose it is. */

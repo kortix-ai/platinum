@@ -1,11 +1,18 @@
 // When part of what an app printed or answered was not stored. Without it a chart shows such a time as a quiet one.
 import type { AppRow } from '../../apps/state';
+import { LINGER_MS, MARK_KEPT_MS, MARK_MS, TELL_MS } from '../../telemetry/limits';
+import { FLUSH_MS } from '../../telemetry/requests';
 import { query, storedUntil } from '../../telemetry/store';
 import { isoOf, nextDay } from './params';
 
 const MIN = 60;
-/** Counters are handed over every 15 s and stored seconds later. A store no further behind than this is not behind. */
-const BEHIND_MS = 90_000;
+/**
+ * A store no further behind than this is not behind. What is left out of any app, over a limit of the day or by sampling,
+ * holds all of the region back to the start of its minute until it is told. The longest that takes, one after the other:
+ * the minute, until its counters are handed over, until it is told, on the disk of the box, until the next mark, and until
+ * the mark is asked for again here. The rest is for the store itself.
+ */
+const BEHIND_MS = MIN * 1000 + FLUSH_MS + TELL_MS + LINGER_MS + MARK_MS + MARK_KEPT_MS + 9_000;
 /** For how far the store is, which is known within milliseconds or not at all. */
 const MARKS_MS = 1_000;
 type Range = { since: Date; until: Date };

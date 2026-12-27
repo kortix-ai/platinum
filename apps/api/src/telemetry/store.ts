@@ -14,6 +14,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { PT_REGION } from '../cpRegion';
 import { type ClientStatus, processStatus } from './client';
 import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
+import { MARK_KEPT_MS } from './limits';
 import { QUERIES, type Query, type QueryName } from './queries';
 import type { Kind } from './rows';
 import { MY_POLICIES, ONE_ORG, STORED_TABLE, STORE_ORG, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
@@ -220,7 +221,7 @@ export type StoredUntil = {
 export async function storedUntil(kind: Kind): Promise<StoredUntil | null> {
   if (!telemetryOn()) return null;
   const url = process.env.PT_TELEMETRY_READ_URL!;
-  if (!marks || marks.url !== url || Date.now() - marks.at > 5_000) marks = { at: Date.now(), url, by: askMarks(url) };
+  if (!marks || marks.url !== url || Date.now() - marks.at > MARK_KEPT_MS) marks = { at: Date.now(), url, by: askMarks(url) };
   try {
     const all = await marks.by, of = all.get(kind), usage = all.get('usage');
     if (!of || !usage) return null;

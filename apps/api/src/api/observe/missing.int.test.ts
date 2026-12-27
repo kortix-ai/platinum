@@ -56,3 +56,13 @@ storeTest('what is not stored yet is missing, what was lost makes older counts u
   const [, logs] = await ask(app, { since: iso(minute + 2 * MIN), until: iso(behind - 2 * MIN) });
   expect([logs!.missing, logs!.uncertain_before]).toEqual([[], null]);
 });
+
+storeTest('a store that is still to be told what was left out of some app is not behind, one that has stopped is', async () => {
+  const app = await on.app();
+  // A visit in the first second of a minute that is over a limit, and every wait on its way at its longest: 156 s.
+  await says(Date.now() - 151_000);
+  for (const r of await ask(app)) expect([r.missing, r.uncertain_before]).toEqual([[], null]);
+  const stopped = Date.now() - 5 * MIN;
+  await says(stopped);
+  for (const r of await ask(app)) expect([r.missing.map((m) => m.since), new Date(r.missing[0]!.until).getTime() > stopped + 5 * MIN]).toEqual([[iso(stopped)], true]);
+});
