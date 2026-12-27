@@ -45,7 +45,7 @@
       "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts: 36 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit's logs.ts the live tests fail: 400 Unrecognized key: tail. With the files of 5e08b9154 4 of 31 fail, among them: a view away for longer than it can look back does not say that it skipped lines, and a cursor it gave itself is refused. With the files of f01d1c171 5 of 36 fail, among them: a line of the same millisecond as the last one shown comes on the older page and live, and a cursor holds lines that are not shown"
+      "without_change": "on the parent commit's logs.ts the live tests fail: 400 Unrecognized key: tail. With the files of f01d1c171 5 of 36 fail, among them: a line of the same millisecond as the last one shown comes on the older page and live, and a cursor holds lines that are not shown"
     },
     {
       "id": "apps/api/src/api/observe/live.test.ts",
