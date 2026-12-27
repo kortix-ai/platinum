@@ -7,10 +7,15 @@
 // a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
 // To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
+import { MockReply, savedLogs, type Observed } from './devtools-observe';
+
+export { MockReply };
+
 type Source =
   | { kind: 'image'; image: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean }
-  | { kind: 'source'; context_s3_key: string; dockerfile?: string };
+  | { kind: 'source'; context_s3_key: string; dockerfile?: string }
+  | { kind: 'static'; bundle_s3_key: string };
 type Env = Record<string, { secret: true } | { secret: false; value: string }>;
 type Commit = { sha: string; branch: string; message: string; author: string };
 type Outcome = 'live' | 'build' | 'release' | 'boot' | 'health';
@@ -26,7 +31,7 @@ type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
-  sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
+  vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
   access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null;
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
 };
@@ -104,14 +109,14 @@ function build(now: number): MockApp[] {
     }, [{ at: 0, start: now + 2 * S, took: FAST }, { at: 5 * HOUR, end: 'live' }, { at: 2 * DAY, end: 'replaced' }]),
     add({
       slug: 'api-gateway', name: 'Public API gateway', source: image('ghcr.io/acme/api-gateway:2.14.1'), port: 8080, healthPath: '/healthz', diskGb: 10,
-      region: 'us-east', age: 31 * DAY,
+      region: 'us-east', age: 31 * DAY, vms: 3,
       env: { UPSTREAM_URL: plain('http://10.0.4.12:9000'), RATE_LIMIT_RPS: plain('500'), LOG_LEVEL: plain('info'), JWT_SIGNING_KEY: sealed, DATABASE_URL: sealed },
     }, [
       { at: 6 * HOUR, end: 'live' }, { at: 4 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.14.0') },
       { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
     ]),
     add({
-      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy',
+      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped',
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
     // First deploy failed its health check: no live release at all.
@@ -134,8 +139,9 @@ function build(now: number): MockApp[] {
     add({ slug: 'scratch', source: image(''), port: 8080, age: 12 * MIN, health: 'unknown' }, []),
     add({ slug: 'trial', source: git('trial', 'main'), age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
     // A release command: it failed on the newest deploy, so the one before it still serves.
-    add({ slug: 'orders-api', name: 'Orders', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'] },
+    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'] },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
+    add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown' }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
   ];
 }
@@ -188,6 +194,16 @@ function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
   return d;
 }
 
+/** The VMs of a release: ids like the real ones, the same on every read. */
+const vmIds = (a: MockApp, seq: number) => (a.source.kind === 'static' ? [] : Array.from({ length: a.vms ?? 1 }, (_, k) =>
+  `sbx_01KDEV${Array.from({ length: 20 }, (_, i) => 'ABCDEFGHJKMNPQRSTVWXYZ0123456789'[Math.imul(Number(a.id.slice(7)) * 97 + seq * 31 + k * 7 + i, 2654435761) >>> 27]).join('')}`));
+/** What there is to observe of an app: each VM it had, for how long, and of which release. */
+const observed = (a: MockApp, now: number): Observed => ({
+  slug: a.slug, saved: a.saved, unhealthy: a.health === 'unhealthy', port: a.port,
+  asleepSince: a.stopped || (a.asleep && a.sleepAfter) ? now - 20 * MIN : null,
+  vms: a.dpls.filter((d) => succeeded(d, now)).flatMap((d) => vmIds(a, d.seq).map((id) => ({ id, release: d.seq, from: plan(d).at.boot.from, to: d.replaced ?? null }))),
+});
+
 const dplId = (a: MockApp, seq: number) => `dpl_${a.id.slice(4)}_${String(seq).padStart(3, '0')}`;
 
 function errorFor(a: MockApp, d: Dpl) {
@@ -228,7 +244,7 @@ function view(a: MockApp, d: Dpl, now: number) {
   return {
     id: dplId(a, d.seq), appId: a.id, orgId: 'org_dev', seq: d.seq, status, trigger: d.trigger, commit: d.commit, source: d.source,
     steps, error, errorMessage: error?.message ?? null, env_snapshot: d.env,
-    templateId: built && !old ? `tpl_${a.id.slice(4)}_${d.reused ?? d.seq}` : null, sandboxId: steps.find((s) => s.name === 'boot')!.status === 'done' ? `sbx_${a.id.slice(4)}_${d.seq}` : null,
+    templateId: built && !old ? `tpl_${a.id.slice(4)}_${d.reused ?? d.seq}` : null, sandboxId: steps.find((s) => s.name === 'boot')!.status === 'done' ? vmIds(a, d.seq)[0] ?? null : null,
     createdAt: iso(d.created), createdBy: 'usr_dev', started_at: begun ? iso(d.start) : null, finished_at: iso(finish),
     duration_ms: begun && finish ? finish - d.start! : null,
   };
@@ -242,7 +258,7 @@ function appView(a: MockApp, now: number) {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null,
-    currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
+    currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
   };
@@ -387,7 +403,6 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
   return refuse(404, 'not_found', 'The dev tools mock has no such action.');
 }
 
-export class MockReply { constructor(readonly status: number, readonly body: any) {} }
 const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
 const PROD = process.env.NODE_ENV === 'production';
 
@@ -409,6 +424,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
+  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/search$/);
+  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? savedLogs(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
   const a = store().find((x) => x.id === m[1]);
@@ -417,7 +434,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   const rows = [...a.dpls].reverse().map((d) => view(a, d, now));
   if (!m[2]) {
     const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'], via_github_app: a.source.connection_id === 'gc_dev1' } : undefined;
-    return { ...base, deployments: rows, git_webhook: hook };
+    const live = liveOf(a, now);
+    return { ...base, deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
   }
   if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
   if (m[2] === 'logs') {
