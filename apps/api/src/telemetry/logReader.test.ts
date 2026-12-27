@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, READS_ALL, TRICKLE_APP, TRICKLE_MS } from './limits';
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
-import type { LogRow, ProgressRow, UsageRow } from './rows';
+import type { LogRow, ProgressRow } from './rows';
 
 const T0 = 20_000 * 86_400_000 + 3_600_000, KiB = 1024, MiB = 1024 * KiB;
 const enc = new TextEncoder();
@@ -14,8 +14,9 @@ class World {
   now = T0;
   private timers: [number, () => void][] = [];
   guests = new Map<string, Guest>();
-  shipped: { rows: LogRow[]; note?: Note; at: number }[] = [];
-  usage: UsageRow[] = [];
+  shipped: { rows: LogRow[]; note?: Note; at: number; since?: number }[] = [];
+  /** What was not handed on, by `app reason`. */
+  leftOut = new Map<string, { rows: number; bytes: number }>();
   progress: ProgressRow[] = [];
   /** Up to where the store says a boot is done, by `sandbox boot`. */
   stored = new Map<string, number>();
@@ -36,15 +37,15 @@ class World {
     const d: Deps = {
       piece: async (vm, path, offset, limit, signal) => { expect(path).toBe(LOG_FILE); return this.until(this.guests.get(vm.sandbox)!.piece(offset, limit), signal!); },
       small: async (vm, path) => { expect(path).toBe(BOOT_FILE); return this.guests.get(vm.sandbox)!.bootId(); },
-      ship: async (rows, note) => {
+      ship: async (rows, note, since) => {
         if (!this.diskUp) throw new Error('no room');
         if (this.lingerMs && note) await Promise.race([this.sleep(this.lingerMs), new Promise<void>((r) => this.soon.push(r))]);
         for (const x of rows) if (x.source === 'app' && this.left.has(x.app_id)) this.left.set(x.app_id, this.left.get(x.app_id)! - JSON.stringify(x).length - 1);
-        this.shipped.push({ rows, note, at: this.now });
+        this.shipped.push({ rows, note, at: this.now, since });
         if (note && this.confirm) queueMicrotask(() => r.confirmed(note));
       },
       tell: async (rows) => { this.progress.push(...rows); for (const p of rows) this.stored.set(`${p.sandbox_id} ${p.boot}`, p.done_to); },
-      usage: async (rows) => { this.usage.push(...rows); },
+      leftOut: (_, app, reason, rows, bytes) => { const u = this.used(app, reason); this.leftOut.set(`${app} ${reason}`, { rows: u.rows + rows, bytes: u.bytes + bytes }); },
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
       hurry: () => { for (const f of this.soon.splice(0)) f(); },
@@ -79,10 +80,7 @@ class World {
     for (const { rows } of this.shipped) for (const r of rows) if (r.sandbox_id === sandbox && r.source === source) by.set(`${r.boot} ${r.pos} ${r.event_key}`, r);
     return [...by.values()].sort((a, b) => (a.boot! < b.boot! ? -1 : a.boot! > b.boot! ? 1 : a.pos! - b.pos!)).map((r) => r.line);
   }
-  used(app: string, reason: string): { rows: number; bytes: number } {
-    const u = this.usage.filter((x) => x.app_id === app && x.reason === reason);
-    return { rows: u.reduce((n, x) => n + x.rows, 0), bytes: u.reduce((n, x) => n + x.bytes, 0) };
-  }
+  used(app: string, reason: string): { rows: number; bytes: number } { return this.leftOut.get(`${app} ${reason}`) ?? { rows: 0, bytes: 0 }; }
 }
 
 class Guest {
@@ -129,6 +127,7 @@ test('lines are stored once, under the app and release the control plane named, 
   await w.pass(r, 40_000);
   expect(w.lines('sbx_a')).toEqual(numbered(0, 100));
   expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.app_id === 'app_a')).toHaveLength(100);
+  expect(w.shipped.every((s) => s.since === Date.parse(s.rows[0]!.ts))).toBe(true);
   expect(w.shipped.flatMap((s) => s.rows).find((x) => x.app_id === 'app_b')).toMatchObject({ org_id: 'org_b', sandbox_id: 'sbx_b', boot: b.boot, pos: 0, release: 1, source: 'app', level: 'error', trace_id: '0123456789abcdef0123456789abcdef' });
   const reads = a.reads;
   await w.pass(r, 60_000);
@@ -218,6 +217,15 @@ test('an org whose VMs all print faster than is read has what is read stored, no
   for (let i = 0; i < 10; i++) expect(w.lines(`sbx_${i}`).length).toBeGreaterThan(0);
 });
 
+test('one VM that prints a little less than an org may have a second loses no line', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`;
+  await w.pass(r, 100_000, () => { if (w.now % 1_000 === 0) g.print(row.repeat(700)); });
+  await w.pass(r, 10_000);
+  await r.settle(true);
+  expect(w.leftOut.size).toBe(0);
+  expect(w.lines('s')).toHaveLength(70_000);
+}, 30_000);
+
 test('another box goes on from what the store has without a gap, while a batch still waits on the first', async () => {
   const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
   g.print(text(numbered(0, 100)));
@@ -247,6 +255,25 @@ test('another box goes on from what the store has without a gap, while a batch s
   const n = w.shipped.length;
   await w.pass(one, 10_000);
   expect(w.shipped.slice(n).flatMap((s) => s.rows).map((x) => x.line)).toEqual(['again']);
+});
+
+test('lines the store never confirms are read again by whoever takes over, and thousands of such gaps are not all remembered', async () => {
+  const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  let k = 0;
+  const print = (r: LogReader, confirm: boolean) => { w.confirm = confirm; g.print(text(numbered(k++, 1))); return w.pass(r, 10_250); };
+  for (const confirm of [true, true, false, true, true]) await print(one, confirm);
+  const lost = w.shipped[2]!.note!.range;
+  await w.pass(one, 30_000);
+  expect(w.stored.get(`s ${g.boot}`)).toBe(lost[0]);
+  // This box has them behind it. The next one reads from there, and gives the same rows for what is there already.
+  const at = w.shipped.length, two = w.reader();
+  await print(two, true);
+  expect(w.shipped.slice(at).flatMap((s) => s.rows.map((x) => x.line))).toEqual(numbered(2, 4));
+  expect(w.lines('s')).toEqual(numbered(0, 6));
+  await w.pass(two, 30_000);
+  expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
+  for (let i = 0; i < 200; i++) await print(two, i % 2 === 0);
+  expect(JSON.parse(two.state()!).vms[0][3].length).toBeLessThanOrEqual(20);
 });
 
 test('after a restart of the process it goes on from its own disk, also when the store is down', async () => {
@@ -607,7 +634,7 @@ test('an app that writes on at its old place after its log was emptied loses no 
   expect(w.lines('s').length).toBe(before + 1);
   expect(w.lines('s').at(-1)).toBe('after');
   await r.settle(true);
-  expect(w.usage.filter((u) => u.reason === 'behind')).toEqual([]);
+  expect([...w.leftOut.keys()].filter((k) => k.endsWith(' behind'))).toEqual([]);
 }, 30_000);
 
 test('a log whose old part was given back to the disk keeps its places: nothing is read twice and nothing is new', async () => {
@@ -715,7 +742,7 @@ test('a guest that lies hurts nobody but itself', async () => {
   expect(w.lines('junk')).toEqual([]);
   // Every row is under its own VM's app, whatever it said.
   for (const s of w.shipped) for (const x of s.rows) expect(x).toMatchObject({ org_id: w.guests.get(x.sandbox_id!)!.vm.org, app_id: w.guests.get(x.sandbox_id!)!.vm.app });
-  for (const u of w.usage) expect(Number.isSafeInteger(u.bytes)).toBe(true);
+  for (const u of w.leftOut.values()) expect(Number.isSafeInteger(u.bytes)).toBe(true);
   expect(w.lines('boots', 'platform').length).toBeLessThanOrEqual(130);
   expect(r.status()).toMatchObject({ vms: 5, unreadable: 1 });
 });

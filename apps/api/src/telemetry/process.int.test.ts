@@ -1,7 +1,7 @@
 // The process against a real store: every row there once, whatever was lost on the way, and one org's rows never
 // spoil or become another's.
 import { afterAll, beforeAll, expect } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Options, openTelemetry } from './process';
@@ -100,6 +100,21 @@ storeTest('one org\'s row that cannot be read leaves the other orgs\' rows of it
   expect(p.t.status().bad_rows).toBe(5);
 });
 
+storeTest('a log row the store cannot read: the others are there once, its app is told, and only its own note is not given on', async () => {
+  await using p = await start({ lingerMs: 100 });
+  const notes: number[] = [], log = (org: string, pos: number, o: object = {}) => ({ org_id: org, app_id: 'app_1', ts: now(), sandbox_id: 's', boot: 'b', pos, line: `line ${pos}`, ...o });
+  p.t.onStored('logs', (n) => { notes.push(n); });
+  await p.t.listen(p.socket);
+  const many = (org: string, n: number) => Array.from({ length: n }, (_, i) => log(org, i));
+  await Promise.all([p.t.ship('logs', many('org_n1', 3_000), 1), p.t.ship('logs', [...many('org_n2', 500), log('org_n2', 500, { level: 'nonsense' }) as any, log('org_n2', 501)], 2), p.t.ship('logs', many('org_n3', 1_000), 3)]);
+  await empty(p.t);
+  expect([notes, p.t.status().bad_rows, p.t.status().lost_at.logs]).toEqual([[1, 3], 1, null]);
+  expect(await store.rows(`SELECT org_id, toUInt32(count()) AS n, toUInt32(uniqExact(pos)) AS u FROM app_logs WHERE org_id LIKE 'org_n_' GROUP BY org_id ORDER BY org_id`)).toEqual([{ org_id: 'org_n1', n: 3_000, u: 3_000 }, { org_id: 'org_n2', n: 501, u: 501 }, { org_id: 'org_n3', n: 1_000, u: 1_000 }]);
+  await p.t.stop();
+  await using q = await start({ dir: p.dir }); await q.t.listen(p.socket); await empty(q.t);
+  expect(await store.rows(`SELECT reason, toUInt32(sum(rows)) AS n FROM app_usage FINAL WHERE org_id = 'org_n2' GROUP BY reason ORDER BY reason`)).toEqual([{ reason: 'stored', n: 501 }, { reason: 'unreadable', n: 1 }]);
+});
+
 storeTest('a line is only ever a line: text made to look like rows, settings or half a character', async () => {
   await using p = await start();
   await p.t.listen(p.socket);
@@ -118,9 +133,22 @@ storeTest('what another box stored today counts against the day here', async () 
   expect(p.t.dayLeft('spans', 'org_day', 'app_1')).toMatchObject({ rows: 1, by: 'app_day' });
 });
 
+storeTest('a box whose books are gone or cut asks the store what it took itself today', async () => {
+  const dir = newDir();
+  { await using p = await start({ dir }); await p.t.ship('samples', Array.from({ length: 7 }, (_, i) => ({ org_id: 'org_own', app_id: 'app_1', minute: minute(), sandbox_id: `s${i}`, release: 1 }))); await p.t.listen(p.socket); await empty(p.t); }
+  // It tells what it stored as it stops; this one sends that.
+  { await using p = await start({ dir }); await p.t.listen(p.socket); await empty(p.t); expect(p.t.dayLeft('samples', 'org_own', 'app_1').rows).toBe(200_000 - 7); }
+  for (const text of ['{"v":1,"day":"20', null]) {
+    if (text) writeFileSync(join(dir, 'state/books.json'), text); else rmSync(join(dir, 'state/books.json'));
+    await using p = await start({ dir });
+    expect(p.t.dayLeft('samples', 'org_own', 'app_1').rows).toBe(200_000 - 7);
+    expect(p.t.status().lost_at.usage).not.toBeNull();
+  }
+});
+
 storeTest('up to when a signal is stored: the box furthest behind decides, and silence is not an answer', async () => {
   expect(await storedUntil('samples')).toBeNull();
-  await using a = await start({ tellMs: 50 }); await using b = await start({ tellMs: 50 });
+  await using a = await start({ markMs: 50 }); await using b = await start({ markMs: 50 });
   await a.t.listen(a.socket); await b.t.listen(b.socket);
   const beat = (x: typeof a, holds: number) => fetch('http://t/v1/status', { unix: x.socket, headers: { 'x-client': 'cp', 'x-holds-since': String(holds) } } as RequestInit);
   const t0 = Date.now(), behind = t0 - 60_000;

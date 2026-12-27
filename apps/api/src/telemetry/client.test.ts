@@ -1,19 +1,19 @@
 // offer() and handOver() never make their caller wait, whatever the process beside them does: it is a stand-in here.
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { handOver, offer, processStatus, rowsLost, startTelemetryClient, stopTelemetryClient } from './client';
+import { handOver, offer, processStatus, markLost, startTelemetryClient, stopTelemetryClient } from './client';
 import { MiB, OFFER } from './limits';
 
 const dir = mkdtempSync(join(tmpdir(), 'telemetry-client-'));
-let n = 0, got: { path: string; rows: any[]; headers: Headers }[] = [], answer: (path: string) => Response | Promise<Response> = () => Response.json({ accepted: 1 });
+let n = 0, got: { path: string; rows: any[]; headers: Headers; bytes: number }[] = [], answer: (path: string) => Response | Promise<Response> = () => Response.json({ accepted: 1 });
 let server: { stop(force?: boolean): unknown } | null = null;
 const listen = () => { server = Bun.serve({ unix: process.env.PT_TELEMETRY_SOCKET!, async fetch(req) {
   const path = new URL(req.url).pathname, text = await req.text();
   const res = await answer(path);
-  if (path.startsWith('/v1/rows/')) got.push({ path, rows: text.split('\n').filter(Boolean).map((l) => JSON.parse(l)), headers: req.headers });
-  else got.push({ path, rows: [text], headers: req.headers });
+  if (path.startsWith('/v1/rows/')) got.push({ path, rows: text.split('\n').filter(Boolean).map((l) => JSON.parse(l)), headers: req.headers, bytes: Buffer.byteLength(text) });
+  else got.push({ path, rows: [text], headers: req.headers, bytes: Buffer.byteLength(text) });
   return res;
 } }); };
 const count = (i: number, app = 'app_1') => ({ org_id: 'org_1', app_id: app, minute: '2026-12-27T00:00:00Z', release: 1, sandbox_id: 's', kind: 'http' as const, answered_by: 'app' as const, status: 200, requests: i, bytes_in: 0, bytes_out: 0 });
@@ -40,7 +40,7 @@ test('without a store nothing is taken, started, written or contacted', async ()
   expect(offer('requests', [count(1)])).toBe(0);
   expect(await handOver('traces', new Uint8Array(3))).toBeNull();
   await stopTelemetryClient(1_000);
-  rowsLost('requests');
+  markLost('requests');
   await Bun.sleep(1_200);
   expect([got, processStatus(), existsSync(process.env.PT_TELEMETRY_DIR!)]).toEqual([[], null, false]);
 });
@@ -72,8 +72,6 @@ test('a process that is gone or hangs: offer returns at once, holds its share an
   const before = processStatus()!.refused_rows;
   let accepted = 0, slowest = 0;
   for (let i = 0; i < 40; i++) { const t = performance.now(); accepted += offer('requests', many); slowest = Math.max(slowest, performance.now() - t); }
-  expect(processStatus()!.waiting_bytes).toBeLessThanOrEqual(OFFER.requests);
-  expect(accepted).toBe(Math.floor(OFFER.requests / 400));
   expect(processStatus()!.refused_rows - before).toBe(200_000 - accepted);
   expect(slowest).toBeLessThan(50);
   // Another kind still has its own room.
@@ -81,19 +79,30 @@ test('a process that is gone or hangs: offer returns at once, holds its share an
   // It comes back: what was accepted arrives, and that some was not is said once.
   listen();
   await until(() => rows('requests').length === accepted, 20_000);
+  // What it held, as it was sent: its share, and not one row more or less.
+  const sent = got.filter((g) => g.path === '/v1/rows/requests').reduce((n, g) => n + g.bytes + 1, 0);
+  expect([sent <= OFFER.requests, sent > OFFER.requests - 1_000]).toEqual([true, true]);
   expect(got.map((g) => g.headers.get('x-lost'))).toEqual(['requests', ...got.slice(1).map(() => null)]);
 }, 30_000);
 
-test('writing many rows never holds the event loop for long', async () => {
+test('long characters count as they are sent', async () => {
+  const text = '漢'.repeat(10_000), log = (i: number) => ({ org_id: 'org_1', app_id: 'app_1', ts: '2026-12-27T00:00:00Z', pos: i, line: text });
+  let taken = 0; while (offer('logs', [log(taken)])) taken++;
+  expect(taken).toBe(Math.floor(OFFER.logs / (Buffer.byteLength(JSON.stringify(log(10))) + 1)));
+  listen();
+  await until(() => rows('logs').length === taken);
+});
+
+test('all the rows there is room for, at once, hold the event loop for a moment only', async () => {
   listen();
   let worst = 0, last = performance.now(), on = true;
   const tick = () => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; if (on) setImmediate(tick); };
-  offer('requests', Array.from({ length: 7_500 }, (_, i) => count(i)));
-  await Bun.sleep(900);
+  const many = Array.from({ length: 7_500 }, (_, i) => count(i));
   last = performance.now(); tick();
+  offer('requests', many);
   await until(() => rows('requests').length === 7_500);
   on = false;
-  // One slice is 2 ms; the stand-in reads the message in this same process.
+  // The stand-in reads the messages in this same process.
   expect(worst).toBeLessThan(60);
 });
 
@@ -144,6 +153,16 @@ test('a stop with nobody there ends in its time, and what it could not hand over
   expect(file()).toBe('requests,samples');
 });
 
+test('a stop throws nothing into the end of the control plane, and still says goodbye', async () => {
+  listen();
+  // Something is in the place of its file that cannot be removed like one.
+  const d = join(process.env.PT_TELEMETRY_DIR!, 'state/clients'), [f] = readdirSync(d);
+  rmSync(join(d, f!)); mkdirSync(join(d, f!, 'x'), { recursive: true });
+  expect(await stopTelemetryClient(400).then(() => 'fine', (e) => `${e}`)).toBe('fine');
+  expect(got.at(-1)!.headers.get('x-leaving')).toBe('1');
+  rmSync(join(d, f!), { recursive: true });
+});
+
 test('a stop while the process takes nothing: over in its time, and said in the goodbye', async () => {
   answer = (path) => (path === '/v1/status' ? Response.json({}) : new Promise<Response>(() => {}));
   listen();
@@ -166,10 +185,10 @@ test('rows the caller lost itself are told with the next call; a loss during a c
   listen();
   let go = () => {};
   answer = (path) => (path === '/v1/rows/requests' ? new Promise<Response>((r) => { go = () => r(Response.json({})); }) : Response.json({}));
-  rowsLost('requests');
+  markLost('requests');
   offer('requests', [count(1)]);
   await until(() => String(go) !== '() => {}');
-  rowsLost('requests');
+  markLost('requests');
   answer = () => Response.json({});
   go();
   await until(() => rows('requests').length === 1);
