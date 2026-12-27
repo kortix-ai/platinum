@@ -40,6 +40,7 @@ import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
+import { deletePreview } from '../apps/previews';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -81,6 +82,7 @@ import { logsSearch } from './observe/logs';
 import { logsSummary } from './observe/logSummary';
 import { appMetrics } from './observe/metrics';
 import { appRequests } from './observe/requests';
+import { appTelemetry } from './observe/usage';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -1159,7 +1161,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const pending = await deleteApp(app);
+    const pending = await (app.previewOf ? deletePreview(app.id) : deleteApp(app.id));
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
@@ -1419,6 +1421,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/requests', (c) => appRequests(c))
+  .get('/:id/telemetry', (c) => appTelemetry(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

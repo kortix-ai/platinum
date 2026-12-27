@@ -99,13 +99,14 @@ export type AppAlertKind = 'app_down' | 'deploy_failed';
  */
 export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
-/** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
-export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
+/** Why an alert is over. Only `recovered` is mailed: the owner knows of the others. */
+export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off' | 'deleted';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ * `untold`: how many alerts like it nobody was told of. `via`: by whom, which mail provider gave no clear answer.
  */
-export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string; untold?: number; via?: Record<string, string> };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
 
 /**
