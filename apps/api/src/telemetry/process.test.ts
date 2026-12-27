@@ -180,6 +180,18 @@ test('accept() answers before the disk has the rows, and counts those there is n
   expect([t.status().dropped_rows, t.status().lost_at.spans !== null]).toEqual([2, true]);
 });
 
+test('what accept() has no memory for is still the caller\'s, so it is not counted as lost', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  const free = t.reserve(t.status().memory.limit_bytes - MiB / 2)!;
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('memory');
+  expect([t.status().dropped_rows, t.status().lost_at.spans]).toEqual([0, null]);
+  free();
+  expect(await t.accept('spans', [span(), span()])).toBe(2);
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.reason === 'stored'), 'the count of what was stored');
+  expect(store.rows('app_usage').filter((r) => r.signal === 'spans' && r.reason !== 'stored')).toEqual([]);
+});
+
 test('of a batch that is more than is left of the day each trace is kept whole or not at all', async () => {
   // Two boxes: another one stored all but three spans of the app's day.
   const store = fakeStore({ used: `spans\torg_1\tapp_1\t${DAY.spans.app.rows - 3}\t0\t0` }), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });

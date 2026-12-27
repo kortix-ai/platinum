@@ -19,6 +19,8 @@ export type Reason = 'starting' | 'memory' | 'spool_full' | 'org_full' | 'disk' 
 export class Refused extends Error {
   constructor(readonly reason: Reason) { super(`telemetry rows refused: ${reason}`); this.name = 'Refused'; }
 }
+/** Is it over in seconds, so that whoever waits can bring the rows again? A full disk stays full for longer. */
+export const passes = (e: unknown): boolean => e instanceof Refused && (e.reason === 'starting' || e.reason === 'stopping' || e.reason === 'memory');
 
 export type Count = { org: string; app: string; rows: number; bytes: number };
 export type Head = {

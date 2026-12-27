@@ -11,12 +11,12 @@ import { MAX_SENT, Unreadable, readTraces, unpack } from '../apps/otlp';
 import { handOver } from './client';
 import type { Telemetry } from './process';
 import { type Sender, spanRows } from './spans';
-import { Refused } from './spool';
+import { Refused, passes } from './spool';
 
 const ROUTE = 'traces';
 export type From = Sender & { format: 'protobuf' | 'json'; gzip: boolean };
-/** What became of a batch. `refused` is the HTTP status to give: 429 and 503 can be sent again as they are, 400 and 413 cannot. */
-export type Outcome = { kept: number; rejected: number; why: string } | { refused: 400 | 413 | 429 | 503; why: string };
+/** What became of a batch. `refused` is the HTTP status to give: 429 and 503 can be sent again as they are, 400 and 413 cannot. `soon`: in a few seconds. */
+export type Outcome = { kept: number; rejected: number; why: string } | { refused: 400 | 413 | 429 | 503; why: string; soon?: true };
 
 /** Who sent it goes in front of the batch, as JSON. Secrets are looked for in every text of it, so there is an end to them. */
 export const MAX_SECRETS = 500, MAX_FROM = 512 * 1024;
@@ -30,6 +30,7 @@ const PATIENCE_MS = 8_000;
 
 const BUSY: Outcome = { refused: 429, why: 'too many traces are being read at the moment' };
 const AWAY: Outcome = { refused: 503, why: 'traces cannot be taken at the moment' };
+const FULL: Outcome = { refused: 503, why: 'there is no memory for more traces at the moment', soon: true };
 
 // ── the control plane's end ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -101,8 +102,8 @@ async function take(t: Pick<Telemetry, 'accept'>, from: From, sent: Uint8Array):
       return { outcome: { kept, rejected: rejected + over, why: over ? 'the app, or its organization, has sent all the traces that are kept of one day' : why }, size };
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
-      if (e.reason === 'starting' || e.reason === 'stopping') return { outcome: AWAY, size };
-      // It stays full for longer than a sender should try again.
+      if (passes(e)) return { outcome: e.reason === 'memory' ? FULL : AWAY, size };
+      // A disk stays full for longer than a sender should try again.
       return { outcome: { kept: 0, rejected: rejected + rows.length, why: 'there is no room for more traces at the moment' }, size };
     }
   } catch (e) {
