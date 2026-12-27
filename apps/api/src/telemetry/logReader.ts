@@ -83,7 +83,7 @@ const LINE_MS = 10_000;
 const BOOT_MS = 60_000;
 /** How long the store may take to say where to go on, and before a last read. Without an answer lines may be read twice, which harms nobody. */
 const ASK_MS = 2_000, ASK_LAST_MS = 500;
-/** After the store did not answer, and after this machine had no room for lines. */
+/** After the store did not answer, and after this machine's disk had no room for lines. Room in memory is back sooner: MORE_MS. */
 const STORE_MS = 10_000, REFUSED_MS = 5_000;
 /** In a last read: between two looks that brought nothing, and after one that failed. */
 const AGAIN_MS = 50, AGAIN_FAILED_MS = 250;
@@ -396,7 +396,7 @@ export class LogReader {
     return { end: next >= r.size, hand: async () => {
       let taken = 0;
       // Refused: nothing moved, so they are read again.
-      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return false; }
+      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch (e: any) { v.nextAt = this.d.now() + (e?.reason === 'memory' ? MORE_MS : REFUSED_MS); return false; }
       // Either its note comes back, or nothing of it is on its way to the store, or it waits for the next batch.
       const all = taken > 0 && taken === rows.length, none = !taken && c.gap === null;
       if (none) c.stored = joined(c.stored, [range]);
