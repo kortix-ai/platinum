@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-alerts-dashboard",
   "pr": 5049,
-  "commit": "fed8040815e617226101a420a33cec1b78b99be3",
-  "claim": "The owner of an app can see and change its alerts in the dashboard: all 4 states of the API read as what they are, and one without data as neither fine nor down.",
+  "commit": "63e42c74ef6edd7d117e96eb68a7d77f57734dd9",
+  "claim": "An app's owner sees and changes its alerts in the dashboard: all 4 states read as what they are, CPU and disk with their limit in percent, and a preview says it has no alerts.",
   "metrics": [
     {
       "name": "alert states of the API that the Alerts tab shows as what they are",
@@ -12,16 +12,16 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "after: a headless browser on a production build of e96069cd8 (the same tab, before main was merged in) and a control plane of the alerts API at 5093e76ff, with alert rows written into its database: ok, firing, no_data and off, each compared with GET /v1/apps/:id/alerts; before: main has no Alerts tab"
+      "source": "after: a headless browser on a production build of this commit and a control plane of #5092 at b13edb53e, with alert rows written into its database: ok, firing, no_data and off, each compared with GET /v1/apps/:id/alerts; before: main has no Alerts tab"
     },
     {
       "name": "switches turned in the dashboard and read back from the API",
       "unit": "changes",
       "before": 0,
-      "after": 2,
-      "n": 2,
+      "after": 3,
+      "n": 3,
       "where": "local",
-      "source": "the same run: disk turned on answered no_data, cpu turned off while it fired answered off with a null value; before: main has no Alerts tab"
+      "source": "the same run: cpu turned off while it fired answered off with a null value, disk turned off answered off, and on again no_data; before: main has no Alerts tab"
     }
   ],
   "tests": [
@@ -31,7 +31,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with apps/web of a71afde69, the tab before this change: the dashboard lacks ['No recent data']; with apps/web of main: it lacks ['No alert has gone off.'] too"
+      "without_change": "with apps/web of main at eac6148ac: the dashboard lacks ['No alert has gone off.', 'No recent data'], run 20261227T095948-63299e"
     },
     {
       "id": "apps/web/test/apps-pages.test.tsx",
@@ -39,15 +39,15 @@
       "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with apps/web of a71afde69: 4 fail, among them the one for an alert without data"
+      "without_change": "with alerts-page.tsx of c2eb984bf, the tab before it knew of an app without alerts: 1 of 43 fails, the one for a preview"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "fed8040815e617226101a420a33cec1b78b99be3",
+      "commit": "63e42c74ef6edd7d117e96eb68a7d77f57734dd9",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit in 46.6 s, run 20261227T013859-a61991.",
+      "detail": "web.apps_pages passed on a production build of this commit in 44.2 s, run 20261227T095948-e9e0c5.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
