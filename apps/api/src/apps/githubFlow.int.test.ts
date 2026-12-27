@@ -39,6 +39,7 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 
 // ── github.com ─────────────────────────────────────────────────────────────
 const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
+const WEB = { id: 7, full_name: GRANTED, private: true, default_branch: 'main', clone_url: `https://github.com/${GRANTED}.git` };
 /** The installation tokens it gave out. */
 const minted: string[] = [];
 /** Its git server answers 503. */
@@ -59,6 +60,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     return Response.json({ access_token: t });
   }
   if (p === '/user/installations') return userTokens.has(bearer) ? Response.json({ installations: [{ id: INSTALLATION }] }) : no(401);
+  if (p === `/user/installations/${INSTALLATION}/repositories`) return userTokens.has(bearer) ? Response.json({ total_count: 1, repositories: [{ ...WEB, permissions: { admin: true } }] }) : no(401);
   if (p === '/app' || p === '/app/hook/config' || p.endsWith('/installation')) {
     if (!signedByUs(bearer)) return no(401);
     if (p === '/app') return Response.json({ events: hook.events });
@@ -80,7 +82,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
   }
   if (!tokens.has(bearer)) return no(401);
   if (p === '/user') return Response.json({ login: 'ada' });
-  if (p === '/installation/repositories') return Response.json({ repositories: [{ full_name: GRANTED, private: true, default_branch: 'main', clone_url: `https://github.com/${GRANTED}.git` }] });
+  if (p === '/installation/repositories') return Response.json({ total_count: 1, repositories: [WEB] });
   const c = /^\/repos\/acme\/web\/commits\/([0-9a-f]{40})$/.exec(p);
   return c ? Response.json({ commit: { message: git('show', '-s', '--format=%s', c[1]!) }, author: { login: 'ada' } }) : no(404);
 }
