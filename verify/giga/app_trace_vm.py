@@ -76,6 +76,7 @@ class TraceVm:
         return no_key(r["stdout"])
 
     def _give(self):
+        # Goes with the change that lets a release tell its VMs (#5128): from then on a VM that was told nothing is a fault.
         try:
             refuse_production(self.ctx)
             row = db(self.ctx, f"SELECT id FROM app_vms WHERE sandbox_id = '{self.vm}'")

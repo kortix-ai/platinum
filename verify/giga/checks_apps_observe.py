@@ -156,8 +156,9 @@ def traces_list(ctx):
         _until(f"trace {trace}", found, STORED_S, 1)
         ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
         want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False, "incomplete": False}
-        if not p.direct and not p.own.gave and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
-            raise Fail("the app sent a trace, and its list says that it cannot")
+        # A release told the VM where to send, or the check had to: the list has to say which.
+        if not p.direct and (sends := apps.call("GET", f"/{p.app['id']}/traces")["sends"]) != (not p.own.gave):
+            raise Fail(f"the app's list says that it {'can' if sends else 'cannot'} send traces, and a release told its VM {'nothing' if p.own.gave else 'where to'}")
         rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
         if len(rows) != 1 or any(rows[0][k] != v for k, v in want.items()):
             raise Fail(f"the request that was sent: {str(rows)[:300]}, not {want}")
