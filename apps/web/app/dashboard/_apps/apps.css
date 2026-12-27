@@ -75,7 +75,7 @@
 .ap-plot:focus-visible { box-shadow: 0 0 0 2px var(--ui-accent); }
 .ap-plot svg { position: absolute; inset: var(--ap-head) 0 0; width: 100%; height: calc(100% - var(--ap-head)); }
 .ap-plot path[data-look] { color: var(--dx-muted); }
-.ap-plot path[data-look='dashed'] { stroke-dasharray: 2 5; }
+.ap-plot path[data-look='dashed']:not(.ap-lone) { stroke-dasharray: 2 5; }
 .ap-missing { position: absolute; inset-block: 0; min-width: 2px; background: repeating-linear-gradient(135deg, transparent 0 4px, var(--dx-line-strong) 4px 5px); pointer-events: none; }
 .ap-picked { position: absolute; inset-block: 0; background: var(--dx-select); pointer-events: none; }
 .ap-mark { position: absolute; inset-block: 0; border-left: 1px dashed var(--dx-line-strong); padding: 3px 0 0 4px; font-size: 11px; line-height: 14px; color: var(--dx-muted); pointer-events: none; }

@@ -62,7 +62,7 @@ def alert_app_down(ctx):
         app = apps.create({"kind": "image", "image": IMAGE})
         aid = app["id"]
         apps.live(aid, app["deployment"]["id"])
-        apps.call("PUT", f"/{aid}/alerts/app_down", {"for_minutes": 1})
+        apps.call("PUT", f"/{aid}/alerts/app_down", {"for_minutes": 1, "email": False})  # nobody is mailed by a check
         _until("the first good check", lambda: _alerts(apps, aid)["app_down"]["state"] == "ok", 120, 5)
         if _event(apps, aid, "app_down"):
             raise Fail("an app that answers has an app_down event")
@@ -91,6 +91,15 @@ def alert_app_down(ctx):
             raise Fail(f"{ctx.metrics['events']} events after one outage and a stop")
 
 
+def _failed_deploy(apps, app, ctx, n=1):
+    """A release of an image that does not exist, once it has failed."""
+    bad = apps.call("POST", f"/{app}/deploy", {"source": {"kind": "image", "image": f"nginx:no-such-tag-{n}-{ctx.run_id[-6:].lower()}"}})["deployment"]["id"]
+    d = apps.ended(app, bad)
+    if d["status"] != "failed":
+        raise Fail(f"an image that does not exist ended {d['status']}")
+    return bad
+
+
 @check("apps.alert_deploy_failed", "lifecycle", kind="correctness", cost="heavy", serial=True)
 def alert_deploy_failed(ctx):
     """A deploy that fails raises one "deploy failed" alert that names the release and why, once and not again, and it ends when a newer release is live."""
@@ -98,11 +107,9 @@ def alert_deploy_failed(ctx):
         app = apps.create({"kind": "image", "image": IMAGE})
         aid = app["id"]
         apps.live(aid, app["deployment"]["id"])
+        apps.call("PUT", f"/{aid}/alerts/deploy_failed", {"email": False})  # nobody is mailed by a check
         t = time.monotonic()
-        bad = apps.call("POST", f"/{aid}/deploy", {"source": {"kind": "image", "image": f"nginx:no-such-tag-{ctx.run_id[-6:].lower()}"}})["deployment"]["id"]
-        d = apps.ended(aid, bad)
-        if d["status"] != "failed":
-            raise Fail(f"an image that does not exist ended {d['status']}")
+        bad = _failed_deploy(apps, aid, ctx)
         ctx.metrics["deploy_failed_after_s"] = round(time.monotonic() - t, 1)
         t = time.monotonic()
         fired = _until("the alert", lambda: _event(apps, aid, "deploy_failed"), 90, 2)
@@ -117,3 +124,24 @@ def alert_deploy_failed(ctx):
         ctx.metrics["events"] = len(events)
         if (over["id"], over["resolution"], len(events)) != (fired["id"], "recovered", 1):
             raise Fail(f"one release failed, and after a good one there are {events}")
+
+
+@check("apps.alert_email", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def alert_email(ctx):
+    """An alert says on its own record who was mailed: nobody when its owner turned mail off, and nobody where mail is not set up. Where it is, the second half is left out, so no mail is ever sent by this check."""
+    with apps_on(ctx) as apps:
+        aid = _empty_app(apps, ctx)
+        apps.call("PUT", f"/{aid}/alerts/deploy_failed", {"email": False})
+        mailed = lambda ref: next((n for e in apps.call("GET", f"/{aid}/alerts")["events"] if e["ref"] == ref for n in e["notices"] if n["channel"] == "email"), None)
+        bad = _failed_deploy(apps, aid, ctx)
+        off = _until("the alert to be looked at", lambda: mailed(bad), 90, 2)
+        if (off["of"], off["to"], off["sent"], off["skipped"]) != ("fired", 0, 0, "off"):
+            raise Fail(f"mail was off, and the alert says {off}")
+        ctx.metrics["mail_set_up"] = int(apps.call("GET", f"/{aid}/alerts")["channels"]["email"])
+        if ctx.metrics["mail_set_up"]:
+            return
+        apps.call("PUT", f"/{aid}/alerts/deploy_failed", {"email": True})
+        worse = _failed_deploy(apps, aid, ctx, 2)
+        none = _until("the second alert to be looked at", lambda: mailed(worse), 90, 2)
+        if (none["to"], none["sent"], none["skipped"]) != (0, 0, "no_mail"):
+            raise Fail(f"mail is not set up, and the alert says {none}")

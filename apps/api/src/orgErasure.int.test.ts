@@ -107,6 +107,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${'app_' + orgId}, ${orgId}, ${'a' + orgId.slice(-8).toLowerCase()}, '{}'::jsonb, 3000)`;
   await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, site_id)
            VALUES (${'dpl_' + orgId}, ${'app_' + orgId}, ${orgId}, 1, '{}'::jsonb, 'live', ${'site_' + orgId})`;
+  await pg`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) VALUES (${'avm_' + orgId}, ${'app_' + orgId}, ${'dpl_' + orgId}, ${running}, 'serving')`;
+  await pg`INSERT INTO app_runtime (app_id, health, detail) VALUES (${'app_' + orgId}, 'unhealthy', 'GET /health answered 500')`;
   await pg`INSERT INTO app_sites (id, app_id, org_id) VALUES (${'site_' + orgId}, ${'app_' + orgId}, ${orgId})`;
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${'ale_' + orgId}, ${'app_' + orgId}, ${orgId}, 'app_down')`;
   await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${'app_' + orgId}, ${orgId}, 'app_down', 'bad', now())`;
@@ -212,6 +214,7 @@ afterAll(async () => {
                        'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
+      for (const t of ['app_vms', 'app_runtime']) await pg.unsafe(`DELETE FROM ${t} WHERE app_id = $1`, ['app_' + s.orgId]);
       await pg`DELETE FROM snapshots WHERE sandbox_id = ANY(${s.sandboxes})`;
       await pg`DELETE FROM org_secrets WHERE org_id = ${s.orgId}`;
       await pg`DELETE FROM sandboxes WHERE org_id = ${s.orgId}`;
@@ -238,7 +241,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'app_deployments', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
@@ -347,6 +350,35 @@ describe('org erasure (DPA Section 6)', () => {
     const left = nonZero(await orgErasureInventory(G.orgId, { home: true }));
     expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, members: 1 });
     expect(objectsOf(G)).toEqual([]);
+  });
+
+  dbTest('there it finds the VMs and the health of an app by its row or by its releases, whichever is left', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    // The home region was first, or the app had been deleted before. With replica role, as replication applies it: no cascade.
+    for (const gone of ['apps', 'app_deployments']) {
+      const J = await seedOrg({ archivedDaysAgo: 34 });
+      await pg.begin(async (tx: any) => {
+        await tx`SET LOCAL session_replication_role = replica`;
+        await tx.unsafe(`DELETE FROM ${gone} WHERE org_id = $1`, [J.orgId]);
+      });
+      expect(await orgErasureInventory(J.orgId, { home: false }), `without ${gone}`).toMatchObject({ app_vms: 1, app_runtime: 1 });
+      await eraseToTheEnd(J.orgId, false);
+      for (const t of ['app_vms', 'app_runtime']) {
+        expect((await pg.unsafe(`SELECT 1 FROM ${t} WHERE app_id = $1`, ['app_' + J.orgId])).length, `${t} without ${gone}`).toBe(0);
+      }
+    }
+  });
+
+  dbTest('an app keeps its rows while a sandbox of the org is still to be ended', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    const L = await seedOrg({ archivedDaysAgo: 36 });
+    // Three more than one pass ends.
+    await pg`INSERT INTO sandboxes SELECT (jsonb_populate_record(s, jsonb_build_object('id', s.id || '_' || n))).*
+               FROM sandboxes s, generate_series(1, 200) n WHERE s.id = ${L.sandboxes[2]}`;
+    const [first] = (await orgErasurePass({ mode: 'on', limit: 50, home: true })).filter((r) => r.orgId === L.orgId);
+    expect(first.blocked.apps_wait_for_sandboxes).toBe(3);
+    expect(first.remaining).toMatchObject({ sandboxes_live: 3, app_vms: 1, app_runtime: 1, app_deployments: 1, apps: 1 });
+    await eraseToTheEnd(L.orgId);
   });
 
   dbTest('the operator plan (GET /internal/admin/org-erasure/:orgId) says why each org is or is not due', async () => {
