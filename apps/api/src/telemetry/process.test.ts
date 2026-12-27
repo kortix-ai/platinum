@@ -172,7 +172,7 @@ test('accept() answers before the disk has the rows, and counts those there is n
   await accepting(t); await t.listen(join(dir, 's'));
   expect(await t.accept('spans', [span()])).toBe(1);
   expect([files(dir, 'spans').length, t.status().lost_at.spans]).toEqual([0, null]);
-  await until(() => files(dir, 'spans').length > 0, 'a batch on the disk');
+  await until(() => t.status().lanes.spans.files === 1, 'a batch on the disk');
   expect(await refusal(t.accept('spans', [span(), span()]))).toBe('spool_full');
   await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.app_id === 'app_1' && r.reason === 'refused' && r.rows === 2), 'the count of what was left out');
   expect([t.status().dropped_rows, t.status().lost_at.spans !== null]).toEqual([2, true]);

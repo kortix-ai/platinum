@@ -87,15 +87,15 @@ export class Books {
     return { rows: Math.min(app_.rows, org_.rows), bytes: Math.min(app_.bytes, org_.bytes), by: org_.rows < app_.rows || org_.bytes < app_.bytes ? 'org_day' : 'app_day' };
   }
 
-  /** Takes a row out of today's allowance, or says which one is used up. */
-  take(kind: Kind, org: string, app: string, bytes: number): LeftOut | null {
+  /** Takes `rows` rows out of today's allowance, all of them; or none, and says which one they are too much for. */
+  take(kind: Kind, org: string, app: string, bytes: number, rows = 1): LeftOut | null {
     this.turn();
     const appKey = `${kind}\t${org}\t${app}`;
     const a = this.used(appKey), o = this.used(`${kind}\t${org}`), d = DAY[kind];
-    if (a.rows + 1 > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
-    if (o.rows + 1 > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
+    if (a.rows + rows > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
+    if (o.rows + rows > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
     if (!this.mine.has(appKey) && this.mine.size >= 2 * APPS_A_DAY) return 'org_day';
-    this.charge(kind, org, app, 1, bytes);
+    this.charge(kind, org, app, rows, bytes);
     return null;
   }
 

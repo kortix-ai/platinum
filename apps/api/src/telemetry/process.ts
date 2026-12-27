@@ -86,6 +86,15 @@ type Unread = { from: number; to: number; rows: number; one: { org: string; app:
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
 const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
 
+/** Which rows of a call are taken out of the day's allowance as one, by their places: of spans those of one trace, as a
+ *  request without its steps, or steps without their request, would say something else than what happened. */
+function* together(kind: Kind, rows: readonly RowOf[Kind][]): Iterable<number[]> {
+  if (kind !== 'spans') { for (let i = 0; i < rows.length; i++) yield [i]; return; }
+  const traces = new Map<string, number[]>();
+  (rows as readonly RowOf['spans'][]).forEach((r, i) => { const key = `${r.app_id}\t${r.trace_id}`, t = traces.get(key); if (t) t.push(i); else traces.set(key, [i]); });
+  yield* traces.values();
+}
+
 export async function openTelemetry(o: Options) {
   const stateDir = join(o.dir, 'state');
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -198,26 +207,32 @@ export async function openTelemetry(o: Options) {
       let bytes = 0;
       /** What is over the day's limits: told once the rest is safe, because a caller who is refused brings it all again. */
       const over = new Map<string, Parameters<typeof say>>();
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i]!;
-        if (!ID.test(r.org_id) || !ID.test(r.app_id)) { badRows++; lost(kind); continue; }
-        // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
-        if (!memory(bytes + noteBytes + MiB)) throw new Refused('memory');
-        const line = JSON.stringify(stamped && !(r as any).writer ? { ...r, writer, flush, row: i } : r);
-        const size = Buffer.byteLength(line) + 1;
-        const limit = own ? null : books.take(kind, r.org_id, r.app_id, size);
+      for (const of of together(kind, rows)) {
+        const made: string[] = [], r = rows[of[0]!]!;
+        let size = 0;
+        for (const i of of) {
+          const row = rows[i]!;
+          if (!ID.test(row.org_id) || !ID.test(row.app_id)) { badRows++; lost(kind); continue; }
+          // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
+          if (!memory(bytes + size + noteBytes + MiB)) throw new Refused('memory');
+          const line = JSON.stringify(stamped && !(row as any).writer ? { ...row, writer, flush, row: i } : row);
+          made.push(line); size += Buffer.byteLength(line) + 1;
+        }
+        if (!made.length) continue;
+        const limit = own ? null : books.take(kind, r.org_id, r.app_id, size, made.length);
         if (limit) {
           // What says that rows were left out is not left out itself: it is added up, by the minute it is about.
-          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: 1, bytes: size };
+          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: made.length, bytes: size };
           const minute = Date.parse((r as RowOf['requests']).minute) || since;
           const key = `${r.org_id}\t${r.app_id}\t${u.signal}\t${u.reason}\t${minute}`, was = over.get(key);
           if (was) { was[4] += u.rows; was[5] += u.bytes; } else over.set(key, [u.signal, r.org_id, r.app_id, u.reason, u.rows, u.bytes, minute]);
           continue;
         }
-        lines.push(line); bytes += size;
+        for (const line of made) lines.push(line);
+        bytes += size;
         if (own) continue;
         const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
-        if (c) { c.rows++; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: 1, bytes: size });
+        if (c) { c.rows += made.length; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: made.length, bytes: size });
         if (bytes > SHIP_BYTES) throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`);
       }
       const tellOver = () => { for (const x of over.values()) say(...x); };
