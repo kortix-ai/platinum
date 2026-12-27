@@ -7,6 +7,7 @@
 //   GET  /health                   liveness, no auth (the sandbox ready check)
 //   GET  /v1/state                 status, waiting event ids, last seq
 //   POST /v1/events                {"events": [...]} → the persisted events, in order
+//   PUT  /v1/env                   {"env": {...}} → the variables of commands started from now on
 //   GET  /v1/events?after=&limit=  persisted events after a seq
 //   GET  /v1/events/stream?after=&deltas=   SSE: replay after `after`, then live
 //   GET|PUT|DELETE /v1/files?path=          the session's files (files.ts)
@@ -106,6 +107,12 @@ export function createHandler(runtime: WorkerRuntime, token: string, opts: { ref
 
     if (req.method === 'GET' && url.pathname === '/v1/state') {
       return Response.json({ status: runtime.status, pending_event_ids: runtime.pendingEventIds, last_seq: runtime.log.lastSeq });
+    }
+    if (req.method === 'PUT' && url.pathname === '/v1/env') {
+      const body: any = await req.json().catch(() => null);
+      if (!body || typeof body.env !== 'object' || body.env === null) return json(400, { error: 'body must be {"env": {...}}', code: 'invalid_request' });
+      runtime.setEnv(body.env);
+      return json(200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/v1/events') {
       const body: any = await req.json().catch(() => null);

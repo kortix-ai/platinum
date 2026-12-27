@@ -18,13 +18,13 @@ import { guardObjectHeaders } from './volumeS3';
 import { touchActivity } from '../sandboxProxy';
 import type { AuthCtx } from '../auth';
 import { agentsEnabled } from '../config';
-import { updateZ } from '../agents/config';
+import { sessionOverrideFields, updateZ } from '../agents/config';
 import { BlobMismatch, JOURNAL_MAX_EVENTS, ingestJournal, messagesChangedSince, MESSAGES_PAGE, MESSAGES_PAGE_MAX, readBlob, readEvents, readMessages, storeJournalBlob } from '../agents/history';
 import { ProvisionError } from '../agents/provisioner';
 import {
-  agentView, AgentsError, archiveAgent, createAgent, createSession, deleteSession, getAgent, getSession,
+  agentView, AgentsError, archiveAgent, createAgent, createSession, deleteSession, forkSession, getAgent, getSession,
   followLatest, listAgents, sandboxUp, sessionStatus, sessionLogs, workerRead, listSessions, listVersions, liveState, provisioner, provisionSession, restartSession, sessionForToken,
-  sessionView, stopSession, updateAgent, updateSession, versionView, workerBoot, workerFetch,
+  sessionView, startSession, stopSession, updateAgent, updateSession, versionView, workerBoot, workerFetch,
   type SessionRow,
 } from '../agents/service';
 
@@ -128,14 +128,19 @@ const JOURNAL_STREAM_MAX_MS = 10 * 60_000;
 
 // Validated here as well as in the worker, so a malformed event never wakes a worker.
 const userEventZ = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('user.message'), content: contentZ }).strict(),
+  // client_id: the client's own id; the same id again is answered as recorded, never run twice.
+  z.object({ type: z.literal('user.message'), content: contentZ, client_id: z.string().min(1).max(200).optional() }).strict(),
   z.object({ type: z.literal('user.interrupt') }).strict(),
   z.object({ type: z.literal('user.tool_confirmation'), tool_use_id: z.string().min(1).max(200), result: z.enum(['allow', 'deny']), deny_message: z.string().max(4000).optional() }).strict(),
   z.object({ type: z.literal('user.custom_tool_result'), custom_tool_use_id: z.string().min(1).max(200), content: contentZ, is_error: z.boolean().optional() }).strict(),
 ]);
 const eventsBodyZ = z.object({ events: z.array(userEventZ).min(1).max(50) }).strict();
 
+// A request's own fields, without the ones it left out.
+const overridesOf = (i: z.output<z.ZodObject<typeof sessionOverrideFields>>) => ({ env: i.env, secrets: i.secrets, model: i.model, model_secret: i.model_secret, instructions: i.instructions });
+
 const createSessionZ = z.object({
+  ...sessionOverrideFields,
   agent: z.union([z.string().min(1), z.object({ type: z.literal('agent').optional(), id: z.string().min(1), version: z.number().int().min(1).optional() })]),
   title: z.string().max(500).nullish(),
   metadata: z.record(z.string().max(64), z.string().max(512)).optional(),
@@ -209,7 +214,8 @@ function journalStream(s: SessionRow, after: number, messages: boolean, signal: 
             if (!page.has_more) break;
           }
         }
-        await Bun.sleep(1000);
+        // A session still starting is about to be live: look again soon.
+        await Bun.sleep(status === 'provisioning' ? 100 : 1000);
         if (++quiet % 15 === 0) write(': keepalive\n\n');
       }
     },
@@ -248,11 +254,35 @@ const updateSessionZ = z.object({
   version_policy: z.enum(['pinned', 'latest']).optional(),
   title: z.string().max(200).nullable().optional(),
   metadata: z.record(z.string().max(64), z.string().max(512).nullable()).optional(),
+  ...sessionOverrideFields,
+}).strict();
+
+const forkZ = z.object({
+  title: z.string().max(200).nullable().optional(),
+  metadata: z.record(z.string().max(64), z.string().max(512).nullable()).optional(),
+  ...sessionOverrideFields,
+  initial_events: z.array(userEventZ).max(50).optional(),
 }).strict();
 
 const restartZ = z.object({
   agent: z.object({ version: z.union([z.number().int().min(1), z.literal('latest')]) }).strict().optional(),
 }).strict();
+
+/** A JSON body that may be left out: absent is {}. */
+async function optionalBody(c: any): Promise<unknown> {
+  const raw = await c.req.text();
+  if (!raw.trim()) return {};
+  try { return JSON.parse(raw); } catch { throw new AgentsError(400, 'invalid_request', 'body must be JSON'); }
+}
+
+/** Starts a new session's worker after the answer (a cold image build can take minutes), then sends its first events. */
+function startInBackground(auth: AuthCtx, row: SessionRow, token: string, events?: z.output<typeof userEventZ>[]) {
+  void provisionSession(auth, row, token).then(async (ready) => {
+    if (!ready || !events?.length) return;
+    await workerFetch(auth, row.id, '/v1/events', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ events }) })
+      .catch((e) => console.error(`[agents] ${row.id}: initial events not delivered:`, e?.message ?? e));
+  });
+}
 
 export const sessionsRoute = new Hono<Env>()
   .post('/', handle(async (c) => {
@@ -260,16 +290,10 @@ export const sessionsRoute = new Hono<Env>()
     const input = createSessionZ.parse(await body(c));
     const { row, token } = await createSession(auth, {
       agent: typeof input.agent === 'string' ? input.agent : { id: input.agent.id, version: input.agent.version },
-      title: input.title, metadata: input.metadata, mounts: input.mounts, version_policy: input.version_policy,
+      title: input.title, metadata: input.metadata, mounts: input.mounts, version_policy: input.version_policy, ...overridesOf(input),
     });
     await audit(c, 'agent_session.create', { resourceType: 'agent_session', resourceId: row.id, sync: true, metadata: { agent_id: row.agentId, version: row.agentVersion } });
-    // The worker comes up after the answer: a cold image build can take minutes.
-    void provisionSession(auth, row, token).then(async (ready) => {
-      if (ready && input.initial_events?.length) {
-        await workerFetch(auth, row.id, '/v1/events', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ events: input.initial_events }) })
-          .catch((e) => console.error(`[agents] ${row.id}: initial events not delivered:`, e?.message ?? e));
-      }
-    });
+    startInBackground(auth, row, token, input.initial_events);
     return c.json(sessionView(row), 201);
   }))
   .get('/', handle(async (c) => c.json(await listSessions(c.get('auth'), { ...listQuery(c), agentId: c.req.query('agent_id') || undefined }))))
@@ -282,18 +306,31 @@ export const sessionsRoute = new Hono<Env>()
     const auth = c.get('auth');
     const input = updateSessionZ.parse(await body(c));
     const before = await getSession(auth, c.req.param('id'));
-    const row = await updateSession(auth, before.id, { agent_version: input.agent?.version, version_policy: input.version_policy, title: input.title, metadata: input.metadata });
+    const row = await updateSession(auth, before.id, { agent_version: input.agent?.version, version_policy: input.version_policy, title: input.title, metadata: input.metadata, ...overridesOf(input) });
     await audit(c, 'agent_session.update', { resourceType: 'agent_session', resourceId: row.id, sync: true, metadata: { from_version: before.agentVersion, version: row.agentVersion } });
     return c.json(sessionView(row));
+  }))
+  // Up now, without cutting a run: what a client calls before the user's first message.
+  .post('/:id/start', handle(async (c) => {
+    const auth = c.get('auth');
+    const row = await startSession(auth, c.req.param('id'));
+    await audit(c, 'agent_session.start', { resourceType: 'agent_session', resourceId: row.id, sync: true });
+    return c.json(sessionView(row, await liveState(auth, row)));
+  }))
+  // A new session with this one's transcript, files and history as of now.
+  .post('/:id/fork', handle(async (c) => {
+    const auth = c.get('auth');
+    const input = forkZ.parse(await optionalBody(c));
+    const { row, token } = await forkSession(auth, c.req.param('id'), { title: input.title, metadata: input.metadata, ...overridesOf(input) });
+    await audit(c, 'agent_session.fork', { resourceType: 'agent_session', resourceId: row.id, sync: true, metadata: { from: c.req.param('id'), at_seq: row.journalSeq } });
+    startInBackground(auth, row, token, input.initial_events);
+    return c.json(sessionView(row), 201);
   }))
   // Restart now; {"agent": {"version": "latest" | N}} moves the session first
   // (a restart cuts any run, so it need not be idle).
   .post('/:id/restart', handle(async (c) => {
     const auth = c.get('auth');
-    const raw = await c.req.text();
-    let json: unknown = {};
-    try { if (raw.trim()) json = JSON.parse(raw); } catch { throw new AgentsError(400, 'invalid_request', 'body must be JSON'); }
-    const input = restartZ.parse(json);
+    const input = restartZ.parse(await optionalBody(c));
     const row = await restartSession(auth, c.req.param('id'), { agent_version: input.agent?.version });
     await audit(c, 'agent_session.restart', { resourceType: 'agent_session', resourceId: row.id, sync: true });
     return c.json(sessionView(row, await liveState(auth, row)));

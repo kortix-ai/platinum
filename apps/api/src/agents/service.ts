@@ -3,7 +3,7 @@
 // each session's worker.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { and, desc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { cfgBool, cfgString, K } from '../config';
@@ -13,8 +13,8 @@ import { decrypt, encrypt } from '../secrets';
 import { orgScope } from '../api/_helpers';
 import { canManageSecrets } from '../api/secrets';
 import { scopeAllows } from '../scopes';
-import { deleteHistory } from './history';
-import { applyUpdate, configHash, definitionZ, sessionPathRefusal, toWorkerAgent, type AgentDefinition, type updateZ } from './config';
+import { copyHistory, deleteHistory } from './history';
+import { applyOverrides, applyUpdate, boundSecrets, canonicalJson, configHash, definitionZ, effectiveConfig, envRefusal, sessionPathRefusal, toWorkerAgent, type AgentDefinition, type SessionOverrides, type updateZ } from './config';
 import { LocalProvisioner, PlatinumProvisioner, ProvisionError, type CreateWorkerInput, type Provisioner, type SandboxSpec, type SessionRef, type WorkerEndpoint } from './provisioner';
 import { agents, agentSessions, agentVersions } from './schema';
 import type { z } from 'zod';
@@ -23,7 +23,7 @@ export class AgentsError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly extra: Record<string, unknown> = {}) { super(message); }
 }
 
-/** Live sessions one org may hold (not deleted). */
+/** Sessions of one org that may be up at once. A stopped session is two volumes at rest and does not count. */
 export const MAX_LIVE_SESSIONS_PER_ORG = 200;
 /** A session still provisioning after this long (past an image build's 15 minutes) was abandoned by a control plane that died. */
 const PROVISION_STALE_MS = 25 * 60_000;
@@ -98,7 +98,7 @@ export function versionView(v: VersionRow) {
 /** The provider id of the worker's scripted model (pi-worker/src/testmodel.ts). */
 export const TEST_MODEL_PROVIDER = 'platinum-test';
 
-function refuseTestModel(def: AgentDefinition) {
+function refuseTestModel(def: Pick<AgentDefinition, 'model'>) {
   if (def.model.provider === TEST_MODEL_PROVIDER && !cfgBool(K.AGENTS_TEST_MODEL)) {
     throw new AgentsError(400, 'invalid_request', `model.provider ${TEST_MODEL_PROVIDER} is the scripted test model, switched off here (agents.test_model_enabled)`);
   }
@@ -198,8 +198,40 @@ export function sessionView(s: SessionRow, live?: { status: string; pending_even
     error: s.error,
     resources: { sandbox_id: s.sandboxId, state_volume_id: s.stateVolumeId, workspace_volume_id: s.workspaceVolumeId, image_key: s.imageKey },
     mounts: s.mounts ?? [],
+    overrides: s.overrides ?? {},
+    // Names only: values are never read back.
+    env_names: Object.keys(sessionEnv(s)).sort(),
+    forked_from: s.forkedFrom ?? null,
     created_at: s.createdAt.toISOString(), updated_at: s.updatedAt.toISOString(),
   };
+}
+
+/** The session's own variables, decrypted. */
+function sessionEnv(s: SessionRow): Record<string, string> { return s.envEnc ? JSON.parse(decrypt(s.envEnc)) : {}; }
+
+function mergedEnv(cur: Record<string, string>, patch: Record<string, string | null>) {
+  const env = { ...cur };
+  for (const [k, v] of Object.entries(patch)) { if (v === null) delete env[k]; else env[k] = v; }
+  const bad = envRefusal(env);
+  if (bad) throw new AgentsError(400, 'invalid_request', `env: ${bad}`);
+  return Object.keys(env).length ? encrypt(JSON.stringify(env)) : null;
+}
+
+/** What a create, an update or a fork may change for the one session (config.ts sessionOverrideFields). */
+export interface OverridesInput {
+  env?: Record<string, string | null>; secrets?: string[];
+  model?: SessionOverrides['model'] | null; model_secret?: string | null; instructions?: string | null;
+}
+
+/**
+ * The session's sandbox is bound to these secrets, which the platform allows
+ * only an org owner or admin (or an approved service key) to do: said now, not
+ * as a failed start.
+ */
+function requireSecretUse(auth: AuthCtx, config: AgentDefinition, o: SessionOverrides, what: string) {
+  if (boundSecrets(config, o).length && !canManageSecrets(auth)) {
+    throw new AgentsError(403, 'owner_admin_only', `${what} is bound to the session's sandbox, which needs an org owner or admin (or an approved service key)`);
+  }
 }
 
 const newToken = () => `ptw_${randomBytes(32).toString('base64url')}`;
@@ -221,21 +253,33 @@ export function checkMountPaths(mounts: { path: string }[], cwd: string) {
   }
 }
 
-export async function createSession(auth: AuthCtx, input: { agent: string | { id: string; version?: number }; title?: string | null; metadata?: Record<string, string>; mounts?: { volume: string; path: string; read_only?: boolean }[]; version_policy?: 'pinned' | 'latest' }) {
+/**
+ * Refuses a session past the organization's limit. A row says `ready` until
+ * someone looks, while the platform stops an idle sandbox by itself: at the
+ * limit, those rows are checked before anyone is turned away.
+ */
+async function requireRoom(auth: AuthCtx) {
+  const up = () => dbGlobal.select().from(agentSessions)
+    .where(and(eq(agentSessions.orgId, auth.orgId), isNull(agentSessions.deletedAt), inArray(agentSessions.status, ['provisioning', 'ready'])));
+  let rows = await up();
+  if (rows.length < MAX_LIVE_SESSIONS_PER_ORG) return;
+  const ready = rows.filter((r) => r.status === 'ready');
+  for (let i = 0; i < ready.length; i += 20) await Promise.all(ready.slice(i, i + 20).map((r) => sandboxUp(auth, r)));
+  rows = await up();
+  if (rows.length >= MAX_LIVE_SESSIONS_PER_ORG) {
+    throw new AgentsError(409, 'session_limit', `this organization has ${rows.length} sessions running, the most it may (${MAX_LIVE_SESSIONS_PER_ORG}). Stop one to start another.`);
+  }
+}
+
+export async function createSession(auth: AuthCtx, input: OverridesInput & { agent: string | { id: string; version?: number }; title?: string | null; metadata?: Record<string, string>; mounts?: { volume: string; path: string; read_only?: boolean }[]; version_policy?: 'pinned' | 'latest' }) {
   const ref = typeof input.agent === 'string' ? { id: input.agent } : input.agent;
   const { agent, version } = await getAgent(auth, ref.id, ref.version);
   if (agent.archivedAt) throw new AgentsError(409, 'agent_archived', 'an archived agent cannot start a session');
-  // The session's sandbox is bound to the model secret, which the platform allows
-  // only an org owner or admin (or an approved service key) to do: say so now,
-  // not as a failed provision.
-  if (version.config.model_secret && !canManageSecrets(auth)) {
-    throw new AgentsError(403, 'owner_admin_only', `this agent's model_secret is bound to the session's sandbox, which needs an org owner or admin (or an approved service key)`);
-  }
-  const [{ n }] = await dbGlobal.select({ n: sql<number>`count(*)::int` }).from(agentSessions)
-    .where(and(eq(agentSessions.orgId, auth.orgId), isNull(agentSessions.deletedAt)));
-  if (n >= MAX_LIVE_SESSIONS_PER_ORG) {
-    throw new AgentsError(409, 'session_limit', `this organization has ${n} sessions, the most it may hold (${MAX_LIVE_SESSIONS_PER_ORG}). Delete one to start another.`);
-  }
+  const overrides = applyOverrides({}, input);
+  refuseTestModel(effectiveConfig(version.config, overrides));
+  requireSecretUse(auth, version.config, overrides, input.secrets?.length ? 'a secret' : `this agent's model_secret`);
+  const envEnc = mergedEnv({}, input.env ?? {});
+  await requireRoom(auth);
   // The volumes it mounts: each one the caller's organization's, checked now
   // rather than as a failed start.
   const wanted = input.mounts ?? [];
@@ -260,7 +304,7 @@ export async function createSession(auth: AuthCtx, input: { agent: string | { id
   const token = newToken();
   const [row] = await dbGlobal.insert(agentSessions).values({
     id: `ses_${ulid()}`, orgId: auth.orgId, agentId: agent.id, agentVersion: version.version,
-    title: input.title ?? null, metadata: input.metadata ?? {}, status: 'provisioning', mounts,
+    title: input.title ?? null, metadata: input.metadata ?? {}, status: 'provisioning', mounts, overrides, envEnc,
     versionPolicy: input.version_policy ?? 'pinned',
     workerTokenHash: hashToken(token), workerTokenEnc: encrypt(token), createdBy: auth.userId ?? null,
   }).returning();
@@ -277,23 +321,23 @@ export function sandboxSpec(config: AgentDefinition): SandboxSpec {
 async function workerInput(s: SessionRow, token: string): Promise<CreateWorkerInput> {
   const [v] = await dbGlobal.select({ config: agentVersions.config }).from(agentVersions)
     .where(and(eq(agentVersions.agentId, s.agentId), eq(agentVersions.version, s.agentVersion))).limit(1);
-  const secret = v?.config.model_secret;
+  const config = effectiveConfig(v!.config, s.overrides ?? {});
   return {
-    session: sessionRef(s), token, apiUrl: workerApiUrl(), secrets: secret ? [secret] : [], sandbox: sandboxSpec(v.config), mounts: s.mounts ?? [],
-    testModel: v?.config.model.provider === TEST_MODEL_PROVIDER && cfgBool(K.AGENTS_TEST_MODEL),
+    session: sessionRef(s), token, apiUrl: workerApiUrl(), secrets: boundSecrets(v!.config, s.overrides ?? {}), sandbox: sandboxSpec(config), mounts: s.mounts ?? [],
+    testModel: config.model.provider === TEST_MODEL_PROVIDER && cfgBool(K.AGENTS_TEST_MODEL),
   };
 }
 
-/** Provisions a session: its two volumes, then its sandbox. Runs after the create has answered; records the outcome on the row. */
+/** Provisions a session: its two volumes (a fork has them already), then its sandbox. Runs after the create has answered; records the outcome on the row. */
 export async function provisionSession(auth: AuthCtx, row: SessionRow, token: string) {
   const t0 = Date.now();
   await note(row.id, 'created', { agent_version: row.agentVersion, version_policy: row.versionPolicy, mounts: row.mounts });
   try {
     const p = provisioner();
-    const volumes = await p.createVolumes(auth, row.id, async (v) => {
-      await dbGlobal.update(agentSessions).set({ ...v, updatedAt: new Date() }).where(eq(agentSessions.id, row.id));
-    });
-    await note(row.id, 'volumes_created', { state_volume_id: volumes.stateVolumeId, workspace_volume_id: volumes.workspaceVolumeId, ms: since(t0) });
+    const volumes = row.stateVolumeId && row.workspaceVolumeId
+      ? { stateVolumeId: row.stateVolumeId, workspaceVolumeId: row.workspaceVolumeId }
+      : await p.createVolumes(auth, row.id, recordVolumes(row.id));
+    if (!row.stateVolumeId) await note(row.id, 'volumes_created', { state_volume_id: volumes.stateVolumeId, workspace_volume_id: volumes.workspaceVolumeId, ms: since(t0) });
     const withVolumes = { ...row, ...volumes };
     const input = await workerInput(withVolumes, token);
     input.onSandbox = async (r) => {
@@ -315,6 +359,10 @@ export async function provisionSession(auth: AuthCtx, row: SessionRow, token: st
     return null;
   }
 }
+
+const recordVolumes = (id: string) => async (v: { stateVolumeId?: string; workspaceVolumeId?: string }) => {
+  await dbGlobal.update(agentSessions).set({ ...v, updatedAt: new Date() }).where(eq(agentSessions.id, id));
+};
 
 function endpointColumns(e: WorkerEndpoint) {
   return { workerUrl: e.url, workerPreviewTokenEnc: e.previewToken ? encrypt(e.previewToken) : null };
@@ -349,7 +397,7 @@ async function readySession(auth: AuthCtx, id: string, waitMs = 120_000): Promis
     if (s.status === 'failed') throw new AgentsError(409, 'session_failed', `the session failed to start: ${s.error ?? 'unknown error'}`);
     if (s.status === 'deleting') throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
     if (Date.now() > deadline) throw new AgentsError(409, 'session_provisioning', 'the session is still starting; retry shortly', { retry_after: 5 });
-    await Bun.sleep(500);
+    await Bun.sleep(100);
   }
 }
 
@@ -364,18 +412,24 @@ function tokenOf(s: SessionRow) { return decrypt(s.workerTokenEnc); }
 /** How long a wake may hold its lease: past an image build and a sandbox start. */
 const WAKE_LEASE_MS = 20 * 60_000;
 
+/** Takes the session's lease, unless another request has it. */
+async function takeLease(id: string, ms: number): Promise<boolean> {
+  const [took] = await dbGlobal.update(agentSessions).set({ wakeLeaseUntil: new Date(Date.now() + ms) })
+    .where(and(eq(agentSessions.id, id), isNull(agentSessions.deletedAt),
+      sql`(${agentSessions.wakeLeaseUntil} IS NULL OR ${agentSessions.wakeLeaseUntil} < now())`))
+    .returning({ id: agentSessions.id });
+  return !!took;
+}
+const dropLease = (id: string) => dbGlobal.update(agentSessions).set({ wakeLeaseUntil: null }).where(eq(agentSessions.id, id)).catch(() => {});
+
 async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
   // One wake at a time: two would each build a sandbox on the same volumes.
   const waitUntil = Date.now() + 120_000;
   for (;;) {
-    const [took] = await dbGlobal.update(agentSessions).set({ wakeLeaseUntil: new Date(Date.now() + WAKE_LEASE_MS) })
-      .where(and(eq(agentSessions.id, s.id), isNull(agentSessions.deletedAt),
-        sql`(${agentSessions.wakeLeaseUntil} IS NULL OR ${agentSessions.wakeLeaseUntil} < now())`))
-      .returning();
-    if (took) break;
+    if (await takeLease(s.id, WAKE_LEASE_MS)) break;
     // Another wake has it: use what it brings up, for as long as a first message waits.
     if (Date.now() > waitUntil) throw new AgentsError(409, 'session_busy', 'the session is being started by another request; retry shortly', { retry_after: 5 });
-    await Bun.sleep(1000);
+    await Bun.sleep(200);
     const cur = await getSession(auth, s.id);
     if (cur.status === 'ready' && cur.workerUrl && !cur.wakeLeaseUntil) {
       return { url: cur.workerUrl, previewToken: cur.workerPreviewTokenEnc ? decrypt(cur.workerPreviewTokenEnc) : undefined };
@@ -385,9 +439,7 @@ async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
   try {
     const [fresh] = await dbGlobal.select().from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
     return await wakeHeld(auth, fresh ?? s);
-  } finally {
-    await dbGlobal.update(agentSessions).set({ wakeLeaseUntil: null }).where(eq(agentSessions.id, s.id)).catch(() => {});
-  }
+  } finally { await dropLease(s.id); }
 }
 
 async function wakeHeld(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
@@ -535,10 +587,12 @@ export async function stopSession(auth: AuthCtx, id: string) {
  * Changes a session. A new agent version (a number, or "latest") applies from
  * the session's next turn: the session must be idle, its sandbox is stopped,
  * and the next request brings it back on the new version, built again on the
- * same volumes if the version's image or size differs. Title and metadata
- * change at once (metadata merges per key; null deletes one).
+ * same volumes if the version's image or size differs. The session's own model,
+ * secrets and instructions change the same way. Title, metadata and env change
+ * at once (metadata and env merge per key; null deletes one): env reaches the
+ * commands a running worker starts from then on.
  */
-export async function updateSession(auth: AuthCtx, id: string, patch: { agent_version?: number | 'latest'; version_policy?: 'pinned' | 'latest'; title?: string | null; metadata?: Record<string, string | null> }, by: 'request' | 'auto' = 'request') {
+export async function updateSession(auth: AuthCtx, id: string, patch: OverridesInput & { agent_version?: number | 'latest'; version_policy?: 'pinned' | 'latest'; title?: string | null; metadata?: Record<string, string | null> }, by: 'request' | 'auto' = 'request') {
   let s = await getSession(auth, id);
   const set: Partial<typeof agentSessions.$inferInsert> = { updatedAt: new Date() };
   if (patch.title !== undefined) set.title = patch.title;
@@ -550,19 +604,35 @@ export async function updateSession(auth: AuthCtx, id: string, patch: { agent_ve
     set.metadata = meta;
   }
   let recycle = false;
+  const overrides = applyOverrides(s.overrides ?? {}, patch);
+  if (canonicalJson(overrides) !== canonicalJson(s.overrides ?? {})) {
+    if (s.status === 'provisioning' || s.status === 'failed') throw new AgentsError(409, `session_${s.status}`, `a ${s.status} session cannot change its model, secrets or instructions`);
+    const { version } = await getAgent(auth, s.agentId, s.agentVersion);
+    refuseTestModel(effectiveConfig(version.config, overrides));
+    requireSecretUse(auth, version.config, overrides, 'a secret');
+    await requireIdle(auth, s);
+    set.overrides = overrides;
+    recycle = s.status === 'ready';
+  }
   if (patch.agent_version !== undefined) {
     const { agent, version } = await getAgent(auth, s.agentId, patch.agent_version === 'latest' ? undefined : patch.agent_version);
     if (agent.archivedAt) throw new AgentsError(409, 'agent_archived', 'an archived agent cannot be moved to');
     if (version.version !== s.agentVersion) {
       if (s.status === 'provisioning' || s.status === 'failed') throw new AgentsError(409, `session_${s.status}`, `a ${s.status} session cannot change version`);
-      if (version.config.model_secret && !canManageSecrets(auth)) {
-        throw new AgentsError(403, 'owner_admin_only', `version ${version.version}'s model_secret is bound to the session's sandbox, which needs an org owner or admin (or an approved service key)`);
-      }
-      const live = await liveState(auth, s);
-      if (live && live.status !== 'idle') throw new AgentsError(409, 'session_busy', `the session is ${live.status}; interrupt it or wait until it is idle`);
+      requireSecretUse(auth, version.config, overrides, `version ${version.version}'s model_secret`);
+      await requireIdle(auth, s);
       set.agentVersion = version.version;
       recycle = s.status === 'ready';
     }
+  }
+  if (patch.env) {
+    // Merged under the row's lock: two updates of different names both land.
+    s = await dbGlobal.transaction(async (tx) => {
+      const [cur] = await tx.select().from(agentSessions).where(eq(agentSessions.id, id)).for('update').limit(1);
+      const [row] = await tx.update(agentSessions).set({ envEnc: mergedEnv(sessionEnv(cur!), patch.env!), updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
+      return row!;
+    });
+    if (!recycle && s.status === 'ready') await pushEnv(auth, s);
   }
   if (recycle) await provisioner().stopWorker(auth, sessionRef(s));
   if (recycle) set.status = 'stopped';
@@ -572,7 +642,128 @@ export async function updateSession(auth: AuthCtx, id: string, patch: { agent_ve
   s = moved;
   if (set.agentVersion !== undefined) await note(id, 'version_moved', { from, to: set.agentVersion, by, sandbox_stopped: recycle });
   if (patch.version_policy) await note(id, 'version_policy', { policy: patch.version_policy });
+  if (set.overrides) await note(id, 'overrides_changed', { fields: Object.keys(overrides), sandbox_stopped: recycle });
   return s;
+}
+
+/** Refuses while a run is in flight. A stopped session is idle. */
+async function requireIdle(auth: AuthCtx, s: SessionRow) {
+  const live = await liveState(auth, s);
+  if (live && live.status !== 'idle') throw new AgentsError(409, 'session_busy', `the session is ${live.status}; interrupt it or wait until it is idle`);
+}
+
+/** Hands a running worker the session's variables. A stopped one reads them when it starts. */
+async function pushEnv(auth: AuthCtx, s: SessionRow) {
+  if (!(await sandboxUp(auth, s))) return;
+  const res = await fetch(`${s.workerUrl}/v1/env`, {
+    method: 'PUT', body: JSON.stringify({ env: sessionEnv(s) }), signal: AbortSignal.timeout(10_000),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenOf(s)}`, ...(s.workerPreviewTokenEnc ? { 'x-pt-token': decrypt(s.workerPreviewTokenEnc) } : {}) },
+  }).catch(() => null);
+  await res?.body?.cancel();
+  if (!res?.ok) throw new AgentsError(409, 'env_not_applied', 'the variables are saved but the running worker did not take them; they apply when it restarts (POST /restart)');
+}
+
+/** Brings a session's sandbox up without cutting a run: a running one is left as it is. */
+export async function startSession(auth: AuthCtx, id: string): Promise<SessionRow> {
+  const s = await readySession(auth, id);
+  if (!(await liveState(auth, s))) {
+    try { await wake(auth, s); }
+    catch (e) { if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, e.message); throw e; }
+  }
+  return getSession(auth, id);
+}
+
+/** How long a fork may hold its source's lease. */
+const FORK_LEASE_MS = 2 * 60_000;
+
+/**
+ * A new session that starts as a copy of this one: its transcript, its files
+ * and its history, as of now. Both volumes are forked copy-on-write, so the
+ * cost does not grow with what they hold, and from then on neither session
+ * sees the other. What runs in the source's sandbox is not copied: the fork
+ * gets a sandbox of its own.
+ *
+ * The three parts are one moment: the source is idle, its volumes are saved,
+ * and it has recorded nothing since. The answer comes once the copy exists;
+ * its worker starts after it (provisionSession).
+ */
+export async function forkSession(auth: AuthCtx, id: string, input: OverridesInput & { title?: string | null; metadata?: Record<string, string | null> }) {
+  const t0 = Date.now();
+  const p = provisioner();
+  const src = await readySession(auth, id);
+  if (!src.stateVolumeId || !src.workspaceVolumeId) throw new AgentsError(409, 'session_failed', 'the session has no volumes to fork');
+  const { version } = await getAgent(auth, src.agentId, src.agentVersion);
+  const overrides = applyOverrides(src.overrides ?? {}, input);
+  refuseTestModel(effectiveConfig(version.config, overrides));
+  requireSecretUse(auth, version.config, overrides, 'a secret of this session');
+  for (const m of src.mounts ?? []) {
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'volumes', m.read_only ? 'read' : 'write')) {
+      throw new AgentsError(403, 'insufficient_scope', `the fork mounts ${m.volume} too, which needs volumes:${m.read_only ? 'read' : 'write'} on this key`);
+    }
+  }
+  const envEnc = input.env ? mergedEnv(sessionEnv(src), input.env) : src.envEnc;
+  const metadata: Record<string, string> = { ...src.metadata };
+  for (const [k, v] of Object.entries(input.metadata ?? {})) { if (v === null) delete metadata[k]; else metadata[k] = v; }
+  if (Object.keys(metadata).length > 16) throw new AgentsError(400, 'invalid_request', 'at most 16 metadata keys');
+  await requireRoom(auth);
+
+  // Nothing starts, stops or rebuilds the source while it is copied.
+  if (!(await takeLease(id, FORK_LEASE_MS))) throw new AgentsError(409, 'session_busy', 'the session is being started by another request; retry shortly', { retry_after: 2 });
+  const token = newToken();
+  let row: SessionRow | undefined;
+  try {
+    const cur = await getSession(auth, id);
+    let at = {};
+    if (await sandboxUp(auth, cur)) {
+      const idleAt = async () => {
+        const live = await liveState(auth, cur);
+        if (!live) throw new AgentsError(409, 'session_busy', 'the session did not answer; retry shortly', { retry_after: 2 });
+        if (live.status !== 'idle') throw new AgentsError(409, 'session_busy', `the session is ${live.status}; interrupt it or wait until it is idle`);
+        return live.last_seq as number;
+      };
+      const before = await idleAt();
+      at = await p.commitVolumes(auth, sessionRef(cur), sandboxSpec(version.config).cwd);
+      if (await idleAt() !== before) throw new AgentsError(409, 'session_busy', 'the session moved on while it was being forked; retry', { retry_after: 1 });
+      await journaledTo(id, before);
+    }
+    row = await dbGlobal.transaction(async (tx) => {
+      // The source's row, held: a delete of it waits, then sees what the fork shares.
+      const [held] = await tx.select().from(agentSessions).where(eq(agentSessions.id, id)).for('update').limit(1);
+      if (!held || held.deletedAt || held.status === 'deleting') throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
+      const [made] = await tx.insert(agentSessions).values({
+        id: `ses_${ulid()}`, orgId: held.orgId, agentId: held.agentId, agentVersion: held.agentVersion, versionPolicy: held.versionPolicy,
+        title: input.title === undefined ? held.title : input.title, metadata, status: 'provisioning', mounts: held.mounts, overrides, envEnc,
+        journalSeq: held.journalSeq, forkedFrom: { session_id: id, at_seq: held.journalSeq },
+        workerTokenHash: hashToken(token), workerTokenEnc: encrypt(token), createdBy: auth.userId ?? null,
+      }).returning();
+      await copyHistory(tx, id, made!.id, held.journalSeq);
+      return made!;
+    });
+    const volumes = await p.forkVolumes(auth, sessionRef(cur), at, row.id, recordVolumes(row.id));
+    row = { ...row, ...volumes };
+    await note(row.id, 'forked', { from: id, at_seq: row.journalSeq, ...at, state_volume_id: volumes.stateVolumeId, workspace_volume_id: volumes.workspaceVolumeId, ms: since(t0) });
+    return { row, token };
+  } catch (e) {
+    // A fork that failed goes the way of any session: what is still there of its
+    // volumes and history is deleted, and its row stays `deleting` until it is.
+    if (row) {
+      await note(row.id, 'fork_failed', { from: id, error: errText(e), code: (e as any)?.code });
+      await deleteSession(auth, row.id).catch((d) => console.error(`[agents] ${row!.id}: a failed fork is not cleaned up yet:`, d?.message ?? d));
+    }
+    if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, e.message);
+    throw e;
+  } finally { await dropLease(id); }
+}
+
+/** Waits until the control plane's copy of the session's events reaches `seq`: the worker sends them within a moment. */
+async function journaledTo(id: string, seq: number) {
+  const until = Date.now() + 10_000;
+  for (;;) {
+    const [r] = await dbGlobal.select({ at: agentSessions.journalSeq }).from(agentSessions).where(eq(agentSessions.id, id)).limit(1);
+    if ((r?.at ?? 0) >= seq) return;
+    if (Date.now() > until) throw new AgentsError(503, 'history_behind', 'the session\'s last events are still being recorded; retry shortly', { retry_after: 5 });
+    await Bun.sleep(100);
+  }
 }
 
 /**
@@ -589,9 +780,7 @@ export async function restartSession(auth: AuthCtx, id: string, opts: { agent_ve
     // A restart cuts a run anyway: no need to wait for idle to change version.
     const { agent, version } = await getAgent(auth, s.agentId, opts.agent_version === 'latest' ? undefined : opts.agent_version);
     if (agent.archivedAt) throw new AgentsError(409, 'agent_archived', 'an archived agent cannot be moved to');
-    if (version.config.model_secret && !canManageSecrets(auth)) {
-      throw new AgentsError(403, 'owner_admin_only', `version ${version.version}'s model_secret is bound to the session's sandbox, which needs an org owner or admin (or an approved service key)`);
-    }
+    requireSecretUse(auth, version.config, s.overrides ?? {}, `version ${version.version}'s model_secret`);
     if (version.version !== s.agentVersion) {
       const from = s.agentVersion;
       [s] = await dbGlobal.update(agentSessions).set({ agentVersion: version.version, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
@@ -696,8 +885,10 @@ export async function workerBoot(s: SessionRow) {
   const [v] = await dbGlobal.select().from(agentVersions).where(and(eq(agentVersions.agentId, s.agentId), eq(agentVersions.version, s.agentVersion))).limit(1);
   return {
     session_id: s.id,
-    agent: { ...toWorkerAgent(s.agentId, s.agentVersion, v.config), name: a?.name ?? v.config.name },
+    agent: { ...toWorkerAgent(s.agentId, s.agentVersion, effectiveConfig(v.config, s.overrides ?? {})), name: a?.name ?? v.config.name },
     computer: { cwd: sandboxSpec(v.config).cwd },
     mounts: (s.mounts ?? []).map((m) => ({ path: m.path, read_only: m.read_only })),
+    env: sessionEnv(s),
+    forked_from: s.forkedFrom ? { session_id: s.forkedFrom.session_id } : null,
   };
 }

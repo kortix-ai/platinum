@@ -21,7 +21,7 @@
 import { createServer } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Hono } from 'hono';
 import type { AuthCtx } from '../auth';
@@ -57,7 +57,7 @@ export interface CreateWorkerInput {
   token: string;
   /** The URL the worker calls back on (/agent-worker/v1). */
   apiUrl: string;
-  /** Org secrets the egress proxy injects into the sandbox's requests (the model key). */
+  /** Org secrets the egress proxy injects into the sandbox's requests (the model key, the session's own). */
   secrets: string[];
   sandbox: SandboxSpec;
   /** Volumes the session mounts besides its own: shared, never deleted with it. */
@@ -69,6 +69,9 @@ export interface CreateWorkerInput {
 }
 
 export interface SessionVolumes { stateVolumeId: string; workspaceVolumeId: string }
+
+/** The versions of a running session's volumes a fork is made at. Absent: the volume's newest, once its last writer is done. */
+export interface VolumesAt { state?: string; workspace?: string }
 
 export interface SessionMount { volume: string; path: string; read_only: boolean }
 
@@ -94,6 +97,10 @@ export interface Provisioner {
   checkVolume(auth: AuthCtx, ref: string, write: boolean, opts?: { isSessionVolume?: (id: string) => Promise<boolean> }): Promise<string>;
   /** The session's two volumes, made once at create. */
   createVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes>;
+  /** Saves a running session's two volumes as they are now, for a fork of them. */
+  commitVolumes(auth: AuthCtx, s: SessionRef, cwd: string): Promise<VolumesAt>;
+  /** Two volumes for a new session, copy-on-write copies of another session's. */
+  forkVolumes(auth: AuthCtx, from: SessionRef, at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes>;
   /**
    * The session's worker, answering. A running sandbox is used as it is. A
    * stopped one is started, unless its image is out of date: then, like a
@@ -113,11 +120,12 @@ export interface Provisioner {
 
 /**
  * What a session's sandbox is built from: its image spec (which carries the
- * worker bundle) and its size. A sandbox whose key differs from its version's
- * current one is out of date.
+ * worker bundle), its size and the secrets bound to it, all fixed when it is
+ * made. A sandbox whose key differs from the session's current one is out of
+ * date.
  */
-export function sessionImageKey(spec: SandboxSpec, size: { cpu: number; ram_mb: number; disk_gb: number }): string {
-  return createHash('sha256').update(JSON.stringify({ image: sessionImageSpec(spec), size })).digest('hex').slice(0, 16);
+export function sessionImageKey(spec: SandboxSpec, size: { cpu: number; ram_mb: number; disk_gb: number }, secrets: string[] = []): string {
+  return createHash('sha256').update(JSON.stringify({ image: sessionImageSpec(spec), size, ...(secrets.length ? { secrets: [...secrets].sort() } : {}) })).digest('hex').slice(0, 16);
 }
 
 /**
@@ -135,6 +143,8 @@ export function sessionSize(spec: SandboxSpec, limits: { maxCpu: number; maxRamM
 /** How long the first session on a deployment may wait for the worker image to build. */
 const IMAGE_BUILD_TIMEOUT_MS = 15 * 60_000;
 const WORKER_READY_TIMEOUT_MS = 90_000;
+/** Between two looks at a worker that is coming up: a session's first token waits on it. */
+const HEALTH_POLL_MS = 50;
 
 // ── Platinum ──────────────────────────────────────────────────────────────
 
@@ -216,7 +226,7 @@ export async function waitForHealth(endpoint: WorkerEndpoint, timeoutMs = WORKER
       if (res.ok) return;
       last = `HTTP ${res.status}`;
     } catch (e: any) { last = String(e?.message ?? e); }
-    await Bun.sleep(500);
+    await Bun.sleep(HEALTH_POLL_MS);
   }
   throw new ProvisionError(`the worker did not answer within ${Math.round(timeoutMs / 1000)}s (${last})`, 504, 'worker_not_ready');
 }
@@ -243,15 +253,19 @@ const DEAD_STATES = ['error', 'failed', 'deleted', 'deleting', 'destroyed'];
  */
 const volumeHeld = (code: unknown) => typeof code === 'string' && /^(exclusive_|root_)?volume_(busy|flushing|unsaved|in_use)$/.test(code);
 
+const EXPOSE_WORKER = { port: WORKER_PORT, public: false, ttl_seconds: 7 * 86400 };
+/** The token rides in a header, not in the URL. */
+const exposedEndpoint = (e: { url: string; token?: string }): WorkerEndpoint => ({ url: String(e.url).replace(/\?t=.*$/, '').replace(/\/$/, ''), previewToken: e.token });
+const volumeSlug = (sessionId: string) => sessionId.toLowerCase().replace(/_/g, '-');
+
 export class PlatinumProvisioner implements Provisioner {
   readonly kind = 'platinum' as const;
   constructor(private readonly api: PlatformApi = inProcessPlatform) {}
 
   private async expose(auth: AuthCtx, sandboxId: string): Promise<WorkerEndpoint> {
-    const r = await this.api.sandboxes(auth, 'POST', `/${sandboxId}/expose`, { port: WORKER_PORT, public: false, ttl_seconds: 7 * 86400 });
+    const r = await this.api.sandboxes(auth, 'POST', `/${sandboxId}/expose`, EXPOSE_WORKER);
     if (r.status !== 200) fail('expose the worker', r);
-    // The token rides in a header, not in the URL.
-    return { url: String(r.body.url).replace(/\?t=.*$/, '').replace(/\/$/, ''), previewToken: r.body.token };
+    return exposedEndpoint(r.body);
   }
 
   async checkVolume(auth: AuthCtx, ref: string, _write: boolean, opts: { isSessionVolume?: (id: string) => Promise<boolean> } = {}): Promise<string> {
@@ -264,8 +278,6 @@ export class PlatinumProvisioner implements Provisioner {
   }
 
   async createVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
-    const slug = sessionId.toLowerCase().replace(/_/g, '-');
-    const made: Partial<SessionVolumes> = {};
     // Mounted exclusive (createSandbox) where the organization has exclusive
     // mounts, and only a block volume takes an exclusive mount: without a type
     // the volume took the API's default, a shared one wherever shared volumes
@@ -273,34 +285,56 @@ export class PlatinumProvisioner implements Provisioner {
     // block volumes only").
     const exclusive = this.api.exclusiveMounts(auth);
     const spec = (name: string) => (exclusive ? { name, type: 'block' } : { name });
-    try {
-      const st = await this.api.volumes(auth, 'POST', '/', spec(`agent-state-${slug}`));
-      if (st.status !== 200 && st.status !== 201) fail('create the state volume', st);
-      made.stateVolumeId = st.body.id as string;
-      await onCreated({ ...made });
+    return this.makeVolumes(auth, sessionId, onCreated, (_which, name) => this.api.volumes(auth, 'POST', '/', spec(name)));
+  }
+
+  async commitVolumes(auth: AuthCtx, s: SessionRef, cwd: string): Promise<VolumesAt> {
+    const commit = async (path: string) => {
+      const r = await this.api.sandboxes(auth, 'POST', `/${s.sandboxId}/volumes/${encodeURIComponent(path)}/commit`, {});
+      if (r.status === 202) throw new ProvisionError(`${path} is still being saved; retry shortly`, 409, 'volume_busy');
+      if (r.status !== 200 || !r.body?.commit_id) fail(`save ${path}`, r);
+      return r.body.commit_id as string;
+    };
+    const [state, workspace] = await Promise.all([commit(WORKER_STATE_DIR), commit(cwd)]);
+    return { state, workspace };
+  }
+
+  async forkVolumes(auth: AuthCtx, from: SessionRef, at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
+    return this.makeVolumes(auth, sessionId, onCreated, (which, name) => {
+      const [src, commit] = which === 'state' ? [from.stateVolumeId, at.state] : [from.workspaceVolumeId, at.workspace];
+      return this.api.volumes(auth, 'POST', `/${src}/fork`, { name, ...(commit ? { at: commit } : {}) });
+    });
+  }
+
+  /** The session's two volumes, side by side. Nothing half-made outlives a failure. */
+  private async makeVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>,
+    make: (which: 'state' | 'workspace', name: string) => Promise<{ status: number; body: any }>): Promise<SessionVolumes> {
+    const made: Partial<SessionVolumes> = {};
+    const one = async (which: 'state' | 'workspace') => {
+      const r = await make(which, `agent-${which}-${volumeSlug(sessionId)}`);
+      if (r.status !== 200 && r.status !== 201) fail(`create the ${which} volume`, r);
+      const got = which === 'state' ? { stateVolumeId: r.body.id as string } : { workspaceVolumeId: r.body.id as string };
+      Object.assign(made, got);
+      await onCreated(got);
       // One writer, and an fsync that returns only once the write is off the
       // host: what events.jsonl's fsync relies on. Where an organization has
       // no exclusive mounts the volume is shared and keeps its default.
-      if (exclusive) {
+      if (which === 'state' && this.api.exclusiveMounts(auth)) {
         const d = await this.api.volumes(auth, 'PATCH', `/${made.stateVolumeId}`, { durability: 'fsync' });
         if (d.status >= 400) fail('make the state volume durable', d);
       }
-      const ws = await this.api.volumes(auth, 'POST', '/', spec(`agent-workspace-${slug}`));
-      if (ws.status !== 200 && ws.status !== 201) fail('create the workspace volume', ws);
-      made.workspaceVolumeId = ws.body.id as string;
-      await onCreated({ ...made });
-      return made as SessionVolumes;
-    } catch (e) {
-      // Nothing half-made outlives a failed create.
-      await this.destroy(auth, { id: sessionId, sandboxId: null, imageKey: null, stateVolumeId: made.stateVolumeId ?? null, workspaceVolumeId: made.workspaceVolumeId ?? null }).catch(() => {});
-      throw e;
-    }
+    };
+    // Both settled before either's failure is acted on, so the cleanup knows both.
+    const failed = (await Promise.allSettled([one('state'), one('workspace')])).find((r) => r.status === 'rejected');
+    if (!failed) return made as SessionVolumes;
+    await this.destroy(auth, { id: sessionId, sandboxId: null, imageKey: null, stateVolumeId: made.stateVolumeId ?? null, workspaceVolumeId: made.workspaceVolumeId ?? null }).catch(() => {});
+    throw (failed as PromiseRejectedResult).reason;
   }
 
   async ensureWorker(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp> {
     if (!s.stateVolumeId || !s.workspaceVolumeId) throw new ProvisionError('the session has no volumes', 409, 'no_volumes');
     const size = sessionSize(input.sandbox, this.api.sizeLimits(auth));
-    const key = sessionImageKey(input.sandbox, size);
+    const key = sessionImageKey(input.sandbox, size, input.secrets);
     let reason: WorkerUp['reason'];
     if (s.sandboxId) {
       const got = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}`);
@@ -327,23 +361,23 @@ export class PlatinumProvisioner implements Provisioner {
       reason ??= !state ? 'gone' : DEAD_STATES.includes(state) ? 'broken' : 'outdated';
       if (state) await this.deleteSandbox(auth, s.sandboxId);
     }
-    const sandboxId = await this.createSandbox(auth, s, input, size);
+    const { id: sandboxId, endpoint } = await this.createSandbox(auth, s, input, size);
     try {
       await input.onSandbox?.({ sandboxId, imageKey: key });
-      return await this.answering(auth, sandboxId, key, { how: 'built', reason: reason ?? 'first', ...(s.sandboxId ? { replaced: s.sandboxId } : {}) });
+      return await this.answering(auth, sandboxId, key, { how: 'built', reason: reason ?? 'first', ...(s.sandboxId ? { replaced: s.sandboxId } : {}) }, endpoint);
     } catch (e) {
       await this.deleteSandbox(auth, sandboxId).catch(() => {});
       throw e;
     }
   }
 
-  private async answering(auth: AuthCtx, sandboxId: string, imageKey: string, what: Pick<WorkerUp, 'how' | 'reason' | 'replaced'>): Promise<WorkerUp> {
-    const endpoint = await this.expose(auth, sandboxId);
+  private async answering(auth: AuthCtx, sandboxId: string, imageKey: string, what: Pick<WorkerUp, 'how' | 'reason' | 'replaced'>, exposed?: WorkerEndpoint): Promise<WorkerUp> {
+    const endpoint = exposed ?? await this.expose(auth, sandboxId);
     await waitForHealth(endpoint);
     return { sandboxId, imageKey, endpoint, ...what };
   }
 
-  private async createSandbox(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput, size: { cpu: number; ram_mb: number; disk_gb: number }): Promise<string> {
+  private async createSandbox(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput, size: { cpu: number; ram_mb: number; disk_gb: number }): Promise<{ id: string; endpoint?: WorkerEndpoint }> {
     const exclusive = this.api.exclusiveMounts(auth);
     const mount = (volume: string) => (exclusive ? { volume, exclusive: true } : { volume });
     // One create, however many times it is sent: a retry with the same key and
@@ -362,6 +396,8 @@ export class PlatinumProvisioner implements Provisioner {
         ...Object.fromEntries(input.mounts.map((m) => [m.path, { volume: m.volume, read_only: m.read_only }])),
       },
       secrets: input.secrets.length ? input.secrets : undefined,
+      // Exposed with the create: its answer carries the worker's URL, so the start waits on one call less.
+      expose: [EXPOSE_WORKER],
       // Idle, it stops and costs only its disks; the worker heartbeats while
       // a run is in flight, and a request to its private URL wakes it.
       auto_stop_minutes: 30,
@@ -395,7 +431,9 @@ export class PlatinumProvisioner implements Provisioner {
       try { await this.untilRunning(auth, id, IMAGE_BUILD_TIMEOUT_MS); }
       catch (e) { await this.deleteSandbox(auth, id).catch(() => {}); throw e; }
     }
-    return id;
+    // A replayed or unfinished create answers without its ports: exposed again then.
+    const exposed = (created.body.exposed as any[] | undefined)?.find((e) => e?.port === WORKER_PORT && e.url && e.token);
+    return { id, endpoint: exposed ? exposedEndpoint(exposed) : undefined };
   }
 
   private async untilRunning(auth: AuthCtx, id: string, timeoutMs: number) {
@@ -513,8 +551,16 @@ export class LocalProvisioner implements Provisioner {
     return v;
   }
 
+  async commitVolumes(): Promise<VolumesAt> { return {}; }
+
+  async forkVolumes(auth: AuthCtx, from: SessionRef, _at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
+    const v = await this.createVolumes(auth, sessionId, onCreated);
+    for (const d of ['state', 'computer']) cpSync(join(this.dir(from.id), d), join(this.dir(sessionId), d), { recursive: true, verbatimSymlinks: true });
+    return v;
+  }
+
   async ensureWorker(_auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp> {
-    const key = sessionImageKey(input.sandbox, sessionSize(input.sandbox, { maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 }));
+    const key = sessionImageKey(input.sandbox, sessionSize(input.sandbox, { maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 }), input.secrets);
     const p = this.procs.get(s.id);
     if (p) return { sandboxId: s.sandboxId!, imageKey: s.imageKey ?? key, endpoint: { url: `http://127.0.0.1:${p.port}` }, how: 'running' };
     const sandboxId = `local-${s.id}-${Date.now().toString(36)}`;

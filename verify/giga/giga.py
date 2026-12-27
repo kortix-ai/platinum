@@ -365,6 +365,7 @@ SERIAL_CHAINS = {
         "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
         "template.stateful_page_cache_warm",
         "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
+        "agents.session_fork",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}

@@ -116,6 +116,67 @@ export const definitionZ = z.object({
   metadata: z.record(z.string().max(64), z.string().max(512)).refine((m) => Object.keys(m).length <= 16, 'at most 16 metadata keys').default({}),
 }).strict();
 
+// ── what one session changes of its agent ──────────────────────────────────
+
+/** Names a session variable may not take: the worker's own, the user its tools run as, the loader's. */
+const RESERVED_ENV = /^(PT_AGENT_.*|PI_WORKER_.*|LD_.*|HOME|USER|LOGNAME)$/;
+const ENV_MAX_BYTES = 128 * 1024;
+const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, 'an environment variable name')
+  .refine((n) => !RESERVED_ENV.test(n), 'this variable name is reserved');
+const envValue = z.string().max(32 * 1024).refine((v) => !v.includes('\0'), 'a value cannot hold a NUL');
+
+/** Why a session's variables, taken together, are refused; null when they are fine. */
+export function envRefusal(env: Record<string, string>): string | null {
+  const names = Object.keys(env);
+  if (names.length > 100) return 'at most 100 variables';
+  return names.reduce((n, k) => n + Buffer.byteLength(k) + Buffer.byteLength(env[k]!), 0) > ENV_MAX_BYTES ? `at most ${ENV_MAX_BYTES} bytes of variables` : null;
+}
+
+/** The fields a session takes for itself, at create, on an update and on a fork. */
+export const sessionOverrideFields = {
+  // Variables for the commands the agent runs: merged per name, null removes one.
+  env: z.record(envName, envValue.nullable()).optional(),
+  // Organization secrets bound to the session's sandbox besides the model's.
+  secrets: z.array(secretName).max(50).optional(),
+  model: modelZ.nullable().optional(),
+  model_secret: secretName.nullable().optional(),
+  // Added after the agent's own system prompt.
+  instructions: z.string().max(100_000).nullable().optional(),
+};
+
+/** A session's own model, model secret, secrets and instructions. Absent: the agent's. */
+export interface SessionOverrides {
+  model?: z.output<typeof modelZ>;
+  model_secret?: string;
+  secrets?: string[];
+  instructions?: string;
+}
+
+/** Applies a request's fields: absent keeps, null goes back to the agent's. */
+export function applyOverrides(cur: SessionOverrides, patch: { model?: SessionOverrides['model'] | null; model_secret?: string | null; secrets?: string[]; instructions?: string | null }): SessionOverrides {
+  const next: SessionOverrides = { ...cur };
+  for (const k of ['model', 'model_secret', 'instructions'] as const) {
+    if (patch[k] === undefined) continue;
+    if (patch[k] === null) delete next[k]; else (next as any)[k] = patch[k];
+  }
+  if (patch.secrets) { if (patch.secrets.length) next.secrets = [...new Set(patch.secrets)].sort(); else delete next.secrets; }
+  return next;
+}
+
+/** The agent's configuration as one session runs it. */
+export function effectiveConfig(d: AgentDefinition, o: SessionOverrides): AgentDefinition {
+  return {
+    ...d, model: o.model ?? d.model, model_secret: o.model_secret ?? d.model_secret,
+    system: [d.system, o.instructions].filter(Boolean).join('\n\n') || null,
+  };
+}
+
+/** Every organization secret the session's sandbox is bound to. */
+export function boundSecrets(d: AgentDefinition, o: SessionOverrides): string[] {
+  const model = o.model_secret ?? d.model_secret;
+  return [...new Set([...(model ? [model] : []), ...(o.secrets ?? [])])];
+}
+
 export type AgentDefinitionInput = z.input<typeof definitionZ>;
 export type AgentDefinition = z.output<typeof definitionZ>;
 

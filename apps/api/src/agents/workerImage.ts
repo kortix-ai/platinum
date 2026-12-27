@@ -62,6 +62,22 @@ function agentUser(cwd: string) {
   ].join('\n');
 }
 
+// One executable with PI in it and its bytecode, made when the image is built.
+// Started from its packages the worker read 15,000 small files from a cold
+// disk on every boot. PI in an executable hands its own modules to the
+// extensions it loads, so nothing needs node_modules afterwards. PI's image
+// resizing runs in a worker thread of its own entry point and reads its wasm
+// from beside the executable.
+const PI = './node_modules/@earendil-works/pi-coding-agent/dist';
+const COMPILE_WORKER = [
+  'set -e',
+  `cd ${WORKER_DIR}`,
+  'bun install --production',
+  `bun build --compile --bytecode --format=esm --minify-syntax --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./worker.js ${PI}/utils/image-resize-worker.js --outfile pi-worker`,
+  'cp node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm .',
+  'rm -rf node_modules worker.js "$HOME/.bun/install/cache"',
+].join('\n');
+
 export interface SessionImage {
   /** An OCI image; absent for the default agent image. */
   image?: string;
@@ -82,10 +98,10 @@ export function sessionImageSpec(s: SessionImage) {
       { op: 'env', key: 'PI_WORKER_IMAGE_LAYOUT', value: IMAGE_LAYOUT },
       { op: 'env', key: 'PI_WORKER_BUNDLE', value: WORKER_BUNDLE_DIGEST },
       { op: 'copy', content_b64: WORKER_PACKAGE_JSON_B64, dst: `${WORKER_DIR}/package.json` },
-      { op: 'run', cmd: `cd ${WORKER_DIR} && bun install --production` },
       { op: 'copy', content_b64: WORKER_JS_B64, dst: `${WORKER_DIR}/worker.js` },
+      { op: 'run', cmd: COMPILE_WORKER },
     ],
-    entrypoint: `cd ${WORKER_DIR} && PI_WORKER_STATE_DIR=${WORKER_STATE_DIR} PI_WORKER_PORT=${WORKER_PORT} PI_WORKER_RUN_AS=${AGENT_USER} exec bun worker.js`,
+    entrypoint: `cd ${WORKER_DIR} && PI_WORKER_STATE_DIR=${WORKER_STATE_DIR} PI_WORKER_PORT=${WORKER_PORT} PI_WORKER_RUN_AS=${AGENT_USER} exec ./pi-worker`,
     ready_cmd: HEALTH,
     // No default_cpu / default_ram_mb: a template's defaults are also its
     // minimums, and each session passes its own size (sessionSize).

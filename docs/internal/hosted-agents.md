@@ -114,7 +114,31 @@ Because they run as root, extensions are trusted code: they can read the transcr
 
 ## Sessions
 
-`POST /v1/sessions` takes `{"agent": "agt_..."}`, or `{"agent": {"id": "agt_...", "version": 3}}` to pin a version, plus optional `title`, `metadata`, `initial_events`, `mounts` and `version_policy` (see [Updates](#updates)). A session runs the version it started with until you [move it](#updates).
+`POST /v1/sessions` takes `{"agent": "agt_..."}`, or `{"agent": {"id": "agt_...", "version": 3}}` to pin a version, plus optional `title`, `metadata`, `initial_events`, `mounts`, `version_policy` (see [Updates](#updates)) and [what this session changes of its agent](#one-agent-many-sessions). A session runs the version it started with until you [move it](#updates).
+
+### One agent, many sessions
+
+A session can differ from its agent without a new agent or version. Every field is optional, at create, on `POST /v1/sessions/{id}` and on a fork:
+
+| Field | Meaning |
+|---|---|
+| `env` | Variables for the commands the agent runs: `{"PROJECT_ID": "p_1"}`. Merged per name, `null` removes one. Stored encrypted, never read back (`env_names` lists the names). A change reaches a running session's next command, without a restart. The agent can read them: put a credential in `secrets` instead where you can. Up to 100 variables and 128 KB; `HOME`, `USER`, `LOGNAME`, `LD_*`, `PT_AGENT_*` and `PI_WORKER_*` are refused. |
+| `secrets` | Names of org [secrets](secrets.md) bound to this session's sandbox, besides the model's. The egress proxy writes them onto requests; the sandbox never holds them. Needs an org owner or admin, as `model_secret` does. |
+| `model`, `model_secret` | This session's model and its key, instead of the agent's. |
+| `instructions` | Text added after the agent's system prompt. |
+
+Changing `secrets`, `model`, `model_secret` or `instructions` on a live session works like a [version move](#updates): the session must be idle, and the change applies when its sandbox next starts. `null` goes back to the agent's value.
+
+### Fork
+
+`POST /v1/sessions/{id}/fork` answers `201` with a new session that starts as a copy of this one: the model's context, the files in `/workspace`, the event history and its blobs, all as of the same moment.
+
+- Both volumes are forked copy-on-write, so nothing is copied up front. From then on neither session sees the other's changes, and deleting one leaves the other whole.
+- The session must be idle (`409 session_busy`). A running one is forked in place, a stopped one without being started.
+- Processes are not copied: the fork gets a sandbox of its own, built after the answer. A dev server that ran in the source has to be started again.
+- Shared `mounts` stay shared: the fork mounts the same volumes, not copies.
+- The body takes `title`, `metadata`, `initial_events` and the fields above; anything left out is the source's. A source with secrets needs an owner or admin to fork it.
+- The fork's first event of its own is `session.forked`, with `from: {session_id, at_seq}`. `GET` answers the same as `forked_from`.
 
 ### Mounts
 
@@ -148,12 +172,14 @@ Because they run as root, extensions are trusted code: they can read the transcr
 |---|---|
 | `GET /v1/sessions/{id}` | `worker_status` (`provisioning`, `ready`, `stopped`, `failed`) and `status` (`idle`, `running`, `requires_action`), read live from the worker. `resources` names the sandbox, both volumes and the sandbox's `image_key`. |
 | `POST /v1/sessions/{id}` | Change the session: `agent.version` (a number or `"latest"`), `version_policy`, `title`, `metadata` (merged per key, `null` deletes one). See [Updates](#updates). |
+| `POST /v1/sessions/{id}/start` | Up now, if it is not. Never cuts a run: call it when a user opens a chat, before their first message. Answers once the worker is up. |
+| `POST /v1/sessions/{id}/fork` | A new session with this one's transcript, files and history. See [Fork](#fork). |
 | `POST /v1/sessions/{id}/restart` | Restart now: a fresh PI process, in a new sandbox if the current one is out of date. `{"agent": {"version": "latest"}}` moves it first (reboot to latest). Answers once the worker is up. |
 | `GET /v1/sessions/{id}/logs?tail=` | What explains the session: its lifecycle log and its worker's log. See [Logs](#logs). Never wakes a stopped session. |
 | `POST /v1/sessions/{id}/events` | Send 1 to 50 events. Answers with the events as they were recorded, each with its `seq`. |
 | `GET /v1/sessions/{id}/messages?before=&limit=` | The session as messages, newest page first. See [History](#history). |
 | `GET /v1/sessions/{id}/events?after=&limit=&types=` | The recorded events after a `seq`; `order=desc&before=` for newest first; `types=a,b` to filter. |
-| `GET /v1/sessions/{id}/events/stream?after=&deltas=&view=` | SSE. Replays the events after `after`, then follows live. Each frame's `id` is the event's `seq`, so `Last-Event-ID` resumes a dropped stream exactly. `deltas=true` adds `agent.message_delta` text chunks, which are streamed but never recorded. `view=messages` streams whole messages instead (see [History](#history)). |
+| `GET /v1/sessions/{id}/events/stream?after=&deltas=&view=` | SSE. Replays the events after `after`, then follows live. Each frame's `id` is the event's `seq`, so `Last-Event-ID` resumes a dropped stream exactly. `deltas=true` adds `agent.message_delta` and `agent.thinking_delta` text chunks, which are streamed but never recorded. `view=messages` streams whole messages instead (see [History](#history)). |
 | `POST /v1/sessions/{id}/blobs`, `GET /v1/sessions/{id}/blobs/{blob}` | Large content by reference. See [Large content](#large-content). |
 | `POST /v1/sessions/{id}/stop` | Stops the sandbox. The volumes stay. The next request starts it again. |
 | `DELETE /v1/sessions/{id}` | Deletes the sandbox, both volumes and the journaled history. The session is `deleting` until all of it is gone; a failed teardown keeps it `deleting` with the error, and the same call retries it. |
@@ -166,8 +192,8 @@ You send:
 
 | Event | Fields |
 |---|---|
-| `user.message` | `content`: text blocks `{type: "text", text}` and image blocks: `{type: "image", data, mime_type}` (inline base64), `{type: "image", blob}` (uploaded first) or `{type: "image", path}` (a file in the session). A message sent while the agent is running steers the current run. |
-| `user.interrupt` | Stops the current run. |
+| `user.message` | `content`: text blocks `{type: "text", text}` and image blocks: `{type: "image", data, mime_type}` (inline base64), `{type: "image", blob}` (uploaded first) or `{type: "image", path}` (a file in the session). A message sent while the agent is running steers the current run. Optional `client_id`: your own id for it. The same id again is answered with the event it was recorded as and never run twice, so a send can be retried safely, after a restart too. |
+| `user.interrupt` | Stops the current run. Answered at once; `session.status_idle` says when the run is over. |
 | `user.tool_confirmation` | `tool_use_id`, `result` (`allow` or `deny`), optional `deny_message`. |
 | `user.custom_tool_result` | `custom_tool_use_id`, `content` (as in `user.message`), optional `is_error`. |
 
@@ -182,6 +208,7 @@ The session records:
 | `agent.tool_use`, `agent.tool_result` | A tool call with `evaluated_permission` (`allow` or `ask`), and its result. |
 | `agent.custom_tool_use` | A custom tool call for your client to run. |
 | `span.model_request_end` | The model and its token usage. |
+| `session.forked` | The first event of a fork's own: every event before it is the history it came with. |
 | `session.error` | A run failed. The message says why. |
 
 Every recorded event has an `id`, a `seq` (1, 2, 3… with no gaps) and `processed_at`. Recorded content never holds bytes: an image is `{type: "image", blob, mime_type, size}`, and a text over 256 kB is a 16 kB preview with `truncated: true`, `blob` and `size`.
@@ -279,6 +306,7 @@ Each time a session comes back on another agent version or worker release, its e
 | `created`, `volumes_created`, `ready`, `provision_failed` | The session's start, with timings and the error if it failed. |
 | `woke`, `sandbox_built`, `wake_failed` | A stopped session coming back. `sandbox_built` says why a new sandbox was made: `first`, `gone`, `broken`, `would_not_start`, `outdated`. |
 | `version_moved`, `auto_update_deferred`, `version_policy` | Version changes, `by` `request`, `auto` or `restart`; a deferred move says why. |
+| `forked`, `overrides_changed` | A fork, with the volume versions it was made at; a change of model, secrets or instructions. |
 | `restarted`, `stopped`, `deleted` | The calls of the same name. |
 
 The worker's log lives on the state volume (`/state/logs/worker.log`, capped at 5 MB, one previous file kept), so it reaches back past sandboxes that were replaced. It records what happened: boots, extension installs, every recorded event with tool durations, requests, refusals, errors. It never records message text, tool input or output, or credentials. When the worker cannot answer, `worker.source` is `sandbox`: the sandbox's own log of the worker's output.
@@ -302,7 +330,7 @@ Both volumes are ordinary [volumes](volumes.md) in your organization. While the 
 
 ## Limits
 
-- 200 sessions per organization at a time.
+- 200 sessions running per organization at a time. Stopped sessions do not count; each still holds two volumes.
 - One `bash` call runs at most 80 s.
 - Images in `user.message` are PNG, JPEG, GIF or WebP: inline up to 10 MB each, as a blob up to 50 MB.
 - One `POST /events` carries up to 25 MB; a blob up to 50 MB; a file through the files API up to 100 MB.

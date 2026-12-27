@@ -20,7 +20,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 import { __setConfigValueForTest } from '../config';
 import { decrypt } from '../secrets';
 import { agentsRoute, agentWorkerRoute, sessionsRoute } from '../api/agents';
-import { LocalProvisioner } from './provisioner';
+import { LocalProvisioner, ProvisionError } from './provisioner';
 import { setProvisionerForTests } from './service';
 
 const pg = intPg(2);
@@ -629,4 +629,149 @@ describe('Platinum Agents, end to end', () => {
       __setConfigValueForTest('flags.agents_enabled', true);
     }
   });
+});
+
+describe('a session of its own: overrides, start, client ids, fork', () => {
+  let agentId = '';
+  const bashOut = async (id: string, command: string) => {
+    const from = await lastSeq(id);
+    expect((await say(id, `/bash ${command}`)).status).toBe(200);
+    const seen = await streamUntil(id, from, idleWith('end_turn'));
+    return seen.find((e) => e.type === 'agent.message').content[0].text as string;
+  };
+
+  dbTest('one agent serves many sessions: each has its own variables, model and instructions', async () => {
+    const a = await call('POST', '/v1/agents', { name: 'shared', model: { provider: 'anthropic', id: 'claude-x' }, system: 'Base.' });
+    agentId = a.body.id;
+    const made = await call('POST', '/v1/sessions', {
+      agent: agentId, model: { provider: 'platinum-test', id: 'scripted' }, instructions: 'Project rules.', env: { PROJECT: 'alpha-secret', REGION: 'eu' },
+    });
+    expect(made.status).toBe(201);
+    expect(made.body).toMatchObject({ env_names: ['PROJECT', 'REGION'], overrides: { instructions: 'Project rules.', model: { provider: 'platinum-test' } }, forked_from: null });
+    expect(JSON.stringify(made.body)).not.toContain('alpha-secret');
+    const id = made.body.id;
+    expect(await bashOut(id, 'echo $PROJECT-$REGION')).toBe('done: alpha-secret-eu');
+    // At rest the values are ciphertext, and the worker gets agent + session text.
+    const [row] = await pg`SELECT env_enc::text AS env, worker_token_enc FROM agent_sessions WHERE id = ${id}`;
+    expect(row.env).not.toContain('alpha-secret');
+    const boot = await fetch(`${base}/agent-worker/v1/boot`, { headers: { authorization: `Bearer ${decrypt(row.worker_token_enc)}` } }).then((r) => r.json()) as any;
+    expect(boot.agent.system).toBe('Base.\n\nProject rules.');
+    // Changed on a live worker, without a restart.
+    const before = (await call('GET', `/v1/sessions/${id}`)).body.resources.sandbox_id;
+    const upd = await call('POST', `/v1/sessions/${id}`, { env: { PROJECT: 'beta', REGION: null } });
+    expect(upd.body.env_names).toEqual(['PROJECT']);
+    expect(await bashOut(id, 'echo $PROJECT-$REGION')).toBe('done: beta-');
+    expect((await call('GET', `/v1/sessions/${id}`)).body.resources.sandbox_id).toBe(before);
+    // Back to the agent's own model, which this session then boots with.
+    const back = await call('POST', `/v1/sessions/${id}`, { model: null });
+    expect(back.body).toMatchObject({ overrides: { instructions: 'Project rules.' }, worker_status: 'stopped' });
+    expect((await call('DELETE', `/v1/sessions/${id}`)).status).toBe(204);
+  }, 60_000);
+
+  dbTest("variables that would reach past the agent's user are refused", async () => {
+    for (const name of ['PT_AGENT_TOKEN', 'PI_WORKER_PORT', 'LD_PRELOAD', 'HOME', '1BAD']) {
+      const r = await call('POST', '/v1/sessions', { agent: agentId, env: { [name]: 'x' } });
+      expect([name, r.status]).toEqual([name, 400]);
+    }
+  });
+
+  dbTest('a message sent again under its client_id runs once, and start brings a stopped session up without cutting anything', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    const send = () => call('POST', `/v1/sessions/${s.id}/events`, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'hi' }], client_id: 'c-1' }] });
+    const first = await send();
+    await streamUntil(s.id, 0, idleWith('end_turn'));
+    await call('POST', `/v1/sessions/${s.id}/stop`);
+    const up = await call('POST', `/v1/sessions/${s.id}/start`);
+    expect(up.body).toMatchObject({ worker_status: 'ready', status: 'idle' });
+    expect((await send()).body.data).toEqual(first.body.data);
+    const box = up.body.resources.sandbox_id;
+    expect((await call('POST', `/v1/sessions/${s.id}/start`)).body.resources.sandbox_id).toBe(box);
+    const events = (await call('GET', `/v1/sessions/${s.id}/events?limit=1000`)).body.data;
+    expect(events.filter((e: any) => e.type === 'user.message')).toHaveLength(1);
+    expect(events.filter((e: any) => e.type === 'agent.message')).toHaveLength(1);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a fork has the transcript, the files, the history and the blobs, then goes its own way and outlives its source', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, title: 'main', model: { provider: 'platinum-test', id: 'scripted' }, env: { WHO: 'source' }, metadata: { k: 'v' } });
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    await call('POST', `/v1/sessions/${s.id}/events`, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'look' }, { type: 'image', data: png.toString('base64'), mime_type: 'image/png' }] }] });
+    await streamUntil(s.id, 0, idleWith('end_turn'));
+    await bashOut(s.id, 'echo shared > note.txt');
+    const at = await lastSeq(s.id);
+
+    const forked = await call('POST', `/v1/sessions/${s.id}/fork`, { title: 'try B', env: { WHO: 'fork' }, metadata: { b: '1' } });
+    expect(forked.status).toBe(201);
+    const f = forked.body;
+    expect(f).toMatchObject({ title: 'try B', metadata: { k: 'v', b: '1' }, forked_from: { session_id: s.id, at_seq: at }, last_event_seq: at });
+    expect(f.resources.state_volume_id).not.toBe(s.resources.state_volume_id);
+
+    expect(await bashOut(f.id, 'cat note.txt; echo $WHO')).toBe('done: shared');
+    await bashOut(f.id, 'echo changed > note.txt');
+    expect(await bashOut(s.id, 'cat note.txt')).toBe('done: shared');
+
+    const src = (await call('GET', `/v1/sessions/${s.id}/events?limit=1000`)).body.data;
+    const own = (await call('GET', `/v1/sessions/${f.id}/events?limit=1000`)).body.data;
+    expect(own.slice(0, at)).toEqual(src.slice(0, at));
+    expect(own[at]).toMatchObject({ type: 'session.forked', session_id: f.id, from: { session_id: s.id, at_seq: at } });
+    expect(JSON.stringify(src)).not.toContain('session.forked');
+
+    // The blob's bytes are shared: the fork still reads them once its source is deleted.
+    const blob = src.find((e: any) => e.type === 'user.message').content.find((c: any) => c.type === 'image').blob;
+    expect((await call('DELETE', `/v1/sessions/${s.id}`)).status).toBe(204);
+    await call('POST', `/v1/sessions/${f.id}/stop`);
+    const img = await fetch(`${base}/v1/sessions/${f.id}/blobs/${blob}`);
+    expect(Buffer.from(await img.arrayBuffer()).equals(png)).toBe(true);
+    // A stopped session forks too, with nothing started.
+    const g = await call('POST', `/v1/sessions/${f.id}/fork`);
+    expect(g.status).toBe(201);
+    expect(await bashOut(g.body.id, 'cat note.txt')).toBe('done: changed');
+    await call('DELETE', `/v1/sessions/${g.body.id}`);
+    await call('DELETE', `/v1/sessions/${f.id}`);
+    expect((await pg`SELECT count(*)::int AS n FROM agent_session_blobs WHERE session_id IN (${s.id}, ${f.id}, ${g.body.id})`)[0].n).toBe(0);
+  }, 90_000);
+
+  dbTest('a session that is running a turn is not forked', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await say(s.id, '/sleep 20000');
+    await streamUntil(s.id, 0, (e) => e.type === 'session.status_running');
+    const r = await call('POST', `/v1/sessions/${s.id}/fork`);
+    expect([r.status, r.body.code]).toEqual([409, 'session_busy']);
+    expect((await pg`SELECT count(*)::int AS n FROM agent_sessions WHERE forked_from->>'session_id' = ${s.id}`)[0].n).toBe(0);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a fork whose volumes cannot be made leaves nothing behind, and its source works on', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await bashOut(s.id, 'echo one');
+    const real = local.forkVolumes;
+    local.forkVolumes = async () => { throw new ProvisionError('volume limit', 403, 'quota_exceeded'); };
+    try {
+      const r = await call('POST', `/v1/sessions/${s.id}/fork`);
+      expect([r.status, r.body.code]).toEqual([403, 'quota_exceeded']);
+    } finally { local.forkVolumes = real; }
+    const rows = await pg`SELECT id, status, deleted_at FROM agent_sessions WHERE forked_from->>'session_id' = ${s.id}`;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe('deleted');
+    expect((await pg`SELECT count(*)::int AS n FROM agent_session_events WHERE session_id = ${rows[0].id}`)[0].n).toBe(0);
+    expect(await bashOut(s.id, 'echo two')).toBe('done: two');
+    expect((await call('POST', `/v1/sessions/${s.id}/fork`)).status).toBe(201);
+    for (const f of await pg`SELECT id FROM agent_sessions WHERE deleted_at IS NULL AND forked_from->>'session_id' = ${s.id}`) await call('DELETE', `/v1/sessions/${f.id}`);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('stopped sessions do not count toward the limit', async () => {
+    const mk = (status: string) => pg`INSERT INTO agent_sessions (id, org_id, agent_id, agent_version, status, worker_token_hash, worker_token_enc)
+      SELECT 'ses_cap_' || ${status} || i, ${orgId}, ${agentId}, 1, ${status}, 'cap-' || ${status} || i, '{"n":"","c":""}'::jsonb FROM generate_series(1, 200) i`;
+    try {
+      await mk('stopped');
+      const ok = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+      expect(ok.status).toBe(201);
+      await streamUntil(ok.body.id, 0, () => true, 3000).catch(() => {});
+      await call('DELETE', `/v1/sessions/${ok.body.id}`);
+      await mk('provisioning');
+      const full = await call('POST', '/v1/sessions', { agent: agentId });
+      expect([full.status, full.body.code]).toEqual([409, 'session_limit']);
+    } finally { await pg`DELETE FROM agent_sessions WHERE id LIKE 'ses_cap_%'`; }
+  }, 60_000);
 });

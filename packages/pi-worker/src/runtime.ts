@@ -32,6 +32,7 @@ import {
   COMPUTER_TOOLS,
   type AgentConfig,
   type BuiltinToolName,
+  type SessionEvent,
   type ContentBlock,
   type ImageBlock,
   type InputBlock,
@@ -102,6 +103,8 @@ export class WorkerRuntime {
   private readonly customResults = new Map<string, Waiter>();
   private readonly customTools: Map<string, CustomToolConfig>;
   private readonly policies: Map<string, PermissionPolicy>;
+  /** User messages by the client's own id: a message sent again is answered, not run again. */
+  private readonly byClientId = new Map<string, SessionEvent>();
 
   constructor(private readonly opts: RuntimeOptions) {
     this.agent = opts.boot.agent;
@@ -109,10 +112,18 @@ export class WorkerRuntime {
     this.blobs = new BlobStore(opts.stateDir);
     this.logger = opts.logger ?? new WorkerLog(opts.stateDir, true);
     this.log.subscribe((e) => this.logger.sessionEvent(e));
-    for (const e of this.log.list(0, Number.MAX_SAFE_INTEGER)) this.messages.apply(e);
+    for (const e of this.log.list(0, Number.MAX_SAFE_INTEGER)) { this.messages.apply(e); this.remember(e); }
     this.log.subscribe((e) => { if ('seq' in e) this.messages.apply(e); });
     this.customTools = new Map(this.agent.tools.filter((t): t is CustomToolConfig => t.type === 'custom').map((t) => [t.name, t]));
     this.policies = new Map();
+    this.setEnv(opts.boot.env ?? {});
+  }
+
+  /** The session's own variables, for commands started from now on. */
+  setEnv(env: Record<string, string>) { this.opts.computer?.setEnv(env); }
+
+  private remember(e: SessionEvent) {
+    if (e.type === 'user.message' && e.client_id) this.byClientId.set(e.client_id, e);
   }
 
   get status(): SessionStatus {
@@ -136,6 +147,13 @@ export class WorkerRuntime {
         (lastStatus.type === 'session.status_idle' && lastStatus.stop_reason.type === 'requires_action'))) {
       this.log.append({ type: 'session.status_rescheduled', reason: 'the worker restarted during a run' });
       this.log.append({ type: 'session.status_idle', stop_reason: { type: 'interrupted' } });
+    }
+
+    // A fork's first boot: its history so far is the other session's.
+    const fork = this.opts.boot.forked_from;
+    const sessionId = this.opts.boot.session_id;
+    if (fork && !this.log.list(0, Number.MAX_SAFE_INTEGER).some((e) => e.type === 'session.forked' && e.session_id === sessionId)) {
+      this.log.append({ type: 'session.forked', session_id: sessionId, from: { session_id: fork.session_id, at_seq: this.log.lastSeq } });
     }
 
     // The last boot's agent version and worker release: a change is part of the session's story.
@@ -390,6 +408,10 @@ export class WorkerRuntime {
       this.log.emitDelta({ type: 'agent.message_delta', delta: e.assistantMessageEvent.delta });
       return;
     }
+    if (e.type === 'message_update' && e.assistantMessageEvent?.type === 'thinking_delta') {
+      this.log.emitDelta({ type: 'agent.thinking_delta', delta: e.assistantMessageEvent.delta });
+      return;
+    }
     if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const msg = e.message;
       for (const c of msg.content ?? []) {
@@ -441,17 +463,22 @@ export class WorkerRuntime {
             // A custom tool whose execute() had not started yet kept only an early result.
             this.confirmations.clear();
             this.customResults.clear();
-            await this.session.abort();
-            // The run is over before anything after the interrupt is applied, so
-            // a message in the same batch starts a new run instead of being
-            // swept up by the old one.
-            await this.drained;
+            // Answered now, not once the run has wound down: a tool can take a
+            // while to die. session.status_idle says when it is over.
+            void this.session.abort().catch((e) => this.logger.error('abort', e));
           }
           break;
         }
         case 'user.message': {
           const recorded = content.get(ev)!;
-          accepted.push(this.log.append({ type: 'user.message', content: recorded }));
+          // An interrupted run is over before a message after it is applied, so
+          // the message starts a new run instead of being swept up by the old one.
+          while (this.running && this.interrupted) await this.drained;
+          const sent = ev.client_id ? this.byClientId.get(ev.client_id) : undefined;
+          if (sent) { accepted.push(sent); break; }
+          const event = this.log.append({ type: 'user.message', content: recorded, ...(ev.client_id ? { client_id: ev.client_id } : {}) });
+          this.remember(event);
+          accepted.push(event);
           const msg = this.forModel(recorded);
           if (this.running && this.session.isStreaming) await this.session.steer(msg.text, msg.images);
           else { this.inbox.push(msg); if (!this.running) this.drained = this.drain(); }
