@@ -256,9 +256,20 @@ configure_pending() {
 # every spare kernel was gone, so those stop here with dpkg's own words instead.
 enospc() { grep -qiE 'No space left on device|not enough (free )?space' <<< "$CONF_OUT"; }
 
+# A package whose dependency was never installed (a .deb put in with dpkg -i): apt
+# adds what is missing. It may not remove anything. --ignore-hold: the pinned
+# kernel's packages are held, and a hold stops apt from completing them.
+repair_dependencies() {
+  grep -q 'dependency problems' <<< "$CONF_OUT" || return 1
+  log "a dependency is missing — apt-get install --fix-broken"
+  apt-get update -qq || true
+  apt-get install -y -q --fix-broken --ignore-hold --no-remove || return 1
+  configure_pending
+}
+
 if dpkg_pending; then
   log "dpkg has unfinished work — dpkg --configure -a"
-  if ! configure_pending; then
+  if ! configure_pending && ! repair_dependencies; then
     if ! enospc; then
       echo "[boot-preflight] FATAL: dpkg --configure -a failed for a reason other than /boot space — nothing more was removed" >&2
       echo "[boot-preflight]   dpkg said: $(printf '%s\n' "$CONF_OUT" | grep -iE 'error|lock|conffile' | head -3 | tr '\n' ' ')" >&2

@@ -280,6 +280,17 @@ describe('cancel and delete', () => {
     });
   }
 
+  dbTest('a delete is audited once, and a second one finds no app', async () => {
+    const a = await rig.create('web:1', 'audited');
+    await rig.ended(a.d);
+    const first = await rig.call('DELETE', `/${a.id}`);
+    const second = await rig.call('DELETE', `/${a.id}`);
+    expect([first, second]).toMatchObject([{ status: 200, body: { id: a.id, state: 'deleted' } }, { status: 404, body: { error: 'app not found' } }]);
+    expect((await pg`SELECT resource_type, status FROM audit_events WHERE resource_id = ${a.id} AND action = 'app.delete'`).map((e) => ({ ...e })))
+      .toEqual([{ resource_type: 'app', status: 'ok' }]);
+    await rig.settled(a.id);
+  });
+
   dbTest('an app deleted while a step cleans up its old release leaves no template', async () => {
     const { __setAppsPauseForTests } = await import('./worker');
     let reached!: () => void, go!: () => void;

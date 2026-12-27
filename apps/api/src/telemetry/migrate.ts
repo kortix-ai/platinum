@@ -41,6 +41,7 @@ export async function migrateStore(o: MigrateOptions): Promise<number[]> {
   // The files say telemetry_reader and telemetry_writer. A role belongs to the whole server, so each database has its
   // own two: a login of one store on a server reads nothing of another.
   const READER = `${database}_reader`, WRITER = `${database}_writer`;
+  if ([ownerName, reader.user, writer.user].some((u) => u === READER || u === WRITER)) throw new Error(`no login may be called ${READER} or ${WRITER}: those are the names of the roles`);
   const files = schemaFiles(o.dir).map((f) => ({ ...f, statements: f.statements.map((s) => s.replace(/\btelemetry_(reader|writer)\b/g, `${database}_$1`)) }));
 
   // Not through the connection's own database: it may not exist yet.
@@ -57,14 +58,19 @@ export async function migrateStore(o: MigrateOptions): Promise<number[]> {
   }
 
   await owner(`CREATE ROLE IF NOT EXISTS ${READER}, ${WRITER}`);
-  // What the self-test and both logins need beside the tables of the files.
-  const extra = [`GRANT SELECT ON ${VERSION_TABLE} TO ${READER}`, `GRANT SELECT ON ${VERSION_TABLE} TO ${WRITER}`, `GRANT SHOW ROW POLICIES ON ${database}.* TO ${READER}`];
-  for (const s of extra) await owner(s);
+  // Control planes read the store and test it meanwhile. Any right on a table shows it to them, so a new one gets its
+  // rights last, when its policy and test rows are there, and none is given on the whole database.
   const todo = files.filter((f) => !known.has(f.version));
   for (const f of todo) {
     log(`applying ${f.name}`);
-    for (const s of f.statements) await owner(s);
+    const rights = f.statements.filter((s) => s.startsWith('GRANT '));
+    for (const s of f.statements) if (!rights.includes(s)) await owner(s);
+    await addTestRows(owner, f.tables);
+    for (const s of rights) await owner(s);
   }
+  // What the self-test and both logins need beside the rights in the files.
+  const extra = [`GRANT SELECT ON ${VERSION_TABLE} TO ${READER}`, `GRANT SELECT ON ${VERSION_TABLE} TO ${WRITER}`, ...files.flatMap((f) => f.tables).map((t) => `GRANT SHOW ROW POLICIES ON ${t} TO ${READER}`)];
+  for (const s of extra) await owner(s);
   await login(owner, o.readUrl, READER, o.signal);
   await login(owner, o.writeUrl, WRITER, o.signal);
   await verify(owner, o, files);
@@ -104,20 +110,25 @@ async function login(owner: Owner, url: string, role: string, signal?: AbortSign
   await owner(`ALTER USER ${name} DEFAULT ROLE ${role}`);
 }
 
+/** The two rows the self-test asks for, where they are not there yet. */
+async function addTestRows(owner: Owner, tables: string[]): Promise<void> {
+  for (const t of tables) {
+    const time = /^toDate\((\w+)\)$/.exec((await owner(`SELECT partition_key FROM system.tables WHERE database = currentDatabase() AND name = '${t}' FORMAT TSVRaw`)).trim())?.[1];
+    if (!time) throw new Error(`${t} is not partitioned by the day of a time`);
+    await owner(`INSERT INTO ${t} (org_id, app_id, ${time}) SELECT org, '', '${TEST_DAY} 00:00:00' FROM (SELECT arrayJoin(['${TEST_ORGS.join("', '")}']) AS org) WHERE org NOT IN (SELECT org_id FROM ${t} WHERE _partition_id = '${TEST_DAY.replaceAll('-', '')}')`);
+  }
+}
+
 /** Everything the files make is there, does its job, and keeps orgs apart. */
 async function verify(owner: Owner, o: MigrateOptions, files: SchemaFile[]): Promise<void> {
   const want = files.flatMap((f) => f.tables);
-  const has = new Map((await owner(`SELECT name, partition_key FROM system.tables WHERE database = currentDatabase() FORMAT TSVRaw`)).split('\n').filter(Boolean).map((l) => l.split('\t') as [string, string]));
-  const gone = want.filter((t) => !has.has(t));
+  const has = (await owner(`SELECT name FROM system.tables WHERE database = currentDatabase() FORMAT TSVRaw`)).split('\n');
+  const gone = want.filter((t) => !has.includes(t));
   if (gone.length) throw new Error(`the store has no table ${gone.join(', ')}`);
 
   let t = await selfTest(o.readUrl, o.signal);
   if (t.missing.length) {
-    for (const table of t.missing) {
-      const time = /^toDate\((\w+)\)$/.exec(has.get(table) ?? '')?.[1];
-      if (!time) throw new Error(`${table} is not partitioned by the day of a time`);
-      await owner(`INSERT INTO ${table} (org_id, app_id, ${time}) VALUES ${TEST_ORGS.map((org) => `('${org}', '', '${TEST_DAY} 00:00:00')`).join(', ')}`);
-    }
+    await addTestRows(owner, t.missing);
     t = await selfTest(o.readUrl, o.signal);
   }
   if (!t.ok) throw new Error(`the store failed its self-test: ${t.reason}`);

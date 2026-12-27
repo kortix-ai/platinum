@@ -206,6 +206,27 @@ describe('a store that does not keep orgs apart is read by nobody', () => {
     await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id') TO ${store.reader}`);
     await on();
   });
+  storeTest('a policy that is changed or joined by another after the proof: no answer is given out', async () => {
+    const ask = () => query(A, 'app_usage', { app: 'app_1', since: new Date(Date.now() - 3600_000), until: new Date(Date.now() + 60_000) });
+    const back = `ALTER ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id')`;
+    // All of them leave the test rows alone, so only a policy's text tells.
+    for (const [change, undo] of [
+      [`ALTER ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id') OR app_id != ''`, back],
+      [`ALTER ROW POLICY one_org ON app_usage AS RESTRICTIVE`, `${back} AS PERMISSIVE`],
+      [`CREATE ROW POLICY more ON app_usage USING app_id != '' TO ${new URL(store.readUrl).username}`, 'DROP ROW POLICY more ON app_usage'],
+      [`CREATE ROW POLICY more ON ${store.database}.* USING app_id != '' TO ${store.reader}`, `DROP ROW POLICY more ON ${store.database}.*`],
+    ] as const) {
+      await on();
+      expect(await ask()).toHaveLength(1);
+      await store.owner(change);
+      expect([change, telemetryStatus().ready]).toEqual([change, true]);
+      expect([change, await ask().then(() => 'answered', (e) => e.name)]).toEqual([change, 'TelemetryUnavailable']);
+      await proveStore();
+      expect(telemetryStatus().ready).toBe(false);
+      await store.owner(undo);
+    }
+    await on();
+  });
   storeTest('the read URL names the owner', async () => {
     const t = await selfTest(store.ownerUrl);
     expect(t.ok).toBe(false);

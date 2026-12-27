@@ -1,0 +1,172 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "prefault-sched-idle",
+ "pr": 5009,
+ "commit": "53e1d6dbc24f8e2b0b700f16f81acf129aed4be8",
+ "claim": "With PT_PREFAULT_SCHED_IDLE=1 a restore's uffd-prefault threads run at SCHED_IDLE; that switch on the Prod OVH host cut 100-burst time to ready p50 1170.5 -> 993.5 ms.",
+ "metrics": [
+  {
+   "name": "Prod OVH host time to ready in 100-bursts (mean of 2 burst p50s per arm): uffd-prefault SCHED_OTHER vs SCHED_IDLE",
+   "unit": "ms p50",
+   "before": 1170.5,
+   "after": 993.5,
+   "n_before": 98,
+   "n_after": 97,
+   "where": "prod",
+   "source": "bash ~/dev/sbx-bench/bin/idle_prefault_ab_1226.sh (2026-12-26 17:46-18:00Z): per arm, on the OVH us-east host `sudo -n nohup python3 /tmp/idle_prefault.py 90 [dry]` (switches each cloud-hypervisor thread named uffd-prefault to SCHED_IDLE as it appears; dry = the same scan without switching), then `flock -x -w 900 runs/us-runner.lock python3 bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 400`; arms dry, idle, dry, idle; log ~/dev/sbx-bench/runs/idle-prefault-ab-1226.log; per-burst p50 dry 1159 (n 48), idle 934 (n 47), dry 1182 (n 50), idle 1053 (n 50)",
+   "window": "2026-12-26T17:46Z/2026-12-26T18:00Z"
+  },
+  {
+   "name": "The same bursts, OVH host p95: mean of the two bursts' p95 per arm",
+   "unit": "ms p95",
+   "before": 1398,
+   "after": 1232,
+   "n_before": 98,
+   "n_after": 97,
+   "where": "prod",
+   "source": "bash ~/dev/sbx-bench/bin/idle_prefault_ab_1226.sh (2026-12-26 17:46-18:00Z): per arm, on the OVH us-east host `sudo -n nohup python3 /tmp/idle_prefault.py 90 [dry]` (switches each cloud-hypervisor thread named uffd-prefault to SCHED_IDLE as it appears; dry = the same scan without switching), then `flock -x -w 900 runs/us-runner.lock python3 bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 400`; arms dry, idle, dry, idle; log ~/dev/sbx-bench/runs/idle-prefault-ab-1226.log; per-burst p95 dry 1409, idle 1130, dry 1387, idle 1334",
+   "window": "2026-12-26T17:46Z/2026-12-26T18:00Z"
+  },
+  {
+   "name": "Control: us-node1 in the same bursts, untouched in every arm, mean of the bursts' p50 during the dry vs the idle arms",
+   "unit": "ms p50",
+   "before": 1080.5,
+   "after": 1058.5,
+   "n_before": 102,
+   "n_after": 103,
+   "where": "prod",
+   "source": "bash ~/dev/sbx-bench/bin/idle_prefault_ab_1226.sh (2026-12-26 17:46-18:00Z): per arm, on the OVH us-east host `sudo -n nohup python3 /tmp/idle_prefault.py 90 [dry]` (switches each cloud-hypervisor thread named uffd-prefault to SCHED_IDLE as it appears; dry = the same scan without switching), then `flock -x -w 900 runs/us-runner.lock python3 bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 400`; arms dry, idle, dry, idle; log ~/dev/sbx-bench/runs/idle-prefault-ab-1226.log; us-node1 per-burst p50 1110 (n 52), 1087 (n 53), 1051 (n 50), 1030 (n 50); 400 of 400 created",
+   "window": "2026-12-26T17:46Z/2026-12-26T18:00Z"
+  },
+  {
+   "name": "Agent code on real CH restores: prefault-thread samples (every 1 ms, /proc policy) at SCHED_IDLE, flag off vs on",
+   "unit": "idle samples",
+   "before": 0,
+   "after": 6952,
+   "n_before": 6853,
+   "n_after": 6976,
+   "where": "local",
+   "source": "the eval's TestPrefaultSchedIdleLive runs (REPS=7; REPS=5 THREADS=2; REPS=5 CPU_MAX='400000 100000'); snapshot: sudo env KERNEL=vmlinux-x86_64 INITRAMFS=init.cpio FILL_MB=1024 RAM_MB=2048 CPUS=4 HOT=65536 python3 prefault_ab.py /var/tmp/pfidle 0 new=ch-new:1 (CH patches 0001-0014, the #4938 local KVM harness); on arm: 6952 of 6976 samples at SCHED_IDLE, the rest taken before the switch; off arm: 0"
+  },
+  {
+   "name": "Local KVM restore to CH's 'prefault done', 4 vCPU/2 GiB guest, 65,536-page list, 1 thread: flag off vs on",
+   "unit": "ms p50",
+   "before": 870.6,
+   "after": 892.6,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "local",
+   "source": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test -c -o ha.test . && sudo env PT_PREFAULT_IDLE_LIVE=1 PT_PREFAULT_IDLE_LIVE_CH=/var/tmp/pfmt/ch-new PT_PREFAULT_IDLE_LIVE_SNAP=/var/tmp/pfidle/snap PT_PREFAULT_IDLE_LIVE_HOT=/var/tmp/pfidle/memory-hot PT_PREFAULT_IDLE_LIVE_REPS=7 ./ha.test -test.run TestPrefaultSchedIdleLive -test.v; off [866.9, 870.6, 825.8, 851.7, 907.9, 912.5, 870.8], on [928.6, 908.8, 948.6, 892.6, 883.9, 878.2, 874.1]: SCHED_IDLE's own cost on a machine with free CPUs"
+  },
+  {
+   "name": "The same with two prefault threads (CH 0014, uffd-prefault and uffd-prefault-1): flag off vs on",
+   "unit": "ms p50",
+   "before": 495.1,
+   "after": 497.9,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "local",
+   "source": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test -c -o ha.test . && sudo env PT_PREFAULT_IDLE_LIVE=1 PT_PREFAULT_IDLE_LIVE_CH=/var/tmp/pfmt/ch-new PT_PREFAULT_IDLE_LIVE_SNAP=/var/tmp/pfidle/snap PT_PREFAULT_IDLE_LIVE_HOT=/var/tmp/pfidle/memory-hot PT_PREFAULT_IDLE_LIVE_REPS=5 PT_PREFAULT_IDLE_LIVE_THREADS=2 ./ha.test -test.run TestPrefaultSchedIdleLive -test.v; threads sampled ['uffd-prefault', 'uffd-prefault-1']"
+  },
+  {
+   "name": "Restores whose snapshot gate found the prefault at SCHED_IDLE, put it back and confirmed it",
+   "unit": "restores",
+   "after": 17,
+   "n": 17,
+   "where": "local",
+   "source": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test -c -o ha.test . && sudo env PT_PREFAULT_IDLE_LIVE=1 PT_PREFAULT_IDLE_LIVE_CH=/var/tmp/pfmt/ch-new PT_PREFAULT_IDLE_LIVE_SNAP=/var/tmp/pfidle/snap PT_PREFAULT_IDLE_LIVE_HOT=/var/tmp/pfidle/memory-hot PT_PREFAULT_IDLE_LIVE_REPS=7 ./ha.test -test.run TestPrefaultSchedIdleLive -test.v (gate arm of all three runs; no SCHED_IDLE sample after the gate returned)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/prefault_sched_idle_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=2 -run 'TestIsPrefaultThread|TestPrefaultSchedIdle|PutsAnIdlePrefault|TestPrefaultSchedNormal|TestPrefaultThreadsNormal|TestOrphanDeferral|TestSweepPrefaultSchedIdle' ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Each piece removed fails a test: no kill-gate put-back, TestKillGatePutsAnIdlePrefaultBackBeforeItWaits 'outcome \"timeout\", want \"confirmed\"'; no snapshot-gate put-back, the Snapshot one 'not confirmed after 2.0s'; uffd-handler written off, CatchesAThreadBeforeItNamesItself; no bound, WatchIsBounded; no switch or no end, SwitchesOnlyItsCHsPrefaultThreads"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/prefault_sched_idle_linux_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test -race -run TestLinuxThreadSchedSwitchesARealThread ./cmd/host-agent/ (also as root: the put-back half)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/prefault_sched_idle_live_linux_test.go",
+   "kind": "integration",
+   "command": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test -c -o ha.test . && sudo env PT_PREFAULT_IDLE_LIVE=1 PT_PREFAULT_IDLE_LIVE_CH=/var/tmp/pfmt/ch-new PT_PREFAULT_IDLE_LIVE_SNAP=/var/tmp/pfidle/snap PT_PREFAULT_IDLE_LIVE_HOT=/var/tmp/pfidle/memory-hot PT_PREFAULT_IDLE_LIVE_REPS=7 ./ha.test -test.run TestPrefaultSchedIdleLive -test.v",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "infra/test/deploy-hosts-host-tuning.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/deploy-hosts-host-tuning.test.sh (pass); bash infra/scripts/apply-host-tuning.sh --check",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's apply-host-tuning.sh the row is refused: \"line 1: 'PT_PREFAULT_SCHED_IDLE' is not a host tuning key\" (exit 1)"
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh (31 passed)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without the key in host-install.sh's carry list: FAIL 'PT_PREFAULT_SCHED_IDLE lost on reinstall: HOST<<>>' (30 passed, 1 failed)"
+  },
+  {
+   "id": "verify/giga/checks_lifecycle_prefault_sched_idle.py::lifecycle.prefault_sched_idle",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_lifecycle_prefault_sched_idle (18 pass: the sampler on this kernel against a fake cloud-hypervisor with an idle uffd-prefault thread; the check end to end, flag on and off; LaneOff: the lane's states (off, no restore, nothing sampled, no browsers) pass and never skip)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the check module does not exist. Reading the wrong stat field (37 for 38) FAIL test_reads_the_policy_of_a_real_thread; dropping the never-idle verdict FAIL test_on_but_never_idle_fails; a Skip on no restore FAIL 3 LaneOff tests"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "53e1d6dbc24f8e2b0b700f16f81acf129aed4be8",
+   "detail": "TestPrefaultSchedIdleLive as root on local nested KVM (EPYC PTXP box, no host agent), CH 0001-0014, 51 on-demand restores in 3 runs (uncapped x7, two prefault threads x5, 4-CPU cgroup cap x5), arms off/on/gate interleaved: every restore logged exactly one 'prefault done'; with the flag every prefault thread read SCHED_IDLE once switched and no other CH thread changed policy; every watch ended prefault-ended; the snapshot gate put the threads back and confirmed the prefault each time",
+   "result": "pass",
+   "source": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test -c -o ha.test . && sudo env PT_PREFAULT_IDLE_LIVE=1 PT_PREFAULT_IDLE_LIVE_CH=/var/tmp/pfmt/ch-new PT_PREFAULT_IDLE_LIVE_SNAP=/var/tmp/pfidle/snap PT_PREFAULT_IDLE_LIVE_HOT=/var/tmp/pfidle/memory-hot PT_PREFAULT_IDLE_LIVE_REPS=7 ./ha.test -test.run TestPrefaultSchedIdleLive -test.v"
+  },
+  {
+   "kind": "ci",
+   "commit": "53e1d6dbc24f8e2b0b700f16f81acf129aed4be8",
+   "detail": "On this commit: go build, vet and gofmt clean; go test -race -count=2 -run 'Prefault|KillGate|OrphanSweep|OrphanDeferral|SweepPrefault|LinuxThreadSched|WaitForUFFD' ./cmd/host-agent/; infra/test deploy-hosts-host-tuning and host-install-hardening-carry; verify/giga test_lifecycle_prefault_sched_idle. The whole package is CI's go-host-agent job (the local run was stopped twice by the shared machine's memory guard)",
+   "result": "pass",
+   "source": "local runs on the PR head before push"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "live-dev eval: this agent code on a Dev host",
+   "why": "no ssh to the Dev hosts from the machine this ran on (their key is on the owner's computer, not connected), and Dev runs this code only after merge, with the flag off; the agent code ran against real CH restores on local KVM instead"
+  },
+  {
+   "what": "dynamic test lifecycle.prefault_sched_idle with the flag on, on the lane",
+   "why": "the lane's hosts run without PT_PREFAULT_SCHED_IDLE, so the release gate's run of the check proves the off path; the on path is the local real-CH run and the Prod A/B above"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the per-PR lane stage is off (PR_DYNAMIC_CONTROLLER=off); the release gate runs it on main after merge"
+  },
+  {
+   "what": "Prod time to ready with this agent code",
+   "why": "it needs a host roll and the flag on the OVH host, the owner's call; the Prod numbers above come from the same switch made by a root loop"
+  },
+  {
+   "what": "a guest busy on every vCPU under its scope's cap",
+   "why": "the local guest loops on one of its vCPUs, so the starvation bound and the gates' put-back under real starvation are proven by the unit tests, not by a live run"
+  }
+ ],
+ "rollback": "Remove PT_PREFAULT_SCHED_IDLE from /etc/platinum/host.env (or its infra/host-tuning.tsv row) and restart platinum-host-agent: no new watch starts, and the new agent's start sweep puts any prefault thread still at SCHED_IDLE back. git revert removes the code, the check and the allowlist entry.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/prefault_sched_idle.go",
+  "verify/giga/checks_lifecycle_prefault_sched_idle.py",
+  "infra/scripts/apply-host-tuning.sh"
+ ]
+}
