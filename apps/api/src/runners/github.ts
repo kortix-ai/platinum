@@ -1,15 +1,18 @@
 // Runners: the runner GitHub App (runners.github_app_*), and the few calls the
 // installation flow, repository sync and the controller's runner registration
-// make with it. The HTTP, JWT and OAuth
-// plumbing is github/client.ts, shared with the apps feature's own App.
+// make with it. The HTTP, JWT and OAuth plumbing is github/client.ts, and what
+// reads an installation's repositories is github/repositories.ts: both are
+// shared with the apps feature's own App.
 
 import { cfgString, K } from '../config';
 import { GitHubError, appJwt, callGitHub, findUserInstallation, redeemOAuthCode } from '../github/client';
+import { PAGE, administeredRepoIds as administeredRepoIdsAs, installationRepos as installationReposAs, type GhRepo } from '../github/repositories';
 import type { GhJob } from './jobs';
 
+export { PAGE, type GhRepo };
+
 const UA = 'Platinum-Runners';
-export const PAGE = 100;
-// 50 pages of 100: a repository list longer than 5,000 is refused, never cut.
+/** Pages of an organization's runner groups read at most. */
 const MAX_PAGES = 50;
 
 /** The App can sign as itself: without these every /v1/runners route but the label catalog answers 503. */
@@ -129,11 +132,6 @@ export type GhInstallation = {
   repository_selection?: string;
   suspended_at?: string | null;
 };
-export type GhRepo = {
-  id: number; full_name: string; private: boolean; default_branch?: string;
-  owner?: { id: number; type?: string };
-  permissions?: { admin?: boolean };
-};
 
 /** The installation as the App sees it. Throws GitHubError (404: not an installation of this App). */
 export const getInstallation = (installationId: number): Promise<GhInstallation> =>
@@ -143,37 +141,6 @@ export const getInstallation = (installationId: number): Promise<GhInstallation>
     if (inst?.id !== installationId || typeof inst.account?.login !== 'string' || !inst.account.login) throw new GitHubError(502, "GitHub's answer does not describe the installation");
     return inst;
   });
-
-/**
- * Every repository of a paged list, or a GitHubError: what is not in this list
- * loses its grant (service.ts applyGrant), so part of one is never returned.
- * Every page must count the same total: a repository added or removed while
- * the pages are read moves others across them, and the list is read once more.
- */
-async function paged(path: string, token: string): Promise<GhRepo[]> {
-  const incomplete = (why: string) => new GitHubError(502, `GitHub's list of repositories could not be used: ${why}`);
-  read: for (let again = false; ; again = true) {
-    const out: GhRepo[] = [];
-    let total: number | null = null;
-    for (let page = 1; ; page++) {
-      const r = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`, token);
-      const batch: GhRepo[] = r?.repositories;
-      if (!Array.isArray(batch) || !batch.every((x) => Number.isSafeInteger(x?.id) && typeof x.full_name === 'string')) throw incomplete(`page ${page} has no valid list`);
-      if (!Number.isSafeInteger(r.total_count) || r.total_count < 0) throw incomplete(`page ${page} does not say how many there are`);
-      if (total !== null && r.total_count !== total) {
-        if (again) throw incomplete('it kept changing while it was read');
-        continue read;
-      }
-      total = r.total_count as number;
-      if (total > MAX_PAGES * PAGE) throw incomplete(`it has ${total}, and at most ${MAX_PAGES * PAGE} are read`);
-      out.push(...batch);
-      if (batch.length === PAGE && out.length < total) continue;
-      if (out.length !== total) throw incomplete(`it has ${out.length} of ${total}`);
-      if (new Set(out.map((x) => x.id)).size !== total || new Set(out.map((x) => x.full_name.toLowerCase())).size !== total) throw incomplete('it names one twice');
-      return out;
-    }
-  }
-}
 
 /**
  * Where a repository's REST endpoints are: by GitHub's repository id when it
@@ -188,7 +155,7 @@ export const repoPath = (name: string, id?: number | string | null): string =>
  * the whole list.
  */
 export const installationRepos = (installationId: number): Promise<GhRepo[]> =>
-  inOurWords(async () => paged('/installation/repositories', await installationToken(installationId)));
+  inOurWords(async () => installationReposAs(await installationToken(installationId), UA));
 
 /**
  * A read whose failure is told to people (a link's or a sync's answer, the audit log, the background log): a
@@ -384,11 +351,9 @@ export async function userTokenForCode(code: string): Promise<string | null> {
 export const userCanAccessInstallation = (userToken: string, installationId: number): Promise<boolean> =>
   inOurWords(() => findUserInstallation(userToken, installationId, UA));
 
-/** Ids of the installation's repositories the token's user administers. */
-export async function administeredRepoIds(userToken: string, installationId: number): Promise<Set<number>> {
-  const repos = await inOurWords(() => paged(`/user/installations/${installationId}/repositories`, userToken));
-  return new Set(repos.filter((r) => r.permissions?.admin).map((r) => r.id));
-}
+/** Ids of the installation's repositories the token's user administers. Throws GitHubError. */
+export const administeredRepoIds = (userToken: string, installationId: number): Promise<Set<number>> =>
+  inOurWords(() => administeredRepoIdsAs(userToken, installationId, UA));
 
 /**
  * A completed job's log, as GitHub serves it: GET .../actions/jobs/{id}/logs

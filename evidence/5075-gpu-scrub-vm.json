@@ -1,0 +1,135 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-scrub-vm",
+  "pr": 5075,
+  "commit": "03bd06e44068061c169add94ce437a6813f798e9",
+  "claim": "After a reset, a GPU's memory is overwritten and read back in a VM of the host's own before the GPU is free again; a GPU not proven clear is quarantined. Proven with emulated devices, not a real GPU.",
+  "metrics": [
+    {
+      "name": "install scripts that build the GPU scrub image on a --gpu host",
+      "unit": "scripts",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "installer_builds_gpu_scrub_image of the giga check hosts.gpu_install_command: run 20261227T002706-952ec6 with main's server.ts (6e4008122, before), 20261227T002702-e6388c on 67fdff6dc (after); private control planes"
+    },
+    {
+      "name": "released devices whose memory was written and read back in full before they were free",
+      "unit": "devices",
+      "after": 4,
+      "n_after": 4,
+      "where": "local",
+      "source": "the host agent's own GPU code at 03bd06e44 on a KVM VM (systemd 255, Cloud Hypervisor, four emulated PCI devices on vfio-pci), all four at once; scrub program real, libcuda a stand-in over host memory that gives each device a UUID of its own: 'memory cleared: 70 of 70 MiB written and read back' then 'reset, free', for each"
+    },
+    {
+      "name": "devices without an NVIDIA GPU behind them that the real scrub image let through as free",
+      "unit": "devices",
+      "after": 0,
+      "n_after": 4,
+      "where": "local",
+      "source": "same rig at 67fdff6dc (the image is unchanged since) with the pinned image built there by infra/gpu-scrub/build-image.sh (podman): all four 'quarantined: memory scrub: /modules/nvidia.ko did not load: No such device'"
+    },
+    {
+      "name": "time until a device is free after its agent was killed mid-scrub and started again",
+      "unit": "s",
+      "after": 19,
+      "n_after": 1,
+      "where": "local",
+      "source": "same rig at 0ec35c1e5 (ending the old VM is unchanged since), kill -9 of the agent 4 s into a scrub: the next agent logs 'ending an earlier agent's scrub VM' at 23:45:27 and 'reset, free' at 23:45:46"
+    },
+    {
+      "name": "peak memory of a scrub VM's scope, of the 2560 MiB it may use and the host keeps for it",
+      "unit": "MiB",
+      "after": 2088,
+      "n_after": 20,
+      "where": "local",
+      "source": "memory.peak of each pt-gpu-scrub scope on that rig, highest of 20 VMs in five runs of four at once (2066 to 2088), oom_kill 0: 12 at 03bd06e44 (highest 2086), 8 at 67fdff6dc, where four had the real image and got as far as loading the driver"
+    },
+    {
+      "name": "devices let go of when four devices answer with one card's UUID",
+      "unit": "devices",
+      "after": 1,
+      "n_after": 4,
+      "where": "local",
+      "source": "same rig at 03bd06e44, the stand-in libcuda giving one UUID to all: one 'reset, free', three 'quarantined: memory scrub: the receipt is for GPU-abababab-abab-abab-abab-abababababab, which is 0000:02:00.0'"
+    },
+    {
+      "name": "scrub VMs started on a host whose pt-vms.slice is masked",
+      "unit": "VMs",
+      "after": 0,
+      "n_after": 4,
+      "where": "local",
+      "source": "same rig at 03bd06e44, systemctl mask pt-vms.slice: all four 'quarantined: memory scrub: no scrub VM without a scope to limit its memory and time: pt-vms.slice not loaded' within 2 s, no VM process"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu_install.py::hosts.gpu_install_command",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target r2 --cost light,heavy --match hosts.gpu_install_command",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's server.ts: FAIL, 'the served installer does not build the GPU scrub image: its host would quarantine every GPU'"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/gpu_scrub_vm_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'GPU|CHPerVM|CHUID|Scope|LaunchCH|RateLimits': pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scrub VM's code of 67fdff6dc: TestGPUIsNotScrubbedWithoutAScope fails (free after a VM without limits), TestGPUScrubReceiptIsForThisCard fails (another card's receipt frees the device), TestGPUScrubReceipt fails (no uuid, no ms, no end of line pass). With no scrub call in the reset TestGPUIsScrubbedInAVMBeforeItIsFree fails: already state:free"
+    },
+    {
+      "id": "infra/test/deploy-hosts-gpu-scrub.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/deploy-hosts-gpu-scrub.test.sh: pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's deploy-hosts.sh: 'FAIL: no remote script with the scrub image was sent'; with the binary put in place before the image is built: 'FAIL: the new agent is in place before its image is built'"
+    },
+    {
+      "id": "apps/api/src/installGpuPrep.guards.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/installGpuPrep.guards.test.ts: 5 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with an installer that puts the agent in place first, the --gpu scrub image test fails: a failed image build leaves the new agent on the host"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "67fdff6dc852c4933ebac9d1c8fb3f4445b14b23",
+      "result": "pass",
+      "detail": "Run 20261227T002702-e6388c against a private control plane at this commit (Postgres 16): 1 pass, 0 fail. The served /install.sh builds the scrub image on a --gpu host. No host was installed by it.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target r2 --cost light,heavy --match hosts.gpu_install_command"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a scrub of a real NVIDIA GPU: the driver starting in the scrub VM, the share of a card's memory CUDA hands out, and the time for 24 to 180 GB",
+      "why": "no host with an NVIDIA GPU was available for this work; a card that leaves out over 1 GiB of what CUDA counts, or takes over 60 s, is quarantined"
+    },
+    {
+      "what": "the first receipt of a device after an agent start, against the card's UUID from another source",
+      "why": "without NVIDIA's driver a host has no source for it; that receipt is tied to its card by VFIO alone, as the VM is given one device"
+    },
+    {
+      "what": "a card left in MIG mode, and eight real GPUs let go of at once on a host with little free memory",
+      "why": "both need real GPUs; the test program saw zero visible devices, and four emulated ones at once"
+    },
+    {
+      "what": "tenant B finding none of tenant A's marks (verify/gpu_sandbox_e2e.py)",
+      "why": "it needs a host with a real GPU"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "Dev runs main, not this branch, and no lane has a GPU host; the giga check needs only the operator key there"
+    }
+  ],
+  "rollback": "Revert the PR, or set PT_GPU_SCRUB_CMD on the host, which replaces the scrub VM.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5075"
+  ]
+}
