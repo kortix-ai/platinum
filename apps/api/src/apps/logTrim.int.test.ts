@@ -251,6 +251,8 @@ vmTest('an app that moves or deletes its log and writes on is counted and named,
     return said.mock.calls.flat().find((l) => String(l).startsWith('[apps] logs: ')) as string;
   };
   try {
+    await pass(); await pass();
+    expect(await line()).toContain(', 0 had their log moved or deleted'); // none has one yet
     for (const v of [rotates, moves, deletes, well]) await v.in(`echo one >${APP_LOG}`);
     await pass(); await pass();
     expect(await line()).toContain(', 0 had their log moved or deleted');

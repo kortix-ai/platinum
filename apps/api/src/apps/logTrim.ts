@@ -101,7 +101,7 @@ async function running(): Promise<Vm[]> {
 /** How long one VM's file is, and whether it has to be opened: it may be due for a trim, or be another one than before. */
 async function look(at: Seen): Promise<void> {
   const said = await upkeepInvm<{ ok: boolean; size?: number }>(at.vm.id, { op: 'stat_file', path: APP_LOG }, LOG_TRIM.statMs, at.vm);
-  if (!said.ok) { Object.assign(at, { gone: true, checkAt: 0 }); return; }
+  if (!said.ok) { Object.assign(at, { gone: at.size !== null, checkAt: 0 }); return; } // never there: not written yet
   const size = said.size ?? 0;
   if (!Number.isSafeInteger(size) || size < 0) throw new Error('not a file length');
   if (at.size !== null && size < at.size) at.checkAt = 0;
