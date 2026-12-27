@@ -1,6 +1,6 @@
 // Where a VM's log goes on, for the reader that takes over from another box:
 // written down by the log reader, and asked for by it. Both with the write
-// login, which reads this table of all orgs and no line (clickhouse/0003).
+// login, which reads this table of all orgs and no line (clickhouse/0004).
 import { insert, statement } from './http';
 import type { FeedVm } from './logReader';
 import type { ProgressRow } from './rows';
