@@ -72,6 +72,7 @@ import { gitTokenField } from '../gitToken';
 import { imageRefZ } from '../imageRef';
 import { MAX_STATIC_BUNDLE_BYTES, isForeignUpload, uploadKey, uploadKeyField } from '../apps/siteUpload';
 import { bucketKey } from '../apps/siteStore';
+import { traceRead } from './observe/trace';
 import { tracesList } from './observe/traces';
 import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
@@ -1403,6 +1404,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
 
   .get('/:id/traces', (c) => tracesList(c))
+  .get('/:id/traces/:trace', (c) => traceRead(c))
 
   // CPU, memory and disk of the app's VMs: the samples their hosts already report.
   .get('/:id/metrics', (c) => appMetrics(c))
