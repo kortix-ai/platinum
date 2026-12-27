@@ -44,7 +44,7 @@ The password and the API key are printed once. They are also kept in `/opt/plati
 | `--version` | The image tag: `X.Y.Z`, `edge` or `sha-<12 hex>`. Default: the installed version, else the newest release, else `edge`. |
 | `--sbx-domain` | Turns on preview URLs. See [Domains & TLS](domains-tls.md). |
 | `--console-domain` | Turns on the web console. See [Console](console.md). |
-| `--private-ip` | The address sandbox hosts reach this machine on. Default: the address of the default route. |
+| `--private-ip` | The address sandbox hosts reach this machine on. Default: the private address given in `--domain`, or the address of the default route. |
 | `--no-s3` | Leaves out the bundled object store, when you bring your own. |
 | `--region` | The region the printed host command joins. Default `eu-west`. |
 | `--dir` | Where the repository goes. Default `/opt/platinum`. |

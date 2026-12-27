@@ -455,7 +455,7 @@ export const platform = {
   /** The end of what the app itself printed, or why its VM could not read it; '' when the VM does not answer. */
   async appLog(sandboxId: string, lines = 200): Promise<string> {
     try {
-      return (await readAppLog(sandboxId, lines, 8000)).text;
+      return (await readAppLog(sandboxId, lines, 8000))?.text ?? '';
     } catch (e) { return e instanceof AppLogUnreadable ? `${e.message}\n` : ''; }
   },
 };

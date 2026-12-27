@@ -125,50 +125,54 @@ export function parseLogTail(text: string, n: number): { lines: string[]; trunca
 
 // ── an app's log ────────────────────────────────────────────────────────────
 //
-// It can have a hole at its start: length without content. `tail` asked for more lines than there are after the hole
-// goes on through it and prints it all as NULs, hundreds of MiB for one poll of a dashboard. So a file with a hole is
-// read from its last LOG_WINDOW_BYTES and no further, and the script says so by how it exits. Any other file is read by
-// `tail` as a cell's is.
-export const LOG_WINDOW_BYTES = 4 * 1024 * 1024;
-/** The script's own exits: read from the window only; what is at the path is no file. */
-const LOG_WINDOW_EXIT = 46, LOG_NOT_A_FILE_EXIT = 45;
+// It can be hundreds of MiB with one line in it, or have a hole at its start: length without content, which `tail`
+// reads as NULs. So no more than a window at its end is read, and no line but those asked for is sent: a reply has a
+// limit, and what comes before them could fill it. The script says by how it exits whether that is all there is.
 
-// $r is how the first tail of the pipe ended, which a shell without pipefail does not tell. A guest without `stat` is
-// read whole.
+/** Longest window first. The first is as much as one reply holds; the last goes through whatever its bytes are, at six in a reply for each. */
+export const LOG_WINDOWS = [16 * 1024 * 1024, 2.5 * 1024 * 1024];
+/** The script's own exits: there is more before these lines; they start where the window does; what is at the path is no file. */
+const LOG_MORE_EXIT = 46, LOG_WINDOW_EXIT = 47, LOG_NOT_A_FILE_EXIT = 45;
+
+// tee sends the lines (4) and has them counted (5), which is a pipe where the reply itself can be a socket.
+// $r: how the first three of the pipe ended, which a shell without pipefail does not tell, and how many bytes were sent.
+// The size is taken after that, so a log that grew meanwhile has more. One byte before the window is read with it
+// (appTailArgv): it tells whether the window starts where a line does.
 const APP_TAIL = `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}
 [ -f "$1" ] || { echo "not a regular file" >&2; exit ${LOG_NOT_A_FILE_EXIT}; }
-set -- "$1" "$2" "$3" $(stat -L -c '%s %b' -- "$1" 2>/dev/null)
-if [ "\${4:-0}" -le "$3" ] || [ "$(( \${5:-0} * 512 ))" -ge "$4" ]; then exec tail -n "$2" -- "$1"; fi
 exec 4>&1
-r=$({ { tail -c "$3" -- "$1"; echo "$?" >&3; } | tail -n "$2" >&4; } 3>&1) || exit 1
-[ "$r" = 0 ] || exit 1
-exit ${LOG_WINDOW_EXIT}`;
+r=$({ { tail -c "$3" -- "$1"; echo "$?" >&3; } | { tail -n "$2"; echo "$?" >&3; } | { tee /dev/fd/5 5>&1 >&4; echo "$?" >&3; } | wc -c; } 3>&1)
+set -- "$1" "$3" $r
+[ "$3$4$5" = 000 ] || exit 1
+s=$(stat -L -c %s -- "$1" 2>/dev/null || wc -c <"$1") || exit 1
+[ "$6" -lt "$s" ] || exit 0
+[ "$6" -lt "$2" ] || exit ${LOG_WINDOW_EXIT}
+exit ${LOG_MORE_EXIT}`;
 
-/** As tailArgv, one line more than asked for included. */
-export function appTailArgv(path: string, n: number): string[] {
-  return ['sh', '-c', APP_TAIL, 'pt-logs', path, String(n + 1), String(LOG_WINDOW_BYTES)];
+export function appTailArgv(path: string, n: number, window: number): string[] {
+  return ['sh', '-c', APP_TAIL, 'pt-logs', path, String(n), String(window + 1)];
 }
 
 export interface AppLogEnd {
   /** At most the lines asked for, as printed. */
   text: string;
-  /** The log has more than this: earlier lines, or bytes past the window. */
+  /** The log has more than this: earlier lines, or the start of the first of these. */
   truncated: boolean;
 }
 
 /** What appTailArgv's command answered; null = there is no log. Throws, with why, when it could not be read. */
-export function appLogEnd(r: { exit_code?: number; stdout?: string; stderr?: string; error?: string }, n: number): AppLogEnd | null {
-  if (r.exit_code === LOG_MISSING_EXIT) return null;
-  const window = r.exit_code === LOG_WINDOW_EXIT;
-  if (r.error || (!window && (r.exit_code ?? 0) !== 0)) {
+export function appLogEnd(r: { exit_code?: number; stdout?: string; stderr?: string; error?: string }): AppLogEnd | null {
+  const exit = r.exit_code ?? 0, text = r.stdout ?? '';
+  if (exit === LOG_MISSING_EXIT) return null;
+  if (r.error || (exit !== 0 && exit !== LOG_MORE_EXIT && exit !== LOG_WINDOW_EXIT)) {
     throw new Error(`could not read ${APP_LOG} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr || r.error || '').trim().slice(0, 300)}`);
   }
-  const text = r.stdout ?? '';
-  const lines = text.split('\n');
-  const count = lines.length - (lines.at(-1) === '' ? 1 : 0);
-  if (count > n) return { text: lines.slice(count - n).join('\n'), truncated: true };
-  if (!window) return { text, truncated: false };
-  // Fewer lines than asked for: the first is from where the window starts, which can be the middle of one. When it is
-  // the only one its end is kept, marked, from its first whole word on: half a secret is not found to be taken out.
-  return { text: count > 1 ? lines.slice(1).join('\n') : `…${text.replace(/^\S*\s/, '')}`, truncated: true };
+  if (exit !== LOG_WINDOW_EXIT) return { text, truncated: exit === LOG_MORE_EXIT };
+  // Up to the first newline it is the rest of a line, or nothing at all when that newline is the byte before the window.
+  const line = text.indexOf('\n');
+  if (line >= 0 && line < text.length - 1) return { text: text.slice(line + 1), truncated: true };
+  // The one line there is does not fit. Its end is kept, marked, from its first whole word on: half a secret is not
+  // found to be taken out.
+  const word = text.search(/\s/);
+  return { text: `…${text.slice(word >= 0 && word < text.length - 1 ? word + 1 : 1)}`, truncated: true };
 }
