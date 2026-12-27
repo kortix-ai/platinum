@@ -3,7 +3,7 @@
   "feature": "apps-resource-samples",
   "pr": 5085,
   "commit": "981a5207504dac6f4f814bff20c1beffff54de1b",
-  "claim": "With a telemetry store set, the apps monitor hands over 1 row a minute for each VM that serves an app, with its CPU, memory and disk, and /metrics gives them back: 2 of 2 minutes of a VM in the live check, 0 before.",
+  "claim": "Each minute the CPU, memory and disk of a VM that serves an app go to the telemetry store, and /metrics gives them back: 2 of 2 minutes in the live check, 0 before.",
   "metrics": [
     {
       "name": "rows handed over in one minute for an app with 3 VMs, looked at every 10 s",
