@@ -16,12 +16,13 @@ import (
 	"time"
 )
 
-const goodScrub = `{"ok":true,"version":"` + gpuScrubVersion + `","device":"10de:2330","uuid":"GPU-1","total":85899345920,"free":85362475008,"scrubbed":85358280704,"verified":85358280704,"zeroed":85358280704,"ms":9000}`
+const goodScrub = `{"ok":true,"version":"` + gpuScrubVersion + `","device":"10de:2330","uuid":"GPU-0a1b2c3d-0000-4000-8000-000000000001","total":85899345920,"free":85362475008,"scrubbed":85358280704,"verified":85358280704,"zeroed":85358280704,"ms":9000}`
 
 var realScrubGPUInVM = scrubGPUInVM
 
 // newScrubHost is a GPU host whose hypervisor is a script: it notes its name,
-// arguments and lock, then runs vm. $G is the tree, $BDF the device.
+// arguments and lock, then runs vm. $G is the tree, $BDF the device, $BUS its
+// bus number.
 func newScrubHost(t *testing.T, vm string) *gpuTree {
 	t.Helper()
 	h := newPerVMHarness(t)
@@ -29,13 +30,20 @@ func newScrubHost(t *testing.T, vm string) *gpuTree {
 	g := newGPUTree(t)
 	scrubGPUInVM = realScrubGPUInVM
 	snapshotLaunchState(t)
-	setLaunchMode(launchMode{Reason: "no systemd in a test"})
+	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true})
+	confirm := scopeConfirmMax
+	scopeConfirmMax = 20 * time.Millisecond // a script's program is its shell, never the one looked for
+	t.Cleanup(func() { scopeConfirmMax = confirm })
+	bin := t.TempDir()
+	g.must(os.WriteFile(filepath.Join(bin, "systemd-run"), []byte("#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n"), 0o755))
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	src, _ := fakeCH(t)
 	fakeSetpriv(t, false)
 	fakePrlimit(t, 0)
 	g.must(os.WriteFile(src, []byte(`#!/bin/sh
 G=`+g.root+`
 for a; do case "$a" in path=*/bus/pci/devices/*) BDF=${a##*/} ;; esac; done
+BUS=${BDF#*:}; BUS=${BUS%%:*}
 echo "$0 $*" > $G/ran.$BDF
 readlink /proc/self/fd/3 > $G/lock.$BDF
 cat $G/sys/bus/pci/devices/$BDF/reset > $G/reset-before.$BDF
@@ -48,8 +56,9 @@ cat $G/sys/bus/pci/devices/$BDF/reset > $G/reset-before.$BDF
 
 func (g *gpuTree) read(name string) string { return sysfsString(filepath.Join(g.root, name)) }
 
+// receiptLine prints body as its receipt, with a uuid that is the device's own.
 func receiptLine(body string) string {
-	return `printf '[    2.1] noise\r\n\nPT-GPU-SCRUB %s\r\n' '` + body + "'\n"
+	return `printf '[    2.1] noise\r\n\nPT-GPU-SCRUB %s\r\n' '` + strings.Replace(body, "0a1b2c3d-", "0a1b2c'$BUS'-", 1) + "'\n"
 }
 
 // A released GPU goes reset, scrub VM, reset, free. While the VM runs, nobody can
@@ -68,14 +77,17 @@ func TestGPUIsScrubbedInAVMBeforeItIsFree(t *testing.T) {
 		t.Fatalf("state %s, capacity %d while it is scrubbed", s, gpuCapacity())
 	}
 	uid := 0
-	chUIDs.mu.Lock()
-	for u, r := range chUIDs.recs {
-		if r.Sandbox == "gpu-scrub-"+gpuA && r.PID > 0 {
-			uid = u
+	waitGPU(t, "the scrub VM's user", func() bool {
+		chUIDs.mu.Lock()
+		defer chUIDs.mu.Unlock()
+		for u, r := range chUIDs.recs {
+			if r.Sandbox == "gpu-scrub-"+gpuA && r.PID > 0 {
+				uid = u
+			}
 		}
-	}
-	chUIDs.mu.Unlock()
-	if uid == 0 || !g.canOpen("1", uid) || g.canOpen("1", uid+1) {
+		return uid != 0
+	})
+	if !g.canOpen("1", uid) || g.canOpen("1", uid+1) {
 		t.Fatalf("want the device open to the scrub VM's user (%d) alone", uid)
 	}
 	ran := g.read("ran." + gpuA)
@@ -148,6 +160,68 @@ func TestGPUThatIsNotProvenClearIsQuarantined(t *testing.T) {
 	}
 }
 
+// Without the slice there is no scope, so nothing would cap the VM's memory or end
+// it with no agent there: none is started, whenever the slice goes.
+func TestGPUIsNotScrubbedWithoutAScope(t *testing.T) {
+	for _, m := range []launchMode{{Reason: "systemd-run not on PATH"}, {SystemdRun: true, Reason: "pt-vms.slice not loaded"}} {
+		t.Run(m.Reason, func(t *testing.T) {
+			g := newScrubHost(t, receiptLine(goodScrub))
+			setLaunchMode(m)
+			g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+			startGPUs()
+			waitGPU(t, "settled", func() bool { return gpuStateOf(gpuA) != "resetting" })
+			if why := gpuReport()[0]["why"]; gpuStateOf(gpuA) != "quarantined" || !strings.Contains(why, "no scrub VM without a scope to limit its memory and time: "+m.Reason) {
+				t.Fatalf("%s, why: %s", gpuStateOf(gpuA), why)
+			}
+			if ran := g.read("ran." + gpuA); ran != "" {
+				t.Fatalf("a scrub VM was started without limits: %s", ran)
+			}
+			if argv := gpuScrubCmd("x", []string{"vm"}).Args; argv[0] != "systemd-run" {
+				t.Fatalf("one started as the slice goes has no limits: %v", argv)
+			}
+		})
+	}
+}
+
+// Two cards of one model differ in their uuid alone: a receipt that names another
+// card than the device's, or another device's, clears nothing.
+func TestGPUScrubReceiptIsForThisCard(t *testing.T) {
+	const second = "0000:02:00.0"
+	uuid := func(n int) string { return fmt.Sprintf(`"uuid":"GPU-00000000-0000-4000-8000-%012d"`, n) }
+	receipt := func(n int) string {
+		return receiptLine(strings.Replace(goodScrub, `"uuid":"GPU-0a1b2c3d-0000-4000-8000-000000000001"`, uuid(n), 1))
+	}
+	for name, tc := range map[string]struct{ vm, why string }{
+		"its own again":  {receipt(1), ""},
+		"another card's": {"if [ -e $G/again ]; then\n" + receipt(2) + "else\n" + receipt(1) + "fi\n", "this device was GPU-00000000-0000-4000-8000-000000000001"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newScrubHost(t, tc.vm)
+			g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+			startGPUs()
+			waitGPU(t, "free", func() bool { return gpuStateOf(gpuA) == "free" })
+			claim, _, err := claimGPUs("sbx_a", 1)
+			g.must(err)
+			g.must(os.WriteFile(g.root+"/again", nil, 0o644))
+			releaseGPUs(claim)
+			waitGPU(t, "settled", func() bool { return gpuStateOf(gpuA) != "resetting" })
+			if why := gpuReport()[0]["why"]; (why == "") != (tc.why == "") || !strings.Contains(why, tc.why) {
+				t.Fatalf("%s, why: %q, want %q", gpuStateOf(gpuA), why, tc.why)
+			}
+		})
+	}
+	t.Run("another device's", func(t *testing.T) {
+		g := newScrubHost(t, receipt(1))
+		g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+		g.device(second, "0x030200", "2", "vfio-pci", "flr")
+		startGPUs()
+		waitGPU(t, "settled", func() bool { return gpuStateOf(gpuA) != "resetting" && gpuStateOf(second) != "resetting" })
+		if r := fmt.Sprint(gpuReport()); strings.Count(r, "state:free") != 1 || !strings.Contains(r, "000000000001, which is 0000:0") {
+			t.Fatalf("one card's receipt let go of two devices: %s", r)
+		}
+	})
+}
+
 // An agent that starts beside a scrub VM of the one before it ends that VM, and no
 // sandbox's.
 func TestGPUStartEndsAnOrphanScrubVM(t *testing.T) {
@@ -171,11 +245,17 @@ func TestGPUScrubReceipt(t *testing.T) {
 		{"good", "[ 1.0] nvidia: loading\r\n\n" + line(), ""},
 		{"none", "", "0 receipts"},
 		{"two", line() + line(), "2 receipts"},
-		{"cut short", line()[:80], "unreadable receipt"},
+		{"cut short", line()[:80] + "\n", "unreadable receipt"},
+		{"no end of line", strings.TrimRight(line(), "\r\n"), "the receipt is cut short"},
+		{"no end of line but a return", strings.TrimRight(line(), "\n"), "the receipt is cut short"},
+		{"no uuid in it", line("GPU-0a1b2c3d-0000-4000-8000-000000000001", ""), `uuid is ""`},
+		{"half a uuid", line("-000000000001", ""), "uuid is "},
+		{"more than a uuid", line("-000000000001", "-0000000000012"), "uuid is "},
+		{"no time taken", line(`"ms":9000`, `"ms":0`), "it took 0 ms"},
+		{"a failure without a reason", gpuScrubPrefix + `{"ok":false}` + "\n", "neither that it is ok nor why not"},
 		{"another GPU's", line("10de:2330", "10de:2331"), `the receipt is for a "10de:2331"`},
 		{"not all read back", line(`"verified":85358280704`, `"verified":85356183552`), "does not add up"},
 		{"zeros not all there", line(`"zeroed":85358280704`, `"zeroed":85356183552`), "does not add up"},
-		{"no word of zeros", line(`"zeroed":85358280704,`, ""), "does not add up"},
 		{"another version's", line(gpuScrubVersion, "0123456789abcdef"), `version "0123456789abcdef", this agent wants ` + gpuScrubVersion},
 		{"nothing", line("85358280704", "0"), "does not add up"},
 		{"more than there is", line(`"total":85899345920`, `"total":8589934592`), "does not add up"},
@@ -189,6 +269,27 @@ func TestGPUScrubReceipt(t *testing.T) {
 		_, err := readGPUScrubReceipt(tc.console, "10de:2330")
 		if (err == nil) != (tc.why == "") || err != nil && !strings.Contains(err.Error(), tc.why) {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.why)
+		}
+	}
+	// Each field left out, and each null.
+	for _, field := range []string{"ok", "version", "device", "uuid", "total", "free", "scrubbed", "verified", "zeroed", "ms"} {
+		for _, null := range []bool{false, true} {
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(goodScrub), &fields); err != nil || fields[field] == nil {
+				t.Fatalf("goodScrub has no %q (%v)", field, err)
+			}
+			delete(fields, field)
+			if null {
+				fields[field] = nil
+			}
+			body, _ := json.Marshal(fields)
+			want := fmt.Sprintf("the receipt has no %q", field)
+			if field == "ok" {
+				want = "neither that it is ok"
+			}
+			if _, err := readGPUScrubReceipt(gpuScrubPrefix+string(body)+"\n", "10de:2330"); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("without %q (null: %v): %v, want %q", field, null, err, want)
+			}
 		}
 	}
 }

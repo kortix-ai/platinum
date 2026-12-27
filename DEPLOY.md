@@ -485,6 +485,8 @@ with the reason in the log and on the host's page.
 
 All GPUs of a host may be cleared at once. A scrub VM can use 2.5 GiB of RAM at
 most, so the host registers 2.5 GiB less RAM for each of its GPUs.
+Its memory and time are limited by its systemd scope: where `pt-vms.slice` is not
+loaded it is not started, and the GPU is quarantined.
 
 The VM boots `/var/platinum/data/builds/gpu-scrub-<version>.ext4`, and an agent
 runs only the version it was built with. `/install.sh --gpu` and every host deploy

@@ -66,6 +66,7 @@ type gpuDevice struct {
 	// boot's alone to give back, and no process is expected to name the device.
 	launched bool
 	why      string // while quarantined
+	uuid     string // the card's, from its first memory scrub (bindGPUUUID)
 	// held: a reset has waited gpuHeldAfter for the device's last holder to go.
 	// Out of the advertised capacity until it does.
 	held bool

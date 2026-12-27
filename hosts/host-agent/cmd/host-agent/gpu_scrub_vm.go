@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -83,6 +84,11 @@ type gpuScrubReceipt struct {
 	Ms       int64  `json:"ms"`
 }
 
+// gpuScrubSays is every field a receipt of success must have.
+var gpuScrubSays = []string{"version", "device", "uuid", "total", "free", "scrubbed", "verified", "zeroed", "ms"}
+
+var gpuUUID = regexp.MustCompile(`^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
 // scrubGPUInVM clears the device's memory in a scrub VM. A var: the pool's own
 // tests have no hypervisor.
 //
@@ -95,6 +101,10 @@ var scrubGPUInVM = func(d *gpuDevice, lock *os.File) error {
 	gpuMu.Unlock()
 	if err != nil {
 		return err // no VM can be given a GPU here, this one neither
+	}
+	if !useSystemdRun() {
+		m, _, _ := currentLaunchMode()
+		return fmt.Errorf("no scrub VM without a scope to limit its memory and time: %s", m.Reason)
 	}
 	if _, err := os.Stat(gpuScrubImage()); err != nil {
 		return fmt.Errorf("no scrub image (%w): run /opt/platinum/infra/gpu-scrub/build-image.sh as root, then restart the host agent", err)
@@ -142,7 +152,10 @@ var scrubGPUInVM = func(d *gpuDevice, lock *os.File) error {
 		err = fmt.Errorf("not done after %s", gpuScrubTimeout)
 	}
 	r, rerr := readGPUScrubReceipt(console.String(), d.model)
-	if err = errors.Join(err, rerr); err != nil {
+	if err = errors.Join(err, rerr); err == nil {
+		err = bindGPUUUID(d, r.UUID)
+	}
+	if err != nil {
 		// Here, not in the error: that goes to the control plane, which takes 500 bytes.
 		log.Printf("[gpu] %s scrub VM failed: %v; its console ends %q; its hypervisor said %q", d.bdf, err,
 			tailString(strings.TrimSpace(console.String()), 2000), tailString(strings.TrimSpace(messages.String()), 1000))
@@ -150,6 +163,26 @@ var scrubGPUInVM = func(d *gpuDevice, lock *os.File) error {
 	}
 	log.Printf("[gpu] %s memory cleared: %d of %d MiB written and read back in %d ms (%s)",
 		d.bdf, r.Verified>>20, r.Total>>20, r.Ms, r.UUID)
+	return nil
+}
+
+// bindGPUUUID holds a device to the card its first receipt named, for as long as
+// this agent runs, and no two devices to one card: two cards of a model differ in
+// nothing else a receipt says. The first is taken at its word, as nothing on a
+// host without NVIDIA's driver tells a card's UUID. That it is this device's card
+// rests on VFIO: the VM was given no other.
+func bindGPUUUID(d *gpuDevice, uuid string) error {
+	gpuMu.Lock()
+	defer gpuMu.Unlock()
+	if d.uuid != "" && d.uuid != uuid {
+		return fmt.Errorf("the receipt is for %s, this device was %s", uuid, d.uuid)
+	}
+	for _, o := range gpuDevices {
+		if o != d && o.uuid == uuid {
+			return fmt.Errorf("the receipt is for %s, which is %s", uuid, o.bdf)
+		}
+	}
+	d.uuid = uuid
 	return nil
 }
 
@@ -173,23 +206,42 @@ func endOrphanScrubVMs() {
 // unless it says that this device's memory was cleared.
 func readGPUScrubReceipt(console, model string) (r gpuScrubReceipt, err error) {
 	found := 0
-	for _, line := range strings.Split(console, "\n") {
-		if body, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), gpuScrubPrefix); ok {
-			found++
-			if err := json.Unmarshal([]byte(body), &r); err != nil {
-				return r, fmt.Errorf("unreadable receipt: %w", err)
-			}
+	var says map[string]json.RawMessage
+	for _, line := range strings.SplitAfter(console, "\n") {
+		body, ok := strings.CutPrefix(line, gpuScrubPrefix)
+		if !ok {
+			continue
+		}
+		found++
+		if !strings.HasSuffix(body, "\n") {
+			return r, errors.New("the receipt is cut short")
+		}
+		if err := errors.Join(json.Unmarshal([]byte(body), &says), json.Unmarshal([]byte(body), &r)); err != nil {
+			return r, fmt.Errorf("unreadable receipt: %w", err)
 		}
 	}
 	switch {
 	case found != 1:
 		return r, fmt.Errorf("%d receipts, want 1", found)
+	case !r.OK && r.Error == "":
+		return r, errors.New("the receipt says neither that it is ok nor why not")
 	case !r.OK:
 		return r, errors.New(r.Error)
+	}
+	for _, field := range gpuScrubSays {
+		if v := string(says[field]); v == "" || v == "null" {
+			return r, fmt.Errorf("the receipt has no %q", field)
+		}
+	}
+	switch {
 	case r.Version != gpuScrubVersion:
 		return r, fmt.Errorf("the scrub image is version %q, this agent wants %s", r.Version, gpuScrubVersion)
 	case r.Device != model:
 		return r, fmt.Errorf("the receipt is for a %q, this is a %s", r.Device, model)
+	case !gpuUUID.MatchString(r.UUID):
+		return r, fmt.Errorf("the receipt's uuid is %q", r.UUID)
+	case r.Ms <= 0:
+		return r, fmt.Errorf("the receipt says it took %d ms", r.Ms)
 	case r.Scrubbed == 0 || r.Verified != r.Scrubbed || r.Zeroed != r.Scrubbed || r.Scrubbed > r.Total || r.Scrubbed > r.Free:
 		return r, fmt.Errorf("the receipt does not add up: %+v", r)
 	case r.Total-r.Scrubbed > gpuScrubMaxLeft:
@@ -228,16 +280,14 @@ func gpuScrubExec(id *chVMIdentity, args []string) ([]string, error) {
 }
 
 // gpuScrubCmd runs argv in a scope of its own, one that ends by itself should no
-// agent be left to end it.
+// agent be left to end it. Never without: should the slice go after scrubGPUInVM
+// looked, the launch fails or is limited all the same.
 func gpuScrubCmd(name string, argv []string) *exec.Cmd {
-	if useSystemdRun() {
-		unit := fmt.Sprintf("pt-%s-%d", name, time.Now().UnixNano())
-		// Not vmScopeArgs' ceiling, twice the RAM: that is for memory snapshots.
-		scope := append(vmScopeArgs(unit, gpuScrubCPUs, 0), fmt.Sprintf("--property=MemoryMax=%dM", gpuScrubMaxMb),
-			fmt.Sprintf("--property=RuntimeMaxSec=%d", int(gpuScrubTimeout.Seconds())+15), "--property=TimeoutStopSec=5")
-		argv = append(append(append([]string{"systemd-run"}, scope...), "--"), argv...)
-	}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	unit := fmt.Sprintf("pt-%s-%d", name, time.Now().UnixNano())
+	// Not vmScopeArgs' ceiling, twice the RAM: that is for memory snapshots.
+	scope := append(vmScopeArgs(unit, gpuScrubCPUs, 0), fmt.Sprintf("--property=MemoryMax=%dM", gpuScrubMaxMb),
+		fmt.Sprintf("--property=RuntimeMaxSec=%d", int(gpuScrubTimeout.Seconds())+15), "--property=TimeoutStopSec=5")
+	cmd := exec.Command("systemd-run", append(append(scope, "--"), argv...)...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
