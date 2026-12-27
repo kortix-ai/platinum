@@ -5,7 +5,7 @@
 
 import { useEffect, useState } from 'react';
 import { ArrowSquareOut, ClockCounterClockwise, Rocket, X } from '@phosphor-icons/react';
-import { Button } from '@/components/ui/button';
+import { Button, Segmented } from '@/components/ui/button';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import {
   appsHref, canCancel, canRollBack, deploymentState, durationOf, elapsed, errorOf, ERROR_TITLE, fmtDuration, isActive, releaseTitle, STEP_LABEL, stepsOf, type App, type Deployment, type Step,
@@ -13,9 +13,11 @@ import {
 import { Ago, Blank, CommitMeta, DeployBadge, hostOf, LinkButton, LoadError, NewTab, StaleNote, StepIcon, Trigger, useApps, useAppActions, useLive, useNow } from './parts';
 import { Crumbs } from './app-page';
 import { LogView } from './log-view';
+import { ReleaseOutput } from './observe-page';
 
 export function DeploymentPage({ app, id, actions }: { app: App; id: string; actions: ReturnType<typeof useAppActions> }) {
-  const { api } = useApps();
+  const { api, telemetry = false } = useApps();
+  const [shown, setShown] = useState('build');
   const url = `/v1/apps/${app.id}/deployments/${encodeURIComponent(id)}`;
   const { data, error, reload, change } = useLive<Deployment>(id, () => api.get(url, { quiet: true }), (d) => (!d || isActive(d.status) ? 1500 : 15_000));
   const listed = app.deployments?.find((d) => d.id === id);
@@ -34,6 +36,9 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
   const e = errorOf(d), took = fmtDuration(durationOf(d, now));
   const ahead = d.status === 'queued' ? app.deployments?.find((x) => x.seq < d.seq && isActive(x.status)) : undefined;
   const isLive = d.id === app.currentDeploymentId;
+  // It printed something once it had a VM. Where that is kept, it can be read here, after the VM is gone too.
+  const ran = telemetry && d.source?.kind !== 'static' && stepsOf(d).some((s) => s.name === 'boot' && (s.status === 'running' || s.status === 'done' || s.status === 'failed'));
+  const which = ran && <Segmented name="deployment-log" label="Log" value={shown} onChange={setShown} options={[{ value: 'build', label: 'Build log' }, { value: 'runtime', label: 'Runtime log' }]} />;
   const newest = !app.deployments?.length || app.deployments[0].id === d.id;
   return (
     <div className="ap-page">
@@ -61,9 +66,12 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
         {e && d.status === 'cancelled' && <p className="ap-sub">{sentence(e.message)}.</p>}
         {ahead && <Alert title={`Waiting for #${ahead.seq} to finish`} actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: ahead.id })}>View #{ahead.seq}</LinkButton>}>An app deploys one release at a time. A newer deploy takes this one’s place.</Alert>}
         <ol className="ap-steps" aria-label="Steps">{stepsOf(d, !!app.release_cmd).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
-        <LogView label="Build log" text={log.text} streaming={active}
-          empty={log.error ? 'The log could not be loaded. Trying again…' : d.status === 'queued' ? 'The log starts when the build does.' : active || !log.done ? 'Waiting for output…' : deploymentState(d).label === 'Skipped' ? 'A newer deploy took this one’s place before it started.' : 'This deployment wrote no log.'}
-          note={log.error && log.text ? <span className="ap-log-note">Reconnecting…</span> : undefined} />
+        {ran && shown === 'runtime' ? <ReleaseOutput key={d.id} app={app} d={d} title={which} /> : <section>
+          {which && <div className="ap-hrow">{which}</div>}
+          <LogView label="Build log" text={log.text} streaming={active}
+            empty={log.error ? 'The log could not be loaded. Trying again…' : d.status === 'queued' ? 'The log starts when the build does.' : active || !log.done ? 'Waiting for output…' : deploymentState(d).label === 'Skipped' ? 'A newer deploy took this one’s place before it started.' : 'This deployment wrote no log.'}
+            note={log.error && log.text ? <span className="ap-log-note">Reconnecting…</span> : undefined} />
+        </section>}
       </div>
     </div>
   );

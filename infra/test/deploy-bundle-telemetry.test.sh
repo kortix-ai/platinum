@@ -87,9 +87,9 @@ echo 0 > "$RC"
 printf 'A=1\nPT_TELEMETRY_WRITE_URL=""\n' > "$TMP/etc/platinum.env"; step
 [ "$(cat "$TMP/out")" = went-on ] && [ ! -s "$CALLS" ] || fail "a box without a store touched the process"
 mine="$TMP/etc/platinum/telemetry.env"
-printf 'DATABASE_URL="postgres://x"\nADMIN_TOKEN=x\nPT_TELEMETRY_READ_URL="https://r"\nPT_TELEMETRY_WRITE_URL=""\nPT_SENTRY_DSN="https://dsn"\nPT_SOURCE_VERSION=git:1\nXPT_ENV=x\n' > "$TMP/etc/platinum.env"
+printf 'DATABASE_URL="postgres://x"\nADMIN_TOKEN=x\nPT_TELEMETRY_READ_URL="https://r"\nPT_TELEMETRY_WRITE_URL=""\nPT_SENTRY_DSN="https://dsn"\nPT_SOURCE_VERSION=git:1\nXPT_ENV=x\nPT_VSOCK_PROXY_TOKEN=t\nPT_VSOCK_PROXY_CA=/ca\nPT_VSOCK_PROXY_PORT=1\n' > "$TMP/etc/platinum.env"
 printf 'PT_REGION=eu\nPT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum/node.env"; step
-[ "$(cut -d= -f1 "$mine" | tr '\n' ' ')" = 'PT_TELEMETRY_WRITE_URL PT_SENTRY_DSN PT_SOURCE_VERSION PT_REGION PT_TELEMETRY_WRITE_URL ' ] || fail "the process got other settings than it needs: $(cut -d= -f1 "$mine" | tr '\n' ' ')"
+[ "$(cut -d= -f1 "$mine" | tr '\n' ' ')" = 'PT_TELEMETRY_WRITE_URL PT_SENTRY_DSN PT_SOURCE_VERSION PT_VSOCK_PROXY_TOKEN PT_VSOCK_PROXY_CA PT_REGION PT_TELEMETRY_WRITE_URL ' ] || fail "the process got other settings than it needs: $(cut -d= -f1 "$mine" | tr '\n' ' ')"
 [ "$(tail -1 "$mine")" = 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"' ] || fail "node.env must win, as it is written there"
 [ "$(ls -l "$mine" | cut -c1-10)" = -rw------- ] || fail "others can read its settings"
 [ "$(grep '^EnvironmentFile=' "$unit")" = 'EnvironmentFile=-/etc/platinum/telemetry.env' ] || fail "the unit reads other files than its own"

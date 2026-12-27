@@ -1064,7 +1064,7 @@ export const COMPONENTS: Record<string, JSON> = {
       cursor: { type: 'string', description: 'Pass back as `?cursor=` to read the events after this one.' },
       sandbox_id: { type: ['string', 'null'] },
       event_type: { type: 'string', description: 'The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.' },
-      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.' },
+      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.' },
       quantity: { type: 'number', description: 'Units of size_class. GiB-hours for `volume.storage`.' },
       unit_price_micros: { type: 'number', description: 'µ$ per unit (per GiB-hour for `volume.storage`).' },
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
@@ -1340,6 +1340,7 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       gpus: { type: 'integer', description: 'GPUs held while it runs.' },
       gpuType: { type: ['string', 'null'], description: 'The gpu_type it was created with, kept for every later start; null = any model, or no GPU.' },
+      gpu_model: { type: ['string', 'null'], description: 'The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
@@ -1453,6 +1454,28 @@ export const COMPONENTS: Record<string, JSON> = {
       api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
+  },
+  GpuCapacity: {
+    type: 'object',
+    description: 'GPUs a sandbox can be placed on in this region now.',
+    properties: {
+      gpuTotal: { type: 'integer' }, gpuAllocated: { type: 'integer' }, gpuFree: { type: 'integer' },
+      models: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: 'What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.' },
+            total: { type: 'integer' }, allocated: { type: 'integer' }, free: { type: 'integer' },
+            price_usd_hour: { type: ['number', 'null'], description: 'USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.' },
+            price_usd_hour_min: { type: 'number', description: 'The lowest price of a board of this type.' },
+            price_usd_hour_max: { type: 'number', description: 'The highest price of a board of this type.' },
+          },
+          required: ['type', 'total', 'allocated', 'free', 'price_usd_hour', 'price_usd_hour_min', 'price_usd_hour_max'],
+        },
+      },
+    },
+    required: ['gpuTotal', 'gpuAllocated', 'gpuFree', 'models'],
   },
   TemplateInfo: {
     type: 'object',
@@ -3737,6 +3760,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
   }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
+    from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
+    points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, requests: { type: 'integer' }, s2: { type: 'integer', description: 'Answered 2xx.' }, s3: { type: 'integer' },
+      s4: { type: 'integer', description: 'Answered 4xx, and visitors who left before an answer.' }, s5: { type: 'integer', description: 'Answered 5xx by the app.' },
+      no_answer: { type: 'integer', description: 'The app\'s VM did not answer, and the platform answered 502, 503 or 504 for it.' },
+      wakes: { type: 'integer', description: 'Of `requests`, those that found the app asleep. In no latency.' },
+      p50_ms: { type: ['number', 'null'], description: 'Time to the first byte, within 9.1 %. Null: nothing was measured.' }, p95_ms: { type: ['number', 'null'] }, p99_ms: { type: ['number', 'null'] },
+      bytes_in: { type: 'integer', description: 'Sent by visitors, over WebSockets too.' }, bytes_out: { type: 'integer', description: 'Sent to visitors, over WebSockets too.' },
+    }, required: ['t', 'requests', 's2', 's3', 's4', 's5', 'no_answer', 'wakes', 'p50_ms', 'p95_ms', 'p99_ms', 'bytes_in', 'bytes_out'] } },
+    total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
+    releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
+    missing: TELEMETRY_MISSING,
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
+    }, required: ['since', 'until', 'requests'] } },
+  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -3755,17 +3795,25 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
-    points: { type: 'array', items: { type: 'object', properties: {
-      t: { type: 'integer', description: 'Epoch seconds.' },
+  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.', properties: {
+    points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
+      t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
       cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
       mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
       vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
       mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
-    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
+      disk_used_mb: { type: ['integer', 'null'], description: 'Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`.' },
+      disk_limit_mb: { type: ['integer', 'null'], description: 'The size of that disk.' },
+    }, required: ['t', 'cpu_pct', 'mem_mb', 'disk_used_mb', 'disk_limit_mb'] } },
+    step_s: { type: 'integer', description: 'Seconds between two points, while the app runs.' },
+    disk_unavailable: { type: 'boolean', description: 'How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it.' },
     mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
     vms: { type: 'integer', description: 'How many VMs run now.' },
-  }, required: ['points', 'mem_limit_mb', 'vms'] } },
+  }, required: ['points', 'step_s', 'disk_unavailable', 'mem_limit_mb', 'vms'] },
+    '400': { ...ref('ApiError'), description: 'A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`.' } as JSON,
+    '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`.' } as JSON,
+    '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`.' } as JSON,
+  },
   'GET /v1/apps/{id}/traces': { '200': { type: 'object', description: 'The requests the app served, as its own OpenTelemetry SDK told of them.', properties: {
     traces: { type: 'array', items: APP_TRACE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all.' },
@@ -4272,6 +4320,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/gpu/capacity': { '200': ref('GpuCapacity') },
   'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
   'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
   'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
@@ -4338,7 +4387,15 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
     ...LOG_FILTERS,
   ],
-  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
+  'GET /v1/apps/{id}/requests': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM answered. None of a static site\'s.' }),
+    q('release', 'integer', false, { minimum: 1, description: 'What the release with this number answered.' }),
+  ],
+  'GET /v1/apps/{id}/metrics': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM used, one that is gone too.' }),
+  ],
   'GET /v1/apps/{id}/traces': [
     q('since', 'string', false, { format: 'date-time', description: 'Requests that began after this. Default: an hour before `until`. At most 31 days before it.' }),
     q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),

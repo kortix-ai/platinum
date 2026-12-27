@@ -4,7 +4,7 @@
 // is the default here. So a default changed here changes it for every app that never
 // chose otherwise.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { apps, type AppAlertKind, type AppAlertSetting, type AppAlertSettings } from './schema';
 
@@ -33,6 +33,10 @@ export const countedFrom = (settings: AppAlertSettings, kind: AppAlertKind): num
 
 export const isDefault = (settings: AppAlertSettings, kind: AppAlertKind) => Bun.deepEquals(ruleOf(settings, kind), ruleOf({}, kind));
 
+const entryOn = (entry: SQL, kind: AppAlertKind) => sql`coalesce((${entry} ->> 'on')::boolean, ${DEFAULTS[kind].on}::boolean)`;
+/** `ruleOf(settings, kind).on`, asked in the database. */
+export const isOnSql = (settings: SQL, kind: AppAlertKind) => entryOn(sql`(${settings} -> ${kind}::text)`, kind);
+
 /**
  * Change some fields of one alert, or with null all of them back to the default.
  * One statement on the one entry, so two people changing two alerts, or two fields
@@ -44,9 +48,8 @@ export const isDefault = (settings: AppAlertSettings, kind: AppAlertKind) => Bun
 export async function changeRule(app: { id: string; orgId: string }, kind: AppAlertKind, change: Omit<AppAlertSetting, 'on_since' | 'changed_at'> | null): Promise<AppAlertSettings | null> {
   const was = sql`coalesce(${apps.alerts} -> ${kind}::text, '{}'::jsonb)`;
   const next = change ? sql`(${was} || ${JSON.stringify(change)}::text::jsonb)` : sql`(${was} - '{on,threshold,for_minutes,email,webhook}'::text[])`;
-  const rule = DEFAULTS[kind];
-  const isOn = (entry: typeof was) => sql`coalesce((${entry} ->> 'on')::boolean, ${rule.on}::boolean)`;
-  const asks = (entry: typeof was) => sql`(coalesce((${entry} ->> 'for_minutes')::numeric, ${rule.for_minutes}::numeric), (${entry} ->> 'threshold')::numeric)`;
+  const rule = DEFAULTS[kind], isOn = (entry: SQL) => entryOn(entry, kind);
+  const asks = (entry: SQL) => sql`(coalesce((${entry} ->> 'for_minutes')::numeric, ${rule.for_minutes}::numeric), (${entry} ->> 'threshold')::numeric)`;
   const [row] = await dbGlobal.update(apps).set({
     alerts: sql`${apps.alerts} || jsonb_build_object(${kind}::text, (${next}
       || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END

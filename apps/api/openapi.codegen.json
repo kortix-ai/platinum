@@ -3304,7 +3304,7 @@
               "string",
               "null"
             ],
-            "description": "The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind."
+            "description": "The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind."
           },
           "quantity": {
             "type": "number",
@@ -4268,6 +4268,13 @@
             ],
             "description": "The gpu_type it was created with, kept for every later start; null = any model, or no GPU."
           },
+          "gpu_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models."
+          },
           "runtime": {
             "type": "string",
             "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
@@ -4736,6 +4743,72 @@
         },
         "required": [
           "region"
+        ]
+      },
+      "GpuCapacity": {
+        "type": "object",
+        "description": "GPUs a sandbox can be placed on in this region now.",
+        "properties": {
+          "gpuTotal": {
+            "type": "integer"
+          },
+          "gpuAllocated": {
+            "type": "integer"
+          },
+          "gpuFree": {
+            "type": "integer"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one."
+                },
+                "total": {
+                  "type": "integer"
+                },
+                "allocated": {
+                  "type": "integer"
+                },
+                "free": {
+                  "type": "integer"
+                },
+                "price_usd_hour": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "description": "USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max."
+                },
+                "price_usd_hour_min": {
+                  "type": "number",
+                  "description": "The lowest price of a board of this type."
+                },
+                "price_usd_hour_max": {
+                  "type": "number",
+                  "description": "The highest price of a board of this type."
+                }
+              },
+              "required": [
+                "type",
+                "total",
+                "allocated",
+                "free",
+                "price_usd_hour",
+                "price_usd_hour_min",
+                "price_usd_hour_max"
+              ]
+            }
+          }
+        },
+        "required": [
+          "gpuTotal",
+          "gpuAllocated",
+          "gpuFree",
+          "models"
         ]
       },
       "TemplateInfo": {
@@ -12097,7 +12170,24 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "description": "Default 1h."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "What this VM used, one that is gone too."
             }
           }
         ],
@@ -12113,16 +12203,17 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs: do not read one as the other.",
+                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.",
                   "properties": {
                     "points": {
                       "type": "array",
+                      "description": "The oldest first. A time nothing was measured in, as while the app was asleep, has none.",
                       "items": {
                         "type": "object",
                         "properties": {
                           "t": {
                             "type": "integer",
-                            "description": "Epoch seconds."
+                            "description": "Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it."
                           },
                           "cpu_pct": {
                             "type": [
@@ -12148,14 +12239,38 @@
                               "null"
                             ],
                             "description": "What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept."
+                          },
+                          "disk_used_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`."
+                          },
+                          "disk_limit_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The size of that disk."
                           }
                         },
                         "required": [
                           "t",
                           "cpu_pct",
-                          "mem_mb"
+                          "mem_mb",
+                          "disk_used_mb",
+                          "disk_limit_mb"
                         ]
                       }
+                    },
+                    "step_s": {
+                      "type": "integer",
+                      "description": "Seconds between two points, while the app runs."
+                    },
+                    "disk_unavailable": {
+                      "type": "boolean",
+                      "description": "How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it."
                     },
                     "mem_limit_mb": {
                       "type": [
@@ -12171,6 +12286,8 @@
                   },
                   "required": [
                     "points",
+                    "step_s",
+                    "disk_unavailable",
                     "mem_limit_mb",
                     "vms"
                   ]
@@ -12178,8 +12295,355 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`."
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/requests": {
+      "get": {
+        "operationId": "getV1AppsIdRequests",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "description": "Default 1h."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "What this VM answered. None of a static site's."
+            }
+          },
+          {
+            "name": "release",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "What the release with this number answered."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.",
+                  "properties": {
+                    "from": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "to": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "step_s": {
+                      "type": "integer",
+                      "description": "Seconds a step lasts."
+                    },
+                    "points": {
+                      "type": "array",
+                      "description": "Every step, the oldest first, those without a visit too. The last one is still going on.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "t": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Its start."
+                          },
+                          "requests": {
+                            "type": "integer"
+                          },
+                          "s2": {
+                            "type": "integer",
+                            "description": "Answered 2xx."
+                          },
+                          "s3": {
+                            "type": "integer"
+                          },
+                          "s4": {
+                            "type": "integer",
+                            "description": "Answered 4xx, and visitors who left before an answer."
+                          },
+                          "s5": {
+                            "type": "integer",
+                            "description": "Answered 5xx by the app."
+                          },
+                          "no_answer": {
+                            "type": "integer",
+                            "description": "The app's VM did not answer, and the platform answered 502, 503 or 504 for it."
+                          },
+                          "wakes": {
+                            "type": "integer",
+                            "description": "Of `requests`, those that found the app asleep. In no latency."
+                          },
+                          "p50_ms": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "Time to the first byte, within 9.1 %. Null: nothing was measured."
+                          },
+                          "p95_ms": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "p99_ms": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "bytes_in": {
+                            "type": "integer",
+                            "description": "Sent by visitors, over WebSockets too."
+                          },
+                          "bytes_out": {
+                            "type": "integer",
+                            "description": "Sent to visitors, over WebSockets too."
+                          }
+                        },
+                        "required": [
+                          "t",
+                          "requests",
+                          "s2",
+                          "s3",
+                          "s4",
+                          "s5",
+                          "no_answer",
+                          "wakes",
+                          "p50_ms",
+                          "p95_ms",
+                          "p99_ms",
+                          "bytes_in",
+                          "bytes_out"
+                        ]
+                      }
+                    },
+                    "total": {
+                      "type": "object",
+                      "properties": {
+                        "requests": {
+                          "type": "integer"
+                        },
+                        "errors": {
+                          "type": "integer",
+                          "description": "`s5` and `no_answer` together."
+                        },
+                        "p95_ms": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "requests",
+                        "errors",
+                        "p95_ms"
+                      ]
+                    },
+                    "releases": {
+                      "type": "array",
+                      "description": "Releases that went live in this time, the oldest first.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "number": {
+                            "type": "integer"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "number",
+                          "id",
+                          "at"
+                        ]
+                      }
+                    },
+                    "missing": {
+                      "type": "array",
+                      "description": "When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until"
+                        ]
+                      }
+                    },
+                    "capped": {
+                      "type": "array",
+                      "description": "Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "requests": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until",
+                          "requests"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to",
+                    "step_s",
+                    "points",
+                    "total",
+                    "releases",
+                    "missing",
+                    "capped"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
           }
         }
       }
@@ -14771,6 +15235,31 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/gpu/capacity": {
+      "get": {
+        "operationId": "getV1GpuCapacity",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GpuCapacity"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

@@ -50,7 +50,7 @@ test('of an app far ahead of its day a trace in so many is kept, and its rows sa
   told = [];
   // The sender is told that all went well, or it would send them again.
   expect(await taken(spans(3), keep, {}, spent)).toEqual({ kept: 0, rejected: 0, why: '' });
-  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3]]);
+  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3, 0]]);
   told = [];
   expect(await taken(ofTrace(lucky), keep, {}, spent)).toEqual({ kept: 3, rejected: 0, why: '' });
   expect([stored.map((r) => r.one_of), told]).toEqual([[128, 128, 128], []]);
@@ -60,11 +60,11 @@ test('of an app far ahead of its day a trace in so many is kept, and its rows sa
   // One that is not kept for good does not come again: those that were not chosen are counted now, apart from the others.
   for (const r of ['spool_full', 'org_full'] as const) {
     expect(await taken(both, async () => { throw new Refused(r); }, {}, spent)).toMatchObject({ kept: 0, rejected: 3 });
-    expect([r, told]).toEqual([r, [['spans', 'org_1', 'app_1', 'sampled_128', 3]]]);
+    expect([r, told]).toEqual([r, [['spans', 'org_1', 'app_1', 'sampled_128', 3, 0]]]);
     told = [];
   }
   expect(await taken(both, keep, {}, spent)).toMatchObject({ kept: 3 });
-  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3]]);
+  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3, 0]]);
 });
 
 test('orgs take turns, so one with a full queue holds up another by one batch', async () => {

@@ -5,7 +5,7 @@ import { act, pendingIds, releaseDeletedApp } from './deploys';
 import { evictDomainRoute } from './domains';
 import type { AppRow } from './state';
 
-/** Delete an app. Returns the releases that were under way, which this ends. Throws AppGone if it is deleted already. */
+/** Delete an app, or a preview. Returns the releases that were under way, which this ends. Throws AppGone if it is deleted already. */
 export async function deleteApp(app: Pick<AppRow, 'id' | 'slug'>): Promise<string[]> {
   // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
   // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
@@ -14,7 +14,7 @@ export async function deleteApp(app: Pick<AppRow, 'id' | 'slug'>): Promise<strin
   const { pending, hostnames } = await act(app.id, async (x) => {
     await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
     return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
-  });
+  }, { preview: true });
   // The proxy is told once it is committed.
   accessChanged(app, APP_DELETED);
   for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
