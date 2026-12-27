@@ -162,7 +162,20 @@ func TestStaleReapSyncsAGuestWithGPUsFirst(t *testing.T) {
 		have func(t *testing.T)
 		want string
 	}{
-		"with GPUs":    {func(t *testing.T) { track(t, id, &vmEntry{gpus: 1}) }, "sync"},
+		"with GPUs": {func(t *testing.T) { track(t, id, &vmEntry{gpus: 1}) }, "sync"},
+		"with GPUs, and answering again after a hang": {func(t *testing.T) {
+			track(t, id, &vmEntry{gpus: 1})
+			now := time.Now()
+			t.Cleanup(func() { guestLiveNow = time.Now; forgetGuestLiveness(id) })
+			guestLiveNow = func() time.Time { return now.Add(-90 * time.Second) }
+			noteGuestProbe(id, true)
+			guestLiveNow = func() time.Time { return now }
+			noteGuestProbe(id, false)
+			noteGuestProbe(id, false)
+			if !guestHung(id) {
+				t.Fatal("the probe's record should still say hung")
+			}
+		}, "sync"},
 		"without GPUs": {func(t *testing.T) { track(t, id, &vmEntry{}) }, ""},
 		"held for re-adoption, GPUs unknown": {func(t *testing.T) {
 			addPending(id, &pendingVM{})

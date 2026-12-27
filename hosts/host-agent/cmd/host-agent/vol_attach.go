@@ -3061,8 +3061,10 @@ func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool
 	}
 	alive := reported.vm != nil
 	if syncGuest {
-		// A hung guest cannot sync or freeze: what reached its disk is kept.
-		if guestHung(sandboxID) || !guestPingQuick(sandboxID) && !guestPingQuick(sandboxID) {
+		// A hung guest cannot sync or freeze: what reached its disk is kept. It
+		// is asked now: the probe's record (guestHung) can be of a hang it is
+		// over.
+		if !guestPingQuick(sandboxID) && !guestPingQuick(sandboxID) {
 			log.Printf("[host-agent] %s: its guest does not answer; stale reap without a sync", sandboxID)
 			alive = false
 		} else if _, err := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second); err != nil {
