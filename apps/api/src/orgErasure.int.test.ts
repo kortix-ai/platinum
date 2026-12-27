@@ -111,6 +111,7 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${'ale_' + orgId}, ${'app_' + orgId}, ${orgId}, 'app_down')`;
   await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${'app_' + orgId}, ${orgId}, 'app_down', 'bad', now())`;
   await pg`INSERT INTO app_pull_requests (org_id, repository_id, number, installation_id) VALUES (${orgId}, 700, 1, 90)`;
+  await pg`INSERT INTO git_connections (id, org_id, kind, token_enc) VALUES (${'gc_' + orgId}, ${orgId}, 'pat', '{"n": "x", "c": "x"}'::jsonb)`;
   await pg`INSERT INTO app_site_files (site_id, path, sha256, size_bytes, content_type) VALUES (${'site_' + orgId}, 'index.html', ${'c'.repeat(64)}, 1, 'text/html')`;
   await pg`INSERT INTO browser_profiles (id, org_id, name) VALUES (${'bp_' + orgId}, ${orgId}, 'shop login')`;
   const userId = s.userId;
@@ -154,26 +155,26 @@ async function theWorldMovesOn(orgId: string): Promise<void> {
 
 /** The measurement the evidence file quotes: rows (every inventory kind but the
  *  sandboxes_live subset) and objects the org still holds. */
-async function leftOf(s: Seeded): Promise<{ rows: number; objects: number }> {
-  const inv = await orgErasureInventory(s.orgId, { home: true });
+async function leftOf(s: Seeded, home: boolean): Promise<{ rows: number; objects: number }> {
+  const inv = await orgErasureInventory(s.orgId, { home });
   const rows = Object.entries(inv).filter(([k]) => k !== 'sandboxes_live').reduce((a, [, v]) => a + v, 0);
   return { rows, objects: objectsOf(s).length };
 }
 
-async function eraseToTheEnd(orgId: string, maxPasses = 12) {
+async function eraseToTheEnd(orgId: string, home = true, maxPasses = 12) {
   const s = seeded.find((x) => x.orgId === orgId)!;
-  const start = await leftOf(s);
+  const start = await leftOf(s, home);
   for (let i = 0; i < maxPasses; i++) {
-    const results = await orgErasurePass({ mode: 'on', limit: 50, home: true });
+    const results = await orgErasurePass({ mode: 'on', limit: 50, home });
     const mine = results.find((r) => r.orgId === orgId);
     if (mine?.outcome === 'erased') {
-      const end = await leftOf(s);
+      const end = await leftOf(s, home);
       console.log(`[org-erasure.int] ${orgId}: ${start.rows} rows + ${start.objects} objects before, ${end.rows} rows + ${end.objects} objects after ${i + 1} passes`);
       return { passes: i + 1, result: mine };
     }
     await theWorldMovesOn(orgId);
   }
-  const end = await leftOf(s);
+  const end = await leftOf(s, home);
   console.log(`[org-erasure.int] ${orgId}: ${start.rows} rows + ${start.objects} objects before, ${end.rows} rows + ${end.objects} objects after ${maxPasses} passes`);
   const [row] = await pg`SELECT state, remaining, last_error FROM org_erasures WHERE org_id = ${orgId}`;
   throw new Error(`org ${orgId} not erased after ${maxPasses} passes: ${JSON.stringify(row)}`);
@@ -208,7 +209,7 @@ afterAll(async () => {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
                        'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'oidc_trusts', 'apps',
-                       'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
+                       'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
       await pg`DELETE FROM snapshots WHERE sandbox_id = ANY(${s.sandboxes})`;
@@ -237,7 +238,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'app_deployments', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
@@ -336,6 +337,16 @@ describe('org erasure (DPA Section 6)', () => {
       const [e] = await pg`SELECT count(*)::int AS n FROM org_erasures WHERE org_id = ${s.orgId}`;
       expect(e.n).toBe(0);
     }
+  });
+
+  dbTest('a region that is not the home one erases the git connections made in it, and leaves the global rows to the home region', async () => {
+    __setConfigValueForTest(K.ORG_ERASURE, 'on');
+    const G = await seedOrg({ archivedDaysAgo: 33 });
+    await eraseToTheEnd(G.orgId, false);
+    expect((await pg`SELECT id FROM git_connections WHERE org_id = ${G.orgId}`).length).toBe(0);
+    const left = nonZero(await orgErasureInventory(G.orgId, { home: true }));
+    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, members: 1 });
+    expect(objectsOf(G)).toEqual([]);
   });
 
   dbTest('the operator plan (GET /internal/admin/org-erasure/:orgId) says why each org is or is not due', async () => {

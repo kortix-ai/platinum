@@ -3409,7 +3409,7 @@ const APP_TRACE: JSON = { type: 'object', properties: {
   ms: { type: ['number', 'null'] },
   error: { type: 'boolean', description: 'The app said it failed, or answered 500 or more.' },
   spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
-  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before.' },
   partial: { type: 'boolean', description: 'Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial.' },
   incomplete: { type: 'boolean', description: 'Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own.' },
 }, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial', 'incomplete'] };
