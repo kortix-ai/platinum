@@ -1,5 +1,5 @@
 {
-  "id": "eca67d67-5a43-425f-9a55-0c9860c4f4ac",
+  "id": "679d7f5c-81d5-4da1-9ea8-8fd7690dd80d",
   "prevId": "50b799fa-95ec-4ecb-8cf1-3330bb694882",
   "version": "7",
   "dialect": "postgresql",
@@ -328,6 +328,12 @@
           "type": "double precision",
           "primaryKey": false,
           "notNull": true
+        },
+        "gpu_seconds": {
+          "name": "gpu_seconds",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},
@@ -1354,12 +1360,6 @@
         "ref": {
           "name": "ref",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ref_seq": {
-          "name": "ref_seq",
-          "type": "integer",
           "primaryKey": false,
           "notNull": false
         },
