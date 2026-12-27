@@ -231,8 +231,10 @@ for (const m of MODES) {
     }
   });
 
-  for (const terminal of [true, false]) {
-    dbTest(`${m}: a ${terminal ? 'delete' : 'stop'} whose second part fails keeps nothing of the first, and the retry charges the whole interval once`, async () => {
+  // How the database turns a part's watermark update down: with an error, or as its billing fence does, by updating no row.
+  const REFUSALS = [['second part fails', 100_000, "RAISE EXCEPTION 'refused'"], ['second part updates no row', 100_000, 'RETURN NULL'], ['first part updates no row', 50_000, 'RETURN NULL']] as const;
+  for (const terminal of [true, false]) for (const [what, reaches, refuse] of REFUSALS) {
+    dbTest(`${m}: a ${terminal ? 'delete' : 'stop'} whose ${what} keeps nothing, and the retry charges the whole interval once`, async () => {
       await mode(m);
       const { id } = await running(1, H100);
       const from = new Date(Date.now() - 100_000_000), at = (secs: number) => new Date(from.getTime() + secs * 1000);
@@ -248,16 +250,18 @@ for (const m of MODES) {
       const flush = (tx?: any) => finalizeInterval({ spec, endAt: at(100_000), computeUntil: true, terminal, tx });
       const [owed, counted] = [await state(), forgiven()];
 
-      // The database refuses the second part's watermark update, the one that reaches the end of the interval.
       const fn = `gpu_part_${id.replace(/\W/g, '').toLowerCase()}`;
-      await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'second part refused'; END $$;
+      await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${refuse}; END $$;
         CREATE TRIGGER ${fn} BEFORE UPDATE ON sandbox_billing_watermark FOR EACH ROW
-          WHEN (NEW.sandbox_id = '${id}' AND NEW.billed_through >= '${at(100_000).toISOString()}') EXECUTE FUNCTION ${fn}()`);
+          WHEN (NEW.sandbox_id = '${id}' AND NEW.billed_through = '${at(reaches).toISOString()}') EXECUTE FUNCTION ${fn}()`);
       try {
-        await expect(flush()).rejects.toThrow();
+        // A refused first part is a lost claim, as for any interval. A refused second part is reported.
+        const refused = (tx?: any) => flush(tx).then((r) => r.billed ? 'settled' : 'nothing', () => 'failed');
+        const answer = reaches === 50_000 ? 'nothing' : 'failed';
+        expect(await refused()).toBe(answer);
         expect([await state(), forgiven()]).toEqual([owed, counted]);
-        // A stop catches the failure and commits its own work: nothing of the first part may go with it.
-        await db.transaction(async (tx) => { await flush(tx).then(() => { throw new Error('settled'); }, () => {}); });
+        // A stop goes on and commits its own work: nothing of the first part may go with it.
+        await db.transaction(async (tx) => { expect(await refused(tx)).toBe(answer); });
         expect([await state(), forgiven()]).toEqual([owed, counted]);
       } finally {
         await pg.unsafe(`DROP FUNCTION ${fn}() CASCADE`);

@@ -402,6 +402,9 @@ export type FinalizeResult = {
   /** Usage past billing.max_arrears_secs that no later settlement can claim. A caller that passed `tx` hands the
    *  result to noteWriteOff once its transaction has committed; every other flush has already counted it. */
   writeOff?: { secs: number; sandboxId: string; orgId: string; flush: 'terminal' | 'archive' | 'stop' };
+  /** This settlement moved the watermark, whatever it cost. Absent when it took nothing: closed out, a lost race, or
+   *  an update the database refused without an error (trg_billing_refuse_unstamped_settlement). */
+  claimed?: true;
 };
 
 const NONE: FinalizeResult = {
@@ -691,8 +694,10 @@ class PriceChangeInside extends Error {
   constructor(readonly at: Date, readonly arrearsEnd: ArrearsEnd) { super('a GPU price changed inside this interval'); }
 }
 
-/** Rolls a split interval back whole when its second part could not be settled now. */
-class PartDeferred extends Error {}
+/** Rolls a split interval back whole; `result` is its answer. */
+class SplitUndone extends Error {
+  constructor(readonly result: FinalizeResult) { super('a split interval was not settled'); }
+}
 
 /**
  * The interval up to a GPU price change, leaving the sandbox as it is, then the rest. Both share one arrears bound
@@ -703,8 +708,11 @@ async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: Price
   try {
     return await (args.tx ?? db).transaction(async (tx: any) => {
       const before = await settleInterval({ ...args, tx, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
-      const rest = before.deferred ? before : await settleInterval({ ...args, tx, arrearsEnd });
-      if (rest.deferred) throw new PartDeferred();
+      if (!before.claimed) throw new SplitUndone(before);
+      const rest = await settleInterval({ ...args, tx, arrearsEnd });
+      if (rest.deferred) throw new SplitUndone(rest);
+      // No race can take it: the first part holds the watermark's lock. The interval is still owed, so not a quiet NONE.
+      if (!rest.claimed) throw new Error(`the rest of a split interval of ${args.spec.sandboxId} was refused; none of it is settled`);
       const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
       const writeOff = rest.writeOff ?? before.writeOff;
       return {
@@ -719,7 +727,7 @@ async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: Price
       };
     });
   } catch (e) {
-    if (e instanceof PartDeferred) return DEFERRED;
+    if (e instanceof SplitUndone) return e.result;
     throw e;
   }
 }
@@ -1265,7 +1273,7 @@ async function settleInterval(args: PartArgs, owned?: OwnedDelete): Promise<Fina
       keys = recorded.value;
     }
     return {
-      billed: rows.length > 0, micros, computeSecs, storageSecs,
+      claimed: true, billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,
       idempotencyKey: micros > 0 ? key : null,
       deferred: false,
