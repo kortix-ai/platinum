@@ -437,7 +437,7 @@ export const appPullRequests = pgTable('app_pull_requests', {
   gone: boolean('gone').notNull().default(false),
   gen: integer('gen').notNull().default(1),
   doneGen: integer('done_gen').notNull().default(0),
-  eventAt: timestamp('event_at', { withTimezone: true }),   // when the last message came; null = none did
+  eventAt: timestamp('event_at', { withTimezone: true }),   // when the last message came, or a person asked for a deploy; null = none did
   nextAt: timestamp('next_at', { withTimezone: true }),     // when it next needs work; null = never
   leaseToken: text('lease_token'),
   leaseUntil: timestamp('lease_until', { withTimezone: true }),

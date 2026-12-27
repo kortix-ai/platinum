@@ -86,7 +86,7 @@ const due = (not: number[], most: number): Promise<Due[]> => dbGlobal.transactio
   // Postgres expects a hundred apps in each row. For so many it would compile the query each time, which takes longer than
   // all the rest, and without the LIMIT it would read all the apps for each row, and not find one by its id.
   await tx.execute(sql`SET LOCAL jit = off`);
-  // `until`: a row that names no preview goes then (previews.ts dropPullRequests), and only a message makes another.
+  // `until`: a row that names no preview goes then (previews.ts dropPullRequests), and only a message or a person makes another.
   return (await tx.execute(sql`
     SELECT * FROM (
       SELECT DISTINCT ON (p.installation_id) p.repository_id, p.number, p.org_id, p.installation_id, p.comment, t.lines, md5(t.lines::text) AS hash, h.preview

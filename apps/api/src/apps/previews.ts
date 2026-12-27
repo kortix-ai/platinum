@@ -53,8 +53,8 @@ export const previewsHere = (): boolean => isHomeRegion() && !GLOBAL_DB_IS_SEPAR
 
 // ── what GitHub tells ───────────────────────────────────────────────────────
 
-/** What is written of a message: that there is something to do now. */
-const heard = { gen: sql`${appPullRequests.gen} + 1`, eventAt: sql`now()`, nextAt: sql`now()`, attempts: 0 };
+/** What is written of a message, or of a person who asks for a deploy: that there is something to do now. */
+export const heard = { gen: sql`${appPullRequests.gen} + 1`, eventAt: sql`now()`, nextAt: sql`now()`, attempts: 0 };
 /** What can change whether a pull request has a preview, or of which commit. */
 const MOVES = ['opened', 'reopened', 'synchronize', 'closed'];
 const isId = (v: unknown): v is number => Number.isSafeInteger(v);
@@ -88,18 +88,19 @@ export async function previewMessage(event: 'pull_request' | 'installation', p: 
 async function newRows(repo: AppRepo, number: number, had: string[]): Promise<number> {
   const on = await dbGlobal.selectDistinct({ orgId: apps.orgId }).from(apps).where(onFor(repo));
   const orgs = on.map((a) => a.orgId).filter((id) => !had.includes(id) && appsEnabled(id));
-  if (!orgs.length) return 0;
-  return dbGlobal.transaction(async (tx) => {
-    await admission(tx);
-    const rows = new Map((await tx.select({ orgId: appPullRequests.orgId, n: count() }).from(appPullRequests).groupBy(appPullRequests.orgId)).map((r) => [r.orgId, r.n]));
-    const all = [...rows.values()].reduce((sum, n) => sum + n, 0);
-    const room = orgs.filter((id) => (rows.get(id) ?? 0) < PREVIEWS.rows).slice(0, Math.max(0, PREVIEWS.allRows - all));
-    if (room.length < orgs.length) console.warn(`[apps] pull request ${number} of repository ${repo.repositoryId}: no room for its row in ${orgs.length - room.length} organization(s)`);
-    if (!room.length) return 0;
-    await tx.insert(appPullRequests).values(room.map((orgId) => ({ ...repo, number, orgId, eventAt: heard.eventAt, nextAt: heard.nextAt })))
-      .onConflictDoUpdate({ target: [appPullRequests.repositoryId, appPullRequests.number, appPullRequests.orgId], set: { ...heard, installationId: repo.installationId, gone: false } });
-    return room.length;
-  });
+  return orgs.length ? dbGlobal.transaction((tx) => addRows(tx, repo, number, orgs)) : 0;
+}
+/** The same for these organizations. */
+export async function addRows(tx: Tx, repo: AppRepo, number: number, orgs: string[]): Promise<number> {
+  await admission(tx);
+  const rows = new Map((await tx.select({ orgId: appPullRequests.orgId, n: count() }).from(appPullRequests).groupBy(appPullRequests.orgId)).map((r) => [r.orgId, r.n]));
+  const all = [...rows.values()].reduce((sum, n) => sum + n, 0);
+  const room = orgs.filter((id) => (rows.get(id) ?? 0) < PREVIEWS.rows).slice(0, Math.max(0, PREVIEWS.allRows - all));
+  if (room.length < orgs.length) console.warn(`[apps] pull request ${number} of repository ${repo.repositoryId}: no room for its row in ${orgs.length - room.length} organization(s)`);
+  if (!room.length) return 0;
+  await tx.insert(appPullRequests).values(room.map((orgId) => ({ ...repo, number, orgId, eventAt: heard.eventAt, nextAt: heard.nextAt })))
+    .onConflictDoUpdate({ target: [appPullRequests.repositoryId, appPullRequests.number, appPullRequests.orgId], set: { ...heard, installationId: repo.installationId, gone: false } });
+  return room.length;
 }
 
 /** The apps that have previews on for a repository, through that installation. */
@@ -255,7 +256,7 @@ export type OfApp = Pick<AppRow, 'id' | 'source' | 'deletedAt'> & { previews: Om
  * No `pr`: why it is to have none at all. `disconnected`: the organization removed the connection. `last`: the newest
  * release of the preview, if there is one.
  */
-export function noPreview({ of, pr, disconnected, last }: { of: OfApp; pr?: PullRequest; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
+export function noPreview({ of, pr, disconnected, last }: { of: OfApp; pr?: Pick<PullRequest, 'repositoryId' | 'installationId' | 'gone' | 'said' | 'apps'>; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
   const { previews: on, source } = of, said = pr?.said;
   if (of.deletedAt) return 'app_deleted';
   if (!on?.on_since) return 'off';

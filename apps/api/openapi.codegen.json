@@ -7942,7 +7942,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When GitHub last told of a change to it."
+            "description": "When GitHub last told of a change to it, or somebody last had it deployed."
           },
           "preview": {
             "type": [
@@ -8015,7 +8015,7 @@
                   "null"
                 ],
                 "format": "date-time",
-                "description": "After this it waits no more, and needs a new push. Null for one that has a preview."
+                "description": "After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview."
               }
             },
             "required": [
@@ -21019,6 +21019,83 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/previews/{number}/deploy": {
+      "post": {
+        "operationId": "postV1AppsIdPreviewsNumberDeploy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPullRequest",
+                  "description": "It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`pull_request_not_found`: the GitHub App has no access to the repository, or there is no pull request of this number."
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`region_unsupported`: there are no previews in this region yet. `no_preview`: it can have none, and `reason` says why: `off`, `moved`, `disconnected`, `closed`, `fork`, `other_base`, or `rows` when there are too many pull requests."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`git_unreachable`: GitHub did not say, just now."
+                }
+              }
+            }
           }
         }
       }

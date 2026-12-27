@@ -2,8 +2,8 @@
 // makes, updates and deletes the previews. previews.ts says what one is, how many there may be, and when one goes, and
 // previewComment.ts tells the pull request.
 //
-// Nothing is remembered here. A message has made the pull request's row due, and all that is decided is written in it, so
-// another leader goes on where this one stopped. Every few seconds it
+// Nothing is remembered here. A message, or a person who has it deployed by hand, has made the pull request's row due, and
+// all that is decided is written in it, so another leader goes on where this one stopped. Every few seconds it
 //
 //   looks at each row that is due, under a lease: asks GitHub, writes down what it says, and for each app deletes the
 //     preview that has a reason to go, or stops what builds another commit and puts the new one in line;
@@ -28,7 +28,7 @@ import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type T
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
 import { writeComments } from './previewComment';
 import {
-  admission, at, claimed, disconnected, dropPreview, erasePreviews, given, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
+  addRows, admission, at, claimed, disconnected, dropPreview, erasePreviews, given, heard, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
   type Claim, type Key, type NoPreview, type NoRoom, type OfApp, type PullRequest,
 } from './previews';
 import { appDeployments, appPullRequests, apps, gitConnections, type PullRequestApp, type PullRequestFacts } from './schema';
@@ -138,7 +138,7 @@ function factsOf(p: any, repositoryId: number): PullRequestFacts | null {
     title: String(title ?? '').slice(0, 200).toWellFormed(), author: user?.login ?? null,
   };
 }
-async function askGitHub(pr: PullRequest): Promise<PullRequestFacts> {
+async function askGitHub(pr: Pick<PullRequest, 'repositoryId' | 'installationId' | 'number'>): Promise<PullRequestFacts> {
   const { repositoryId, installationId, number } = pr;
   const facts = factsOf(await callRepo({ repositoryId, installationId }, 'pull', `pulls/${number}`), repositoryId);
   if (!facts) throw new GitHubError(502, "GitHub's answer does not say all of it");
@@ -163,7 +163,7 @@ async function settle(claim: Claim, ofId: string): Promise<void> {
     const c = await judge(tx, ofId, () => claimed(tx, claim));
     if (c.preview !== preview) throw new Overtaken();
     // At once, and not when there is room for the new one: it is what takes the room. The save has the worker told.
-    if (x && c.stale && await cancelPending(x, 'a newer commit was pushed')) await x.save({});
+    if (x && c.stale && await cancelPending(x, c.entry!.asked ? 'it was deployed again by hand' : 'a newer commit was pushed')) await x.save({});
     await say(tx, c.pr, ofId, c.entry);
     return c.drop;
   };
@@ -203,6 +203,31 @@ async function giveBack(claim: Claim, failed: boolean, next: SQL): Promise<void>
   const done = await dbGlobal.update(appPullRequests).set({ ...free, nextAt: sql`now() + ${next}`, ...(failed ? { attempts: sql`${appPullRequests.attempts} + 1` } : { attempts: 0, doneGen: claim.gen }) })
     .where(and(mine(claim), eq(appPullRequests.gen, claim.gen))).returning({ number: appPullRequests.number });
   if (!done.length) await dbGlobal.update(appPullRequests).set(free).where(mine(claim));
+}
+
+/**
+ * A person asks for the newest commit of a pull request to be deployed for app `of`, whatever became of it: held back,
+ * tried already, or never heard of. GitHub is asked here, so that they are told at once what is against it. The rest is
+ * the leader's, as after a message, and can have to wait. Answers why not, or null. `rows`: there is no room for its row.
+ */
+export async function deployByHand(of: AppRow, number: number): Promise<NoPreview | 'not_found' | 'rows' | null> {
+  const off = noPreview({ of, disconnected: await disconnected(dbGlobal, of) });
+  if (off) return off;
+  const k = { ...of.previews!.repo, number, orgId: of.orgId };
+  const said = await askGitHub(k).catch((e) => {
+    if (!(e instanceof GitHubError)) throw new GitHubError(502, 'GitHub did not answer');
+    if (e.status !== 404) throw e;
+  });
+  if (!said) return 'not_found';
+  const why = noPreview({ of, pr: { ...k, said, gone: false, apps: {} }, disconnected: false });
+  return why ?? dbGlobal.transaction(async (tx) => {
+    const pr = await rowOf(tx, k) ?? (await addRows(tx, k, number, [of.orgId]) ? await rowOf(tx, k) : undefined);
+    if (!pr) return 'rows';
+    const { held: _, ...its } = pr.apps[of.id] ?? {};
+    await tx.update(appPullRequests).set({ ...heard, installationId: k.installationId, gone: false }).where(at(k));
+    await record(tx, pr, { said, saidAt: new Date(), apps: { ...pr.apps, [of.id]: { ...its, asked: true, waits: its.waits ?? 'turn' } } });
+    return null;
+  });
 }
 
 // ── what is in line ─────────────────────────────────────────────────────────
@@ -258,9 +283,9 @@ async function start(w: InLine, refused: string | null): Promise<string | null> 
   const go = async (tx: Tx) => { const c = await ask(tx); if (c.no) throw new Overtaken(); return c; };
   try {
     const d = await act(id, async (x) => {
-      const { of, pr } = await go(x.tx), { sha, branch, title, author } = pr.said!;
+      const { of, pr, entry } = await go(x.tx), { sha, branch, title, author } = pr.said!;
       if (w.preview) await x.save(given(of, pr.number));
-      const d = await x.queue({ by: null, trigger: 'push', createdBy: x.app.createdBy, commit: { sha, branch, message: title, author, repo: { repositoryId: pr.repositoryId, installationId: pr.installationId } } });
+      const d = await x.queue({ by: null, trigger: entry!.asked ? 'manual' : 'push', createdBy: x.app.createdBy, commit: { sha, branch, message: title, author, repo: { repositoryId: pr.repositoryId, installationId: pr.installationId } } });
       await say(x.tx, pr, w.of, { preview: id });
       return d;
     }, { preview: true, ...(!w.preview && { make: async (g: Tx) => { const { of, pr } = await go(g); await g.insert(apps).values(previewRow(of, pr, id)); } }) });

@@ -4,6 +4,7 @@
 // Run: bun test src/apps/previewPass.int.test.ts
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, setDefaultTimeout, spyOn } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
+import { Hono } from 'hono';
 import { flushAudit } from '../audit';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -20,6 +21,8 @@ const { PASS, cleanUp, pass, startPreviews } = await import('./previewPass');
 const { PREVIEWS, deletePreview, erasePreviews, previewMessage } = await import('./previews');
 const { previewSlug } = await import('./previewName');
 const { K, __setConfigValueForTest: set } = await import('../config');
+const { appsRoute } = await import('../api/apps');
+const { apiOnError } = await import('../apiOnError');
 const usual = { ...PASS }, agreed = { ...PREVIEWS };
 let acme: string, other: string;
 
@@ -372,18 +375,6 @@ dbTest('a stopped app, an organization without money, Apps turned off, a name th
   expect([await previews(web, 2), await entry(web, 2)]).toEqual([['gone: a superseded'], null]);
 });
 
-dbTest('what a person asked for is deployed whatever holds it back, once', async () => {
-  const web = await app({}, { on_since: new Date(Date.now() + HOUR).toISOString() });
-  const asks = (says: object) => pg`UPDATE app_pull_requests SET apps = apps || ${pg.json({ [web.id]: { ...says, asked: true } })}, gen = gen + 1, next_at = now() WHERE number = 1`;
-  await then(1);
-  expect(await previews(web)).toEqual([]);
-  await asks({ held: A }); await pass();
-  expect([await previews(web), await entry(web)]).toEqual([['a queued'], { preview: 'its' }]);
-  await work('failed');
-  await asks({ preview: await idOf(web) }); await pass(); await work(); await pass();
-  expect([await previews(web), await entry(web)]).toEqual([['a failed, a live'], { preview: 'its' }]);
-});
-
 dbTest('an app that has previews no more makes room for the next in the row', async () => {
   PREVIEWS.rowApps = 2;
   const apps3 = [await app(), await app(), await app({}, { on_since: null })], [one, two, three] = apps3 as [App, App, App];
@@ -394,6 +385,168 @@ dbTest('an app that has previews no more makes room for the next in the row', as
   await then(1);
   expect(Object.keys((await row()).apps).sort()).toEqual([two.id, three.id].sort());
   expect(warned).toEqual([]);
+});
+
+// ── by hand ─────────────────────────────────────────────────────────────────
+
+/** Who asks. */
+let org = '';
+const api = new Hono<{ Variables: { auth: any } }>();
+api.use('*', async (c, next) => { c.set('auth', { orgId: org || acme, role: 'org', userId: 'user_by_hand', apiKeyId: null }); await next(); });
+api.route('/', appsRoute);
+api.onError(apiOnError);
+/** A person has a pull request deployed. */
+const byHand = async (a: App, n: number | string = 1) => { const r = await api.request(`/${a.id}/previews/${n}/deploy`, { method: 'POST' }); return { status: r.status, body: await r.json() as any }; };
+/** GitHub has a pull request of which no message came. */
+const untold = (o: Over = {}) => { github.set('700 1', pull(1, o)); };
+
+dbTest('a person deploys a pull request, whatever became of it, once', async () => {
+  const live = async () => { await then(1); await work(); };
+  const old = (a: App) => pg`UPDATE app_deployments SET created_at = now() - interval '15 days' WHERE app_id IN (SELECT id FROM apps WHERE preview_of = ${a.id})`;
+  const cases: [string, (a: App) => Promise<unknown>, string[]][] = [
+    ['never heard of', async () => untold(), ['a queued']],
+    ['there before previews were turned on', async (a) => { await then(1, { state: 'closed' }); await turn(a, { on_since: new Date().toISOString() }); untold(); }, ['a queued']],
+    ['deleted by a person', async (a) => { await live(); await deletePreview(await idOf(a)); await giveBack(); }, ['gone: a superseded', 'a queued']],
+    ['gone for its age', async (a) => { await live(); await old(a); await due(); await pass(); await giveBack(); }, ['gone: a superseded', 'a queued']],
+    ['to go for its age', async (a) => { await live(); await old(a); }, ['a live, a queued']],
+    ['it did not build', async () => { await then(1); await work('failed'); }, ['a failed, a queued']],
+    ['it is live', () => live(), ['a live, a queued']],
+    ['pushed to, and the message was lost', async () => { await live(); untold({ sha: B }); }, ['a live, b queued']],
+    ['the App was taken away and installed again', async () => { await live(); await previewMessage('installation', { action: 'deleted', installation: { id: INSTALLED } }); }, ['a live, a queued']],
+    ['and has another number since', async () => { await live(); await pg`UPDATE app_pull_requests SET installation_id = 1, gone = true`; }, ['a live, a queued']],
+  ];
+  for (const [what, before, is] of cases) {
+    const web = await app(), sha = is.at(-1)!.includes('b queued') ? B : A;
+    await before(web);
+    // Its row would go for its age, and with it that somebody asked.
+    await pg`UPDATE app_pull_requests SET event_at = now() - interval '3 days'`;
+    const there = is.at(-1)!.includes(', '), { status, body } = await byHand(web);
+    expect([what, status, body]).toEqual([what, 202, { number: 1, url: 'https://github.com/acme/web/pull/1', title: 'Faster', author: 'ada', branch: 'feature', sha, updated_at: expect.any(String), held: false,
+      preview: there ? expect.objectContaining({ id: await idOf(web) }) : null, waits: { code: 'turn', message: expect.any(String), until: there ? null : new Date(Date.parse(body.updated_at) + 24 * HOUR).toISOString() } }]);
+    expect(Date.now() - Date.parse(body.updated_at)).toBeLessThan(MINUTE);
+    await pass();
+    expect([what, await previews(web), await entry(web)]).toEqual([what, is, { preview: 'its' }]);
+    expect((await pg`SELECT trigger, commit FROM app_deployments WHERE app_id = ${await idOf(web)} ORDER BY seq DESC LIMIT 1`)[0]).toMatchObject({ trigger: 'manual', commit: { sha, message: 'Faster' } });
+    await work();
+    await hear(1); await pass(); await due(); await pass();
+    expect([what, (await previews(web)).join()]).toEqual([what, is.join().replace('live', 'superseded').replace('queued', 'live')]);
+    expect((await pg`SELECT actor_user_id, resource_type, metadata FROM audit_events WHERE resource_id = ${web.id} AND action = 'app.preview_deploy'`).map((e) => ({ ...e }))).toEqual([{ actor_user_id: 'user_by_hand', resource_type: 'app', metadata: { pull_request: 1 } }]);
+    await clear();
+  }
+});
+
+dbTest('it is of this app alone, but for one that waited for a message: it counts as one', async () => {
+  const [one, two, late] = [await app(), await app(), await app({}, { on_since: null })] as [App, App, App];
+  await then(1); await work(); await pass(); await work();
+  for (const a of [one, two]) await deletePreview(await idOf(a));
+  await giveBack(); await turn(late, { on_since: new Date().toISOString() });
+  await due(); await pass();
+  expect([await entry(one), await entry(two), await entry(late)]).toEqual([{ held: A }, { held: A }, null]);
+  await byHand(one); await pass(); await work(); await pass();
+  expect(await Promise.all([one, two, late].map((a) => previews(a)))).toEqual([['gone: a superseded', 'a live'], ['gone: a superseded'], ['a queued']]);
+  expect([await entry(one), await entry(two), await entry(late)]).toEqual([{ preview: 'its' }, { held: A }, { preview: 'its' }]);
+});
+
+dbTest('it waits as any other does', async () => {
+  const web = await app(), waits = async () => { await pass(); return [await previews(web), await entry(web)]; };
+  await then(1); await work();
+  await byHand(web);
+  PREVIEWS.dayDeploys = 1;
+  expect(await waits()).toEqual([['a live'], { preview: 'its', waits: 'day_deploys', asked: true }]);
+  Object.assign(PREVIEWS, agreed); await change(web, { stopped_at: new Date() });
+  expect(await waits()).toEqual([['a live'], { preview: 'its', waits: 'app_stopped', asked: true }]);
+  // GitHub is asked again meanwhile, and somebody asks once more.
+  await due(); await pass();
+  expect((await byHand(web)).body.waits.code).toBe('app_stopped');
+  expect(await waits()).toEqual([['a live'], { preview: 'its', waits: 'app_stopped', asked: true }]);
+  await change(web, { stopped_at: null });
+  expect(await waits()).toEqual([['a live, a queued'], { preview: 'its' }]);
+  github.set('700 2', pull(2, { sha: B }));
+  expect((await byHand(web, 2)).body).toMatchObject({ number: 2, sha: B, preview: null, waits: { code: 'turn' } });
+});
+
+dbTest('asked for while the same commit is built: that is stopped, and it starts again', async () => {
+  const web = await app();
+  await then(1); await release('building');
+  const id = await idOf(web);
+  expect((await byHand(web)).body).toMatchObject({ preview: { id }, waits: { code: 'turn', until: null } });
+  expect(await entry(web)).toEqual({ preview: 'its', waits: 'turn', asked: true });
+  await pass();
+  expect([await previews(web), await entry(web)]).toEqual([['a cancelled'], { preview: 'its', waits: 'at_work', asked: true }]);
+  expect((await pg`SELECT error FROM app_deployments WHERE app_id = ${id}`)[0]!.error).toMatchObject({ code: 'cancelled', message: 'it was deployed again by hand' });
+  await giveBack(); await pass();
+  expect([await previews(web), await entry(web), await idOf(web)]).toEqual([['a cancelled, a queued'], { preview: 'its' }, id]);
+});
+
+dbTest('asked for twice at once it is deployed once, and at any step of a leader\'s work once more', async () => {
+  const web = await app();
+  untold();
+  expect((await Promise.all([byHand(web), byHand(web)])).map((r) => r.status)).toEqual([202, 202]);
+  await pass(); await work(); await due(); await pass();
+  expect([await previews(web), (await pg`SELECT count(*)::int AS n FROM app_pull_requests WHERE org_id = ${acme}`)[0]!.n]).toEqual([['a live'], 1]);
+  await clear();
+  for (const [what, before, event, end] of HALF_WAY) {
+    const got: number[] = [], shut = what.startsWith('closed'), sha = what.startsWith('pushed') ? 'b' : 'a';
+    const { ends, after } = await interrupted(before, event, async (_die, web) => { got.push((await byHand(web)).status); });
+    expect(ends.length).toBeGreaterThan(1);
+    expect([what, got, ends, after]).toEqual([what, ends.map(() => (shut ? 409 : 202)), ends.map(() => end), ends.map(() => (shut ? '' : sha))]);
+  }
+});
+
+dbTest('what is against it is said at once, and nothing is written', async () => {
+  const cases: [string, (a: App) => unknown, [status: number, code: string | undefined, reason: string | undefined, asked: number]][] = [
+    ['previews are off', (a) => turn(a, { on_since: null }), [409, 'no_preview', 'off', 0]],
+    ['it never had them on', (a) => change(a, { previews: null }), [409, 'no_preview', 'off', 0]],
+    ['it is built from another repository', (a) => change(a, { source: pg.json(source({ repo: 'https://github.com/acme/api' })) }), [409, 'no_preview', 'moved', 0]],
+    ['its connection was removed', () => pg`UPDATE git_connections SET deleted_at = now() WHERE org_id = ${acme}`, [409, 'no_preview', 'disconnected', 0]],
+    ['closed', () => untold({ state: 'closed' }), [409, 'no_preview', 'closed', 1]],
+    ['from a fork', () => untold({ from: 701 }), [409, 'no_preview', 'fork', 1]],
+    ['its repository is gone', () => untold({ from: null }), [409, 'no_preview', 'fork', 1]],
+    ['into another branch', () => untold({ base: 'next' }), [409, 'no_preview', 'other_base', 1]],
+    ['not there', () => github.clear(), [404, 'pull_request_not_found', undefined, 1]],
+    ['GitHub is out of order', () => { instead = () => no(503); }, [502, 'git_unreachable', undefined, 1]],
+    ['no connection to GitHub', () => { instead = () => { throw new Error('the connection was closed'); }; }, [502, 'git_unreachable', undefined, 1]],
+    ['its answer breaks off', () => { instead = () => new Response('{"state":"op'); }, [502, 'git_unreachable', undefined, 1]],
+    ['another region', () => { home = false; }, [409, 'region_unsupported', undefined, 0]],
+    ['another organization', () => { org = other; }, [404, undefined, undefined, 0]],
+    ['Apps are off', () => set(K.ORG_OVERRIDES, {}), [404, 'not_found', undefined, 0]],
+  ];
+  // Of one never heard of, and of one whose preview a person deleted.
+  for (const known of [false, true]) for (const [what, happens, [status, code, reason, times]] of cases) {
+    const web = await app();
+    untold();
+    if (known) { await then(1); await work(); await deletePreview(await idOf(web)); }
+    await happens(web);
+    asked = [];
+    const was = await row(), r = await byHand(web);
+    try { expect([what, r.status, r.body.code, r.body.reason, asked.length, await row()]).toEqual([what, status, code, reason, times, was]); }
+    finally {
+      home = true; org = ''; instead = () => {}; github.clear(); set(K.ORG_OVERRIDES, { [acme]: { apps: true }, [other]: { apps: true } });
+      await pg`UPDATE git_connections SET deleted_at = NULL WHERE org_id = ${acme}`;
+    }
+    if (status !== 404) expect(r.body.error.length).toBeGreaterThan(20);
+    await clear();
+  }
+  const web = await app();
+  untold(); asked = [];
+  for (const n of ['0', '-1', '1.5', 'x', '2147483648', '1e1', ' ']) expect([n, (await byHand(web, encodeURIComponent(n))).status]).toEqual([n, 404]);
+  expect(asked).toEqual([]);
+  // There is no room for one more, but for one that is there.
+  PREVIEWS.rows = 0;
+  expect((await byHand(web)).body).toMatchObject({ code: 'no_preview', reason: 'rows' });
+  expect(await row()).toBeUndefined();
+  PREVIEWS.rows = 1;
+  expect([(await byHand(web)).status, (await byHand(web)).status]).toEqual([202, 202]);
+});
+
+dbTest('one that is closed right after it was asked for is answered too', async () => {
+  const web = await app();
+  untold();
+  // Between what is written and what is answered there is the audit event.
+  await pg.unsafe(`CREATE FUNCTION closes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE app_pull_requests SET said = said || '{"open": false}', apps = '{}'; RETURN NEW; END $$;
+    CREATE TRIGGER closes BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION closes()`);
+  try { expect(await byHand(web)).toEqual({ status: 202, body: expect.objectContaining({ number: 1, preview: null, waits: null, held: false }) }); }
+  finally { await pg.unsafe('DROP FUNCTION closes CASCADE'); }
 });
 
 // ── half way ────────────────────────────────────────────────────────────────

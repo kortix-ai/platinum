@@ -2269,7 +2269,7 @@ export const COMPONENTS: Record<string, JSON> = {
       url: { type: 'string', description: 'Its page on GitHub.' },
       title: { type: ['string', 'null'], description: 'As GitHub said last, as are its author, its branch and its newest commit. Null until it has.' },
       author: { type: ['string', 'null'] }, branch: { type: ['string', 'null'] }, sha: { type: ['string', 'null'] },
-      updated_at: { type: ['string', 'null'], format: 'date-time', description: 'When GitHub last told of a change to it.' },
+      updated_at: { type: ['string', 'null'], format: 'date-time', description: 'When GitHub last told of a change to it, or somebody last had it deployed.' },
       preview: { type: ['object', 'null'], description: 'The app that is its preview; its routes take the `id` as those of any app.', properties: {
         id: { type: 'string' }, slug: { type: 'string' }, url: { type: 'string' }, state: { type: 'string', description: 'As an app\'s.' }, health: { type: 'string', description: 'As an app\'s.' },
         live_sha: { type: ['string', 'null'], description: 'The commit that its address serves; null before the first.' },
@@ -2278,7 +2278,7 @@ export const COMPONENTS: Record<string, JSON> = {
       waits: { type: ['object', 'null'], description: 'Its newest commit is to be deployed, and waits.', properties: {
         code: { type: 'string', description: 'For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.' },
         message: { type: 'string', description: 'The same in words, to be shown as it is.' },
-        until: { type: ['string', 'null'], format: 'date-time', description: 'After this it waits no more, and needs a new push. Null for one that has a preview.' },
+        until: { type: ['string', 'null'], format: 'date-time', description: 'After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview.' },
       }, required: ['code', 'message', 'until'] },
       held: { type: 'boolean', description: 'Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.' },
     },
@@ -3810,6 +3810,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
   }, required: ['id', 'slug'] }, '404': ref('ApiError') },
   'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
+  'POST /v1/apps/{id}/previews/{number}/deploy': {
+    '202': { ...ref('AppPullRequest'), description: 'It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too.' } as JSON,
+    '404': { ...ref('ApiError'), description: '`pull_request_not_found`: the GitHub App has no access to the repository, or there is no pull request of this number.' } as JSON,
+    '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet. `no_preview`: it can have none, and `reason` says why: `off`, `moved`, `disconnected`, `closed`, `fork`, `other_base`, or `rows` when there are too many pull requests.' } as JSON,
+    '502': { ...ref('ApiError'), description: '`git_unreachable`: GitHub did not say, just now.' } as JSON,
+  },
   'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },

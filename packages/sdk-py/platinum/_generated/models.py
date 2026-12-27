@@ -2515,7 +2515,7 @@ class Waits(BaseModel):
     """
     code: str = Field(..., description='For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.')
     message: str = Field(..., description='The same in words, to be shown as it is.')
-    until: AwareDatetime | None = Field(..., description='After this it waits no more, and needs a new push. Null for one that has a preview.')
+    until: AwareDatetime | None = Field(..., description='After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview.')
 
 
 class AppPullRequest(BaseModel):
@@ -2525,7 +2525,7 @@ class AppPullRequest(BaseModel):
     author: str | None
     branch: str | None
     sha: str | None
-    updated_at: AwareDatetime | None = Field(..., description='When GitHub last told of a change to it.')
+    updated_at: AwareDatetime | None = Field(..., description='When GitHub last told of a change to it, or somebody last had it deployed.')
     preview: Preview | None = Field(..., description='The app that is its preview; its routes take the `id` as those of any app.')
     waits: Waits | None = Field(..., description='Its newest commit is to be deployed, and waits.')
     held: bool = Field(..., description='Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.')

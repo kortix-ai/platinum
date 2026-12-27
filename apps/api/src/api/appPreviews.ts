@@ -1,7 +1,8 @@
 // GET /v1/apps/:id/previews: the previews that an app has of its pull requests (apps/previews.ts), what waits to be one
 // and for what, and what a preview is given, costs and is held to. The latter also of an app that has none turned on:
-// that is what its owner decides by.
+// that is what its owner decides by. And POST /v1/apps/:id/previews/:number/deploy, for what does not come by itself.
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { audit } from '../audit';
 import { quotedPrices } from '../billingFinalize';
 import { meterCpuMicros, meterCpuSecs, meterRamGibSecs, meterRamMicros, meterStorageGibSecs, meterStorageMicros } from '../billingMeter';
 import { K } from '../config';
@@ -11,12 +12,13 @@ import { meterPrice } from '../meterCharge';
 import { plainRepoUrl } from '../repoUrl';
 import { configOf, deploymentView } from '../apps/deploys';
 import { maskEnv } from '../apps/env';
-import { PREVIEWS, disconnected, mostAtOnce, noPreview, previewsHere, sleepsAfter, type Waits } from '../apps/previews';
+import { deployByHand } from '../apps/previewPass';
+import { PREVIEWS, disconnected, mostAtOnce, noPreview, previewsHere, sleepsAfter, type NoPreview, type Waits } from '../apps/previews';
 import { appDeployments, appPullRequests, apps, type PullRequestApp } from '../apps/schema';
 import { vmSize } from '../apps/size';
 import type { SpendCode } from '../apps/spend';
 import type { AppRow } from '../apps/state';
-import { gate, loadApp, viewsOf } from './apps';
+import { gate, loadApp, refusals, viewsOf } from './apps';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 /** The most pull requests in one answer. An organization has rows for more (PREVIEWS.rows). */
@@ -73,16 +75,16 @@ const limitsOf = async (app: AppRow) => ({
 /**
  * The pull requests that have a preview, then those whose commit waits for one, in the order in which they start, and
  * then those whose commit is held back. `on`: the app has previews now. If not nothing waits, and what is there is on its
- * way out.
+ * way out. `only`: this one alone, whatever is written of it.
  */
-async function pullRequestsOf(app: AppRow, on: boolean) {
+async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
   if (!app.previews) return { total: 0, pull_requests: [] };
   const { repositoryId, number, orgId, said, eventAt } = appPullRequests, its = sql<PullRequestApp | null>`${appPullRequests.apps}->${app.id}::text`;
   const rows = await dbGlobal.select({ number, said, eventAt, its, preview: apps, total: sql<number>`(count(*) OVER ())::int` }).from(appPullRequests)
     .leftJoin(apps, and(eq(apps.previewOf, app.id), eq(apps.previewRepository, repositoryId), eq(apps.previewNumber, number), isNull(apps.deletedAt)))
     // One that is closed has nothing to wait for, whatever is still written of it.
-    .where(and(eq(repositoryId, app.previews.repo.repositoryId), eq(orgId, app.orgId),
-      or(isNotNull(apps.id), on ? sql`${its} ?| '{waits,held}' AND COALESCE((${said}->>'open')::boolean, true)` : undefined)))
+    .where(and(eq(repositoryId, app.previews.repo.repositoryId), eq(orgId, app.orgId), only ? eq(number, only)
+      : or(isNotNull(apps.id), on ? sql`${its} ?| '{waits,held}' AND COALESCE((${said}->>'open')::boolean, true)` : undefined)))
     .orderBy(sql`${apps.id} IS NULL`, sql`CASE WHEN ${apps.id} IS NULL AND ${its} ? 'waits' THEN ${eventAt} END`, desc(eventAt), number)
     .limit(LIST_MAX);
 
@@ -115,11 +117,13 @@ async function pullRequestsOf(app: AppRow, on: boolean) {
 /** Which variables of the app's own its previews are not given, by name. */
 const missing = (own: object, chosen: object = {}): string[] => Object.keys(own).filter((k) => !Object.hasOwn(chosen, k)).sort();
 
+const NOT_HERE = { error: 'pull request previews are not available in this region yet', code: 'region_unsupported' };
+
 export async function appPreviews(c: any): Promise<Response> {
   const g = gate(c); if (g) return g;
   const { app } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
-  if (!previewsHere()) return c.json({ error: 'pull request previews are not available in this region yet', code: 'region_unsupported' }, 409);
+  if (!previewsHere()) return c.json(NOT_HERE, 409);
   const why = noPreview({ of: app, disconnected: await disconnected(db, app) }), { runtime_env, build_env } = app.previews ?? {};
   return c.json({
     enabled: !why, paused_by: why === 'off' ? null : why,
@@ -129,3 +133,28 @@ export async function appPreviews(c: any): Promise<Response> {
     ...await pullRequestsOf(app, !why),
   });
 }
+
+/** Why a pull request is not deployed though somebody asks for it. The rest cannot be, right after GitHub was asked. */
+const REFUSED: Record<Exclude<NoPreview, 'app_deleted' | 'uninstalled' | 'idle'> | 'rows', string> = {
+  off: 'previews are not turned on for this app',
+  moved: 'the app is built from another repository, or through another connection, than when its previews were turned on',
+  disconnected: 'the connection that its previews were turned on for was removed',
+  closed: 'the pull request is closed',
+  fork: 'the pull request comes from a fork, and those get no preview',
+  other_base: 'the pull request goes into another branch than the one that the app is built from',
+  rows: 'there are as many pull requests with a preview, or waiting for one, as there can be',
+};
+
+/** Deploy the newest commit of a pull request, whatever became of it. It gets in line, and waits as any other does. */
+export const deployPreview = (c: any): Promise<Response> => refusals(c, async () => {
+  const g = gate(c); if (g) return g;
+  const { app } = await loadApp(c), n = c.req.param('number'), number = /^\d+$/.test(n) ? Number(n) : 0;
+  if (!app) return c.json({ error: 'app not found' }, 404);
+  if (!previewsHere()) return c.json(NOT_HERE, 409);
+  // No column holds a greater one.
+  const why = number > 0 && number < 2 ** 31 ? await deployByHand(app, number) : 'not_found';
+  if (why === 'not_found') return c.json({ error: 'the GitHub App has no access to the repository, or there is no pull request of that number', code: 'pull_request_not_found' }, 404);
+  if (why) return c.json({ error: REFUSED[why as keyof typeof REFUSED] ?? LATER, code: 'no_preview', reason: why }, 409);
+  await audit(c, 'app.preview_deploy', { resourceType: 'app', resourceId: app.id, metadata: { pull_request: number }, sync: true });
+  return c.json((await pullRequestsOf(app, true, number)).pull_requests[0], 202);
+});

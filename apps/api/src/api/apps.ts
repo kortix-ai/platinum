@@ -65,7 +65,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
-import { appPreviews } from './appPreviews';
+import { appPreviews, deployPreview } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
@@ -1196,6 +1196,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Its previews, the pull requests that wait for one, and what one costs.
   .get('/:id/previews', (c) => appPreviews(c))
+  .post('/:id/previews/:number/deploy', (c) => deployPreview(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.

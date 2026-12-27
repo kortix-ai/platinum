@@ -164,6 +164,7 @@ const SUMMARIES: Record<string, string> = {
   'DELETE /v1/apps/{id}/alerts/{kind}':    'Set one alert of an app back to its default',
   'GET /v1/apps/{id}':                     'Get an app, its latest releases and what its GitHub connection allows',
   'GET /v1/apps/{id}/previews':            'List an app\'s pull request previews, with what one costs and how many there can be',
+  'POST /v1/apps/{id}/previews/{number}/deploy': 'Deploy a pull request\'s newest commit as a preview, whatever became of it before',
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
   'GET /v1/apps/{id}/logs':                'Read the end of what an app printed, of one of its VMs',
   'GET /v1/apps/{id}/logs/search':         'Search the saved logs of an app, over all its VMs',

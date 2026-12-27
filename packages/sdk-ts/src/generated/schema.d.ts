@@ -1840,6 +1840,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/previews/{number}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdPreviewsNumberDeploy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/exec": {
         parameters: {
             query?: never;
@@ -5404,7 +5420,7 @@ export interface components {
             sha: string | null;
             /**
              * Format: date-time
-             * @description When GitHub last told of a change to it.
+             * @description When GitHub last told of a change to it, or somebody last had it deployed.
              */
             updated_at: string | null;
             /** @description The app that is its preview; its routes take the `id` as those of any app. */
@@ -5431,7 +5447,7 @@ export interface components {
                 message: string;
                 /**
                  * Format: date-time
-                 * @description After this it waits no more, and needs a new push. Null for one that has a preview.
+                 * @description After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview.
                  */
                 until: string | null;
             } | null;
@@ -12785,6 +12801,63 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1AppsIdPreviewsNumberDeploy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                number: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppPullRequest"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
