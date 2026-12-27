@@ -20,6 +20,8 @@ class World {
   progress: ProgressRow[] = [];
   /** Up to where the store says a boot is done, by `sandbox boot`. */
   stored = new Map<string, number>();
+  /** And how far the file before it was read, where that is still needed. */
+  emptied = new Map<string, number>();
   /** What an app has left of its day, where it is not all of it. */
   left = new Map<string, number>();
   storeUp = true; diskUp = true; memory = 64 * MiB; confirm = true;
@@ -36,14 +38,14 @@ class World {
         this.shipped.push({ rows, note, at: this.now, since });
         if (note && this.confirm) queueMicrotask(() => r.confirmed(note));
       },
-      tell: async (rows) => { this.progress.push(...rows); for (const p of rows) this.stored.set(`${p.sandbox_id} ${p.boot}`, p.done_to); },
+      tell: async (rows) => { this.progress.push(...rows); for (const p of rows) { const k = `${p.sandbox_id} ${p.boot}`; this.stored.set(k, p.done_to); this.emptied.set(k, p.emptied_from); } },
       leftOut: (_, app, reason, rows, bytes) => { const u = this.used(app, reason); this.leftOut.set(`${app} ${reason}`, { rows: u.rows + rows, bytes: u.bytes + bytes }); },
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
       progress: async (vm, boot) => {
         if (!this.storeUp) throw new Error('down');
         const [k, to] = [...this.stored].filter(([k]) => k.startsWith(`${vm.sandbox} ${boot}`)).sort(([a], [b]) => b.length - a.length || (a < b ? 1 : -1))[0] ?? [];
-        return { boot: k?.split(' ')[1] ?? boot, to: to ?? 0 };
+        return { boot: k?.split(' ')[1] ?? boot, to: to ?? 0, was: to ? 0 : this.emptied.get(k!) ?? 0 };
       },
       now: () => this.now,
     };
@@ -304,7 +306,7 @@ test('a VM that wakes goes on where it was; one that boots anew begins at its fi
   g.print(text(numbered(20, 100)));
   await w.pass(r, 60_000);
   expect(w.lines('s')).toEqual(numbered(0, 120));
-  expect(w.lines('s', 'platform')).toEqual(['platinum: this VM restarted; up to 10 s of lines before it may be missing']);
+  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: this VM restarted; up to \d+ s of lines before that may be missing$/)]);
   // Nobody was told of this one, and its file is longer than the last one was.
   g.boot = newBoot();
   g.file = enc.encode(text(numbered(0, 500)));
@@ -444,7 +446,7 @@ test('a log that is emptied or replaced while its VM runs is read on from its fi
   g.print('and more\n');
   await w.pass(r, 40_000);
   expect(w.lines('s')).toEqual([...numbered(0, 50), 'after', 'and more']);
-  expect(w.lines('s', 'platform')).toEqual(['platinum: this app\'s log was emptied or replaced in its VM; up to 10 s of lines before that may be missing']);
+  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: this app's log was emptied or replaced in its VM; up to \d+ s of lines before that may be missing$/)]);
   // Another box finds which file it is, and goes on in it without a gap.
   g.print('for the other\n');
   await w.pass(w.reader(), 40_000);
@@ -468,6 +470,81 @@ test('an app that writes on at its old place after its log was emptied loses no 
   await r.settle(true);
   expect([...w.leftOut.keys()].filter((k) => k.endsWith(' behind'))).toEqual([]);
 }, 30_000);
+
+test('nor does it when another box reads on before the app has printed again, wherever the app goes on', async () => {
+  for (const goesOn of ['at its old place', 'at the first byte'] as const) for (const seen of ['empty', 'written to'] as const) {
+    const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
+    g.print(text(numbered(0, 2000)));
+    await w.pass(one, 40_000);
+    const at = g.file.length;
+    g.file = new Uint8Array(0);
+    await w.pass(one, 12_000);
+    const two = w.reader();
+    if (seen === 'empty') await w.pass(two, 12_000);
+    if (goesOn === 'at its old place') g.file = new Uint8Array(at);
+    g.print('after one\nafter two\n');
+    await w.pass(two, 40_000);
+    expect(w.lines('s')).toEqual([...numbered(0, 2000), 'after one', 'after two']);
+    expect([...w.leftOut].filter(([, n]) => n.bytes)).toEqual([]);
+    // The place is known by now, and a third box has nothing to read again.
+    const n = w.shipped.length;
+    await w.pass(w.reader(), 12_000);
+    g.print('after three\n');
+    await w.pass(w.reader(), 12_000);
+    expect(w.shipped.slice(n).flatMap((s) => s.rows).map((x) => x.line)).toEqual(['after three']);
+  }
+});
+
+test('the first line after an emptied log is there as well when the app had printed much that was not read before', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  g.print(text(numbered(0, 100)));
+  await w.pass(r, 40_000);
+  // Between two looks: 20 KB more, then it is emptied, and the app goes on where it was.
+  const read = g.file.length;
+  g.print(text(numbered(100, 2000)));
+  const at = g.file.length;
+  g.file = new Uint8Array(0);
+  await w.pass(r, 12_000);
+  g.file = new Uint8Array(at);
+  g.print('after one\nafter two\n');
+  await w.pass(r, 12_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 100), 'after one', 'after two']);
+  // What nobody can read any more is counted, to the byte.
+  expect([...w.leftOut].filter(([, n]) => n.bytes)).toEqual([['a trimmed', { rows: 0, bytes: at - read }]]);
+});
+
+test('what may be missing before a restart is the time since the log was last seen to its end, and is not guessed at', async () => {
+  const said = /^platinum: this VM restarted; up to (\d+) (s|min) of lines before that may be missing$/;
+  const ms = (line: string) => { const [, n, unit] = said.exec(line) ?? []; return Number(n) * (unit === 's' ? 1_000 : 60_000); };
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), restarts = () => w.shipped.flatMap((s) => s.rows).filter((x) => x.line.includes('this VM restarted'));
+  g.print('one\n');
+  await w.pass(r, 40_000);
+  g.print('two\n');
+  await w.pass(r, 12_000);
+  g.restart();
+  await w.pass(r, 12_000);
+  const first = ms(restarts().at(-1)!.line);
+  expect(first).toBeGreaterThanOrEqual(1_000);
+  expect(first).toBeLessThan(75_000);
+  // Its app is near the end of its day's allowance: it is looked at every ten minutes. What it prints in between is gone with a restart of its own.
+  w.left.set('a', Math.ceil((86_400_000 - (w.now % 86_400_000)) / TRICKLE_MS) * TRICKLE_APP);
+  g.print('three\n');
+  await w.pass(r, 12_000);
+  const printed = w.now;
+  g.print('lost\n');
+  await w.pass(r, 4 * 60_000);
+  g.boot = newBoot(); g.file = new Uint8Array(0);
+  await w.pass(r, 12 * 60_000);
+  const late = restarts().at(-1)!;
+  expect(ms(late.line)).toBeGreaterThanOrEqual(Date.parse(late.ts) - printed);
+  expect(ms(late.line)).toBeGreaterThan(4 * 60_000);
+  expect(ms(late.line)).toBeLessThanOrEqual(21 * 60_000);
+  expect(restarts()).toHaveLength(2);
+  // A reader that has only this one's notes does not know when that was.
+  g.restart();
+  await w.pass(w.reader(r.state()), 12_000);
+  expect(restarts().map((x) => x.line).slice(2)).toEqual(['platinum: this VM restarted; earlier lines may be missing']);
+});
 
 test('a log whose old part was given back to the disk keeps its places: nothing is read twice and nothing is new', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
