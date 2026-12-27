@@ -3,7 +3,7 @@
   "feature": "gpu-settlement",
   "pr": 5076,
   "commit": "ae532b3672397ed78606839201cb45e110120085",
-  "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and an interval that crosses a price change is charged at each price to the second; with the shipped prices, all 0, the GPU line of the cost is 0.",
+  "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and across a price change at each price to the second; with the shipped prices, all 0, the GPU cost is 0.",
   "metrics": [
     {
       "name": "Billing write modes that charge GPU time once its model has a price",
@@ -24,13 +24,13 @@
       "source": "Postgres 17, src/gpuBilling.int.test.ts with injected prices ($3.60 per GPU-hour for the model): cost_breakdown_usd.gpu from getSandboxUsage after the stop flush, once per write mode; before as above"
     },
     {
-      "name": "GPU charge by the DELETE for 600 s of 2 GPUs with 300.5 s before the first price, 99 s at $3.60 and the rest at $7.20 per GPU-hour",
+      "name": "GPU charge for 600 s of 2 GPUs that cross two price changes, settled at once by the DELETE",
       "unit": "USD",
       "before": 2.4,
       "after": 0.998,
       "n": 1,
       "where": "local",
-      "source": "Postgres 17, src/gpuBilling.int.test.ts, accumulators mode, one unsettled interval; due: 2 x (99 x 1000 + 200 x 2000) micros = 0.998; before = the same run with the price change check of the one-batch DELETE taken out, which charges the last price for all of it"
+      "source": "300.5 s before the first price, then $3.60 and from 400 s $7.20 per GPU-hour. Postgres 17, src/gpuBilling.int.test.ts, accumulators mode, one unsettled interval; due: 2 x (99 x 1000 + 200 x 2000) micros = 0.998; before = the same run with the price change check of the one-batch DELETE taken out, which charges the last price for all of it"
     }
   ],
   "tests": [
@@ -40,7 +40,7 @@
       "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuBilling.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "One part taken out at a time: no GPU model in the DELETE's read, 1.23 USD where 1.32 is due; no gpu divisor in the readers, NaN; the old formula in the parent budget, off by 4750680000 micros; the price left out of the segment merge, 1 test fails; every model treated as unpriced, 0 where 0.6 is due. No split at a price change: 9 tests fail, 3 settlement paths in 3 modes. No price change check in the one-batch DELETE: 2.4 USD where 0.998 is due."
+      "without_change": "One part out at a time: no model in the DELETE's read, 1.23 USD where 1.32 is due; no gpu divisor in the readers, NaN; old formula in the parent budget, off by 4750680000 micros; price left out of the segment merge, 1 fails; no split at a price change, 9 fail; no price change check in the one-batch DELETE, 2.4 USD where 0.998 is due."
     },
     {
       "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts",
