@@ -125,6 +125,7 @@ import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
 import { startCommitStatuses } from './apps/commitStatus';
 import { startAppsAlerts } from './apps/alerts';
+import { startLogFeed } from './apps/logFeed';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -4014,6 +4015,8 @@ startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
 startCommitStatuses(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
+// Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
+startLogFeed(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
