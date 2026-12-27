@@ -955,10 +955,13 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 // volTempSweepScript removes every temp file a drive sync, a change-log
 // batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
 // ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
-// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
-// matched: one of those may be a replace in flight. A name swap_files gives a
-// file it takes from its path (".pt-keep.*") is printed too, never removed.
-const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + \) 2>/dev/null; exit 0`
+// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") go once they are
+// an hour old: a younger one may be a replace in flight, an older one is what
+// a VM that was cut off left. A name swap_files gives a file it takes from its
+// path (".pt-keep.*") is printed too, never removed.
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + \) 2>/dev/null
+find "$1" -xdev -type f -name '.pt-repl.*.tmp' -mmin +60 -print -exec rm -f -- {} + 2>/dev/null
+exit 0`
 
 // volTempSweepEvery: how often a mount's tree is searched for orphaned temp
 // files, besides the first sync of each mount generation in a host agent's

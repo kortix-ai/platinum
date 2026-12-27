@@ -2058,6 +2058,8 @@ type volGuestFileReq struct {
 	// swap_files (vol_swap.go): the files, and a conflict copy's label.
 	Swaps []volSwapReq `json:"swaps,omitempty"`
 	Label string       `json:"label,omitempty"`
+	// swap_sqlite (vol_sync_sqlite.go): the databases.
+	Sets []volSwapSet `json:"sets,omitempty"`
 	// Root: the mount the paths of a write lie under. The guest agent
 	// resolves every directory beneath it without following a symlink, so
 	// a guest process that swaps one for a link cannot redirect the write.
@@ -2074,7 +2076,7 @@ type volGuestFileResp struct {
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
 	// stage_files: one answer per file, "" for staged. swap_files: one per
-	// file (volGuestFS.swapFiles).
+	// file (volGuestFS.swapFiles). swap_sqlite: one per act (swapSets).
 	Results []string `json:"results,omitempty"`
 }
 
@@ -2094,7 +2096,7 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 		return out, fmt.Errorf("%w: %w", errVolNotAsked, context.DeadlineExceeded)
 	}
 	switch r.Op {
-	case "write_file", "replace_file", "stage_files", "swap_files":
+	case "write_file", "replace_file", "stage_files", "swap_files", "swap_sqlite":
 		if r.Root == "" && strings.HasPrefix(g.root, "/") {
 			r.Root = path.Clean(g.root)
 		}

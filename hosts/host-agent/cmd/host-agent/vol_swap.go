@@ -163,18 +163,8 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 		}
 		// The label the merge gives a conflict copy (volimg.conflictCopyPath).
 		label := "conflict " + time.Now().UTC().Format("2006-01-02 1504")
-		cctx, cancel := context.WithTimeout(ctx, g.held.left())
-		r, err := g.call(cctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: label}, nil, volSwapTimeout)
-		cancel()
+		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: label})
 		if err != nil {
-			if !errors.Is(err, errVolNotAsked) {
-				// The agent may have ended half way: the next sync looks
-				// for what it left (volSweepTempsDue).
-				volTempSwept.Delete(g.mountID)
-				if g.held != nil {
-					g.held.unsure.Store(true)
-				}
-			}
 			return nil, err
 		}
 		if r.Error == errVolNoSwap.Error() {
@@ -188,6 +178,23 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 		}
 	}
 	return out, nil
+}
+
+// swapCall asks the agent for a swap, in the time the hold of the commits has
+// left for one.
+func (g volGuestFS) swapCall(ctx context.Context, req volGuestFileReq) (volGuestFileResp, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.held.left())
+	defer cancel()
+	r, err := g.call(ctx, req, nil, volSwapTimeout)
+	if err != nil && !errors.Is(err, errVolNotAsked) {
+		// The agent may have ended half way: the next sync looks for what
+		// it left (volSweepTempsDue).
+		volTempSwept.Delete(g.mountID)
+		if g.held != nil {
+			g.held.unsure.Store(true)
+		}
+	}
+	return r, err
 }
 
 // swapAnswer reads the agent's line for a file.
