@@ -12,6 +12,7 @@ const ROUTES: [path: string, params?: Record<string, string>][] = [
   ['logs/search'],
   ['logs/search', { tail: sealLive(fromNow(Date.now())) }],
   ['logs/summary'],
+  ['requests'],
 ];
 
 setDefaultTimeout(60_000);
