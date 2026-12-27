@@ -473,10 +473,10 @@ dbTest('a secret in what a VM or its host says of a failed wake, start, stop or 
   };
   const kept = 'refused: [REDACTED] is wrong';
   expect(await after({ probe: { kind: 'unreachable', detail: said } })).toBe(kept);
-  expect(await after({ probe: { kind: 'no_answer', detail: said } })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: said }, vmAnswers: true })).toBe(kept);
   // Unhealthy for long: the recovery's stop is refused.
   await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '5 minutes' WHERE app_id = ${a.id}`;
-  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, stopVm: no })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, vmAnswers: true, stopVm: no })).toBe(kept);
   // The owner's restart is.
   expect(await after({ stopVm: no }, async () => {
     await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${a.id}`;

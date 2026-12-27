@@ -4,6 +4,10 @@
 // after every table was compared with what the files make and the whole store passed its self-test, so a run cut short
 // anywhere is finished by the next one, and a table changed by hand is told. Runs with the owner's login, which only a
 // deploy has.
+//
+// After a rollback an older release works with this store, and so do its control planes until a swap ends. So a file only
+// ever adds: nothing is dropped, renamed or narrowed. And whatever the read login may see is made by a file here, under
+// the rules of 0001_apps.sql: an older self-test cannot tell a table without an org from one that shows every org's rows.
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';

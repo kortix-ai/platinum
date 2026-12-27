@@ -3,8 +3,7 @@ import { and, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/client';
 import { appDeployments } from '../../apps/schema';
-import type { AppRow } from '../../apps/state';
-import { servedOnce } from '../../apps/worker';
+import { type AppRow, served } from '../../apps/state';
 import { bucketMs } from '../../telemetry/requests';
 import { query } from '../../telemetry/store';
 import { type Missing, cappedOf, leftOut, missingOf } from './missing';
@@ -91,7 +90,7 @@ async function wentLive(appId: string, since: number, now: number): Promise<AppR
   const d = appDeployments;
   const rows = await db.select({ id: d.id, seq: d.seq, status: d.status, steps: d.steps, finishedAt: d.finishedAt }).from(d)
     .where(and(eq(d.appId, appId), inArray(d.status, ['live', 'superseded']), gte(d.finishedAt, new Date(since)), lte(d.finishedAt, new Date(now)))).orderBy(desc(d.seq)).limit(RELEASES_MAX);
-  return rows.filter((r) => r.status === 'live' || servedOnce(r)).map((r) => ({ number: r.seq, id: r.id, at: isoOf(r.finishedAt!.getTime()) })).reverse();
+  return rows.filter(served).map((r) => ({ number: r.seq, id: r.id, at: isoOf(r.finishedAt!.getTime()) })).reverse();
 }
 
 export const appRequests = (c: any): Promise<Response> => observe(c, (app, signal) => requests(app, Asked.parse(c.req.query()), signal));

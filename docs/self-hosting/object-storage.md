@@ -20,7 +20,7 @@ Object storage lets every sandbox host share templates, and keeps sandbox data o
 `setup.sh` runs a SeaweedFS store by default, as the `s3` profile, and generates its keys. It is published on `PT_PRIVATE_IP:9000`, where the control plane and every host reach it. The one-command install creates the bucket. After a by-hand install, create it once:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose exec s3 sh -c 'echo "s3.bucket.create -name platinum" | weed shell'
 ```
 
@@ -31,7 +31,7 @@ The bundled store speaks plain HTTP, and it keeps its data on the control plane'
 Run `setup.sh` with `--no-s3`, then set the store in `.env`:
 
 ```bash
-# in /opt/platinum/infra/compose/.env
+# in /opt/platinum-control-plane/infra/compose/.env
 PT_S3_ENDPOINT=https://s3.example.com
 PT_S3_REGION=us-east-1
 PT_S3_BUCKET=platinum

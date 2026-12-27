@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-limit-routes",
+  "pr": 5069,
+  "commit": "2fe2838d6be3d65ae02b5dd09c59c96392508de2",
+  "claim": "Of six creates at once for an organization's last GPU, one is admitted and five answer 429; before, all six were admitted. A create without GPUs sends the same 18 SQL statements.",
+  "metrics": [
+    {
+      "name": "creates admitted of 6 at once, with 1 GPU left in the organization's limit",
+      "unit": "creates",
+      "before": 6,
+      "after": 1,
+      "n": 6,
+      "where": "local",
+      "source": "6 POST /v1/sandboxes {cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 1} in parallel through the real routes on Postgres 17, one GPU of the limit of 2 in use, 8 GPUs on the host; the same with the spawn lock on and off. Base a1d4bc4f2 against this commit"
+    },
+    {
+      "name": "SQL statements of one create without GPUs",
+      "unit": "statements",
+      "before": 18,
+      "after": 18,
+      "n": 1,
+      "where": "local",
+      "source": "Postgres 17 with log_statement = all, statements between two marks around one POST /v1/sandboxes with gpus: 0; none names the GPU lock. Base a1d4bc4f2 against this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu_limits.py::gpu.org_limit_enforced",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced (a local API server, no host agent; run 20261227T023525-cc8e31)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same check against the server at a1d4bc4f2: 3 GPUs with a limit of 2 answer HTTP 503 no capacity, want 429 pool_exceeded for gpus (run 20261227T023524-7a5897)."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.gpuLimit.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 17) bun test src/api/sandboxes.gpuLimit.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the routes, hosts and reconciler as at the base, 36 of 41 fail. With the version before the last fix, 1 fails: an agent that does not send staleReapV is told to kill the VM of a stopped sandbox with GPUs."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/stale_reap_fence_test.go::TestStaleReapSparesAVMAStartWasJustAnsweredWith",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -count=1 -run 'Stale|StartDuring|SourceGuard'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the version before the last fix, 7 of the new tests fail: among them, the reap kills a VM a running start was just answered with, a start boots before the replaced VM's volumes are closed (it saw commit and hold, no close), and a guest with GPUs is killed without a sync. With any one of the six checks taken out, at least one test fails."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2fe2838d6be3d65ae02b5dd09c59c96392508de2",
+      "result": "pass",
+      "detail": "gpu.org_limit_enforced passed on a local API server of this commit and failed on its base's. The organization had GPU access, so the check saw the 429 itself.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the limit with sandboxes on a real GPU host",
+      "why": "no GPU host is available; the creates above are the API's admission and placement, no VM was started"
+    },
+    {
+      "what": "gpu.org_limit_enforced on Development or the load lane",
+      "why": "this commit is deployed on neither; the release gate runs the check on staging's head after the merge"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit. No migration and nothing stored: the limit is then shown and not held.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5069"
+  ]
+}

@@ -17,7 +17,7 @@ import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, 
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
 export const DRAIN_MS = 60_000;
@@ -55,9 +55,9 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes boots the template already built, and a release command runs on it.
- * None of either is no field, so a release from before apps had them still
- * equals the app it ran.
+ * volumes or of the start command boots the template already built, and a
+ * release command runs on it. None of one is no field, so a release from before
+ * apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -65,6 +65,7 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   sleep_after_minutes: a.sleepAfterMinutes ?? null,
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
+  ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
 });
 
 /**
@@ -81,10 +82,10 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes and no release command: it is older
- * than all three.
+ * except that it never slept and had no volumes and no command of its own: it is older
+ * than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
@@ -488,17 +489,24 @@ function errorOf(d: DeploymentRow): DeployError | null {
   return d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null;
 }
 
+/** A release's commit without GitHub's number of its repository, which is no part of the API: `source` says which one it is. */
+function commitView(c: DeployCommit | null): Omit<DeployCommit, 'repo'> | null {
+  if (!c) return null;
+  const { repo: _repo, ...shown } = c;
+  return shown;
+}
+
 export function deploymentView(d: DeploymentRow) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
-    trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
+    trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template, or its static site, is kept.
-    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
+    // One that served can be restored while its template, or its static site, is there.
+    can_rollback: d.status === 'superseded' && restorable(d),
   };
 }
 
