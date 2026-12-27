@@ -13,7 +13,7 @@ def never_called(src):
     of a class: its user calls them."""
     out = []
     for f in ast.walk(ast.parse(src)):
-        if not any(isinstance(d, ast.Call) and getattr(d.func, "id", "") == "check" for d in getattr(f, "decorator_list", ())):
+        if not any(isinstance(d, ast.Call) and ast.unparse(d.func) in ("check", "core.check") for d in getattr(f, "decorator_list", ())):
             continue
         methods = {id(m) for c in ast.walk(f) if isinstance(c, ast.ClassDef) for m in c.body}
         for inner in (n for n in ast.walk(f) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not f and id(n) not in methods):
