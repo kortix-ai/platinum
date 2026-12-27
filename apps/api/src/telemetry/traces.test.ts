@@ -36,7 +36,9 @@ test('rows are the sender\'s, and what was kept and what was not add up', async 
 test('a process that takes nothing now is one to come back to, a full one is not, and a broken batch is neither', async () => {
   const refuses = (reason: ConstructorParameters<typeof Refused>[0]) => taken(spans(4), async () => { throw new Refused(reason); });
   for (const r of ['starting', 'stopping'] as const) expect(await refuses(r)).toMatchObject({ refused: 503 });
-  for (const r of ['memory', 'spool_full', 'disk'] as const) expect(await refuses(r)).toMatchObject({ kept: 0, rejected: 4 });
+  // Its memory is free again in a moment: sooner than a process that starts is there.
+  expect(await refuses('memory')).toEqual({ refused: 503, soon: true, why: expect.any(String) });
+  for (const r of ['spool_full', 'org_full'] as const) expect(await refuses(r)).toMatchObject({ kept: 0, rejected: 4 });
   expect(await taken(Buffer.from('{'), async () => 0)).toMatchObject({ refused: 400 });
   expect(await taken(gzipSync(Buffer.alloc(9_000_000)), async () => 0, { gzip: true })).toMatchObject({ refused: 413 });
 });

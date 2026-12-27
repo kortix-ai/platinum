@@ -102,6 +102,9 @@ function refused(format: Format, status: number, why: string, againS?: number): 
   return answer(format, status, () => Buffer.concat([Buffer.from([8, code]), text(2, why)]), { code, message: why }, againS ? { 'retry-after': String(againS) } : {});
 }
 
+/** Seconds to wait where it is over in a moment. Not all of them come after the same one. */
+const soon = () => 1 + Math.floor(5 * Math.random());
+
 async function take(req: Request): Promise<Response> {
   const format = FORMATS[(req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()];
   const no = (status: number, why: string, againS?: number) => refused(format ?? 'json', status, why, againS);
@@ -114,8 +117,7 @@ async function take(req: Request): Promise<Response> {
   if (encoding !== 'gzip' && encoding !== 'identity') return no(415, 'a batch can be packed with gzip only');
 
   const asked = known.of(vmId);
-  // Not all of them after the same second.
-  if (!asked) return no(503, 'too many VMs begin to send at the moment', 1 + Math.floor(5 * Math.random()));
+  if (!asked) return no(503, 'too many VMs begin to send at the moment', soon());
   let from: Known | null;
   try { from = await asked; } catch { return no(503, 'traces cannot be taken at the moment', 10); }
   if (!from || !appsEnabled(from.orgId)) return no(401, 'the VM this trace token is of is gone');
@@ -134,7 +136,7 @@ async function take(req: Request): Promise<Response> {
   if (!hand) return no(429, 'too many batches at a time', 1);
   try {
     const r = await sendTraces({ ...from, secrets: from.secrets, format, gzip: encoding === 'gzip' }, body);
-    if ('refused' in r) return no(r.refused, r.why, r.refused === 429 ? 2 : r.refused === 503 ? 10 : undefined);
+    if ('refused' in r) return no(r.refused, r.why, r.refused === 429 ? 2 : r.refused !== 503 ? undefined : r.soon ? soon() : 10);
     return taken(format, r.rejected, r.why);
   } finally { hand(); }
 }

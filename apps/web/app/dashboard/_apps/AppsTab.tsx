@@ -16,13 +16,13 @@ import { NewApp } from './new-app';
 import './apps.css';
 
 /** `login`: the CLI's sign-in for this organization and API (lib/agent-guide.ts). */
-export function AppsTab({ api, ui, login }: Ctx & { login: string }) {
+export function AppsTab({ api, ui, telemetry, login }: Ctx & { login: string }) {
   const route = useAppsRoute();
   // Opening another page starts at its top; the dashboard scrolls inside its own pane, which would stay where it was.
   const where = route.page === 'app' ? `${route.id}/${route.tab}` : route.page === 'deployment' ? route.deployment : route.page;
   useEffect(() => { document.querySelector('.dx-main')?.scrollTo(0, 0); }, [where]);
   return (
-    <AppsProvider value={{ api, ui }}>
+    <AppsProvider value={{ api, ui, telemetry }}>
       {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : route.page === 'deployments' ? <AllDeployments /> : route.page === 'github' ? <GithubAccounts /> : <AppPage key={route.id} route={route} />}
     </AppsProvider>
   );

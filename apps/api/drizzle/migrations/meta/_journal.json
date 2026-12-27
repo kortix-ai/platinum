@@ -1912,6 +1912,13 @@
       "when": 1798232000000,
       "tag": "0284_spawn_admit_pool_batch",
       "breakpoints": true
+    },
+    {
+      "idx": 285,
+      "version": "7",
+      "when": 1798324958370,
+      "tag": "0285_app_alerts",
+      "breakpoints": true
     }
   ]
 }
