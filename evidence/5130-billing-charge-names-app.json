@@ -1,0 +1,105 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "billing-charge-names-app",
+  "pr": 5130,
+  "commit": "88acb755bc70",
+  "claim": "An organization sees which app each charge is for: both VMs of an app deployed twice are named in its usage, the replaced one too, where main names 0 of 2.",
+  "metrics": [
+    {
+      "name": "VMs of an app, one serving and one replaced by a deploy, whose usage row names the app",
+      "unit": "VMs",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "app_usage_rows_named of apps.charge_names_app on this commit, on real VMs. The same check on main 13cf20f1e stops at the first VM: its usage has no app field"
+    },
+    {
+      "name": "a page of 500 charges of the billing feed, median",
+      "unit": "ms",
+      "before": 2.8,
+      "after": 7.4,
+      "n": 100,
+      "where": "local",
+      "source": "listBillingEvents without and with app: true, 100 pages each after 10 to warm up, on Postgres with 200,000 sandboxes, 3,000 images, 300 apps and 20,000 charges of one organization"
+    },
+    {
+      "name": "naming the 1,000 sandboxes of one usage answer, median",
+      "unit": "ms",
+      "after": 9.0,
+      "n": 50,
+      "where": "local",
+      "source": "appsOfSandboxes for 1,000 ids, 50 times, on the same database; the whole answer takes 199.6 ms (median of 10)"
+    },
+    {
+      "name": "bytes a stored charge grows by",
+      "unit": "bytes",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git diff main -- apps/api/drizzle apps/api/migrations is empty and no INSERT of a charge changes: the app is read with the answer"
+    },
+    {
+      "name": "bytes the row of an app's VM grows by",
+      "unit": "bytes",
+      "after": 53,
+      "n": 1,
+      "where": "local",
+      "source": "pg_column_size of an app VM's metadata with and without platinum_app_id, on Postgres 17"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_charges.py::apps.charge_names_app",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.charge_names_app",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 13cf20f1e, same stack, 80 s: \"the usage of sbx_01MATGFY9BSCE40DC5YPVC9RKY names None, want {'id': 'app_01MATGFPVVN4MQHP2RZ2MMM8XK', 'slug': 'giga-0d49d0-0-33520'}\""
+    },
+    {
+      "id": "apps/api/src/apps/charges.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/charges.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with billing.ts, billingEvents.ts and api/billing.ts of main 13cf20f1e: 0 pass, 3 fail. include=app is refused with 400 and no usage row has an app. With the lookup by image and metadata.app_id of 9d9d1a707: 2 pass, 1 fail. A sandbox made from the app's own image with the metadata of one of its VMs is shown as the app."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.copy-markers.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.copy-markers.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/sandboxes.ts of 9d9d1a707: 5 pass, 1 fail. A copy keeps the app of the VM it was made from."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "88acb755bc70",
+      "result": "pass",
+      "detail": "apps.charge_names_app passed on real VMs, one run of 174 s: an app deployed twice, beside a sandbox made from the app's own image with app_id and platinum_app_id of the app in its metadata. Both VMs name the app in the usage per sandbox, the other sandbox names none, and a charge of the app's VMs on the feed names it. The same check on 9d9d1a707, which went by the image and app_id, fails: that sandbox names the app.",
+      "source": "the giga command in tests[], on a local stack with real VMs, 2026-12-27 02:15 to 02:20 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app's VM made before this change",
+      "why": "nothing on it says for sure whose it is, so its charges name no app; the next deploy replaces it"
+    },
+    {
+      "what": "a deployment that settles compute as periods",
+      "why": "the local stack meters each sandbox as events; the usage per sandbox reads both kinds through the same rows, and the feed has no compute charges there"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The field and include=app go away; the key stays in the metadata of the VMs made meanwhile, where nothing reads it, until their rows go."
+}

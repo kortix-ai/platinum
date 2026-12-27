@@ -29,6 +29,7 @@ beforeAll(async () => {
     await store.insert('requests', [{ org_id: org, app_id: 'app_1', minute: minute(), release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: 3, bytes_in: 1, bytes_out: 1, writer: org, flush: 1, row: 0 }]);
     await store.insert('samples', [{ org_id: org, app_id: 'app_1', minute: minute(), sandbox_id: 'sbx_1', release: 1, cpu_pct: 5 }]);
     await store.insert('spans', [{ org_id: org, app_id: 'app_1', received: now(), started: now(), trace_id: 'a'.repeat(32), span_id: 'b'.repeat(16), name: `a request of ${org}`, kind: 'server', duration_us: 1, sandbox_id: 'sbx_1', release: 1 }]);
+    await store.owner(`INSERT INTO stored_until (org_id, writer, signal) VALUES ('${org}', 'box', 'logs')`);
     await store.insert('usage', [{ org_id: org, app_id: 'app_1', minute: minute(), signal: 'logs', reason: 'stored', rows: org === A ? 1 : 1000, bytes: 10, writer: org, flush: 1, row: 0 }]);
   }
 });

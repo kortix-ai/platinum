@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS app_requests (
   bytes_out      UInt64 DEFAULT 0,
   messages       UInt32 DEFAULT 0,
   sockets_open   UInt32 DEFAULT 0,                  -- open at the flush: the writer's last value counts, not the sum
+  open_at        DateTime('UTC') DEFAULT minute,    -- when that was so: over 30 s ago, it counts no more
   latency_ms_sum UInt64 DEFAULT 0,
   bucket         Array(UInt8),
   bucket_count   Array(UInt32),                     -- the latency histogram, added up with sumMap
