@@ -448,7 +448,11 @@ test('one VM that answers is enough, and an app is down only when every one of i
   expect([up([vm(unasked, 'failed-start', true)]).is, up([vm(unasked, 'running', true)]).is, up([vm({}, 'running', true)]).is, up([{ ...sick, silent: true }]).is]).toEqual(['unknown', 'unknown', 'up', 'down']);
   expect(up([vm({ health: 'unknown', healthySince: null, unhealthySince: ago(MIN), restart: 'cold' })]).is).toBe('unknown');
   expect(up([vm({ ...unasked, restart: 'start' }, 'stopped')])).toMatchObject({ is: 'down', restarting: true });
-  expect(up([vm({ ...unasked, restart: 'start', restarts: 2 }, 'stopped')])).toMatchObject({ is: 'down', restarting: false });
+  // Stopped by the monitor, to be started again: no end, unless it is still so a minute later.
+  const ours = { health: 'unknown', healthySince: null, restart: 'start', restarts: 2 };
+  expect(up([vm(ours, 'stopped')]).is).toBe('unknown');
+  expect(up([vm({ ...ours, checkedAt: ago(2 * MIN) }, 'stopped')])).toEqual({ is: 'down', detail: 'its VM does not run', restarting: false });
+  expect(up([vm({ ...ours, detail: 'no room for it' }, 'stopped')])).toMatchObject({ is: 'down', detail: 'no room for it', restarting: false });
   expect(up([vm({ health: 'sleeping', checkedAt: ago(9 * MIN) }), sick], true).is).toBe('asleep');
   expect(up([])).toMatchObject({ is: 'down', detail: 'no VM serves it' });
   expect(up([], false, null).is).toBe('unknown');
