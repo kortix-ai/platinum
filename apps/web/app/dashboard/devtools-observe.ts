@@ -60,6 +60,10 @@ const shown = (l: Line) => ({ ...l, t: iso(l.t), cut: 0 });
 /** It looks back a day at a time, so a search for something rare stops on the way, as the real one does. */
 export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   if (o.saved === 'down') return down();
+  if (q.get('tail')) {
+    const at = Number(q.get('tail')), skipped = at < now - 30 * S;
+    return { lines: skipped ? [] : [...matching(o, q, at - 10 * S, now, now)].sort((a, b) => a.t - b.t).map(shown), tail: String(now), more: false, skipped };
+  }
   const limit = Number(q.get('limit') ?? 200), cursor = q.get('cursor');
   const [since, until, last] = cursor ? JSON.parse(atob(cursor)) as [number, number, string | null] : [Date.parse(q.get('since') ?? iso(now - HOUR)), Date.parse(q.get('until') ?? iso(now + S)), null];
   const start = Math.max(since, now - KEPT), look = Math.max(start, until - DAY);
@@ -68,7 +72,7 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   const lines = found.slice(0, limit), end = lines[lines.length - 1], full = found.length > limit;
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
-    searched_to: iso(full ? end.t : look), tail: null, kept_since: iso(now - KEPT),
+    searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
     capped: o.saved === 'capped' ? { since: iso(now - 25 * MIN), until: null, bytes: 3_412_000_000 } : null,
   };
 }

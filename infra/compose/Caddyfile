@@ -95,13 +95,12 @@
 }
 
 # ── Preview URLs on a private network, plain HTTP ────────────────────────
-# No TLS and no DNS: set PT_SBX_DOMAIN=<private-ip>.nip.io and
-# PT_SBX_PUBLIC_PORT=80 in .env, then uncomment. Private networks only: preview
-# tokens travel in clear.
-#
-# http://*.{$PT_SBX_DOMAIN} {
-# 	import proxy_to_server
-# }
+# `setup.sh --sbx-domain http://<private-ip>.nip.io` turns this on: no TLS and no
+# DNS. Private networks only: preview tokens travel in clear. Off, the site has a
+# name no request can carry.
+{$PT_SBX_HTTP_SITE} {
+	import proxy_to_server
+}
 
 # ── Public endpoint for the bundled store (optional) ─────────────────────
 # Dockerfile builds (`POST /v1/templates/from-build/presign`) give the client a
