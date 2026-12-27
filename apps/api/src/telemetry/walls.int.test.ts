@@ -25,6 +25,8 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_counted: { ...range, from: range.since, step: 60, piece: 60, ...any },
   logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
+  requests_by_time: { ...range, step: 60, vm: '', release: 0 },
+  samples_by_time: { ...range, step: 60, vm: '' },
   traces_new: { ...all, with_open: 1 }, traces_slow: { ...all, at_took: 1e12 },
   traces_beside: { ...spans, ids: [TRACE], first: 1, join_s: 60 },
   trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
@@ -47,7 +49,7 @@ beforeAll(async () => {
     const step = { ...span, parent_id: SPAN, entry: false, route: '', status: 0 };
     await store.insert('spans', [span, { ...step, span_id: 'c'.repeat(16) }, { ...step, span_id: 'd'.repeat(16), trace_id: 'e'.repeat(32) }].slice(0, org === A ? 1 : 3));
     await store.insert('usage', [{ ...of, minute, signal: 'spans', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 1 }, { ...of, minute, signal: 'spans', reason: 'sampled_4', rows: n, bytes: 0, writer: 'w', flush: 1, row: 2 }]);
-    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
+    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }, { ...of, minute, signal: 'requests', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 3 }]);
   }
   ASK.logs_copies!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });

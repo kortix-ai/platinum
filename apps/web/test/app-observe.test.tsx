@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { AT_ONCE, axisTop, barSpan, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
+import { AT_ONCE, axisTop, barSpan, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, ranDuring, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withAgain, withNewer, withOlder, withWaiting } from '../lib/appObserve';
 import type { App, AppTab } from '../lib/apps';
 import { held, mount, type Page } from './apps-rig';
 
@@ -22,18 +22,20 @@ const refused = (status: number, code = '', more = {}) => Object.assign(new Erro
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
 const at = (tab: AppTab) => <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>;
 /** Mounts it over `search`, which gets each search's parameters. Everything asked for is in `asked`. */
-async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); } } = {}) {
+async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); }, element = null as ReactNode } = {}) {
   const asked: string[] = [];
   const get = async (path: string) => {
     asked.push(path);
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
+    const deployment = u.pathname.match(/\/deployments\/(\w+)(\/logs)?$/);
+    if (deployment) return deployment[2] ? { text: 'built', cursor: 5, done: true } : app.deployments!.find((d) => d.id === deployment[1]);
     if (u.pathname.endsWith('/logs/search')) return search(u.searchParams);
     if (u.pathname.endsWith('/logs/summary')) return summary(u.searchParams);
     if (u.pathname.endsWith('/requests')) return requests(u.searchParams);
     return u.pathname.endsWith('/logs') ? { logs: 'from inside the VM' } : [];
   };
-  await mount({ get }, at(tab), (p) => run({ ...p, asked }));
+  await mount({ get }, element ?? at(tab), (p) => run({ ...p, asked }));
 }
 const texts = (node: any) => [...node.querySelectorAll('.ob-text')].map((x: any) => x.textContent);
 const searches = (asked: string[]) => asked.filter((p) => p.includes('/logs/search')).map((p) => new URL(p, 'http://x').searchParams);
@@ -444,6 +446,9 @@ test('a line read again after a day is there twice, each a row of its own; one r
   assert.deepEqual(newLines({ lines: [twice(0)] }, [...first.lines, logPage(page([twice(3 * DAY)])).lines[0]]), [], 'while it is followed the same id is the same line, whenever it was read');
   const late = logPage(page([twice(0)])).lines, old = withOlder(first, logPage(page([twice(3 * DAY)])));
   assert.deepEqual(withNewer({ ...old, lines: old.lines.slice(1) }, late).lines.map((l) => NOW - l.t), [0, 5000, 3 * DAY], 'one that waits is not the one of days ago that was read meanwhile');
+  const days = { ...old, lines: old.lines.slice(1) };
+  assert.equal(withAgain(days, [], logPage(page([twice(0)]))).fresh.length, 1, 'nor is one that a second look finds');
+  assert.equal(withAgain(first, [], logPage(page([twice(60_000), line(5)]))).fresh.length, 0);
   await observe(() => page([twice(1000), twice(DAY + 2000)]), async ({ node }) => {
     assert.equal(texts(node).length, 2);
     await act(async () => node.querySelectorAll('.ob-line button')[1].click()); assert.equal(node.querySelectorAll('.ob-detail').length, 1, 'only the one that was pressed opens');
@@ -829,4 +834,125 @@ test('a static site says when its visitors cannot be read, and asks again', asyn
     assert.match(text(), /Not available right now\. Trying again/);
     old = false; await act(async () => polls.pop()!()); assert.equal(captions(node).length, 4);
   }, { app: site, requests: () => { if (old) throw refused(404, 'not_found'); return counted([step(1)]); } });
+});
+
+const FROM = NOW - 3 * 86_400_000;
+const NEXT = { id: 'dpl_2', seq: 2, status: 'live', started_at: iso(NOW - 86_400_000), finished_at: iso(NOW - 86_340_000), createdAt: iso(NOW - 86_400_000) };
+const GONE = { id: 'dpl_1', seq: 1, status: 'superseded', templateId: 't', can_rollback: true, started_at: iso(FROM), finished_at: iso(FROM + 60_000), createdAt: iso(FROM), steps: ['build', 'boot', 'health', 'switch'].map((name) => ({ name, status: 'done', started_at: iso(FROM), finished_at: iso(FROM + 1000) })) } as any;
+const release = (d: any, more: any = {}) => ({ app: { ...APP, deployments: [NEXT, d].filter((x, i, all) => all.findIndex((y) => y.id === x.id) === i), ...more } as App, element: <Saved><AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} /></Saved> });
+const choose = (node: any, label: string) => act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === label).click());
+
+test('a release that is gone ran from its start until a while after the next took its place; the live one still runs', () => {
+  assert.deepEqual(ranDuring({ deployments: [NEXT, GONE] }, GONE), [FROM, NOW - 86_340_000 + 600_000]);
+  assert.equal(ranDuring({ deployments: [NEXT, GONE] }, NEXT), null);
+  const [a, b] = ranDuring({ deployments: [NEXT, GONE] }, { ...GONE, started_at: iso(NOW - 60 * 86_400_000) })!; assert.equal(b - a, 30 * 86_400_000, 'the API takes no longer question');
+  assert.deepEqual(ranDuring({ deployments: [NEXT, GONE] }, { ...NEXT, status: 'failed' }), [NOW - 86_400_000, NOW - 86_340_000 + 600_000]);
+});
+
+test('what a release printed is on its page: its own lines, of its own time, whatever else is looked for', async () => {
+  await observe(() => page([line(1, { vm: OLD, release: 1, text: 'first release' })]), async ({ node, asked, press, type, settle }) => {
+    assert.deepEqual(searches(asked), [], 'not before it is wanted');
+    await choose(node, 'Runtime log');
+    const last = () => Object.fromEntries(searches(asked).at(-1)!), its = { since: iso(FROM), until: iso(NOW - 86_340_000 + 600_000), release: '1', limit: '200' };
+    assert.deepEqual([texts(node), last()], [['first release'], its]);
+    assert.deepEqual([...node.querySelectorAll('.ob-vm option')].map((o: any) => o.textContent), ['All VMs', 'AAAAB2 (#1)'], 'and no VM of another');
+    await type('Search logs', 'nope'); await wait(350); await settle();
+    assert.deepEqual(last(), { ...its, q: 'nope' });
+    await press(/Clear search/); assert.deepEqual(last(), its);
+    await act(async () => node.querySelector('.ob-line').click()); await press(/30 seconds around it/);
+    assert.deepEqual([last().release, last().vm], ['1', OLD]);
+    await press(/Clear the picked time/); assert.equal(last().since, its.since);
+    await choose(node, 'Build log'); assert.equal(node.querySelector('.ob-box'), null);
+  }, release(GONE));
+});
+
+test('a release with nothing kept says so; the live one can be followed; one that never started, a static site and an API without a store have the build log only', async () => {
+  await observe(() => page([]), async ({ node, text }) => { await choose(node, 'Runtime log'); assert.match(text(), /Nothing is kept that this release printed\./); }, release(GONE));
+  await observe(() => page([line(1)], { tail: 't' }), async ({ node, button }) => { await choose(node, 'Runtime log'); assert.ok(button(/^Live$/)); }, release(NEXT));
+  for (const it of [release({ ...GONE, status: 'failed', steps: [{ name: 'build', status: 'failed' }] }), release({ ...GONE, source: { kind: 'static', bundle_s3_key: 'x' } }), { ...release(GONE), element: <AppPage route={{ page: 'deployment', id: 'app_1', deployment: 'dpl_1' }} /> }])
+    await observe(() => page([]), async ({ node }) => { assert.equal(node.querySelector('[role=radio]'), null); assert.ok(node.querySelector('.ap-log')); }, it);
+});
+
+test('a followed release that ends leaves Live, says so, and its last lines are still read until its time is over', async () => {
+  // It was replaced 9 min 30 s ago: there are 30 s left in which it may still print.
+  let last = false; const ended = Date.now() - 570_000;
+  const search = (q: URLSearchParams) => (q.get('tail') ? { lines: [], tail: 'b' } : page([...(last ? [line(1, { release: 1, text: 'bye' })] : []), line(5, { release: 1, text: 'hello' })], { tail: q.get('until') ? null : 'a' }));
+  const runs = release({ ...GONE, status: 'live', finished_at: iso(FROM + 60_000) }, { deployments: [{ ...GONE, status: 'live' }] });
+  await observe(search, async ({ node, text, press, button, polls, asked }) => {
+    await choose(node, 'Runtime log'); await press(/^Live$/); assert.ok(button(/^Pause$/));
+    runs.app.deployments = [{ ...NEXT, finished_at: iso(ended) } as any, GONE];
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    assert.match(text(), /This release has ended\. Its last lines may still come in\./); assert.ok(![...node.querySelectorAll('button')].some((b: any) => /^(Live|Pause)$/.test(b.textContent)));
+    assert.deepEqual(texts(node), ['hello']); assert.equal(searches(asked).at(-1)!.get('until'), iso(ended + 600_000));
+    last = true; const was = searches(asked).length, due = polls.splice(0);
+    for (const p of due) await act(async () => p());
+    assert.deepEqual([texts(node), searches(asked).length], [['bye', 'hello'], was + 1]);
+  }, runs);
+});
+
+test('the first a release that has ended prints is more than one answer holds: all of it can be read', async () => {
+  const burst = Array.from({ length: 300 }, (_, i) => line(i + 1, { release: 1, text: `bye ${i + 1}` })), ended = Date.now() - 570_000;
+  let last = false;
+  const search = (q: URLSearchParams) => (q.get('cursor') ? page(burst.slice(200)) : last ? page(burst.slice(0, 200), { older: 'rest' }) : page([]));
+  await observe(search, async ({ node, text, press, polls, asked }) => {
+    await choose(node, 'Runtime log'); assert.match(text(), /Nothing is kept/); assert.match(text(), /has ended/);
+    last = true; for (const p of polls.splice(0)) await act(async () => p());
+    assert.equal(texts(node).length, 200); assert.doesNotMatch(text(), /skipped/);
+    await press(/^(Show earlier|Search before)/); assert.equal(searches(asked).at(-1)!.get('cursor'), 'rest');
+    assert.deepEqual([texts(node).length, texts(node)[299]], [300, 'bye 300']);
+  }, release(GONE, { deployments: [{ ...NEXT, finished_at: iso(ended) }, GONE] }));
+});
+
+/** An API that has these lines, and gives `size` of them at once at most, with where to go on. */
+const keeps = (all: any[], size: number) => (q: URLSearchParams) => {
+  const order = (a: any, b: any) => (a.t < b.t ? 1 : a.t > b.t ? -1 : a.id < b.id ? 1 : -1);
+  const [since, until, after] = q.get('cursor') ? JSON.parse(q.get('cursor')!) : [q.get('since'), q.get('until'), null];
+  const left = all.filter((l) => l.t >= since && l.t <= until && (!after || order(l, after) > 0)).sort(order), lines = left.slice(0, Math.min(size, Number(q.get('limit')))), last = lines.at(-1);
+  const more = left.length > lines.length;
+  return page(lines, { older: more ? JSON.stringify([since, until, { t: last.t, id: last.id }]) : null, searched_to: more ? last.t : since });
+};
+/** A release that has ended and still prints. Each step is what comes in before its log is read again; then every line
+ *  there is has to be on the page, or behind the button that reads further back. */
+async function endsWith(size: number, first: any[], steps: Array<{ comes: any[]; /** reads further back first */ back?: boolean; /** has a line open meanwhile */ open?: boolean }>, what = '') {
+  const all = [...first], ended = Date.now() - 570_000;
+  await observe(keeps(all, size), async ({ node, polls }) => {
+    const back = () => [...node.querySelectorAll('button')].find((b: any) => /^(Show earlier|Search before|Keep searching)/.test(b.textContent)) as any, press = (b: any) => act(async () => { b?.click(); await new Promise((r) => setTimeout(r, 0)); });
+    const shut = () => press(node.querySelector('.ob-line button[aria-expanded=true]'));
+    await choose(node, 'Runtime log');
+    for (const step of steps) {
+      if (step.back) await press(back());
+      if (step.open) await press(node.querySelector('.ob-line button'));
+      all.push(...step.comes); for (const p of polls.splice(0)) await act(async () => p()); await wait(1);
+    }
+    await shut();
+    for (let i = 0; back() && i < 200; i++) { const n = texts(node).length; await press(back()); assert.ok(!back() || texts(node).length > n, `${what}: it was pressed for nothing`); }
+    assert.deepEqual([...new Set<string>(texts(node))].sort(), all.map((l) => l.text).sort(), what); assert.equal(texts(node).length, all.length, `${what}: each once`);
+  }, release(GONE, { deployments: [{ ...NEXT, finished_at: iso(ended) }, GONE] }));
+}
+const printed = (from: number, n: number, more: any = {}) => Array.from({ length: n }, (_, i) => line(from + i, { release: 1, ...more }));
+
+test('one line is shown and more earlier ones come late than one answer holds: all of them can be read', () => endsWith(200, printed(1, 1), [{ comes: printed(2, 300) }]));
+
+test('after any refresh, every line the API has can be reached', LONG, async () => {
+  await endsWith(10, printed(100, 35), [{ comes: printed(300, 1), back: true }, { comes: printed(120.5, 1), back: true }], 'late ones far down');
+  await endsWith(10, printed(100, 25), [{ comes: printed(1, 25) }], 'a burst of new ones');
+  await endsWith(10, printed(100, 5), [{ comes: printed(100.5, 25) }], 'a burst between those shown');
+  await endsWith(10, printed(100, 5), [{ comes: printed(90, 2), open: true }, { comes: printed(200, 40) }], 'while a line is open');
+  await endsWith(10, [], [{ comes: [] }, { comes: Array.from({ length: 30 }, (_, i) => line(5, { id: `same${i + 10}`, text: `same ${i}`, release: 1 })) }], 'all at one time');
+  let seed = 7;
+  const any = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  for (let run = 0, id = 1000; run < 30; run++) {
+    const some = () => printed(0, any(3) ? any(6) : any(40)).map((l) => ({ ...l, id: `r${++id}`, text: `line ${id}`, t: iso(NOW - any(400) * 1000) }));
+    await endsWith(10, some(), Array.from({ length: 1 + any(4) }, () => ({ comes: some(), back: !any(2), open: !any(3) })), `run ${run}`);
+  }
+});
+
+test('a release\'s empty search offers no wider one, for it went over all its time; a time picked in it does', async () => {
+  await observe((q) => page(q.get('q') ? [] : [line(1, { vm: OLD, release: 1 })]), async ({ node, text, press, type }) => {
+    await choose(node, 'Runtime log'); await type('Search logs', 'nope'); await wait(350);
+    assert.match(text(), /No lines match/); assert.doesNotMatch(text(), /Search everything kept/);
+    await press(/Clear search/); await act(async () => node.querySelector('.ob-line').click()); await press(/30 seconds around it/);
+    await type('Search logs', 'nope'); await wait(350); assert.match(text(), /Search everything kept/);
+    await press(/Search everything kept/); assert.equal(node.querySelector('.ob-chip'), null);
+  }, release(GONE));
 });

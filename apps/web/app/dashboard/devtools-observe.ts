@@ -118,7 +118,7 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   const lines = found.slice(0, limit), end = lines[lines.length - 1], full = found.length > limit;
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
-    searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
+    searched_to: iso(full ? end.t : look), tail: cursor || q.get('until') ? null : String(now), kept_since: iso(now - KEPT),
     capped: o.saved === 'capped' ? [{ since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), bytes: 3_412_000_000 }] : [],
   };
 }
