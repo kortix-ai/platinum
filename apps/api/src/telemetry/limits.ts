@@ -18,12 +18,14 @@ export const SPOOL: Record<Lane, { bytes: number; files: number; full: 'refuse' 
   spans: { bytes: 0.25 * GiB, files: 20_000, full: 'refuse' },
   metrics: { bytes: 0.5 * GiB, files: 20_000, full: 'drop_oldest' },
 };
-/** The most of a lane that refuses which one org may hold. */
+/** The most of a lane that refuses which one org may hold, and one batch. */
 export const ORG_SHARE = 0.25;
-/** With less than this free on the disk no lane grows past what it holds, or past LOW_DISK_LANE if it holds less. */
+/** With less than this free on the disk, looked at before each batch, no lane grows past what it holds, or past
+ *  LOW_DISK_LANE if it holds less: so the spool takes at most three times that of the last 5 GiB. */
 export const MIN_FREE_BYTES = 5 * GiB, LOW_DISK_LANE = 32 * MiB;
 
-/** Everything the process holds in memory for its callers: bodies being read, rows waiting to be written. */
+/** What the process holds in memory for its callers: bodies being read, rows and notes waiting to be written. Beside it
+ *  one call's rows are being written out and one batch is being packed, SHIP_BYTES each and their copies. */
 export const MEMORY_BYTES = 64 * MiB;
 /** A batch is written once it holds this much, or after LINGER_MS: LINGER_DOWN times that while the store takes nothing,
  *  so that a day without it is fewer files than a lane may hold. */
@@ -42,15 +44,14 @@ export const DAY: Record<Kind, { app: Allowance; org: Allowance }> = {
   spans: { app: { rows: 1_000_000, bytes: 256 * MiB }, org: { rows: 4_000_000, bytes: 1 * GiB } },
   requests: { app: { rows: 3_000_000, bytes: 1.5 * GiB }, org: { rows: 15_000_000, bytes: 6 * GiB } },
   samples: { app: { rows: 200_000, bytes: 100 * MiB }, org: { rows: 1_000_000, bytes: 500 * MiB } },
-  // Rows a control plane hands over: which visits of a minute were not counted, one row
-  // every 15 s for an app, reason and control plane. Past this the process adds them up, and only the minute is lost.
-  // Its own rows are bounded by TELL_MS.
+  // Rows a control plane hands over: which visits of a minute were not counted, one row every 15 s for an app, reason and
+  // control plane. Past this the process adds them up, a row for each minute. Its own rows are bounded by TELL_MS.
   usage: { app: { rows: 50_000, bytes: 20 * MiB }, org: { rows: 250_000, bytes: 100 * MiB } },
 };
 /** Apps one box keeps a day's account for. Past it a new app's rows are left out. */
 export const APPS_A_DAY = 20_000;
 
-/** What one control-plane process holds before the telemetry process has it: 8 MiB. */
+/** What one control-plane process holds before the telemetry process has it: 8 MiB of JSON as it is sent. */
 export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, samples: 1 * MiB, logs: 1 * MiB, usage: 1 * MiB };
 
 /** How often the process tells the usage table what was left out, and in every fifth round what was stored: one row an
@@ -74,3 +75,5 @@ export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
 export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
 /** Most of the list of VMs that a control plane sends, with the secrets of the releases that are new to it. */
 export const FEED_BYTES = 8 * MiB;
+/** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
+export const STOP_MS = 8_000;
