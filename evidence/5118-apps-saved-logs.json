@@ -1,0 +1,124 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-saved-logs",
+  "pr": 5118,
+  "commit": "a0b6fe580d648775f9319b6e5dd8655f3cf22bc1",
+  "claim": "The lines an app prints are kept after its VM is deleted: a line was in the saved log 2.5 s after it was printed and still there after a redeploy; without this change there was none.",
+  "metrics": [
+    {
+      "name": "saved lines that hold the word an app was made to print, found after a redeploy deleted its VM",
+      "unit": "lines",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "apps.logs_outlive_vm, runs before 20261227T001646-41114a and after 20261227T001913-271772 (one request makes the app print the word in 2 lines): bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "time from printed to stored of a line a second from each of 200 VMs, p50, while 60 VMs print 4 MiB/s each",
+      "unit": "ms",
+      "after": 950,
+      "n": 3997,
+      "where": "local",
+      "source": "21 s of load on scripts/telemetry.ts of this commit with a store container and stand-in VMs of 6 orgs: p99 1,896 ms, max 1,988 ms; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "log text of the 60 loud VMs stored in that run",
+      "unit": "MiB",
+      "after": 36.6,
+      "n": 150559,
+      "where": "local",
+      "source": "rows and text bytes in app_logs after the 21 s; the limits are 1 MiB/s of an org and 4 MiB/s on a box; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "most memory the telemetry process used in that run",
+      "unit": "MiB",
+      "after": 278,
+      "n": 1,
+      "where": "local",
+      "source": "memory of the process polled during the 21 s, at most 30% of one core; its unit is capped at 512 MiB; on a 16-CPU Linux build machine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.logs_outlive_vm",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm on the stack that eval names: PASS in 113.0 s, the line kept after 2.5 s, its secret shown as [REDACTED] (run 20261227T001913-271772)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, a kept line was not there after 90 s (run 20261227T001646-41114a)"
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 16 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the question for a file's size before each read taken out, the test of an org whose 10 VMs print 4 MiB/s each fails: 20,217,420 bytes stored in a minute where it asks for more than 23,068,672"
+    },
+    {
+      "id": "apps/api/src/telemetry/logs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 3 pass. The process as a program against a store container: killed with SIGKILL twice, the store away, then another box in its place; 600 of 600 lines, none shown twice, no secret in any file on its disk",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/logLines.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logLines.test.ts: 16 pass. Lines cut at any byte, secrets in two halves, levels, trace ids, health probe lines",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/guestFile.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/guestFile.test.ts: 5 pass. A guest that lies about its boot, size or bytes",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/logFeed.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/logFeed.int.test.ts: 3 pass. Whose a VM is and what its lines may hold comes from the control plane's rows",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "a0b6fe580d648775f9319b6e5dd8655f3cf22bc1",
+      "result": "pass",
+      "detail": "Lines of release 1 found by search after release 2 replaced it and its VM was deleted. isolation.int 24, walls.int 3, migrate.int 13, schema 5, process 19, process.int 7, client 12 and store 11 pass on the same code.",
+      "source": "python3 verify/giga/giga.py run --match apps.logs_outlive_vm against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T001913-271772"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "an hour without the store",
+      "why": "the longest tried is 11 s, after which about 2,000 of about 2,000 quiet lines were stored; past the process's room for files, rows are refused and counted"
+    },
+    {
+      "what": "2 GiB of an app's logs in a day on a live control plane",
+      "why": "only a unit test with a small allowance uses a day up"
+    }
+  ],
+  "rollback": "Unset PT_TELEMETRY_WRITE_URL and deploy: the process is removed and nothing is read. Or revert the PR. No control-plane table changes; app_log_progress in the store takes nothing more and empties itself after 8 days."
+}
