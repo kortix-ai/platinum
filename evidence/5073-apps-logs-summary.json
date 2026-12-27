@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-summary",
   "pr": 5073,
-  "commit": "4875207adadd30e75701500a29d2f0e3a163461a",
+  "commit": "ca51d41311ba64c55713e3b9d1f5a3538fad71c7",
   "claim": "The API counts an app's saved lines by level and names the VMs that printed them: 9,976,787 counted of 10,000,002, 0.23 % off; before, nothing counted them.",
   "metrics": [
     {
@@ -17,18 +17,18 @@
     {
       "name": "counts of the last hour, app with 10 million lines, median",
       "unit": "ms",
-      "after": 38,
+      "after": 59,
       "n": 5,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 counts (ClickHouse 26.3 and Postgres 16 in containers, through the route)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 945c0f474, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "counts of a whole week, same app, median",
       "unit": "ms",
-      "after": 702,
+      "after": 668,
       "n": 5,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 counts"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 945c0f474, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -42,10 +42,17 @@
     {
       "id": "apps/api/src/api/observe/logSummary.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logSummary.int.test.ts: 5 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logSummary.int.test.ts: 6 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 4 of 5 tests fail: 404"
+      "without_change": "with the route removed 5 of 6 tests fail: 404"
+    },
+    {
+      "id": "apps/api/src/telemetry/walls.int.test.ts: each question of this route with the org filter gone, and with the store's own policy gone",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_TELEMETRY_URL=... bun test src/telemetry/walls.int.test.ts: 3 pass; its list names logs_counted, logs_vms and left_out_by_time",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -53,15 +60,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: with no filter, a text, a VM, a level and a release it counts as many lines as the search finds, at the same levels.",
-      "source": "giga run 20261226T232416-097ad2, --target rig --match apps.logs_summary",
-      "commit": "4875207adadd30e75701500a29d2f0e3a163461a"
+      "source": "giga run 20261227T000958-4ced81, --target rig --match apps.logs_summary",
+      "commit": "ca51d41311ba64c55713e3b9d1f5a3538fad71c7"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every count answered 200 on 10,000,002 lines: slowest 87 ms for the last hour, 720 ms for the week, 815 ms for a rare text over the week.",
+      "detail": "Every count answered 200 on 10,000,002 lines: slowest 64 ms for the last hour, 683 ms for the week, 811 ms for a rare text over the week.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 counts",
-      "commit": "4875207adadd30e75701500a29d2f0e3a163461a"
+      "commit": "945c0f47430a4e14bbf858ec86fd1b9a184a2f47"
     }
   ],
   "not_measured": [
