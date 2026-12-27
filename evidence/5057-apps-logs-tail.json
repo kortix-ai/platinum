@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-tail",
   "pr": 5057,
-  "commit": "77568e033fc8817b1e2ae9f83459311a846dec94",
+  "commit": "da7c8a31d49228696788a5073ef651b8142278b6",
   "claim": "A live view of an app's saved logs gets 700 of 700 lines that came in, each once and oldest first; before, the API had no way to ask for them.",
   "metrics": [
     {
@@ -68,8 +68,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a line comes in once, a second copy of it does not in the 12 s after, and no line from before the view began does.",
-      "source": "giga run 20261227T005252-386af0, --target rig --match apps.logs_tail",
-      "commit": "77568e033fc8817b1e2ae9f83459311a846dec94"
+      "source": "giga run 20261227T022127-2ccab6, --target rig --match apps.logs_tail",
+      "commit": "da7c8a31d49228696788a5073ef651b8142278b6"
     },
     {
       "kind": "bench",
