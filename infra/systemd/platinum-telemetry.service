@@ -1,0 +1,43 @@
+[Unit]
+Description=Platinum telemetry: batches, spools and ships what apps did (apps/api/src/telemetry/process.ts)
+After=network-online.target
+Wants=network-online.target
+# It is started again for as long as it takes. Nothing depends on it: the control plane beside it keeps its counters
+# meanwhile, 8 MiB at most, and pages when it has not answered for 5 minutes (telemetry/client.ts). So there is no
+# OnFailure= unit: a unit that is always restarted never enters the failed state that would start one.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Same env files, in the same order, as platinum-control-plane@.service.
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/node.env
+# It needs the store's write login and where to report errors: not the database, the operator key or the read login.
+UnsetEnvironment=DATABASE_URL ADMIN_TOKEN PT_TELEMETRY_READ_URL
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun scripts/telemetry.ts
+# The socket, for root alone, and what waits for the store.
+RuntimeDirectory=platinum-telemetry
+RuntimeDirectoryMode=0700
+StateDirectory=platinum/telemetry
+StateDirectoryMode=0700
+UMask=0077
+# Behind the control plane in everything: processor, disk, and whom the kernel ends first when the box has no memory.
+Nice=10
+IOSchedulingPriority=7
+CPUQuota=100%
+MemoryMax=512M
+OOMPolicy=kill
+OOMScoreAdjust=500
+# It holds apps' log lines, already masked: not in a core dump, not in swap.
+LimitCORE=0
+MemorySwapMax=0
+# A stop writes what it holds to the disk first, a second or two.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# Ends with success, and stays ended, where no store is configured.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

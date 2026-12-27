@@ -210,6 +210,14 @@ All three URLs name the same database and three different users. A step that fai
 reported and never stops the deploy. `GET /internal/admin/runtime` says under
 `telemetry` whether the process may read the store, and if not why.
 
+Where `PT_TELEMETRY_WRITE_URL` is set, a deploy also runs `platinum-telemetry.service` on the
+box. It takes rows from the control planes over a root-only socket, keeps them under
+`/var/lib/platinum/telemetry` (2 GiB at most) until the store has them, and may use 512 MiB
+of memory and one core. A store that is down for hours, or a process that is gone, costs
+apps nothing: `telemetry.process` on the same page says what waits, since when, and up to
+when each signal is stored. An installation that runs no systemd unit runs
+`bun scripts/telemetry.ts` from `apps/api` itself.
+
 Write it once, by hand, before the first deploy to that node:
 
 ```bash

@@ -4,7 +4,9 @@
 #
 #   1. a box without a store: not a word, not a command;
 #   2. a box with one: the schema step runs once, before the swap, and no login is in a command line;
-#   3. a step that fails, or cannot start: the session goes on and says so.
+#   3. a step that fails, or cannot start: the session goes on and says so;
+#   4. the process: installed and restarted after the swap where a store is written to, removed where it was, and
+#      neither can fail the deploy.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -64,5 +66,29 @@ echo "== 3. a step that fails never fails the deploy =="
 echo 1 > "$RC"; step
 grep -q 'WARNING: the telemetry store.s schema step failed' "$TMP/out" || fail "a failed step was not said"
 grep -q went-on "$TMP/out" || fail "a failed step stopped the session"
+
+echo "== 4. the telemetry process follows the write URL =="
+mkdir -p "$TMP/etc/systemd/system"
+unit="$TMP/etc/systemd/system/platinum-telemetry.service"
+sed -n '/^# The telemetry process, only where/,$p' "$swap" | sed "s#/etc/platinum#$TMP/etc/platinum#g; s#/etc/systemd#$TMP/etc/systemd#g; s#/opt/platinum#$root#g" > "$TMP/step"
+grep -q 'systemctl restart platinum-telemetry.service' "$TMP/step" || fail "the process is not restarted after the swap"
+cat > "$TMP/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CALLS"
+exit "$(cat "$RC" 2>/dev/null || echo 0)"
+STUB
+chmod +x "$TMP/bin/systemctl"
+echo 0 > "$RC"
+printf 'A=1\nPT_TELEMETRY_WRITE_URL=""\n' > "$TMP/etc/platinum.env"; step
+[ "$(cat "$TMP/out")" = went-on ] && [ ! -s "$CALLS" ] || fail "a box without a store touched the process"
+printf 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum/node.env"; step
+[ -f "$unit" ] && grep -q 'restart platinum-telemetry.service' "$CALLS" || fail "a box with a store did not get the process"
+grep -q 's3cret' "$CALLS" "$TMP/out" && fail "a login is on a command line or in the output"
+echo 1 > "$RC"; step
+grep -q 'WARNING: the telemetry process did not restart' "$TMP/out" || fail "a failed restart was not said"
+echo 0 > "$RC"; printf 'PT_TELEMETRY_WRITE_URL=\n' > "$TMP/etc/platinum/node.env"
+printf 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum.env"; step
+[ ! -e "$unit" ] && grep -q 'disable --now platinum-telemetry.service' "$CALLS" || fail "an empty line in node.env must win and remove the process"
+step; [ ! -s "$CALLS" ] || fail "a box without a store touched the process"
 
 echo "deploy-bundle-telemetry: pass"
