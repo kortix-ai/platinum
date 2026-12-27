@@ -11521,7 +11521,7 @@
                           },
                           "release": {
                             "type": "integer",
-                            "description": "The release's number."
+                            "description": "The release's number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before."
                           },
                           "partial": {
                             "type": "boolean",

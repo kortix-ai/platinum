@@ -7592,7 +7592,7 @@ export interface operations {
                             /** @description Steps of the whole trace that are here, itself included. */
                             spans: number;
                             vm: string;
-                            /** @description The release's number. */
+                            /** @description The release's number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before. */
                             release: number;
                             /** @description Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial. */
                             partial: boolean;
