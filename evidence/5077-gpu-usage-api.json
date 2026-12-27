@@ -2,17 +2,17 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-usage-api",
   "pr": 5077,
-  "commit": "398daa1eab2e28f91e8799b78d403cf8360e9f6c",
-  "claim": "GET /v1/gpu/capacity names each GPU model with its counts and its price per GPU-hour: 1 of 1 models on the test host, 0 before, with a null price because every shipped price is 0.",
+  "commit": "a31a69d7823390adca1ab0c7ff5882b31d366201",
+  "claim": "GET /v1/gpu/capacity lists each GPU type once with its counts and its lowest and highest price per GPU-hour: 1 of 1 types on the test host, 0 before, at price 0 because every shipped price is 0.",
   "metrics": [
     {
-      "name": "GPU models GET /v1/gpu/capacity lists for a host with 2 GPUs of one model",
+      "name": "GPU types GET /v1/gpu/capacity lists for a host with 2 GPUs of one type",
       "unit": "models",
       "before": 0,
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "a control plane from this commit and from the one below it on Postgres 17 with one host row listing 2 GPUs; curl /v1/gpu/capacity: models = [h100, total 2, free 2, price_usd_hour null]; the older answer has no models field"
+      "source": "a control plane from this commit and from the one below it on Postgres 17 with one host row listing 2 GPUs; curl /v1/gpu/capacity: models = [h100, total 2, free 2, price_usd_hour 0, price_usd_hour_min 0, price_usd_hour_max 0]; the older answer has no models field"
     },
     {
       "name": "GPU revenue the admin P&L counts for 2 GPU-hours charged at $3",
@@ -22,6 +22,15 @@
       "n": 1,
       "where": "local",
       "source": "Postgres 17, src/api/admin.profitability-cache.int.test.ts: pnl.current.revenue_usd before and after the usage row; before = the same run without the gpu class in admin.ts"
+    },
+    {
+      "name": "GPU-seconds the hourly usage chart shows for 720 recorded ones, 180 of them without a price",
+      "unit": "GPU-seconds",
+      "before": 0,
+      "after": 720,
+      "n": 1,
+      "where": "local",
+      "source": "Postgres 17, src/billingUsageRollup.int.test.ts: the sum of points[].gpu_seconds over raw edges and rollup hours; before: the points had no such field"
     }
   ],
   "tests": [
@@ -47,7 +56,23 @@
       "command": "cd apps/api && bun test ./src/gpuPricing.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "gpuCapacityModels, which it tests, does not exist without the change."
+      "without_change": "With one row per type and price, an h100 at two prices is two rows; without the name in the price table, a host with both boards costs the default 9 in place of 2.5."
+    },
+    {
+      "id": "apps/api/src/billingUsageRollup.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/billingUsageRollup.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 0 in the rollup for gpu_secs, an hour with 540 GPU-seconds reads 0; with NULL summed as 0, an hour built before the column reads 0 in place of null."
+    },
+    {
+      "id": "apps/api/src/gpuModelStamp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuModelStamp.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without migration 0288 a host with several a100 boards stamps null, want a100; without the field, gpu_model is undefined in list and detail, want h100."
     },
     {
       "id": "verify/giga/checks_gpu_pricing.py::billing.gpu_capacity_prices",
@@ -63,13 +88,13 @@
       "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Against the commit below this one it fails: a sandbox without a GPU reports gpu_hours None."
+      "without_change": "Against 7fe5aceb1, the head before the last change, it fails: gpu_model is missing in the sandbox detail."
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "398daa1eab2e28f91e8799b78d403cf8360e9f6c",
+      "commit": "a31a69d7823390adca1ab0c7ff5882b31d366201",
       "result": "pass",
       "detail": "billing.gpu_capacity_prices and billing.gpu_seconds_in_usage against a live local API from this commit: 2 pass, 0 fail.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_capacity_prices,billing.gpu_seconds_in_usage"
@@ -89,7 +114,7 @@
       "why": "the release gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the squash commit. It only adds response fields, a statement line and a revenue line; no migration.",
+  "rollback": "Revert the squash commit. It only adds response fields, a statement line and a revenue line. The function of 0288 and the nullable column of 0289 can stay.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/5077",
     "https://github.com/kortix-ai/platinum/pull/5076"
