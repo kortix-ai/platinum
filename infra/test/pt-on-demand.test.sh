@@ -16,7 +16,9 @@
 #   4. a stale socket file from an earlier boot is replaced, not refused;
 #   5. usage errors exit 2 and never leave a socket behind;
 #   6. the recipe (spec.py): the on-demand template copies this exact script,
-#      runs dockerd -H fd:// under it and is captured on the socket, never on
+#      loads br_netfilter at boot (as dockerd at boot does: a Docker preflight
+#      reads the modules before its first docker command), runs dockerd -H fd://
+#      under it and is captured on the socket, never on
 #      `docker info` (a client would start dockerd before the capture); the boot
 #      recipe is node22-us's own; the warm command's zero-touch is a dd buffer
 #      that the kernel frees even if dd is killed (a tmpfs file outlived its
@@ -112,7 +114,7 @@ if len(copy) != 1 or copy[0]["dst"] != "/usr/local/bin/pt-on-demand" or copy[0][
     bad.append(f"copy step {copy}")
 elif base64.b64decode(copy[0]["content_b64"]) != open(act, "rb").read():
     bad.append("the copied activator is not this script")
-if not od["entrypoint"].startswith("exec /usr/local/bin/pt-on-demand --socket /var/run/docker.sock --group docker -- dockerd -H fd://"):
+if not od["entrypoint"].startswith("modprobe br_netfilter 2>/dev/null; exec /usr/local/bin/pt-on-demand --socket /var/run/docker.sock --group docker -- dockerd -H fd://"):
     bad.append(f"entrypoint {od['entrypoint']!r}")
 if od["capture_condition"]["cmd"] != "test -S /var/run/docker.sock" or "docker" in od["capture_condition"]["cmd"].replace("docker.sock", ""):
     bad.append(f"on-demand capture condition {od['capture_condition']}")

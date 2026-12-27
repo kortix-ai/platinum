@@ -29,7 +29,11 @@ PACKAGES = ["iptables", "docker.io", "fuse-overlayfs", "fuse3", "openssl", "git"
             "iproute2", "util-linux", "ca-certificates"]
 SOCKET = "/var/run/docker.sock"
 BOOT_ENTRYPOINT = "dockerd >/var/log/dockerd.log 2>&1"
-ON_DEMAND_ENTRYPOINT = (f"exec /usr/local/bin/pt-on-demand --socket {SOCKET} --group docker -- "
+# br_netfilter is loaded at boot, as dockerd at boot loads it: a Docker preflight that reads the modules before its
+# first docker command (the os-capabilities bench) warned "br_netfilter not loaded" without it (99.23 instead of 100,
+# prod 2026-12-27). It costs ~0.5 MiB (bridge, stp, llc).
+ON_DEMAND_ENTRYPOINT = ("modprobe br_netfilter 2>/dev/null; "
+                        f"exec /usr/local/bin/pt-on-demand --socket {SOCKET} --group docker -- "
                         "dockerd -H fd:// >/var/log/dockerd.log 2>&1")
 BOOT_CONDITION = {"cmd": "docker info >/dev/null 2>&1", "timeoutSec": 300}
 # The socket, never `docker info`: a client would start the daemon before the capture.
