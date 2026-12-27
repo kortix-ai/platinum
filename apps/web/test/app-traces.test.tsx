@@ -112,6 +112,13 @@ test('the slowest requests are read once, for the list and for the dots on the l
   await open(() => page([req(1)]), async ({ node }) => assert.doesNotMatch(node.querySelector('.ap-chart').textContent, /Slow requests/), APP, 'observability', VISITS);
 });
 
+test('more under the list are no more dots', async () => {
+  await open((p) => page(Array.from({ length: 50 }, (_, i) => req((p.cursor ? 100 : 200) - i, { ms: 5000 })), { older: p.cursor ? null : 'c1' }), async ({ node, press, rows }) => {
+    for (let i = 0; i < 2; i++) await press(/^Show more$/);
+    assert.deepEqual([rows().length, node.querySelectorAll('.ap-spot').length], [60, 50]);
+  }, APP, 'observability', VISITS);
+});
+
 test('a filter is the list\'s own question: the dots stay, and without it nothing is asked again', async () => {
   await open((p) => page(p.errors ? [req(9)] : [req(31)]), async ({ node, asked, rows }) => {
     const show = (v: string) => act(async () => node.querySelector(`input[name="traces-show"][value="${v}"]`).click());
