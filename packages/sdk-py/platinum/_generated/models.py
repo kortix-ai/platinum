@@ -2336,6 +2336,12 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class GithubAllowed(Enum):
+    yes = 'yes'
+    no = 'no'
+    unknown = 'unknown'
+
+
 class OidcTrust(BaseModel):
     id: str
     name: str | None = None
@@ -2549,6 +2555,16 @@ class BrowserPoolUse(BaseModel):
     cpu: BrowserPoolResource
     ram_mb: BrowserPoolResource
     disk_gb: BrowserPoolResource
+
+
+class AppGithubAccess(BaseModel):
+    """
+    What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.
+    """
+    pushes: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say.")
+    commit_statuses: GithubAllowed = Field(..., description="The GitHub App may set statuses on the repository's commits.")
+    pull_requests: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pull requests here, and may comment on them.")
+    approve_url: str | None = Field(..., description='Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.')
 
 
 class SandboxState(BaseModel):

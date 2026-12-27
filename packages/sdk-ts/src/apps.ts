@@ -10,6 +10,7 @@
 // stored secret it does not name as it is, removes a plain value it does not
 // name, and `null` removes either.
 
+import type { components } from './generated/schema.js';
 import type { Platinum, RequestOptions } from './index.js';
 import { PlatinumError, ValidationError } from './errors.js';
 import { resourceIdSegment } from './resource-id.js';
@@ -176,6 +177,8 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** For an app built from a repository on GitHub: what its connection allows there. */
+  github_access?: components['schemas']['AppGithubAccess'];
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */

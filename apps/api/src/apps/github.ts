@@ -9,7 +9,7 @@
 import { decryptJson } from '../secrets';
 import { cfgString, K } from '../config';
 import { configuredPublicApiUrl } from '../publicUrl';
-import { appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
+import { GitHubError, appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
 import type { gitConnections } from './schema';
 
 type Conn = typeof gitConnections.$inferSelect;
@@ -56,45 +56,65 @@ export async function installationAccount(installationId: number): Promise<{ log
   } catch { return null; }
 }
 
-/** Where GitHub sends the App's pushes (server.ts). */
+/** Where GitHub sends the App's events (server.ts). */
 export const APP_WEBHOOK_PATH = '/v1/apps/github/webhook';
-/** Its whole address on this control plane, or null when that has not been told its own (PT_PUBLIC_API_URL). */
-function appWebhookUrl(): string | null {
-  try { return new URL(APP_WEBHOOK_PATH, configuredPublicApiUrl()).href; } catch { return null; }
-}
-/** How long an answer of sentByApp is reused, and how long GitHub has to give one: a page waits for it. */
-const ARRIVE_MS = 60_000, ARRIVE_WAIT_MS = 3_000, MAX_ARRIVE_KEPT = 1_000;
-const arrive = new Map<string, { until: number; answer: Promise<boolean> }>();
-function reused(key: string, ask: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
-  const hit = arrive.get(key);
+const hrefOf = (url: string, base?: string): string | null => { try { return new URL(url, base).href; } catch { return null; } };
+
+/** How long GitHub's answer is reused, and how long it has to give one: a page waits for it. */
+const ANSWER_MS = 60_000, ANSWER_WAIT_MS = 3_000, MAX_ANSWERS_KEPT = 1_000;
+const answers = new Map<string, { until: number; answer: Promise<any> }>();
+/** What GitHub answers the App itself at `path`: null when there is no such thing, undefined when it did not say. */
+function toldApp(path: string): Promise<any> {
+  const key = `${cfgString(K.GITHUB_APP_ID)} ${path}`, hit = answers.get(key);
   if (hit && hit.until > Date.now()) return hit.answer;
-  if (arrive.size >= MAX_ARRIVE_KEPT) arrive.clear();
-  const answer = ask(AbortSignal.timeout(ARRIVE_WAIT_MS)).catch(() => false);
-  arrive.set(key, { until: Date.now() + ARRIVE_MS, answer });
+  if (answers.size >= MAX_ANSWERS_KEPT) answers.clear();
+  const answer = (async () => callGitHub(path, githubAppJwt(), { signal: AbortSignal.timeout(ANSWER_WAIT_MS) }))()
+    .catch((e) => e instanceof GitHubError && e.status === 404 ? null : undefined);
+  answers.set(key, { until: Date.now() + ANSWER_MS, answer });
   return answer;
 }
 
+/** 'unknown': GitHub did not say, just now. */
+export type Allowed = 'yes' | 'no' | 'unknown';
+export type RepoAccess = {
+  /** The GitHub App is set up to send the repository's pushes here. */
+  pushes: Allowed;
+  /** It may write on a commit whether its deploy worked. */
+  commit_statuses: Allowed;
+  /** It is set up to send the repository's pull requests here, and may comment on them. */
+  pull_requests: Allowed;
+  /** Where an owner of the GitHub account can accept a permission that the App asks for and lacks for one of these. */
+  approve_url: string | null;
+};
+const NOTHING: RepoAccess = { pushes: 'no', commit_statuses: 'no', pull_requests: 'no', approve_url: null };
+
+/** What `read` finds in an answer of toldApp; undefined when there was none. */
+const known = (answer: any, read: (a: any) => boolean): boolean | undefined => answer === undefined ? undefined : answer !== null && read(answer);
+/** All of `parts` are needed: one that is false decides, whatever is not known of the others. */
+const allowed = (...parts: (boolean | undefined)[]): Allowed => parts.includes(false) ? 'no' : parts.includes(undefined) ? 'unknown' : 'yes';
+
 /**
- * Whether the GitHub App is set up to send the pushes to `repo` (owner/name) here through this connection. Asked of
- * GitHub, not taken from our settings: the App must listen for pushes, send them as JSON to this control plane's own
- * address, and have been given this repository, which one that anybody can read need not be. False also when GitHub does
- * not say. True is not that they arrive: GitHub tells neither whether the App's webhook is active nor what its secret is.
+ * What a connection allows for `repo` (owner/name). Asked of GitHub, not taken from our settings: the App must have been
+ * given this repository, which one that anybody can read need not be. For events it must also listen for them and send
+ * them as JSON to this control plane's own address. 'yes' is not that they arrive: GitHub tells neither whether the App's
+ * webhook is active nor what its secret is. A permission the App asks for is its own only once the account accepts it.
  */
-export async function sentByApp(conn: Pick<Conn, 'kind' | 'installationId'>, repo: string): Promise<boolean> {
-  const ours = appWebhookUrl();
-  if (conn.kind !== 'github_app_installation' || !githubWebhookSecret() || !ours) return false;
-  const app = cfgString(K.GITHUB_APP_ID);
-  const [sends, given] = await Promise.all([
-    reused(`app:${app}`, async (signal) => {
-      const [me, hook] = await Promise.all([callGitHub('/app', githubAppJwt(), { signal }), callGitHub('/app/hook/config', githubAppJwt(), { signal })]);
-      return !!me?.events?.includes('push') && hook?.content_type === 'json' && new URL(hook.url).href === ours;
-    }),
-    reused(`repo:${app}:${conn.installationId}:${repo.toLowerCase()}`, async (signal) => {
-      const i = await callGitHub(`/repos/${repo}/installation`, githubAppJwt(), { signal });
-      return i?.id === conn.installationId && !i.suspended_at;
-    }),
-  ]);
-  return sends && given;
+export async function repoAccess(conn: Pick<Conn, 'kind' | 'installationId'> | undefined, repo: string): Promise<RepoAccess> {
+  if (conn?.kind !== 'github_app_installation' || !cfgString(K.GITHUB_APP_ID) || !cfgString(K.GITHUB_APP_PRIVATE_KEY)) return NOTHING;
+  const [app, hook, install] = await Promise.all([toldApp('/app'), toldApp('/app/hook/config'), toldApp(`/repos/${repo.toLowerCase()}/installation`)]);
+  const given = known(install, (i) => i.id === conn.installationId && !i.suspended_at);
+  if (given === false) return NOTHING;
+  const ours = githubWebhookSecret() ? hrefOf(APP_WEBHOOK_PATH, configuredPublicApiUrl()) : null;
+  const here = !!ours && known(hook, (h) => h.content_type === 'json' && hrefOf(h.url) === ours);
+  const hears = (event: string) => known(app, (a) => Array.isArray(a.events) && a.events.includes(event));
+  const may = (permission: string) => known(install, (i) => i.permissions?.[permission] === 'write');
+  const waits = (permission: string) => app?.permissions?.[permission] === 'write' && may(permission) === false;
+  return {
+    pushes: allowed(here, hears('push'), given),
+    commit_statuses: allowed(may('statuses')),
+    pull_requests: allowed(here, hears('pull_request'), may('pull_requests')),
+    approve_url: waits('statuses') || waits('pull_requests') ? install.html_url ?? null : null,
+  };
 }
 
 // OAuth code → user access token (used to VERIFY the installer owns the install;

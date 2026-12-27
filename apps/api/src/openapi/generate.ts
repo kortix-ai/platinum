@@ -159,6 +159,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/sweep-failed':       'Delete sandboxes stuck in failed state',
   'GET /v1/sandboxes/{id}/logs':           'Read sandbox serial/boot logs',
   'GET /v1/sandboxes/{id}/metrics':        'Get sandbox CPU, memory and disk metrics',
+  'GET /v1/apps/{id}':                     'Get an app, its latest releases and what its GitHub connection allows',
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
   'GET /v1/apps/{id}/logs':                'Read the end of what an app printed, of one of its VMs',
   'POST /v1/apps/{id}/vms/{vm}/exec':      'Run a command in this VM of an app',

@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import type { RepoAccess } from './github';
 import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
@@ -40,8 +41,11 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
 /** Its git server answers 503. */
 let down = false;
-/** The App's own settings on GitHub. */
-const hook = { events: ['push'], url: 'https://api.test/v1/apps/github/webhook', content_type: 'json', suspended: null as string | null };
+/** The App's own settings on GitHub, what the account accepted of what it asks for, and which questions get no answer. */
+const PERMISSIONS: Record<string, string> = { contents: 'read', metadata: 'read', statuses: 'write', pull_requests: 'write' };
+const SETTINGS = `https://github.com/organizations/acme/settings/installations/${INSTALLATION}`;
+const hook = { events: ['push', 'pull_request'], url: 'https://api.test/v1/apps/github/webhook', content_type: 'json', suspended: null as string | null,
+  asks: PERMISSIONS, given: PERMISSIONS, silent: {} as Record<string, 'error' | 'hangs'> };
 const signedByUs = (jwt: string): boolean => {
   const [h, p, s] = jwt.split('.');
   return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url') && JSON.parse(Buffer.from(p!, 'base64url').toString()).iss === APP.id;
@@ -58,9 +62,12 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
   if (p === '/user/installations') return userTokens.has(bearer) ? Response.json({ installations: [{ id: INSTALLATION }] }) : no(401);
   if (p === '/app' || p === '/app/hook/config' || p.endsWith('/installation')) {
     if (!signedByUs(bearer)) return no(401);
-    if (p === '/app') return Response.json({ events: hook.events });
+    const silent = hook.silent[p.endsWith('/installation') ? 'installation' : p];
+    if (silent === 'hangs') return new Promise<Response>((_, stop) => init.signal!.addEventListener('abort', () => stop(init.signal!.reason)));
+    if (silent) return no(502);
+    if (p === '/app') return Response.json({ events: hook.events, permissions: hook.asks });
     if (p === '/app/hook/config') return Response.json({ url: hook.url, content_type: hook.content_type });
-    return p === `/repos/${GRANTED}/installation` ? Response.json({ id: INSTALLATION, suspended_at: hook.suspended }) : no(404);
+    return p === `/repos/${GRANTED}/installation` ? Response.json({ id: INSTALLATION, suspended_at: hook.suspended, permissions: hook.given, html_url: SETTINGS }) : no(404);
   }
   if (p.startsWith(`/app/installations/${INSTALLATION}`)) {
     if (!signedByUs(bearer)) return no(401);
@@ -144,8 +151,9 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   const a = await rig.create('unused', 'main', { source }), b = await rig.create('unused', 'next', { source: { ...source, ref: 'next' } });
   expect([(await rig.ended(a.d)).commit.sha, (await rig.ended(b.d)).commit.sha]).toEqual([first, first]);
 
-  // The App is set up to send its pushes, and it says so.
-  expect((await rig.call('GET', `/${a.id}`)).body.git_webhook.via_github_app).toBe(true);
+  // The App is set up to send its pushes, and the app says so, with the rest of what its connection allows.
+  const said = (await rig.call('GET', `/${a.id}`)).body;
+  expect([said.git_webhook.via_github_app, said.github_access]).toEqual([true, YES]);
 
   // The push: only the app on that branch deploys, and what its URL serves is that commit's build.
   const pushed = commit('second'), push = pushOf('main', first, pushed);
@@ -216,36 +224,70 @@ dbTest('a delivery GitHub did not sign, or that says too little, starts nothing'
   try { expect((await deliver(pushOf('main', sha, sha), { secret: '' })).status).toBe(503); } finally { set(K.GITHUB_WEBHOOK_SECRET, SECRET); }
 });
 
+const YES: RepoAccess = { pushes: 'yes', commit_statuses: 'yes', pull_requests: 'yes', approve_url: null };
+const NO: RepoAccess = { pushes: 'no', commit_statuses: 'no', pull_requests: 'no', approve_url: null };
+const UNKNOWN: RepoAccess = { pushes: 'unknown', commit_statuses: 'unknown', pull_requests: 'unknown', approve_url: null };
+const installed = { kind: 'github_app_installation', installationId: INSTALLATION } as const;
+let asked = 0;
+/** What a connection is said to allow under these settings, in an App of its own so that no earlier answer is reused. */
+async function says(change: Partial<typeof hook> = {}, conn: any = installed, repo = GRANTED) {
+  const { K, __setConfigValueForTest: set } = await import('../config');
+  const was = { ...hook }, id = APP.id;
+  Object.assign(hook, change); APP.id = String(5000 + asked++); set(K.GITHUB_APP_ID, APP.id);
+  try { return await (await import('./github')).repoAccess(conn, repo); }
+  finally { Object.assign(hook, was); APP.id = id; set(K.GITHUB_APP_ID, id); }
+}
+
 dbTest('the App is said to send the pushes only where it is set up to, whole', async () => {
   const { K, __setConfigValueForTest: set } = await import('../config');
-  const app = { kind: 'github_app_installation', installationId: INSTALLATION } as const;
-  let n = 0;
-  /** What is said under these settings, in an App of its own so that no earlier answer is reused. */
-  const says = async (change: Partial<typeof hook> = {}, conn: any = app, repo = GRANTED) => {
-    const was = { ...hook }, id = APP.id;
-    Object.assign(hook, change); APP.id = String(5000 + n++); set(K.GITHUB_APP_ID, APP.id);
-    try { return await (await import('./github')).sentByApp(conn, repo); }
-    finally { Object.assign(hook, was); APP.id = id; set(K.GITHUB_APP_ID, id); }
-  };
-  expect(await says()).toBe(true);
-  expect(await says({ events: [] })).toBe(false);
-  expect(await says({ url: '' })).toBe(false);
+  // What comes by the webhook, which writing on a commit does not need.
+  const deaf: RepoAccess = { ...YES, pushes: 'no', pull_requests: 'no' };
+  expect(await says()).toEqual(YES);
+  expect(await says({ events: [] })).toEqual(deaf);
+  expect(await says({ url: '' })).toEqual(deaf);
   // Another route, another lane, no TLS, another port, a path that only ends the same: none of them is this route.
   for (const url of ['https://api.test/v1/runners/webhook/github', 'https://api-dev.test/v1/apps/github/webhook', 'http://api.test/v1/apps/github/webhook',
     'https://api.test:8443/v1/apps/github/webhook', 'https://api.test/x/v1/apps/github/webhook', 'https://api.test/v1/apps/github/webhook/', 'https://api.test/v1/apps/github/webhook?x=1']) {
-    expect([url, await says({ url })]).toEqual([url, false]);
+    expect([url, await says({ url })]).toEqual([url, deaf]);
   }
-  expect(await says({ url: 'https://API.test:443/v1/apps/github/webhook' })).toBe(true); // the same address
-  expect(await says({ content_type: 'form' })).toBe(false); // signed, and not JSON
+  expect(await says({ url: 'https://API.test:443/v1/apps/github/webhook' })).toEqual(YES); // the same address
+  expect(await says({ content_type: 'form' })).toEqual(deaf); // signed, and not JSON
   for (const own of [undefined, '', 'api.test', 'https://api-dev.test']) {
     const was = process.env.PT_PUBLIC_API_URL;
     if (own === undefined) delete process.env.PT_PUBLIC_API_URL; else process.env.PT_PUBLIC_API_URL = own;
-    try { expect([own, await says()]).toEqual([own, false]); } finally { process.env.PT_PUBLIC_API_URL = was; }
+    try { expect([own, await says()]).toEqual([own, deaf]); } finally { process.env.PT_PUBLIC_API_URL = was; }
   }
-  expect(await says({ suspended: '2026-12-01T00:00:00Z' })).toBe(false);
-  expect(await says({}, app, 'acme/public-one-not-given')).toBe(false);
-  expect(await says({}, { ...app, installationId: 1 })).toBe(false);
-  expect(await says({}, { kind: 'pat', installationId: null })).toBe(false);
   set(K.GITHUB_WEBHOOK_SECRET, '');
-  try { expect(await says()).toBe(false); } finally { set(K.GITHUB_WEBHOOK_SECRET, SECRET); }
+  try { expect(await says()).toEqual(deaf); } finally { set(K.GITHUB_WEBHOOK_SECRET, SECRET); }
+  // The repository is not this connection's, or there is none that an App came with.
+  expect(await says({ suspended: '2026-12-01T00:00:00Z' })).toEqual(NO);
+  expect(await says({}, installed, 'acme/public-one-not-given')).toEqual(NO);
+  expect(await says({}, { ...installed, installationId: 1 })).toEqual(NO);
+  expect(await says({}, { kind: 'pat', installationId: null })).toEqual(NO);
+  expect(await says({}, null)).toEqual(NO);
+});
+
+dbTest('a permission is said to be missing, and where to accept it when the App asks for it', async () => {
+  const without = (name: string) => Object.fromEntries(Object.entries(PERMISSIONS).filter(([k]) => k !== name));
+  for (const [name, field] of [['statuses', 'commit_statuses'], ['pull_requests', 'pull_requests']] as const) {
+    const missing: RepoAccess = { ...YES, [field]: 'no' };
+    expect([name, await says({ given: without(name) })]).toEqual([name, { ...missing, approve_url: SETTINGS }]);
+    expect([name, await says({ given: { ...PERMISSIONS, [name]: 'read' } })]).toEqual([name, { ...missing, approve_url: SETTINGS }]);
+    // The App does not ask for it: there is nothing to accept.
+    expect([name, await says({ asks: without(name), given: without(name) })]).toEqual([name, missing]);
+  }
+  // May comment, and is not told of any.
+  expect(await says({ events: ['push'] })).toEqual({ ...YES, pull_requests: 'no' });
+});
+
+dbTest('what GitHub does not say is unknown, and not missing', async () => {
+  expect(await says({ silent: { '/app': 'error' } })).toEqual({ ...YES, pushes: 'unknown', pull_requests: 'unknown' });
+  expect(await says({ silent: { '/app/hook/config': 'error' } })).toEqual({ ...YES, pushes: 'unknown', pull_requests: 'unknown' });
+  expect(await says({ silent: { installation: 'error' } })).toEqual(UNKNOWN);
+  // One thing that is known to be missing is enough.
+  expect(await says({ silent: { installation: 'error' }, events: ['push'] })).toEqual({ ...UNKNOWN, pull_requests: 'no' });
+  // Nor does a page wait for it for long.
+  const began = Date.now();
+  expect(await says({ silent: { '/app': 'hangs', '/app/hook/config': 'hangs', installation: 'hangs' } })).toEqual(UNKNOWN);
+  expect(Date.now() - began).toBeLessThan(5_000);
 });

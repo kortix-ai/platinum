@@ -54,7 +54,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecre
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, sentByApp, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -315,13 +315,13 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
-/** Whether the GitHub App is set up to send the app's pushes, so that no webhook of the repository's own should be needed. */
-async function pushesByApp(a: AppRow): Promise<boolean> {
-  const repo = a.source.kind === 'git' && a.source.connection_id ? gitHubName(a.source.repo) : null;
-  if (!repo || a.source.kind !== 'git') return false;
-  const [conn] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.id, a.source.connection_id!), eq(gitConnections.orgId, a.orgId), isNull(gitConnections.deletedAt))).limit(1);
-  return !!conn && sentByApp(conn, repo);
+/** What the app's connection allows for its repository; undefined when that is not one on GitHub. */
+async function githubAccess({ source, orgId }: AppRow): Promise<RepoAccess | undefined> {
+  const repo = source.kind === 'git' ? gitHubName(source.repo) : null;
+  if (!repo || source.kind !== 'git') return undefined;
+  const [conn] = source.connection_id ? await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1) : [];
+  return repoAccess(conn, repo);
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -1033,13 +1033,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // apps:read key or OAuth token) gets the path without it. A session (no
     // scopes) and an apps:write key still see it.
     // `via_github_app`: the App is set up to send the pushes. Whether they arrive, GitHub does not say.
-    const info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: await pushesByApp(app) };
+    const access = await githubAccess(app), info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: access?.pushes === 'yes' };
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which

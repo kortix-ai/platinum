@@ -7358,6 +7358,45 @@
           "cap"
         ]
       },
+      "AppGithubAccess": {
+        "type": "object",
+        "description": "What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.",
+        "properties": {
+          "pushes": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say."
+          },
+          "commit_statuses": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App may set statuses on the repository's commits."
+          },
+          "pull_requests": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App is set up to send the repository's pull requests here, and may comment on them."
+          },
+          "approve_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting."
+          }
+        },
+        "required": [
+          "pushes",
+          "commit_statuses",
+          "pull_requests",
+          "approve_url"
+        ]
+      },
+      "GithubAllowed": {
+        "type": "string",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
       "OidcTrust": {
         "type": "object",
         "properties": {
@@ -10866,6 +10905,69 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}": {
+      "get": {
+        "operationId": "getV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string",
+                      "description": "Its name in its URL."
+                    },
+                    "github_access": {
+                      "$ref": "#/components/schemas/AppGithubAccess",
+                      "description": "Absent for an app that is not built from a repository on GitHub."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "slug"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
