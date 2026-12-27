@@ -123,12 +123,33 @@ test('the slowest requests are read once, for the list and for the dots on the l
     assert.equal(node.querySelectorAll('.ap-chart')[0].contains(dots()[0]), true); assert.match(node.querySelector('.ap-chart figcaption').textContent, /Slow requests/);
     assert.deepEqual([asked.length, asked[0].min_ms, asked[0].sort, asked[0].limit, rows().length], [1, undefined, 'slow', '50', 4]);
     await act(async () => polls.splice(0).forEach((f) => f())); await settle(); assert.equal(asked.length, 2, 'and read again, for both');
-    await act(async () => dots()[0].focus()); assert.match(node.querySelector('.ap-chart-t').textContent, /1\.20 s, GET \/r12/);
+    const read = node.querySelector('.ap-chart-t'); assert.equal(read.hasAttribute('data-rest'), true);
+    await act(async () => dots()[0].focus()); assert.match(read.textContent, /1\.20 s, GET \/r12/); assert.equal(read.hasAttribute('data-rest'), false, 'under the chart, as a time is');
     // Another VM: its dots are not known yet, and the old ones are not its own. The list has none either, and says that it is asking.
     await pick('VM', VM); assert.deepEqual([dots().length, rows().length, node.querySelector('.tr .ap-rows').getAttribute('aria-busy'), asked.at(-1)!.vm], [0, 0, 'true', VM]);
     await other.answer(page([req(12)])); assert.deepEqual([dots().length, rows().length], [1, 1]);
   }, TWO, 'observability', VISITS);
   await open(() => page([req(1)]), async ({ node }) => assert.doesNotMatch(node.querySelector('.ap-chart').textContent, /Slow requests/), APP, 'observability', VISITS);
+});
+
+test('the charts, what the VMs used, the requests and the logs are read two at a time, and all of them are read', async () => {
+  const under: Array<{ what: string; end: () => void }> = [], answers: Record<string, any> = {
+    requests: VISITS, traces: page([req(31), req(1)]), summary: { step_s: 60, buckets: [], vms: [] }, search: { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [] },
+    metrics: { points: [2, 1].map((n) => ({ t: iso(NOW - n * 60_000), cpu_pct: 20, mem_mb: 100 })), step_s: 60, mem_limit_mb: 512 },
+  };
+  const get = async (path: string) => {
+    const what = new URL(path, 'http://x').pathname.split('/').pop()!;
+    if (what === 'app_1') return APP;
+    if (!answers[what]) return [];
+    await new Promise<void>((end) => under.push({ what, end })); return answers[what];
+  };
+  await mount({ get }, <Saved><AppPage route={{ page: 'app', id: 'app_1', tab: 'observability' }} /></Saved>, async ({ node, polls, settle }) => {
+    // Each round ends the read that began first, so that a third would be seen.
+    const all = async () => { const done: string[] = []; for (await settle(); under.length; await settle()) { assert.ok(under.length <= 2, under.map((r) => r.what).join()); const r = under.shift()!; done.push(r.what); await act(async () => r.end()); } return [...new Set(done)].sort(); };
+    assert.deepEqual(await all(), Object.keys(answers).sort());
+    assert.deepEqual([node.querySelectorAll('.ap-spot').length, node.querySelectorAll('.ob-usage .ap-chart').length, node.querySelectorAll('.tr-row').length], [1, 2, 2]);
+    await act(async () => polls.splice(0).forEach((f) => f())); assert.deepEqual((await all()).filter((w) => /traces|metrics|requests/.test(w)), ['metrics', 'requests', 'traces'], 'and when all are read again');
+  });
 });
 
 test('more under the list are no more dots', async () => {
