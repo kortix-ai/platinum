@@ -57,14 +57,16 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
     .map((s) => [s.name, s.status === 'running' ? as : 'skipped'])));
 }
 
+/** Whether a release was live, if only for a while. One superseded while it waited never was; one from before steps were recorded was. */
+export const served = (d: Pick<DeploymentRow, 'status' | 'steps'>): boolean =>
+  d.status === 'live' || (d.status === 'superseded' && (!d.steps.length || d.steps.some((s) => s.name === 'switch' && s.status === 'done')));
+
 /**
  * Whether a release can be gone back to: it served, and still has its image (the template or the static site it runs).
- * One superseded while it waited never served; one from before steps were recorded did. The API offers a rollback by
- * this, and the worker counts by it which old images an app keeps (worker.ts rollbackTargets).
+ * The API offers a rollback by this, and the worker counts by it which old images an app keeps (worker.ts rollbackTargets).
  */
 export const restorable = (d: Pick<DeploymentRow, 'status' | 'steps' | 'templateId' | 'siteId' | 'templateDeletedAt'>): boolean =>
-  (d.status === 'live' || (d.status === 'superseded' && (!d.steps.length || d.steps.some((s) => s.name === 'switch' && s.status === 'done'))))
-  && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt;
+  served(d) && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt;
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 

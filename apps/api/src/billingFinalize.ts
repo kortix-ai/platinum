@@ -44,6 +44,7 @@ import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
+import { gpuHourPrices, gpuPriceVersions } from './gpuPricing';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { BILLABLE_COMPUTE_STATES } from './sandboxState';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -53,7 +54,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan, computeSettledThroughMs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -196,6 +197,8 @@ export function livePrices(): SamplePrices {
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
+    gpuHour: gpuHourPrices(),
+    gpuVersions: gpuPriceVersions(),
   };
 }
 
@@ -209,7 +212,7 @@ export function quotedPrices(): SamplePrices {
   return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
 }
 
-type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+type SizeClass = 'cpu' | 'ram_gib' | 'gpu' | 'storage';
 
 type BillRow = {
   orgId: string;
@@ -221,7 +224,7 @@ type BillRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
-  /** On a GPU sandbox's cpu row (billingMeter.ts meterGpuSecs). */
+  /** On a GPU sandbox's gpu row, or its cpu row while they are not priced (billingMeter.ts meterGpu). */
   gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
@@ -251,6 +254,7 @@ export type Spec = {
   diskGb: number | null;
   /** Read from the sandbox row by finalizeInterval; a caller need not pass it. */
   gpus?: number | null;
+  gpuModel?: string | null;
 };
 
 // `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
@@ -289,10 +293,11 @@ export function buildRows(
   const storageTs = Number.isFinite(opts.storageToMs as number) ? { tsMs: opts.storageToMs } : {};
 
   if (computeSecs > 0) {
+    const gpu = meterGpu(computeSecs, spec, prices);
     const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...meterGpuSecs(computeSecs, spec) });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...gpu.onCpuRow });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
@@ -302,6 +307,7 @@ export function buildRows(
       rows.push({ ...common, ...computeTs, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                   unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
     }
+    for (const r of gpu.rows) rows.push({ ...common, ...computeTs, ...r });
   }
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
@@ -393,6 +399,12 @@ export type FinalizeResult = {
    * debitedMicros is then 0 until it does. null when nothing was owed.
    */
   settlement: { keys: string[]; shipped: boolean } | null;
+  /** Usage past billing.max_arrears_secs that no later settlement can claim. A caller that passed `tx` hands the
+   *  result to noteWriteOff once its transaction has committed; every other flush has already counted it. */
+  writeOff?: { secs: number; sandboxId: string; orgId: string; flush: 'terminal' | 'archive' | 'stop' };
+  /** This settlement moved the watermark, whatever it cost. Absent when it took nothing: closed out, a lost race, or
+   *  an update the database refused without an error (trg_billing_refuse_unstamped_settlement). */
+  claimed?: true;
 };
 
 const NONE: FinalizeResult = {
@@ -468,6 +480,17 @@ export function noteDeferredSettlement(sandboxId: string, label: string): void {
  */
 export function noteFailedSettlement(): void { failedSettlements++; }
 
+/** Count and log what a settlement wrote off. Only after its COMMIT: rolled back, the usage is still owed. */
+export function noteWriteOff(settled: Pick<FinalizeResult, 'writeOff'> | undefined): void {
+  const w = settled?.writeOff;
+  if (!w) return;
+  noteForgiven(w.secs);
+  console.error(`[billing] WRITING OFF ${w.secs}s on the ${w.flush} flush of `
+    + `${w.sandboxId} (org=${w.orgId}): the interval is longer than billing.max_arrears_secs and no later `
+    + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
+    + 'the sampler was not keeping this sandbox current while it ran.');
+}
+
 // All observations stay on the owner connection through settlement. DELETE
 // omits sandbox facts here: its separate post-tombstone statement supplies them.
 async function intervalReads(tx: any, sandboxId: string, orgId: string | null = null, preparedDelete = false) {
@@ -487,7 +510,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       // Any root mount counts, ended or not: a delete may end the mount before
       // this flush runs, and the disk was the volume's for the whole interval.
       preparedDelete ? Promise.resolve([]) : tx.execute(sql`
-        SELECT 1 AS ok, billable_since, gpus,
+        SELECT 1 AS ok, billable_since, gpus, gpu_model,
                EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
           FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
       // Separate statements on THIS connection, behind FOR UPDATE. READ
@@ -498,7 +521,8 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,
-               period_start::text AS period_start, settled_through::text AS settled_through, gpus
+               period_start::text AS period_start, settled_through::text AS settled_through, gpus,
+               gpu_model, gpu_price_micros
           FROM billing_usage_segments
          WHERE sandbox_id = ${sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
     ]);
@@ -559,7 +583,7 @@ export function prepareDeleteInterval(sandboxId: string, orgId: string | null) {
         throw new Error('delete billing preparation identity or ownership mismatch');
       }
       used = true; decide({ args, alive });
-      return done;
+      return done.catch((e) => { if (e instanceof PriceChangeInside) return finalizeInterval(args); throw e; });
     },
   };
 }
@@ -662,12 +686,111 @@ export async function finalizeInterval(args: {
   return finalizeOwnedInterval(args);
 }
 
+/** What billing.max_arrears_secs lets the WHOLE interval bill, as the instant each resource stops at. */
+type ArrearsEnd = { computeMs: number; storageMs: number };
+
+/** The interval crosses a GPU price change at `at` and nothing was written: it takes two settlements (billingMeter.ts gpuPriceSpan). */
+class PriceChangeInside extends Error {
+  constructor(readonly at: Date, readonly arrearsEnd: ArrearsEnd) { super('a GPU price changed inside this interval'); }
+}
+
+/** Rolls a split interval back whole. `result` is its answer; without one the refusal is an error. `hit` is the row the
+ *  billing fence (trg_billing_refuse_unstamped_settlement) left when it was the one that refused, or null. */
+class SplitUndone extends Error {
+  constructor(readonly result: FinalizeResult | undefined, readonly hit: string | null) { super('a split interval was not settled'); }
+}
+
+/**
+ * The interval up to a GPU price change, leaving the sandbox as it is, then the rest. Both share one arrears bound
+ * and one transaction (a SAVEPOINT of the caller's): the first part kept without the second would be a settlement
+ * of its own, and a retry would give the rest a whole new bound.
+ */
+async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: PriceChangeInside): Promise<FinalizeResult> {
+  const whole = !args.arrearsEnd; // not itself the rest of a longer split
+  try {
+    return await (args.tx ?? db).transaction(async (tx: any) => {
+      const undone = async (result?: FinalizeResult) => new SplitUndone(result, ((await tx.execute(sql`
+        SELECT to_jsonb(f)::text AS hit FROM billing_writer_fence_hits f
+         WHERE f.sandbox_id = ${args.spec.sandboxId} AND f.txid = txid_current() ORDER BY f.id DESC LIMIT 1`)) as any[])[0]?.hit ?? null);
+      const before = await settleInterval({ ...args, tx, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
+      if (!before.claimed) throw await undone(whole || before.deferred ? before : undefined);
+      const rest = await settleInterval({ ...args, tx, arrearsEnd });
+      // No race can take the rest: the first part holds the watermark's lock. It is still owed, so not a quiet NONE.
+      if (!rest.claimed) throw await undone(rest.deferred ? rest : undefined);
+      const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
+      const writeOff = rest.writeOff ?? before.writeOff;
+      return {
+        ...rest,
+        billed: before.billed || rest.billed,
+        micros: before.micros + rest.micros,
+        computeSecs: before.computeSecs + rest.computeSecs,
+        storageSecs: before.storageSecs + rest.storageSecs,
+        idempotencyKey: rest.idempotencyKey ?? before.idempotencyKey,
+        settlement: keys.length ? { keys, shipped: false } : null,
+        writeOff: writeOff && { ...writeOff, secs: (before.writeOff?.secs ?? 0) + (rest.writeOff?.secs ?? 0) },
+      };
+    });
+  } catch (e) {
+    // A split inside a split is undone with the whole of it.
+    if (!(e instanceof SplitUndone) || !whole) throw e;
+    if (e.hit) await keepFenceHit(args, e.hit);
+    if (e.result) return e.result;
+    throw new Error(`the rest of a split interval of ${args.spec.sandboxId} was refused; none of it is settled`);
+  }
+}
+
+/**
+ * Write the fence's row again: the rollback took it too. It is what keeps a deleted sandbox's interval open past the
+ * reconciler's deadline and what refuses the accumulators cutover. `terminal` is the whole flush's: the refused part
+ * may have been the first, which never is.
+ */
+async function keepFenceHit(args: PartArgs, hit: string): Promise<void> {
+  await (args.tx ?? db).transaction((tx: any) => tx.execute(sql`
+    INSERT INTO billing_writer_fence_hits (sandbox_id, old_billed_through, new_billed_through, old_storage_billed_through,
+           new_storage_billed_through, seg_writer_at, terminal, boundary, write_mode, db_user, application, client_addr,
+           client_port, backend_pid, txid, statement_start, query, refused_at)
+    SELECT sandbox_id, old_billed_through, new_billed_through, old_storage_billed_through,
+           new_storage_billed_through, seg_writer_at, ${args.terminal}, boundary, write_mode, db_user, application, client_addr,
+           client_port, backend_pid, txid, statement_start, query, refused_at
+      FROM jsonb_populate_record(NULL::billing_writer_fence_hits, ${hit}::text::jsonb)`));
+}
+
+/** `enforced` is resolved once, before the transaction the parts share opens. */
+type PartArgs = IntervalArgs & { untilPriceChange?: boolean; arrearsEnd?: ArrearsEnd; enforced?: boolean };
+
 async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
+  const result = await settleInterval(args, owned);
+  // Committed, unless the transaction is the caller's: then they count it after their COMMIT.
+  if (!args.tx) noteWriteOff(result);
+  if (!result.settlement) return result;
+  if (args.tx || args.shipLater) {
+    // Inside a caller's transaction the outbox row is not visible until that
+    // commits; a caller that asked to ship later does not wait either way.
+    // The shipper picks it up on its next pass; nudge it so the pass is soon
+    // rather than at the next tick.
+    nudgeSettlementShipper();
+    return result;
+  }
+  // Our own transaction has committed: ship now, so the caller (and every
+  // test that reads the ledger right after a flush) sees the settled state.
+  // A failure here is not a lost settlement — the row stays in the outbox and
+  // the shipper retries it — it is reported as unshipped.
+  const shipped = await shipKeys(result.settlement.keys);
+  return {
+    ...result,
+    debitedMicros: shipped.debitedMicros,
+    debited: shipped.debitedMicros > 0,
+    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
+  };
+}
+
+/** Settles the interval in its transaction. What follows the COMMIT (shipping, counting a write-off) is finalizeOwnedInterval's. */
+async function settleInterval(args: PartArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
   const fromArchived = args.fromArchived ?? null;
   const basePrices = args.prices ?? livePrices();
-  const prices: SamplePrices = fromArchived
+  const allPrices: SamplePrices = fromArchived
     ? { ...basePrices, storage: storagePriceFor('archived', {
         ...basePrices, archivedStorage: basePrices.archivedStorage ?? Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)) }) }
     : basePrices;
@@ -676,7 +799,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
   if (!Number.isFinite(endMs)) return NONE;
 
   // Resolved BEFORE the transaction opens — see debitEnabledFor.
-  const enforced = owned ? owned.enforced : await debitEnabledFor(spec.orgId, args.flags);
+  const enforced = owned ? owned.enforced : args.enforced ?? await debitEnabledFor(spec.orgId, args.flags);
 
   // REFUSE TO SETTLE WITHOUT REPLAY PROTECTION, the same way the Stripe webhook
   // does. The debit below claims its ledger row with a targetless ON CONFLICT DO
@@ -692,7 +815,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
   // or the reconciler's close-out sweep — bills it once the index is repaired.
   // Asked only when a debit is actually owed, so an unenforced org (most of the
   // fleet, and every dev database) still meters normally.
-  if (!owned && enforced && !(await ledgerDedupReady())) {
+  if (!owned && args.enforced === undefined && enforced && !(await ledgerDedupReady())) {
     console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the ledger dedup guard is NOT ` +
                   'enforcing, so a replayed debit would charge twice; nothing is metered, the watermark is ' +
                   'NOT advanced and this interval remains billable. ' +
@@ -808,7 +931,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
-    const shape: Spec = { ...spec, gpus: alive.gpus, ...(alive.root_volume ? { diskGb: 0 } : {}) };
+    const shape: Spec = { ...spec, gpus: alive.gpus, gpuModel: alive.gpu_model, ...(alive.root_volume ? { diskGb: 0 } : {}) };
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -863,6 +986,8 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           periodStartMs: new Date(g.period_start).getTime(),
           settledThroughMs: new Date(g.settled_through).getTime(),
           gpus: Number(g.gpus),
+          gpuModel: g.gpu_model ?? null,
+          gpuPriceMicros: g.gpu_price_micros == null ? null : Number(g.gpu_price_micros),
         });
       }
     }
@@ -894,8 +1019,15 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
     // Capping it at MAX_SAMPLE_SECS wrote off the rest of any sandbox the
     // sampler had fallen behind on (prod 2026-10-28: ~54,000 s per archived box).
     const capSecs = catchUpCapSecs(Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS))));
-    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs, capSecs) : 0;
-    const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs, capSecs) : 0;
+    const span = computeUntil ? gpuPriceSpan(shape, allPrices, computeBaseMs, endMs) : { prices: allPrices, endMs };
+    // Part of a split interval: bounded where the whole one is, not again from here.
+    const part = args.arrearsEnd;
+    if (span.endMs < endMs) {
+      throw new PriceChangeInside(new Date(span.endMs), part ?? { computeMs: computeBaseMs + capSecs * 1000, storageMs: storageBaseMs + capSecs * 1000 });
+    }
+    const { prices } = span;
+    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, Math.min(endMs, part?.computeMs ?? endMs), capSecs) : 0;
+    const storageSecs = billStorage ? boundedSecs(storageBaseMs, Math.min(endMs, part?.storageMs ?? endMs), capSecs) : 0;
 
     // WHAT THE CLAMP LEFT BEHIND, AND WHICH HALF OF IT CAN STILL BE RECOVERED.
     //
@@ -917,25 +1049,22 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
     // Nor on an archive flush: storage stops accruing at endAt, so no later
     // settlement owns anything past it.
     const canDeferStorage = !terminal && !archive && billStorage;
+    // A part goes exactly as far as it billed, however short it is: what is left
+    // is the next part's, or past the bound.
     const newStorageMs = canDeferStorage
-      ? settledThroughMs(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
+      ? (part ? computeSettledThroughMs : settledThroughMs)(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
       : endMs;
     const forgiven =
       (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)
       + (billStorage && !canDeferStorage
           ? Math.max(0, Math.floor((endMs - storageBaseMs) / 1000) - storageSecs) : 0);
-    if (forgiven > 0) {
-      noteForgiven(forgiven);
-      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : archive ? 'archive' : 'stop'} flush of `
-        + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than billing.max_arrears_secs and no later `
-        + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
-        + 'the sampler was not keeping this sandbox current while it ran.');
-    }
 
     // Advance only the watermarks we actually billed, and only from the value we
     // observed. GREATEST keeps the watermark monotonic if endAt is somehow older.
-    const newCompute = computeSecs > 0 ? endAt.toISOString() : String(wm.billed_txt);
-    const newStorage = storageSecs > 0
+    // A part wholly past the arrears bound bills nothing and still moves on:
+    // those seconds are written off above.
+    const newCompute = computeSecs > 0 || (part && computeUntil && endMs > computeBaseMs) ? endAt.toISOString() : String(wm.billed_txt);
+    const newStorage = storageSecs > 0 || (part && billStorage && !canDeferStorage && endMs > storageBaseMs)
       ? new Date(newStorageMs).toISOString()
       : String(wm.storage_txt ?? wm.billed_txt);
 
@@ -1058,7 +1187,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           // segment it continues.
           computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
           storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
-          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus) },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus), gpuModel: shape.gpuModel },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
@@ -1094,7 +1223,9 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
       //
       // Idempotent by construction: it closes only rows that are still open, so
       // when the planner already closed them this matches nothing.
-      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
+      // Up to a price change only: the sandbox still runs, and the settlement
+      // of the rest closes the segment for the price.
+      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil && !args.untilPriceChange ? ['compute'] : []);
     }
 
     // WHAT THIS FLUSH OWES, handed over rather than written here. The period
@@ -1165,34 +1296,21 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
       keys = recorded.value;
     }
     return {
-      billed: rows.length > 0, micros, computeSecs, storageSecs,
+      claimed: true, billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,
       idempotencyKey: micros > 0 ? key : null,
       deferred: false,
       settlement: keys.length ? { keys, shipped: false } : null,
+      ...(forgiven > 0 ? { writeOff: { secs: forgiven, sandboxId: spec.sandboxId, orgId: spec.orgId, flush: terminal ? 'terminal' : archive ? 'archive' : 'stop' } } : {}),
     };
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  const result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
-  if (!result.settlement) return result;
-  if (args.tx || args.shipLater) {
-    // Inside a caller's transaction the outbox row is not visible until that
-    // commits; a caller that asked to ship later does not wait either way.
-    // The shipper picks it up on its next pass; nudge it so the pass is soon
-    // rather than at the next tick.
-    nudgeSettlementShipper();
-    return result;
+  try {
+    return await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
+  } catch (e) {
+    // An owner's transaction is theirs to roll back; they retry through finalizeInterval.
+    if (e instanceof PriceChangeInside && !owned) return settleAcrossPriceChange({ ...args, enforced, prices: basePrices }, e);
+    throw e;
   }
-  // Our own transaction has committed: ship now, so the caller (and every
-  // test that reads the ledger right after a flush) sees the settled state.
-  // A failure here is not a lost settlement — the row stays in the outbox and
-  // the shipper retries it — it is reported as unshipped.
-  const shipped = await shipKeys(result.settlement.keys);
-  return {
-    ...result,
-    debitedMicros: shipped.debitedMicros,
-    debited: shipped.debitedMicros > 0,
-    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
-  };
 }
