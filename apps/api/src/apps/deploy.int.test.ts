@@ -280,6 +280,17 @@ describe('cancel and delete', () => {
     });
   }
 
+  dbTest('a delete is audited once, and a second one finds no app', async () => {
+    const a = await rig.create('web:1', 'audited');
+    await rig.ended(a.d);
+    const first = await rig.call('DELETE', `/${a.id}`);
+    const second = await rig.call('DELETE', `/${a.id}`);
+    expect([first, second]).toMatchObject([{ status: 200, body: { id: a.id, state: 'deleted' } }, { status: 404, body: { error: 'app not found' } }]);
+    expect((await pg`SELECT resource_type, status FROM audit_events WHERE resource_id = ${a.id} AND action = 'app.delete'`).map((e) => ({ ...e })))
+      .toEqual([{ resource_type: 'app', status: 'ok' }]);
+    await rig.settled(a.id);
+  });
+
   dbTest('an app deleted while a step cleans up its old release leaves no template', async () => {
     const { __setAppsPauseForTests } = await import('./worker');
     let reached!: () => void, go!: () => void;
@@ -301,10 +312,14 @@ describe('cancel and delete', () => {
     await rig.ended(a.d);
     await rig.settled(a.id); // the worker has let go of it: the sweep leaves a release that is being worked on
     await pg`UPDATE apps SET deleted_at = now(), current_sandbox_id = NULL WHERE id = ${a.id}`;
+    // Its alerts go with it: deleting an app only marks the row, so no cascade takes them.
+    await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${`ale_${a.id}`}, ${a.id}, ${rig.org}, 'app_down')`;
+    await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${a.id}, ${rig.org}, 'app_down', 'bad', now())`;
     const { sweepDeletedApps } = await import('./worker');
     expect(await sweepDeletedApps()).toBe(1);
     await rig.settled(a.id);
     expect([await rig.vms(), await rig.templates()]).toEqual([[], []]);
+    expect(await pg`SELECT app_id FROM app_alert_events WHERE app_id = ${a.id} UNION ALL SELECT app_id FROM app_alert_state WHERE app_id = ${a.id}`).toHaveLength(0);
     expect(await sweepDeletedApps()).toBe(0);
   });
 });

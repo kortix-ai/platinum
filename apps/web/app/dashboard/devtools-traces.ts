@@ -4,10 +4,13 @@
 import { chance, KEPT, linesOf, MockReply, type Observed } from './devtools-observe';
 
 const iso = (t: number) => new Date(t).toISOString();
-type Req = { id: string; span: string; t: number; name: string; route: string; status: number; ms: number; error: boolean; vm: string; release: number; partial: boolean };
+type Req = { id: string; span: string; t: number; name: string; route: string; status: number; ms: number; error: boolean; vm: string; release: number; partial: boolean; incomplete: boolean };
 
 /** Sends no traces, and cannot yet. */
 const SILENT = 'pricing';
+
+/** An app over its daily limit was so busy before that one trace in four was kept, and none since. */
+const BUSY = 55 * 60_000, OVER = 25 * 60_000;
 
 /** The requests of a time, oldest first. Every ninth or so runs one query for each row, which the log does not say. */
 function* requests(o: Observed, from: number, to: number, now: number): Generator<Req> {
@@ -15,10 +18,11 @@ function* requests(o: Observed, from: number, to: number, now: number): Generato
   for (const vm of o.vms) {
     for (const l of linesOf(o, vm, Math.max(from, now - KEPT), to, now)) {
       const [, method, path, status, took] = /^([A-Z]+) (\S+) (\d{3}) (\d+)ms$/.exec(l.text) ?? [];
-      if (!l.trace || !path) continue;
+      const busy = o.saved === 'capped' && l.t > now - BUSY;
+      if (!l.trace || !path || (busy && (l.t > now - OVER || chance(l.t + 3) > 0.25))) continue;
       const route = `${method} ${path.replace(/\/\d+$/, '/:id')}`, many = status === '200' && route === 'GET /v1/projects' && chance(l.t) < 0.5, ms = many ? 1400 + Math.floor(chance(l.t + 1) * 1500) : Number(took);
       const partial = now - l.t < 15_000;
-      yield { id: l.trace, span: `${l.trace.slice(0, 13)}00${partial ? 1 : 0}`, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', vm: l.vm, release: l.release, partial };
+      yield { id: l.trace, span: `${l.trace.slice(0, 13)}00${partial ? 1 : 0}`, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', vm: l.vm, release: l.release, partial, incomplete: busy && chance(l.t + 4) < 0.2 };
     }
   }
 }
@@ -45,7 +49,7 @@ function stepsOf(r: Req): any[] {
     }
   }
   if (!failed) add(0, 'render JSON', 'internal', r.ms - 1.8, 1.2, {});
-  return r.partial ? steps.slice(1, 3) : steps;
+  return r.partial ? steps.slice(1, 3) : r.incomplete ? steps.slice(0, -1) : steps;
 }
 const shown = (r: Req) => ({ ...r, t: iso(r.t), spans: stepsOf(r).length, ...(r.partial ? { name: null, route: null, status: null, ms: null } : {}) });
 const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
@@ -53,7 +57,7 @@ const down = () => new MockReply(503, { error: 'telemetry is not available right
 /** Each trace has one request, so the step it is asked for by changes nothing. */
 export function mockTrace(o: Observed, id: string, now: number): any {
   if (o.saved === 'down') return down();
-  for (const r of requests(o, 0, now, now)) if (r.id === id) return { id, partial: r.partial, truncated: false, spans: stepsOf(r) };
+  for (const r of requests(o, 0, now, now)) if (r.id === id) return { id, partial: r.partial, incomplete: r.incomplete, truncated: false, spans: stepsOf(r) };
   return new MockReply(404, { error: 'this trace is not kept', code: 'trace_not_found' });
 }
 
@@ -67,7 +71,7 @@ export function mockTraces(o: Observed, q: URLSearchParams, now: number): any {
     .sort((a, b) => (slow ? b.ms - a.ms : b.t - a.t));
   return {
     traces: found.slice(skip, skip + limit).map(shown), older: found.length > skip + limit ? btoa(JSON.stringify([since, until, skip + limit])) : null, kept_since: iso(now - KEPT),
-    capped: o.saved === 'capped' ? [{ since: iso(now - 25 * 60_000), until: iso(now + 3_600_000) }] : [], routes: [...new Set(all.map((r) => r.route))].sort().slice(0, 100),
+    capped: o.saved === 'capped' && !cursor ? [{ since: iso(now - OVER), until: iso(now + 3_600_000) }] : [], sampled: o.saved === 'capped' && !cursor ? [{ since: iso(now - BUSY), until: iso(now - OVER), one_of: 4 }] : [], routes: [...new Set(all.map((r) => r.route))].sort().slice(0, 100),
     sends: o.slug !== SILENT,
   };
 }

@@ -4,13 +4,13 @@
 // traces shows nothing here. An app that never sent one is told how to, once it can.
 
 import { useState } from 'react';
-import { ArrowClockwise } from '@phosphor-icons/react';
+import { ArrowClockwise, CircleDashed } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
-import { fmtAt, fmtSpan, rangeBackTo, RANGES, vmName, type LogFilter, type Range, type Span } from '@/lib/appObserve';
-import { ANY_TRACE, fmtTook, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
+import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type LogFilter, type Range, type Span } from '@/lib/appObserve';
+import { ANY_TRACE, fmtTook, INCOMPLETE, sampledAt, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
 import type { App } from '@/lib/apps';
 import { TraceDrawer } from './trace-drawer';
 import { gaveUp, useTraces } from './use-traces';
@@ -32,7 +32,8 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
 
   const now = Date.now(), from = span ? span[0] : now - RANGES[range], found = page?.traces ?? [], traces = found.slice(0, rows), longest = Math.max(1, ...traces.map((t) => t.ms ?? 0));
   const routes = [...new Set([...(known?.routes ?? []), filter.route])].filter(Boolean).sort();
-  const cut = page?.capped.at(-1), all = rangeBackTo(page?.keptSince ?? null, now);
+  const all = rangeBackTo(page?.keptSince ?? null, now);
+  const early = !!traces.length && page?.keptSince != null && page.keptSince > from;
   // Is all there can be in this time? Then none means that the app never sent one.
   const never = !!page && !span && !tracesFiltered(filter) && !vm && from <= Math.max(page.keptSince ?? 0, Date.parse(app.createdAt ?? '') || 0);
   const nothing = !!known && !known.sends && !known.traces.length && !tracesFiltered(filter);   // so nothing to pick from
@@ -53,10 +54,9 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
           <Button size="sm" icon aria-label="Refresh the requests" title="Refresh" onClick={refresh}><ArrowClockwise aria-hidden /></Button>
         </div>
       </div>
-      {(problem || cut || (page?.keptSince != null && page.keptSince > from && traces.length > 0)) && <p className="tr-note tabular-nums" role="status">
-        {problem ? <span>{waiting ? problem.says : <>The requests could not be loaded: {gaveUp(problem)} <button type="button" className="ap-link hit-area-y-3" onClick={refresh}>Try again</button></>}</span> : cut && <span>Only some requests are kept {page!.capped.length > 1 && `on ${page!.capped.length} days, the last `}{cut.until == null ? `since ${fmtAt(cut.since, now)}` : `from ${fmtSpan([cut.since, cut.until], now)}`}</span>}
-        {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
-      </p>}
+      {problem && <p className="tr-note" role="status">{waiting ? problem.says : <>The requests could not be loaded: {gaveUp(problem)} <button type="button" className="ap-link hit-area-y-3" onClick={refresh}>Try again</button></>}</p>}
+      {!!page?.capped.length && <p className="tr-note ob-skipped tabular-nums">The daily limit was used up {cappedAt(page.capped, now)}. Requests of that time can be missing.</p>}
+      {(!!page?.sampled.length || early) && <p className="tr-note tabular-nums">{page!.sampled.length > 0 && <span>{sampledAt(page!.sampled, now)}</span>}{early && <span>Kept since {fmtAt(page!.keptSince!, now)}</span>}</p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
         {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} onOpen={setOpen} />)}
       </ul>}
@@ -76,7 +76,7 @@ function Row({ t, now, longest, onOpen }: { t: Trace; now: number; longest: numb
   return (
     <li className="ap-row tr-row">
       <span className="tr-time tabular-nums">{fmtAt(t.t, now, true)}</span>
-      <button type="button" className="tr-title ap-row-link" aria-haspopup="dialog" onClick={() => onOpen(t)}>{t.title || 'Unknown request'}</button>
+      <button type="button" className="tr-title ap-row-link" title={t.incomplete ? INCOMPLETE : undefined} aria-haspopup="dialog" onClick={() => onOpen(t)}><span>{t.title || 'Unknown request'}</span>{t.incomplete && <CircleDashed size={13} alt={INCOMPLETE} />}</button>
       <span className="tr-status tabular-nums" data-bad={t.error || undefined}>{t.partial ? <Status>Partial</Status> : t.status ?? (t.error ? 'Failed' : '')}</span>
       <span className="tr-took tabular-nums">{t.ms != null && <><i data-slow={t.ms >= SLOW_MS || undefined} style={{ width: `${(t.ms / longest) * 60}%` }} aria-hidden />{fmtTook(t.ms)}</>}</span>
       <span className="tr-vm" title={t.vm}>{t.vm && vmName(t.vm)}</span>

@@ -6,7 +6,7 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/feedback';
-import { axisTop, fmtAt, fmtBytes, fmtMs, fmtSpan, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
+import { axisTop, cappedAt, fmtBytes, fmtMs, mayBeLow, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
 import { Chart } from './chart';
 import { useSaved } from './use-saved';
 
@@ -36,7 +36,9 @@ export function RequestCharts({ data, asking, problem, reload, range, vm = '', p
     return <section aria-label="Requests"><Unread problem={problem} what="Requests" reload={reload} /></section>;
   }
   const { points, total, capped, from, to } = data, now = points.at(-1), per = `in ${stepOf(data.step)}`;
-  const shared = { points, from, to, over: OVER[range], at, onAt: setAt, picked, onPick, missing: data.missing, marks: data.releases.map((r) => ({ t: r.t, label: `#${r.number}` })) };
+  const shared = { points, bucket: data.step, from, to, over: OVER[range], at, onAt: setAt, picked, onPick, missing: data.missing, marks: data.releases.map((r) => ({ t: r.t, label: `#${r.number}` })) };
+  // None were counted, and some were not: how many there were is not known.
+  const unknown = !total.requests && data.missing.length > 0;
   // The step that is still running has counted only a part: drawn, it would look like a drop.
   const counted = now && points.length > 1 && now.t + data.step > to ? points.slice(0, -1) : points;
   return (
@@ -44,14 +46,15 @@ export function RequestCharts({ data, asking, problem, reload, range, vm = '', p
       <Chart {...shared} named label="Latency" fmt={fmtMs} max={axisTop(most(points, (p) => p.p95, (p) => p.p99), 100)} whole={{ values: [total.p95, null, null] }}
         series={[{ label: 'p95', value: (p) => p.p95 }, { label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p99', look: 'dashed', value: (p) => p.p99 }]} />
       <div className="ob-charts">
-        <Chart {...shared} points={counted} label="Requests" fmt={many} max={axisTop(most(counted, came), 10)} whole={{ values: [total.requests] }}
+        <Chart {...shared} points={counted} label="Requests" fmt={many} max={axisTop(most(counted, came), 10)} whole={{ values: [unknown ? null : total.requests] }}
           series={[{ value: came }]} note={(p) => per + (p.wakes ? `, ${many(p.wakes)} woke the app` : '')} />
         <Chart {...shared} label="Error rate" fmt={share} max={Math.min(100, axisTop(most(points, rate), 5))} whole={{ values: [rate(total)], note: errors(total.errors) }}
           series={[{ value: rate }]} note={(p) => errors(p.errors)} />
-        <Chart {...shared} points={counted} label="Traffic" fmt={fmtBytes} max={axisTop(most(counted, sent, got), 1000)} whole={{ values: [points.reduce((n, p) => n + p.out, 0), points.reduce((n, p) => n + p.in, 0)] }}
+        <Chart {...shared} points={counted} label="Traffic" fmt={fmtBytes} max={axisTop(most(counted, sent, got), 1000)} whole={{ values: unknown ? [null, null] : [points.reduce((n, p) => n + p.out, 0), points.reduce((n, p) => n + p.in, 0)] }}
           series={[{ label: 'out', value: sent }, { label: 'in', look: 'quiet', value: got }]} />
       </div>
-      {capped && <p className="ob-skipped ob-note">{many(capped.requests)} requests{vm && ' of the whole app'} were not counted, {capped.until == null ? `since ${fmtAt(capped.since, to)}` : fmtSpan([capped.since, capped.until], to)}.</p>}
+      {capped.length > 0 && <p className="ob-skipped ob-note">{many(capped.reduce((n, c) => n + c.requests, 0))} requests{vm && ' of the whole app'} were not counted {cappedAt(capped, to)}.</p>}
+      {data.unsure != null && <p className="ob-note">{mayBeLow(data.unsure, to)}.</p>}
       {problem && <p className="ob-note" role="status">{problem.says}</p>}
     </section>
   );
@@ -61,7 +64,7 @@ export function RequestCharts({ data, asking, problem, reload, range, vm = '', p
 export function Unread({ problem, what, reload }: { problem: Problem | null; what: string; reload: () => void }) {
   return (
     <div className="ap-nodata">{problem?.kind === 'down' ? `${what} are not available right now. Trying again…` : problem?.says}
-      {problem?.kind === 'failed' && <Button size="sm" className="ml-3" onClick={reload}>Try again</Button>}
+      {(problem?.kind === 'down' || problem?.kind === 'failed') && <Button size="sm" className="ml-3" onClick={reload}>Try again</Button>}
     </div>
   );
 }

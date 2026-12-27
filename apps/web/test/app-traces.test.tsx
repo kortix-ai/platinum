@@ -29,7 +29,7 @@ async function open(traces: (q: Record<string, string>, signal?: AbortSignal) =>
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
     if (u.pathname === '/v1/apps/app_1/traces') { asked.push(q(path)); return traces(q(path), o?.signal); }
-    return u.pathname.endsWith('/logs/search') ? { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: null } : [];
+    return u.pathname.endsWith('/logs/search') ? { lines: [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [] } : [];
   };
   await mount({ get }, <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>, async (p) => {
     const list = () => p.node.querySelector('.tr');
@@ -163,11 +163,28 @@ test('no traces: that and no more while the app cannot send any; how to begin on
   });
 });
 
-test('some were left out, or fewer days are kept than asked for: both are said', async () => {
-  const today = { since: iso(NOW - 60_000), until: iso(NOW + 3_600_000) }, before = { since: iso(NOW - 3 * 86_400_000), until: iso(NOW - 2 * 86_400_000) };
-  for (const [capped, says] of [[[today], /^Only some requests are kept since .*Kept since /], [[before], /^Only some requests are kept from .*Kept since /], [[before, today], /^Only some requests are kept on 2 days, the last since .*Kept since /]] as [any, RegExp][])
-    await open(() => page([req(1)], { capped, kept_since: iso(NOW - 120_000) }), async ({ list }) => assert.match(list().querySelector('.tr-note').textContent, says));
-  await open(() => page([req(1)]), async ({ list }) => assert.equal(list().querySelector('.tr-note'), null));
+test('the daily limit, one in so many and fewer days than asked for are each said in words of their own', async () => {
+  const at = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000) }), notes = (list: any) => [...list.querySelectorAll('.tr-note')].map((n: any) => n.textContent.replace(/\b\d\d:\d\d(:\d\d)?/g, '00:00'));
+  const said = async (more: any, says: string[]) => open(() => page([req(1)], more), async ({ list }) => assert.deepEqual(notes(list()), says));
+  await said({ capped: [at(1, -60)] }, ['The daily limit was used up since 00:00. Requests of that time can be missing.']);
+  await said({ capped: [at(50, 40), at(30, 20)] }, ['The daily limit was used up from 00:00 to 00:00, from 00:00 to 00:00. Requests of that time can be missing.']);
+  await said({ sampled: [{ ...at(50, 40), one_of: 4 }] }, ['1 in 4 traces kept from 00:00 to 00:00']);
+  await said({ sampled: [50, 40, 30, 20].map((m, i) => ({ ...at(m, m - 5), one_of: 3 + i })) }, ['1 in 3 traces kept from 00:00 to 00:00, 1 in 4 from 00:00 to 00:00, 1 in 5 from 00:00 to 00:00 and 1 more']);
+  await said({ capped: [at(30, 20)], sampled: [{ ...at(50, 30), one_of: 8 }], kept_since: iso(NOW - 120_000) }, ['The daily limit was used up from 00:00 to 00:00. Requests of that time can be missing.', '1 in 8 traces kept from 00:00 to 00:00Kept since 00:00']);
+  // An API that does not say it, and one trace in one, which is all of them.
+  await said({ sampled: undefined }, []); await said({ sampled: [{ ...at(50, 40), one_of: 1 }] }, []);
+});
+
+test('what the first page said was left out stays when there is more of the list', async () => {
+  const sampled = [{ since: iso(NOW - 3_000_000), until: iso(NOW - 2_000_000), one_of: 4 }];
+  await open((p) => page([req(p.cursor ? 2 : 1)], p.cursor ? { sampled: [] } : { sampled, older: 'c1' }), async ({ list, press, rows }) => {
+    await press(/^Show more$/); assert.equal(rows().length, 2); assert.match(list().textContent, /1 in 4 traces kept/);
+  });
+});
+
+test('a trace that may have lost steps says so, and one that has not, does not', async () => {
+  await open(() => page([req(2, { incomplete: true }), req(1)]), async ({ node }) =>
+    assert.deepEqual([...node.querySelectorAll('.tr-title')].map((t: any) => [t.title, t.querySelector('svg title')?.textContent]), [['Some of its steps may be missing', 'Some of its steps may be missing'], ['', undefined]]));
 });
 
 test('no traces to speak of: a control plane without them, one that does not know the route, and an app of files', async () => {
@@ -176,15 +193,23 @@ test('no traces to speak of: a control plane without them, one that does not kno
   await open(() => page([req(1)]), async ({ list, asked }) => { assert.equal(list(), null); assert.equal(asked.length, 0); }, { ...APP, vms: [], source: { kind: 'static' } } as any);
 });
 
-test('too many searches at once is waited out a few times, said when it goes on, and then left to whoever wants it', async () => {
+test('a store that is down is asked again a few times, which is said at once, and then left to whoever wants it', async () => {
+  const down = () => { throw Object.assign(refused(503, 'telemetry_unavailable'), { retryAfter: 0.001 }); };
+  let n = 0, ok = false;
+  await open(() => { n++; return ok ? page([req(1)]) : down(); }, async ({ settle, list, press, rows, polls }) => {
+    assert.match(list().textContent, /Not available right now\. Trying again…/);
+    for (let i = 0; i < 20; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
+    assert.equal(n, 5); assert.match(list().textContent, /could not be loaded: Not available right now\. Try again/); assert.doesNotMatch(list().textContent, /Trying again/);
+    ok = true; await press(/^Try again$/); assert.deepEqual([n, rows().length], [6, 1]);
+  });
+});
+
+test('a busy API is asked again by the page\'s own queue, and by nobody after it', async () => {
   const full = () => { throw Object.assign(refused(429, 'rate_limited'), { retryAfter: 0.001 }); };
   let n = 0;
-  await open(() => (++n < 3 ? full() : page([req(1)])), async ({ settle, rows }) => { await settle(); await settle(); assert.equal(n, 3); assert.equal(rows().length, 1); });
-  n = 0; let ok = false;
-  await open(() => { n++; return ok ? page([req(1)]) : full(); }, async ({ settle, list, press, rows }) => {
-    for (let i = 0; i < 20; i++) await settle();
-    assert.equal(n, 5); assert.match(list().textContent, /could not be loaded: Too many searches at once\. Try again/); assert.doesNotMatch(list().textContent, /Trying again/);
-    ok = true; await press(/^Try again$/); assert.deepEqual([n, rows().length], [6, 1]);
+  await open(() => { n++; return full(); }, async ({ settle, list, polls }) => {
+    for (let i = 0; i < 40; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
+    assert.equal(n, 10); assert.match(list().textContent, /could not be loaded: Too many searches at once\. Try again/);
   });
 });
 
@@ -243,7 +268,7 @@ test('what to look at first: what failed, what ran again and again, where most o
   assert.equal(says([span('root', null, 0, 1000), span('load', 'root', 100, 800), span('parse', 'load', 200, 200)]), 'load took 800 ms of 1.00 s, 600 ms of it outside its own steps.');
   const parts = [span('root', null, 0, 100), span('render', 'root', 10, 80)];
   assert.equal(says(parts, { partial: true }), null, 'half a request says nothing about where its time went');
-  assert.equal(says(parts, { truncated: true }), null, 'nor does one cut off');
+  assert.equal(says(parts, { truncated: true }), null, 'nor does one cut off'); assert.equal(says(parts, { incomplete: true }), null, 'nor one that may have lost some');
   assert.equal(says([span('a', 'root', 0, 100), span('b', 'a', 10, 30)]), null);
   assert.equal(says([span('a', 'b', 0, 100), span('b', 'a', 10, 30)]), null, 'steps that only name each other have no request');
 });
@@ -279,7 +304,7 @@ async function look(row: any, read: (q: URLSearchParams) => any, run: (p: Page &
   const get = async (path: string) => {
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1/traces/t1') return read(u.searchParams);
-    asked.push(u.searchParams); const l = typeof lines === 'function' ? lines() : lines; return { lines: Array.isArray(l) ? l : [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: null, ...(Array.isArray(l) ? {} : l) };
+    asked.push(u.searchParams); const l = typeof lines === 'function' ? lines() : lines; return { lines: Array.isArray(l) ? l : [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [], ...(Array.isArray(l) ? {} : l) };
   };
   await mount({ get }, <Sheet open><Request app={APP} t={trace(row)} onLogs={(...a) => left.push(a)} /></Sheet>, async (p) => { await p.settle(); await run({ ...p, asked, left }); });
 }
@@ -303,8 +328,18 @@ test('a partial request says so and is asked for again; one with too many steps 
     assert.doesNotMatch(text(), /pool\.acquire failed/, 'not known yet whether that is what went wrong');
     done = true; await act(async () => polls.splice(0).forEach((f) => f())); await settle();
     assert.doesNotMatch(text(), /has not arrived/); assert.match(text(), /Failed/);
-    assert.deepEqual(asked.map((a) => a.get('since')), [iso(NOW - 60_000), iso(T0 - 60_000)], 'the lines are looked for around the request, not around the step that came first'); assert.match(text(), /Showing 2 steps\. Some were left out\./); assert.match(text(), /100 ms/);
+    assert.deepEqual(asked.map((a) => a.get('since')), [iso(NOW - 60_000), iso(T0 - 60_000)], 'the lines are looked for around the request, not around the step that came first'); assert.match(text(), /It has more steps than fit here\. 2 are shown\./); assert.match(text(), /100 ms/);
   });
+});
+
+test('a request that may have lost steps, one that is cut off and one that is partial each say it in their own words', async () => {
+  const words = { incomplete: /Some of its steps may be missing\./, truncated: /It has more steps than fit here/, partial: /Its first step has not arrived/ };
+  // What the row said of it is older than what the trace itself says.
+  for (const own of [null, 'incomplete', 'truncated', 'partial'] as const) for (const row of [{}, { partial: true, incomplete: true }])
+    await look(req(1, { span: 'GET /r1', ...row }), () => ({ id: 't1', partial: false, incomplete: false, truncated: false, ...(own && { [own]: true }), spans: FAILED }), async ({ text }) => {
+      for (const [k, w] of Object.entries(words)) assert.equal(w.test(text()), k === own, `${own}: ${k}`);
+      assert.equal(/pool\.acquire failed/.test(text()), !own, 'where it went is only said of a whole one');
+    });
 });
 
 test('a request that is gone, and one that can be read again', async () => {
@@ -346,7 +381,7 @@ test('a search for the lines that did not see all of the time says so, with line
   await says([], (s) => { assert.match(s, /No matching lines found in this time\./); assert.doesNotMatch(s, /stopped|kept|Open in Logs/i); });
   for (const lines of [[], [LINE]]) {
     await says({ lines, older: 'c1', searched_to: iso(at) }, async (s, { press }) => { assert.match(s, /The search stopped at .+\. Earlier lines can be missing\./); assert.equal(/No matching lines/.test(s), !lines.length); await press(/^Open in Logs$/); });
-    await says({ lines, capped: { since: iso(at), until: null, bytes: 5 } }, (s) => assert.match(s, /Only part of the log is kept since /));
+    await says({ lines, capped: [{ since: iso(at - 60_000), until: iso(at - 30_000), bytes: 5 }, { since: iso(at), until: iso(NOW + 3_600_000), bytes: 5 }] }, (s) => assert.match(s, /Only part of the log is kept from .+ to .+, since [^,]+\./));
     await says({ lines, kept_since: iso(at) }, (s) => assert.match(s, /Kept since /));
   }
   await says({ lines: [LINE], kept_since: iso(NOW - 7 * 86_400_000), searched_to: iso(at) }, (s) => assert.doesNotMatch(s, /stopped|kept/i, 'it saw all of it'));
