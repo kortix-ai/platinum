@@ -900,10 +900,17 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		return nil, err
 	}
 	openTimingFrom(ctx).mark("image")
+	if spec.Replay != nil {
+		// What a replay that did not finish left: this one starts over.
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, err
+		}
+	}
 	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
 	}
 	m := d.newMount(dir)
+	m.replaying.Store(spec.Replay != nil)
 	m.st = mountState{
 		MountID: spec.MountID, VolumeID: spec.VolumeID, OrgID: spec.OrgID, SandboxID: spec.SandboxID,
 		JailDir: spec.JailDir, MountPath: spec.MountPath, Generation: spec.Generation, ReadOnly: spec.ReadOnly,
@@ -949,15 +956,17 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.closeFiles()
 		return nil, err
 	}
-	if err := m.saveState(); err != nil {
-		m.closeFiles()
-		return nil, err
-	}
 	if spec.Replay != nil {
 		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
 			m.closeFiles()
+			_ = os.RemoveAll(dir)
 			return nil, err
 		}
+		m.replaying.Store(false)
+	}
+	if err := m.saveState(); err != nil {
+		m.closeFiles()
+		return nil, err
 	}
 	m.fillBase()
 	return m, nil
