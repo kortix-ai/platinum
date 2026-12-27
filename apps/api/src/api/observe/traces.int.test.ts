@@ -76,6 +76,19 @@ storeTest('a request that is still going on, or whose VM ended first, is there a
   expect(await all(app, { since: iso(t - 3 * HOUR) })).toMatchObject([{ partial: false }, { partial: false, spans: 3 }]);
 });
 
+storeTest('whether a trace is of a request is asked of all of it that is kept, not of its spans in the time asked for', async () => {
+  const app = await on.app(), t = Date.now() - 5 * MIN, early = t - 3 * HOUR;
+  await put([
+    // A timer that began hours ago, and what it does still.
+    step(app, 1, 1, early, { parent_id: '', sandbox_id: 'sbx_01B' }), step(app, 1, 2, t, { parent_id: sid(101), error: true }),
+    // A step of a request that is still to come, before one of its own that says it has no parent.
+    step(app, 2, 1, early), step(app, 2, 2, t, { parent_id: '' }),
+  ]);
+  const seen = async (p: Record<string, string | number>) => (await list(app, p)).traces.map((r) => [Number.parseInt(r.id, 16), r.span, r.partial]);
+  for (const p of [{}, { errors: 'true' }, { vm: 'sbx_01A' }] as Record<string, string>[]) expect([p, await seen(p)]).toEqual([p, p.errors ? [] : [[2, sid(202), true]]]);
+  expect(await seen({ since: iso(early - HOUR) })).toEqual([[2, sid(201), true]]);
+});
+
 storeTest('paging gives every request once, in either order, whatever the page and however many are alike', async () => {
   const app = await on.app(), t = Date.now() - 50 * MIN, rows: SpanRow[] = [];
   // 300 requests in 10 microseconds, with 5 durations between them, 20 of them partial.
