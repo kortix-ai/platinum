@@ -179,6 +179,8 @@ export interface AppDetail extends AppInfo {
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
   /** For an app built from a repository on GitHub: what its connection allows there. */
   github_access?: components['schemas']['AppGithubAccess'];
+  /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
+  preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */
@@ -390,6 +392,16 @@ export interface GitConnectionList {
   connections: GitConnection[];
   github_app: { configured: boolean; slug: string; install_path: string };
 }
+
+type PullRequest = components['schemas']['AppPullRequest'];
+/** A pull request that has a preview, whose newest commit waits for one (`waits` says for what), or whose preview was deleted (`held`). */
+export type AppPullRequest = Omit<PullRequest, 'preview'> & {
+  /** An app of its own: `apps.get`, `apps.logs` and `apps.delete` take its `id`. `deployment` is its newest release. */
+  preview: Omit<NonNullable<PullRequest['preview']>, 'state' | 'health' | 'deployment'>
+    & { state: AppState; health: AppHealth; deployment: AppDeployment | null } | null;
+};
+/** An app's previews: whether it has any, for which pull requests, and what one is given, costs and is held to. */
+export type AppPreviews = Omit<components['schemas']['AppPreviews'], 'pull_requests'> & { pull_requests: AppPullRequest[] };
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
@@ -635,6 +647,20 @@ export class AppsClient {
     /** DELETE /v1/apps/:id/domains/:did */
     remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
       this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
+  };
+
+  /** The previews an app has of its pull requests. */
+  readonly previews = {
+    /** GET /v1/apps/:id/previews — at most 200 pull requests; `total` counts them all. */
+    list: async (id: string): Promise<AppPreviews> => this.read(`${this.base(id)}/previews`),
+    /** POST /v1/apps/:id/previews/:number/deploy — deploy the newest commit of an open pull request, also when its preview
+     *  was deleted. It gets in line: the answer says what it waits for, and `previews.list` when it is deployed. One that
+     *  can have no preview is a 409 `no_preview`, with the `reason` in the error's body. */
+    deploy: async (id: string, number: number): Promise<AppPullRequest> => {
+      const path = `${this.base(id)}/previews`;
+      if (!Number.isSafeInteger(number) || number < 1) throw refuse('number', 'previews.deploy needs the number of a pull request');
+      return this.change('POST', `${path}/${number}/deploy`, {});
+    },
   };
 
   /** Saved git credentials a git source names by `connection_id`. */

@@ -158,26 +158,24 @@ describe('the app is down', () => {
     await remove(a.id);
   });
 
-  dbTest('a host that says nothing: its apps are not down, whatever is written of their VMs meanwhile', async () => {
-    const host = `${rig.host}_a`;
-    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at) VALUES (${host}, 'fr-par', 'tz', '127.0.0.9', 'lost', 1, 1, 1, now() - interval '10 minutes', now())`;
-    const a = await live('lost'), vm = (await rig.app(a.id)).current_sandbox_id;
+  dbTest('a host that says nothing: its apps are not down, whatever is written of their VMs meanwhile, until the platform gives it up', async () => {
+    const a = await live('lost'), vm = (await rig.app(a.id)).current_sandbox_id, host = await rig.addHost();
+    await rig.loseHost(host, 6 * MIN);
     await look(0);
     await leftDown(a.id);
     unreachable();
     await pg`UPDATE sandboxes SET host_id = ${host} WHERE id = ${vm}`;
     await every30s(30 * S, 5 * MIN);
-    // As reconciler.ts gives up on it.
     await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${vm}`;
     await every30s(5 * MIN + 30 * S, 10 * MIN);
     expect(await events(a.id)).toHaveLength(0);
-    // The host speaks again, and its VM has ended.
-    await pg`UPDATE sandboxes SET host_id = ${rig.host} WHERE id = ${vm}`;
+    // As reconciler.ts gives up on it.
+    await pg`UPDATE hosts SET last_heartbeat = now() - interval '11 minutes' WHERE id = ${host}`;
     await every30s(10 * MIN + 30 * S, 13 * MIN);
-    expect(await events(a.id)).toMatchObject([{ detail: 'the VM is failed-start' }]);
+    expect(await events(a.id)).toMatchObject([{ detail: 'the host of its VM is lost', resolved_at: null }]);
     stand();
+    rig.dark.delete(host);
     await remove(a.id);
-    await pg`DELETE FROM hosts WHERE id = ${host}`;
   });
 
   /** What whoever runs the platform is told of many apps that are down. */
@@ -594,6 +592,10 @@ test('one VM that answers is enough, and an app is down only when every one of i
   expect([up([vm(unasked, 'stopped')], true).is, up([vm(unasked, 'deleted')], true).is]).toEqual(['unknown', 'down']);
   // Its host has said nothing for long: that it has ended is a guess then. What the app itself answers is none.
   expect([up([vm(unasked, 'failed-start', true)]).is, up([vm(unasked, 'running', true)]).is, up([vm({}, 'running', true)]).is, up([{ ...sick, silent: true }]).is]).toEqual(['unknown', 'unknown', 'up', 'down']);
+  // The platform has given its host up: down, whatever it was, but for one that sleeps.
+  const lost = (x = {}, state = 'running') => ({ ...vm(x, state, true), lost: true });
+  expect([up([lost()]), up([lost(unasked, 'failed-start')])]).toMatchObject([{ is: 'down', detail: 'the host of its VM is lost' }, { is: 'down', detail: 'the host did not answer' }]);
+  expect([up([lost(), vm()]).is, up([lost({ health: 'sleeping' }, 'stopped')], true).is]).toEqual(['up', 'asleep']);
   expect(up([vm({ health: 'unknown', healthySince: null, unhealthySince: ago(MIN), restart: 'cold' })]).is).toBe('unknown');
   expect(up([vm({ ...unasked, restart: 'start' }, 'stopped')])).toMatchObject({ is: 'down', restarting: true });
   // Stopped by the monitor, to be started again: no end, unless it is still so a minute later.

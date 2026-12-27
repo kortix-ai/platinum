@@ -861,8 +861,8 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
 
 /** Every op that brings a sandbox's VM up, the host agent's vmLifecycleOps
- *  (recovery_pending.go): each carries the org's own disk limits when it has
- *  them (withDiskLimits), so every disk of every boot and restore gets them. */
+ *  (recovery_pending.go): each carries the org's own disk limits and NIC cap when
+ *  it has them (withVmLimits), so every disk and NIC of every boot and restore gets them. */
 export const DISK_LIMIT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone']);
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
@@ -896,7 +896,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
-import { anyOrgDiskLimits, orgDiskLimits, cfgBool, guestSrsoMicrocodeEnabled, K } from './config';
+import { anyOrgVmLimits, orgDiskLimits, orgNetMbps, cfgBool, guestSrsoMicrocodeEnabled, K } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -1093,7 +1093,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   `);
   const target = (rows as any[])[0];
   const volMounts = target?.hasVolMounts === true;
-  // The sandbox's org rides on the same row (withDiskLimits); undefined from a hint that has none.
+  // The sandbox's org rides on the same row (withVmLimits); undefined from a hint that has none.
   const orgId = typeof target?.orgId === 'string' && target.orgId ? target.orgId as string : undefined;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
@@ -1386,7 +1386,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     const id = `cmd_${ulid()}`;
     noteBootCommand(args.sandboxId, args.op, id); // bootOrgHint.ts, as commandRow
     return { id, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: withGuestSrso(args, withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
+      payload: withGuestSrso(args, withVmLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb, atomicHeld) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
@@ -1497,26 +1497,28 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
 type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
 
 /**
- * The org's own disk limits on a command that brings a VM up (DISK_LIMIT_OPS),
- * as `diskLimits: {mbps?, iops?}` (host-agent vm_disklimits.go), and on no other
- * payload. Recomputed on every enqueue, so a retry that copies an older payload
- * follows the org's current setting. It reads nothing: the org is the
- * payload's (create, restore_clone) or the one the replay read already
- * returned (withEgressReplay, the resident and mounted start rows). An org it
- * cannot name, or any failure here, sends the command without limits (the
- * host's), never fails it.
+ * The org's own disk limits and NIC cap on a command that brings a VM up
+ * (DISK_LIMIT_OPS), as `diskLimits: {mbps?, iops?}` and `netLimits: {mbps}`
+ * (host-agent vm_disklimits.go), and on no other payload. Recomputed on every
+ * enqueue, so a retry that copies an older payload follows the org's current
+ * setting. It reads nothing: the org is the payload's (create, restore_clone)
+ * or the one the replay read already returned (withEgressReplay, the resident
+ * and mounted start rows). An org it cannot name, or any failure here, sends
+ * the command without limits (the host's), never fails it.
  */
-function withDiskLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
+function withVmLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
   if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   const p = payload as Record<string, unknown>;
-  const { diskLimits: _previous, ...rest } = p;
-  const unchanged = 'diskLimits' in p ? rest : payload;
+  const { diskLimits: _disk, netLimits: _net, ...rest } = p;
+  const unchanged = 'diskLimits' in p || 'netLimits' in p ? rest : payload;
   try {
-    if (!anyOrgDiskLimits()) return unchanged;
+    if (!anyOrgVmLimits()) return unchanged;
     const orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : rowOrgId;
-    const limits = orgDiskLimits(orgId);
-    return limits ? { ...rest, diskLimits: limits } : unchanged;
+    const disk = orgDiskLimits(orgId);
+    const net = orgNetMbps(orgId);
+    if (!disk && net === undefined) return unchanged;
+    return { ...rest, ...(disk ? { diskLimits: disk } : {}), ...(net !== undefined ? { netLimits: { mbps: net } } : {}) };
   } catch {
     return unchanged;
   }
@@ -1692,7 +1694,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     payload = fields;
   }
-  payload = withDiskLimits(args, payload, replay.orgId);
+  payload = withVmLimits(args, payload, replay.orgId);
   payload = withGuestSrso(args, payload, replay);
   return {
     id,

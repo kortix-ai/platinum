@@ -2,7 +2,8 @@
 // reads it (app/dashboard/_apps/previews-page.tsx). No React, no fetch, like lib/apps.ts (test/app-previews.test.tsx).
 
 import {
-  appsHref, deploymentState, ERROR_TITLE, errorOf, fmtMem, isActive, isAsleep, repoName, shortSha, type App, type Deployment, type EnvMask, type StepStatus, type Tone,
+  appsHref, deploymentState, envChanged, ERROR_TITLE, errorOf, fmtMem, isActive, isAsleep, repoName, runtimePatch, runtimeRows, shortSha,
+  type AccessMode, type App, type Deployment, type EnvMask, type EnvRow, type StepStatus, type Tone,
 } from './apps';
 
 /** A pull request that has a preview, waits for one, or has none since that was deleted (`held`). */
@@ -81,20 +82,42 @@ export function pullCost({ running_usd_per_hour: awake, build_usd_per_minute: bu
   return v > 0 && v < 0.01 ? 'under $0.01' : `$${v.toFixed(2)}`;
 }
 
-/* ── what stands in the way ───────────────────────────────────────────────── */
+/* ── setup ────────────────────────────────────────────────────────────────── */
 
-export type Blocked = { title: string; text: string; link?: { label: string; href: string; github?: boolean } };
+/** What stands in the way of previews. `paused`: they were turned on, and there are none. `off`: they cannot be turned on. */
+export type Blocked = { title: string; text: string; paused: boolean; off: boolean; link?: { label: string; href: string; github?: boolean } };
 export function previewsBlocked(a: App, d: Previews): Blocked | null {
   const repo = repoOf(a), settings = { label: 'Settings', href: appsHref({ page: 'app', id: a.id, tab: 'settings' }) };
-  const title = d.enabled || d.paused_by ? 'Previews are paused' : 'Previews need the GitHub App';
-  if (d.paused_by === 'disconnected') return { title, text: 'The GitHub connection they came through was removed. Choose another one in Settings.', link: settings };
+  const paused = d.enabled || !!d.paused_by, title = paused ? 'Previews are paused' : 'Previews need the GitHub App';
+  if (d.paused_by === 'disconnected') return { title, paused, off: true, text: 'The GitHub connection they came through was removed. Choose another one in Settings.', link: settings };
   // What GitHub says of the repository now. When it said nothing ('unknown'), neither does the page.
   if (a.github_access?.pull_requests === 'no') {
     const approve = a.github_access.approve_url;
-    return approve ? { title, text: `The GitHub App waits for a permission on ${repo}.`, link: { label: 'Approve on GitHub', href: approve, github: true } }
-      : { title, text: `The GitHub App has no access to the pull requests of ${repo}.`, link: { label: 'GitHub accounts', href: appsHref({ page: 'github' }), github: true } };
+    return approve ? { title, paused, off: true, text: `The GitHub App waits for a permission on ${repo}.`, link: { label: 'Approve on GitHub', href: approve, github: true } }
+      : { title, paused, off: true, text: `The GitHub App has no access to the pull requests of ${repo}.`, link: { label: 'GitHub accounts', href: appsHref({ page: 'github' }), github: true } };
   }
-  if (!d.limits.at_once) return { title: 'This app is too large for previews', text: `It has ${previewSize(d.estimate)}. Previews can take half of the organization’s pool, each with room for two VMs.`, link: settings };
-  return d.paused_by ? { title, text: `The app is built from another repository or connection since. Turn them on again for ${repo}.` } : null;
+  if (!d.limits.at_once) return { title: 'This app is too large for previews', paused: false, off: true, text: `It has ${previewSize(d.estimate)}. Previews can take half of the organization’s pool, each with room for two VMs.`, link: settings };
+  return d.paused_by ? { title, paused, off: false, text: `The app is built from another repository or connection since. Turn them on again for ${repo}.` } : null;
 }
 export const previewSize = (e: Previews['estimate']) => `${e.cpu} vCPU, ${fmtMem(e.ram_mb)}`;
+export const OPENED_BY: Record<AccessMode, string> = { public: 'Anyone', password: 'Whoever has the app’s password', token: 'Whoever has the app’s token' };
+/** Who gets no preview, and what of the app is not in one. */
+export const leftOut = (a: App, domains: number): string =>
+  ['Forks', Object.keys(a.volumes ?? {}).length > 0 && 'volumes', !!a.release_cmd?.length && 'the release command', domains > 0 && 'custom domains'].filter(Boolean).join(', ');
+
+/** The setup while it is edited, and what it started from. `on`: null while the switch is as it was. */
+export type PreviewsDraft = { from: Previews; on: boolean | null; run: EnvRow[]; build: EnvRow[] };
+export const previewsDraft = (from: Previews): PreviewsDraft => ({ from, on: null, run: runtimeRows(from.runtime_env), build: runtimeRows(from.build_env) });
+/** What the API is sent as the app's `previews`: only what changed. */
+export function previewsPatch({ from, on, run, build }: PreviewsDraft) {
+  const was = previewsDraft(from);
+  return {
+    ...(on === null ? {} : { enabled: on }), ...(envChanged(run, was.run) ? { runtime_env: runtimePatch(from.runtime_env, run) } : {}),
+    ...(envChanged(build, was.build) ? { build_env: runtimePatch(from.build_env, build) } : {}),
+  };
+}
+/** What is shown after a save until the next read: the API answers with the app, which leaves its previews out. */
+export function withSetup(d: Previews | undefined, { on, run, build }: PreviewsDraft): Previews | undefined {
+  const mask = (rows: EnvRow[]): EnvMask => Object.fromEntries(rows.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.secret ? { secret: true } : { value: r.value }]));
+  return d && { ...d, enabled: on ?? d.enabled, paused_by: on === null ? d.paused_by : null, runtime_env: mask(run), build_env: mask(build) };
+}

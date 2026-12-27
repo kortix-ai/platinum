@@ -6648,8 +6648,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
 	// leaves every spec exactly as built. The sandbox's org may have its own
-	// disk numbers in place of the host's (vm_disklimits.go); the NIC's are
-	// always the host's.
+	// disk numbers and NIC cap in place of the host's (vm_disklimits.go).
 	rateLimits := vmRateLimitsFor(sandboxID)
 	if rateLimits.enabled() {
 		log.Printf("[host-agent] %s boot with rate limits (net each way, disk each): %s", sandboxID, rateLimits)

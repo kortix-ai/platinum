@@ -7107,6 +7107,9 @@ export async function restoreLostStopSnap(): Promise<void> {
 /** The host `h` is lost, in this region, for longer than a blip. */
 const lostHostSql = () => sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+/** The host of sandbox `id` is given up: the verdict on which reconcileLostHostSandboxes takes its sandboxes off it. */
+export const onLostHostSql = (id: SQL): SQL<boolean> => (heardSilenceFor(HOST_LOST_GRACE_MS)
+  ? sql<boolean>`EXISTS (SELECT 1 FROM sandboxes ls JOIN hosts h ON h.id = ls.host_id WHERE ls.id = ${id} AND ${lostHostSql()})` : sql<boolean>`false`);
 
 /** Run `take`, which moves the sandbox off its lost host and answers the rows it took, with the end of the boots that
  *  host still held (endBootsOnLostHost). A take that found the row moved by something else, or the host back by the

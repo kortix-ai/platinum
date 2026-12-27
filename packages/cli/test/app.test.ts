@@ -35,6 +35,15 @@ const ALERTS = [
   { kind: 'disk', on: true, is_default: false, threshold: 80, unit: '%', for_minutes: 10, email: true, webhook: true, state: 'no_data', since: null, value: null },
 ];
 let channels = { email: true, webhook: true };
+const pull = (number: number, more: object) => ({ number, title: `Change ${number}`, sha: String.fromCharCode(90 + number).repeat(40), preview: null, waits: null, held: false, ...more });
+const isAt = (number: number, state: string, live_sha: string | null, deployment: object) => ({ id: `app_p${number}`, url: `https://shop-pr-${number}.apps.test/`, state, live_sha, deployment });
+const FULL = { code: 'day_builds', message: 'Builds took 4 hours in the last 24.', until: null };
+const PULLS = [
+  pull(7, { title: `Buy ${'now '.repeat(20)}`, preview: isAt(7, 'sleeping', 'a'.repeat(40), { status: 'live', error: null }) }),
+  pull(8, { preview: isAt(8, 'running', 'f'.repeat(40), { status: 'failed', error: { code: 'build_failed', message: 'the build ended with 1' } }) }),
+  pull(9, { waits: FULL }), pull(10, { waits: FULL }), pull(11, { title: null, sha: null, held: true }),
+];
+let previews: Record<string, unknown> = {};
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -52,6 +61,10 @@ beforeAll(() => {
     if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
     if (u.pathname.endsWith('/traces') && u.searchParams.get('cursor') === 'c1') return Response.json({ traces: [{ ...TRACES[0], id: 'abc3' }], older: null, kept_since: null, capped: [], sampled: [], routes: [] });
     if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
+    if (old && u.pathname.includes('/previews')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/previews/12/deploy')) return Response.json({ error: 'the pull request is closed', code: 'no_preview', reason: 'closed' }, { status: 409 });
+    if (u.pathname.includes('/previews/')) return Response.json(PULLS[2], { status: 202 });
+    if (u.pathname.endsWith('/previews')) return Response.json({ enabled: true, paused_by: null, total: PULLS.length, pull_requests: PULLS, ...previews });
     if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     if (u.pathname === '/v1/apps/app_pr/alerts') return Response.json({ alerts: [], events: [], channels });
     if (u.pathname.startsWith('/v1/apps/app_pr/alerts/')) return Response.json({ error: 'this app is a preview of a pull request. It cannot be changed by itself', code: 'app_is_preview' }, { status: 409 });
@@ -90,7 +103,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; traced = {}; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; traced = {}; previews = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -410,6 +423,42 @@ describe('pt app', () => {
     for (const args of [['ls', 'app_1'], ['set', 'app_1', 'app_down', '--on'], ['reset', 'app_1', 'app_down']]) {
       const r = await pt('alert', ...args);
       expect([args[0], r.code, r.err.includes('this server has no alerts for apps yet')]).toEqual([args[0], 1, true]);
+    }
+  }, 30_000);
+
+  test('preview ls shows what became of each pull request, and says once what several wait for; -o json is the whole answer', async () => {
+    const { out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'preview', 'ls', 'app_1');
+    expect(out).toMatch(/#7 +sleeping +aaaaaaa +aaaaaaa +shop-pr-7\.apps\.test +app_p7 +Buy (now ){11}n…/);
+    expect(out).toMatch(/#8 +failed +bbbbbbb +fffffff +shop-pr-8\.apps\.test +app_p8 +Change 8/);
+    expect(out).toMatch(/#9 +waiting +ccccccc +- +- +- +Change 9/);
+    expect(out).toMatch(/#11 +deleted +- +- +- +- +-/);
+    expect(err).toBe('• #8: the build ended with 1\n• #9, #10: Builds took 4 hours in the last 24.\n');
+    expect(JSON.parse((await pt('preview', 'ls', 'app_1')).out)).toEqual({ enabled: true, paused_by: null, total: 5, pull_requests: PULLS });
+  });
+
+  test('preview ls says when there are none and why, and when there are more', async () => {
+    const says = async (its: Record<string, unknown>) => { previews = its; const { code, out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'preview', 'ls', 'app_1'); return [code, out.split('\n').length - 1, err]; };
+    expect(await says({ total: 0, pull_requests: [] })).toEqual([0, 0, 'no pull request has a preview, or waits for one\n']);
+    expect(await says({ enabled: false, total: 0, pull_requests: [] })).toEqual([0, 0, '• previews are not turned on for this app\n']);
+    expect((await says({ enabled: false, paused_by: 'disconnected', total: 0, pull_requests: [] }))[2]).toBe('• previews are paused: the connection that they were turned on for was removed\n');
+    expect(await says({ enabled: false, paused_by: 'later', total: 201, pull_requests: PULLS.slice(0, 1) })).toEqual([0, 2, '• previews are paused\nthe first 1 of 201\n']);
+  }, 30_000);
+
+  test('preview deploy asks for the number, with # or without, and refuses what is none before any call', async () => {
+    for (const n of ['7', '#7']) {
+      const r = await pt('preview', 'deploy', 'app_1', n);
+      expect([r.code, r.err, JSON.parse(r.out).number]).toEqual([0, '✓ #7 is in line to be deployed\n  how it goes: pt app preview ls app_1\n', 9]);
+      expect(last('POST')).toEqual({ method: 'POST', path: '/v1/apps/app_1/previews/7/deploy', body: {} });
+    }
+    calls = [];
+    for (const n of ['0', '7.5', 'seven', '7/deploy']) expect([n, (await pt('preview', 'deploy', 'app_1', n)).err.includes('NUMBER is the number of a pull request')]).toEqual([n, true]);
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
+    const closed = await pt('preview', 'deploy', 'app_1', '12');
+    expect([closed.code, closed.err]).toEqual([1, '✗ (409) the pull request is closed [no_preview]\n']);
+    old = true;
+    for (const args of [['ls', 'app_1'], ['deploy', 'app_1', '7']]) {
+      const r = await pt('preview', ...args);
+      expect([args[0], r.code, r.err.includes('this server has no previews of pull requests yet, or this organization has no apps')]).toEqual([args[0], 1, true]);
     }
   }, 30_000);
 

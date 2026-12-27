@@ -1,0 +1,110 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "org-net-cap",
+ "pr": 5224,
+ "commit": "1d96304d23f321de6c8b061ad6bdb7029d34e35d",
+ "claim": "An org with its own vmNetMbps (100..10000) gets it as every sandbox's guest NIC bucket in place of the host's PT_VM_NET_MBPS (850 Mb/s on the OVH host); off unless set.",
+ "metrics": [
+  {
+   "name": "CH guest NIC bucket, org with vmNetMbps 2000, host with PT_VM_NET_MBPS=850 (cold boot --net)",
+   "unit": "Mb/s",
+   "before": 850,
+   "after": 2000,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test . -run TestOrgNetCapReplacesTheHostsOnColdBoot -v: with the vmRateLimitsFor NIC line removed the limits read net=850 Mb/s; at 1d96304d23f3 --net carries bw_size=250000000,bw_refill_time=1000 (2000 Mb/s)"
+  },
+  {
+   "name": "CH guest NIC bucket in the stop-snap resume and clone restore rewrites, org with vmNetMbps 1000, host 850",
+   "unit": "bytes/s",
+   "before": 106250000,
+   "after": 125000000,
+   "n_before": 2,
+   "n_after": 2,
+   "where": "local",
+   "source": "go test . -run TestOrgNetCapReachesRestoreRewrites -v: reverted, rewriteSnapConfigForRestore and patchSnapshotConfig both write size 106250000; at 1d96304d23f3 both write 125000000"
+  },
+  {
+   "name": "Guest NIC cap and uplink of the prod us-east OVH host (where the benchmark org's 8 vCPU creates are placed)",
+   "unit": "Mb/s",
+   "before": 850,
+   "n_before": 1,
+   "where": "prod",
+   "source": "ubuntu@40.160.19.203 read-only, 2026-12-27 19:4xZ: grep PT_VM_NET_MBPS /etc/platinum/host.env -> 850 (PT_NET_FAIR_* commented out); /sys/class/net/enp6s0/speed -> 1000; ethtool enp6s0 -> Speed: 1000Mb/s"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/vm_netlimits_test.go (6 tests)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent/cmd/host-agent && GOTOOLCHAIN=go1.26.10 go test . -run 'OrgNetCap|OrgDiskLimits|EveryGuestDiskPath|VMRateLimits|SnapConfig|FairShare' -count=1: ok at 1d96304d23f3",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the vmRateLimitsFor NIC line removed: 5 of 6 fail (cold boot net=850 where the org asked 2000; restore rewrites size 106250000 where it asked 125000000; fair sharing off: bucket 500 where it asked 3000; after an agent restart net=850)"
+  },
+  {
+   "id": "go test -race ./cmd/host-agent/ (cmd-rest and pt-guard parts)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -timeout 20m -skip '^TestVol|^TestPtGuard' ./cmd/host-agent/: ok 738 s; go test -race -run '^TestPtGuard|GuestBaseline|Writeback' ./cmd/host-agent/: ok 202 s; go vet ./cmd/host-agent/: clean",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/orgNetMbps.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgNetMbps.test.ts (bun 1.4.2): 3 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "orgNetMbps returning undefined: 'unset is undefined; the org's own whole number comes back, clamped into range' fails"
+  },
+  {
+   "id": "apps/api/src/hostCommandPolicy.netLimits.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostCommandPolicy.netLimits.test.ts src/hostCommandPolicy.diskLimits.test.ts src/orgDiskLimits.test.ts (bun 1.4.2): 12 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "orgNetMbps returning undefined: create/restore_clone and the six replay-read boot ops carry no netLimits, 2 fail"
+  },
+  {
+   "id": "verify/giga/checks_net_limits.py::limits.org_net_cap",
+   "kind": "giga",
+   "command": "registered (light, serial, needs fleet); its harness verify/giga/test_net_limits.py drives org_net_cap end to end against a fake API and host: 19 pass (python3 -m unittest test_net_limits). The lane run against a live API is in not_measured",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the grant PATCH is refused (vmNetMbps is not patchable), so the check fails before the create; with an agent that ignores netLimits the NIC bucket stays the host's and the check fails ('the hosts bucket fails' in the harness)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "1d96304d23f321de6c8b061ad6bdb7029d34e35d",
+   "result": "pass",
+   "detail": "Go 1.26.10: the targeted host-agent tests, the race cmd-rest part (738 s) and the pt-guard/baseline race tests pass; go vet and gofmt clean. bun 1.4.2: the 4 limit test files 15 pass, every hostCommandPolicy* and *config* unit file passes run alone; tsc --noEmit -p apps/api clean. giga harness 19 + 12 pass. Independent review: PASS (round 2)",
+   "source": "the commands in tests[] on this commit on the PTXP box (Linux)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test limits.org_net_cap on the lane with this head",
+   "why": "queued on the bench (pr-dynamic posts Benchmaxxer / dynamic on the head); it needs this control plane and host agent, which only the lane roll gives before release"
+  },
+  {
+   "what": "the benchmark install time with vmNetMbps set on prod",
+   "why": "needs this host agent on the prod us-east hosts (a release and a host roll); before-numbers are recorded, the after-number is measured once rolled, bench-lab first"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the gate runs the release's verify/giga on the load lane at release time, this check included"
+  }
+ ],
+ "rollback": "Unset the org's vmNetMbps (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"vmNetMbps\"]}): its next boot, restore or start of each sandbox gets the host cap. Or revert the PR: no org has the field today, so every payload is as on main.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/5224",
+  "apps/api/src/config.ts",
+  "apps/api/src/hostCommandPolicy.ts",
+  "hosts/host-agent/cmd/host-agent/vm_disklimits.go",
+  "hosts/host-agent/cmd/host-agent/vm_ratelimit.go",
+  "verify/giga/checks_net_limits.py"
+ ]
+}

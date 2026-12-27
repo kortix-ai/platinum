@@ -40,7 +40,8 @@ import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
-import { deletePreview, previewMessage } from '../apps/previews';
+import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
+import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -58,14 +59,14 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecre
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, gitHubName, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
-import { appPreviews, deployPreview } from './appPreviews';
+import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
@@ -309,8 +310,8 @@ async function currentView(id: string) {
   return (await viewsOf([a!]))[0]!;
 }
 
-async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await writeAudit(c, action, { resourceType: 'app', resourceId, sync: true });
+async function audit(auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>) {
+  await writeAudit(c, action, { resourceType: 'app', resourceId, metadata, sync: true });
 }
 
 // ── git push-to-deploy webhook (Vercel/Qovery style) ────────────────────────
@@ -546,9 +547,6 @@ export function pushPayload(read: { head: string; complete: boolean }, list = '"
   try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
 }
 
-/** owner/name of a github.com address, as GitHub compares them. */
-const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
-
 /**
  * The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs.
  * After a rename GitHub sends the new name, while an app keeps the address with the old one, from which GitHub still
@@ -730,6 +728,8 @@ const PatchBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // Replaces the app's mounts; {} or null removes them all.
   volumes: z.unknown().optional(),
+  // Previews of its pull requests: on or off, and the variables they are given (apps/previewSwitch.ts).
+  previews: PreviewsEditZ.optional(),
 });
 
 class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
@@ -740,7 +740,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
 async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
@@ -823,6 +823,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
     if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
+    if (e instanceof CannotHavePreviews) return c.json({ error: e.message, code: 'previews_unavailable', reason: e.reason, approve_url: e.approveUrl }, 409);
     throw e;
   }
 }
@@ -1081,8 +1082,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
+    const size = { ...(body.cpu !== undefined ? { cpu: body.cpu } : {}), ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}), ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}) };
+    // Previews can be turned off in any region. GitHub is asked before the app is held, and not for one that is a preview itself: act() refuses that.
+    if (body.previews && body.previews.enabled !== false && !previewsHere()) return c.json(NOT_HERE, 409);
+    const bound = body.previews?.enabled && !found.previewOf ? await bindingOf({ ...found, ...size }, body.source ?? found.source) : undefined;
     // Made to the app as it then is: two people each adding a variable both keep theirs.
-    let slept = false, resized: string | null = null;
+    let slept = false, resized: string | null = null, turned: 'on' | 'off' | undefined;
     const done = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
@@ -1093,12 +1098,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
-      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, {
-        orgId: app.orgId, cpu: body.cpu === undefined ? app.cpu : body.cpu, ramMb: body.ram_mb === undefined ? app.ramMb : body.ram_mb, diskGb: body.disk_gb === undefined ? app.diskGb : body.disk_gb,
-      });
+      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, { ...app, ...size });
       if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
+      const previews = body.previews && await editedPreviews(x, source ?? app.source, body.previews, { bound, merge, by: auth.userId ?? null });
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
@@ -1106,10 +1110,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
-        ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
-        ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
-        ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
+        ...size,
         ...(volumes !== undefined ? { volumes } : {}),
+        ...(previews !== undefined ? { previews } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
         ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
@@ -1122,6 +1125,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
+      const since = x.app.previews?.on_since ?? null;
+      if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
       // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
@@ -1138,7 +1143,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
     if (access) accessChanged(found, APP_ACCESS_CHANGED);
-    await audit(auth, 'app.update', found.id, c);
+    await audit(auth, 'app.update', found.id, c, turned && { previews: turned });
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
     if (resized) await makeDue(resized);
