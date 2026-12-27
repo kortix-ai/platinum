@@ -269,6 +269,23 @@ it('a batch that is sent again because its answer was lost reads as the one trac
   expect([one.spans.map((x: any) => x.name).sort(), one.truncated, one.partial]).toEqual([['GET /pay', 'step 1', 'step 2'], false, false]);
 }, 30_000);
 
+it('while the telemetry process has no memory for it, a batch is told to come back in a few seconds, and is not counted as lost', async () => {
+  const vm = await vmOf(), again = batch(span('GET /'));
+  const before = t.status().dropped_rows;
+  // Room for the batch and none for its rows, and not even for the batch.
+  for (const left of [1024 * 1024, 16]) {
+    const free = t.reserve(t.status().memory.limit_bytes - left)!;
+    try {
+      const res = await send(vm.token, again), after = Number(res.headers.get('retry-after'));
+      expect([left, res.status, after >= 1 && after <= 5]).toEqual([left, 503, true]);
+    } finally { free(); }
+  }
+  expect(t.status().dropped_rows).toBe(before);
+  const res = await send(vm.token, again);
+  expect([res.status, await res.json()]).toEqual([200, {}]);
+  await stored(vm, 1);
+});
+
 it('an installation without a store has no such route', async () => {
   const vm = await vmOf(), was = process.env.PT_TELEMETRY_READ_URL;
   delete process.env.PT_TELEMETRY_READ_URL;
