@@ -58,13 +58,13 @@ def telemetry_store_ready(ctx):
 def telemetry_off_without_store(ctx):
     """Without a store configured the control plane says off and nothing else: no proof, no schema, no fault."""
     t = _telemetry(ctx)
-    copied = t["on"]
-    if copied:
+    if t["on"]:
         refuse_production(ctx)
+        ctx.note("there is a store: judged on a copy of the control plane without its settings")
         t = with_copy(ctx, "", WITHOUT_STORE, without=["PT_TELEMETRY_"])["telemetry"]
     if t != {"on": False}:
         raise Fail(f"telemetry is off but says more than that: {t}")
-    return "without the store's settings, a copy of this control plane has telemetry off" if copied else "no store configured; telemetry is off"
+    return "telemetry is off"
 
 
 def _age_s(at):

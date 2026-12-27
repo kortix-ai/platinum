@@ -14,19 +14,20 @@ ON = {"on": True, "ready": True, "schema": 4}
 
 class OffWithoutStore(unittest.TestCase):
     def ask(self, itself, copy=None, name="lane", api="http://127.0.0.1:3000"):
-        ctx = SimpleNamespace(t=SimpleNamespace(name=name, api=api))
+        self.notes = []
+        ctx = SimpleNamespace(t=SimpleNamespace(name=name, api=api), note=self.notes.append)
         with mock.patch.object(checks_telemetry, "_telemetry", return_value=itself), \
                 mock.patch.object(checks_telemetry, "with_copy", return_value={"telemetry": copy}) as made:
             return checks_telemetry.telemetry_off_without_store(ctx), made
 
     def test_without_a_store_no_copy_is_made(self):
-        said, made = self.ask({"on": False})
-        self.assertIn("no store", said)
+        _, made = self.ask({"on": False})
         made.assert_not_called()
+        self.assertEqual(self.notes, [])
 
     def test_with_a_store_a_copy_without_its_settings_is_judged(self):
-        said, made = self.ask(ON, {"on": False})
-        self.assertIn("copy", said)
+        _, made = self.ask(ON, {"on": False})
+        self.assertIn("copy", self.notes[0])
         self.assertEqual(made.call_args.kwargs["without"], ["PT_TELEMETRY_"])
 
     def test_whatever_says_more_than_off_fails(self):
