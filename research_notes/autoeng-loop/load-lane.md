@@ -176,6 +176,21 @@ environment variables and takes SQL on stdin. `ch_round.py --lane` uses the same
 
 Prod access is read-only: one scp of the CH binary and one `READ ONLY` query.
 
+## The telemetry store of the lane (`lane-store.sh`, 2026-12-27)
+
+Checks of saved logs, metrics and traces need a telemetry store, and a named check that skips fails its release. The
+lane CP has one of its own, on loopback alone: `lane-run lane-store -- ./lane-store.sh install` on the bench CP makes it,
+once for each lane CP.
+
+- **A roll** applies the store's schema, starts the telemetry process of that commit under the CP's Bun, and fails unless
+  the control plane then says that the store is proven and the process takes rows. A commit from before the telemetry
+  process rolls as before. A commit whose schema files were edited after a newer lane applied them does not (seen with
+  `71dab24a2f79`, between #5054 and #5111): `remove`, `install`, roll.
+- **It stays** through a roll and a reboot, with its data and logins.
+- **Limits:** 3 GB of memory (651 MB at most in the first run of 51 checks), two processors behind the CP's, no row taken
+  once `/` has less than 1 GiB left. The binary takes 769 MB of `/`.
+- **Take it away:** `lane-store.sh remove`, then roll once.
+
 ## Roll to prod `c48504921870` (2026-10-18 16:55–17:02 UTC)
 
 Prod promoted `c48504921870` (#1712) at 16:43 UTC with deploy-cp green. The roll started after it

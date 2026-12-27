@@ -456,6 +456,19 @@ if [ -s "$SFS_ENV" ] && [ -s "$STAGE-dist/pt-sharedfs" ] && [ -s "$SFS_UNIT" ]; 
 elif [ -s "$SFS_ENV" ]; then
   echo "cp: metad: this tree has no pt-sharedfs or no metad unit; metad left as it was"
 fi
+# The telemetry store (what is saved of apps: logs, metrics, traces): the lane has one while /etc/platinum/migrate.env
+# names its owner login here (lane-store.sh makes both). The schema step runs after the migrations and before the CP,
+# the telemetry process after it, as infra/deploy-bundle.sh does on prod. One difference: there a step that fails is a
+# warning, here it FAILS the roll. The release's checks need the store, and one that is broken has to be seen.
+TEL_OWNER=/etc/platinum/migrate.env; TEL_UNIT=/etc/systemd/system/platinum-telemetry.service; TEL=0
+if grep -qE '^PT_TELEMETRY_OWNER_URL="?http' "$TEL_OWNER" 2>/dev/null; then TEL=1; fi
+if [ "$TEL" = 1 ] && [ -s scripts/telemetry-migrate.ts ]; then
+  timeout 120 systemd-run --wait --pipe --collect --quiet -p EnvironmentFile="$ENVF" -p EnvironmentFile="$TEL_OWNER" \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 "$BUN" scripts/telemetry-migrate.ts </dev/null 2>&1 | cut -c1-600 | sed 's/^/cp: /' \
+    || { echo "cp: the telemetry store's schema step FAILED"; exit 1; }
+elif [ "$TEL" = 1 ]; then
+  echo "cp: telemetry: this tree has no schema step (scripts/telemetry-migrate.ts); the store is left as it was"
+fi
 sed -i '/^PT_SOURCE_VERSION=/d' "$ENVF"; echo "PT_SOURCE_VERSION=$WANT" >> "$ENVF"
 echo "$WANT" > /root/lane-source-version
 systemctl restart platinum-lane-cp </dev/null
@@ -470,6 +483,45 @@ if [ "$v" != "$WANT" ] || [ "$h" != 200 ]; then
   echo "cp: NOT healthy on $WANT (GET / ${v:-none}, /health ${h:-none})"; exit 1
 fi
 echo "cp: ${before:-unknown} -> $v, /health $h"
+# The telemetry process, of this tree and under the CP's own Bun, with the few settings prod's deploy gives it (the list
+# is read out of this tree's deploy-bundle.sh). Then the CP itself must say that the store is proven and that the process
+# answers and takes rows; a tree from before either says nothing of it, and is not asked.
+if [ "$TEL" = 1 ] && [ -s scripts/telemetry.ts ] && [ -s /opt/platinum/infra/systemd/platinum-telemetry.service ]; then
+  keys=$(sed -n "s/^TELEMETRY_LINES=.*grep -E '\([^']*\)'.*/\1/p" /opt/platinum/infra/deploy-bundle.sh)
+  [ -n "$keys" ] || { echo "cp: cannot read the telemetry process's settings (TELEMETRY_LINES) from this tree's deploy-bundle.sh"; exit 1; }
+  ( umask 077; rm -f /etc/platinum/telemetry.env; grep -E "$keys" "$ENVF" > /etc/platinum/telemetry.env )
+  sed "s#^ExecStart=[^ ]*bun #ExecStart=$BUN #" /opt/platinum/infra/systemd/platinum-telemetry.service > "$TEL_UNIT"; chmod 644 "$TEL_UNIT"
+  systemctl daemon-reload; systemctl enable --quiet platinum-telemetry
+  systemctl restart platinum-telemetry </dev/null || true
+elif [ -e "$TEL_UNIT" ]; then
+  systemctl disable --now platinum-telemetry >/dev/null 2>&1 </dev/null || true
+  rm -f "$TEL_UNIT" /etc/platinum/telemetry.env; systemctl daemon-reload
+  echo "cp: telemetry process removed ($([ "$TEL" = 1 ] && echo "this tree has none" || echo "the lane has no store"))"
+fi
+if [ "$TEL" = 1 ] && [ -s scripts/telemetry-migrate.ts ]; then
+  said=""
+  for _ in $(seq 1 45); do
+    said=$( ( set -a; . "$ENVF"; set +a; printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" ) \
+      | curl -s --max-time 5 -K - http://127.0.0.1:3000/internal/admin/runtime | python3 -c '
+import json, sys
+t = json.load(sys.stdin).get("telemetry")
+if not t: print("the control plane says nothing of a store"); sys.exit()
+wrong = [] if t.get("on") else ["it is off"]
+if t.get("on") and not t.get("ready"): wrong.append("the store is not proven: %s" % t.get("reason"))
+if "process" in t:
+    p = t["process"] or {}
+    if not p.get("reachable"): wrong.append("the process does not answer")
+    elif not p.get("accepting"): wrong.append("the process takes no rows")
+print("; ".join(wrong) or "ok schema %s%s" % (t.get("schema"), ", process answers" if "process" in t else ", no process in this release"))' 2>/dev/null || true)
+    case "$said" in ok*) break ;; esac
+    sleep 2
+  done
+  case "$said" in
+    ok*) echo "cp: telemetry: ${said#ok }" ;;
+    *) journalctl -u platinum-telemetry -n 30 --no-pager -o cat 2>/dev/null | cut -c1-300 || true
+       echo "cp: the telemetry store does NOT work: ${said:-the control plane does not say (GET /internal/admin/runtime)}"; exit 1 ;;
+  esac
+fi
 rm -rf "$STAGE" "$STAGE.tar" "$STAGE-dist"
 CP
 pub=$(curl -s --max-time 10 "$CP_URL/" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' || true)
