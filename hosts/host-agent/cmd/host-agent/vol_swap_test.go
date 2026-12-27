@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -176,9 +177,9 @@ func TestVolSwapFilesUnfinished(t *testing.T) {
 	mount := "vm_swaperr"
 	t.Cleanup(func() { volTempSwept.Delete(mount) })
 	var asked []volSwapReq
-	hangUp := false
+	var hangUp atomic.Bool
 	volExecGuest(t, "sbx_swaperr", func(_ string, req map[string]json.RawMessage, c net.Conn) {
-		if hangUp {
+		if hangUp.Load() {
 			c.Close()
 			return
 		}
@@ -196,11 +197,11 @@ func TestVolSwapFilesUnfinished(t *testing.T) {
 	if asked != nil {
 		t.Fatalf("asked %+v of an older agent, or before a search was due", asked)
 	}
-	hangUp = true
+	hangUp.Store(true)
 	if _, err := g.swapFiles(context.Background(), []volSwapReq{{Path: root + "/f", Del: true, Expect: &volSwapStamp{}}}); err == nil {
 		t.Fatal("a call the agent did not answer succeeded")
 	}
-	hangUp = false
+	hangUp.Store(false)
 	volSweepTempsDue(context.Background(), g, mount, 1)
 	if !reflect.DeepEqual(asked, []volSwapReq{left}) {
 		t.Fatalf("asked %+v, want %+v", asked, left)
