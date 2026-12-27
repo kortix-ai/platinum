@@ -25,7 +25,7 @@ import { type Grant, type Left, LogBudget } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
 import { doneTo, joined, type Range } from './ranges';
-import type { LogRow, ProgressRow, UsageRow } from './rows';
+import type { LogRow, ProgressRow } from './rows';
 
 export const LOG_FILE = '/var/log/pt-app.log';
 export const BOOT_FILE = '/proc/sys/kernel/random/boot_id';
@@ -47,9 +47,10 @@ export type Note = { sandbox: string; boot: string; range: Range };
 
 export type Deps = {
   piece: typeof readPiece; small: typeof readSmall;
-  /** Resolves once the rows are on this machine's disk, but for those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. */
-  ship(rows: LogRow[], note?: Note): Promise<unknown>;
-  usage(rows: UsageRow[]): Promise<unknown>;
+  /** Resolves once the rows are on this machine's disk, but for those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. `since`: when they were read. */
+  ship(rows: LogRow[], note?: Note, since?: number): Promise<unknown>;
+  /** Counts what is not handed on, and why. */
+  leftOut(org: string, app: string, reason: string, rows: number, bytes: number): void;
   /** Room in memory, or null: none now. */
   reserve(bytes: number): (() => void) | null;
   /** What is left of today's allowance. */
@@ -127,7 +128,6 @@ export class LogReader {
   private secrets = new Map<string, string[] | null>();
   private budget: LogBudget;
   private feedAt = -Infinity;
-  private counts = new Map<string, UsageRow>();
   /** The store is not asked before this. */
   private storeAt = -Infinity;
   private dirty = false;
@@ -286,7 +286,7 @@ export class LogReader {
     return async () => {
       if (rows.length) {
         // Not taken: nothing moved, so they are read again.
-        try { await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }); } catch { v.nextAt = this.d.now() + REFUSED_MS; return; }
+        try { await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return; }
       } else c.stored = joined(c.stored, [range]);
       if (skipped) this.count(f, c.seek ?? 'trimmed', 0, skipped);
       if (health.rows) this.count(f, 'health_check', health.rows, health.bytes);
@@ -401,19 +401,13 @@ export class LogReader {
     this.d.ship([{ org_id: f.org, app_id: f.app, ts: new Date(this.d.now()).toISOString(), sandbox_id: f.sandbox, event_key: key, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${text}` }])
       .catch(() => { c.said = ''; });
   }
-  private count(f: { org: string; app: string }, reason: string, rows: number, bytes: number): void {
-    const minute = minuteOf(this.d.now()), key = `${f.app} ${reason} ${minute}`, u = this.counts.get(key);
-    if (u) { u.rows += rows; u.bytes += bytes; } else this.counts.set(key, { org_id: f.org, app_id: f.app, minute, signal: 'logs', reason, rows, bytes });
-  }
+  private count(f: FeedVm, reason: string, rows: number, bytes: number): void { this.d.leftOut(f.org, f.app, reason, rows, bytes); }
 
-  /** Every few seconds: hand on what was counted in the minutes that are over, and write down how far the store has everything. `all`: at the end. */
+  /** Every few seconds: write down how far the store has everything. `all`: at the end. */
   async settle(all = false): Promise<void> {
-    const now = this.d.now(), minute = minuteOf(now), out: UsageRow[] = [];
+    const now = this.d.now();
     // Two feeds are missing: another reader may be about to ask where to go on.
     all ||= now - this.feedAt > FEED_MS / 3;
-    for (const [k, u] of this.counts) if (all || u.minute !== minute) { out.push(u); this.counts.delete(k); }
-    // Not taken: counted once more, in this minute, so what waits stays one row for each app and reason.
-    if (out.length) await this.d.usage(out).catch(() => { for (const u of out) this.count({ org: u.org_id, app: u.app_id }, u.reason, u.rows, u.bytes); });
     if (!all && now - this.toldAt < TELL_MS) return;
     const rows: ProgressRow[] = [], told: [Cursor, number][] = [];
     for (const [sandbox, { c, f }] of this.vms) {
@@ -451,5 +445,3 @@ export class LogReader {
     return { vms: this.vms.size, unreadable, unread_bytes: unread, feed_age_ms: this.feedAt > 0 ? this.d.now() - this.feedAt : null };
   }
 }
-
-const minuteOf = (now: number) => new Date(Math.floor(now / 60_000) * 60_000).toISOString();

@@ -12,13 +12,14 @@ import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 setDefaultTimeout(55_000);
 const root = mkdtempSync(join(tmpdir(), 'logs-'));
 const SECRET = 'swordfish-of-the-app';
-let store: TestStore, away = false, door: ReturnType<typeof Bun.serve>;
+let store: TestStore, away: boolean | 'silent' = false, door: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
   if (!haveStore) return;
   store = await testStore();
   // The way to the store, which can be shut.
   const to = new URL(store.writeUrl);
   door = Bun.serve({ port: 0, idleTimeout: 60, fetch: async (req) => {
+    if (away === 'silent') await Bun.sleep(30_000);
     if (away) return new Response('no', { status: 503 });
     const u = new URL(req.url); u.protocol = to.protocol; u.host = to.host;
     const r = await fetch(u, { method: req.method, headers: req.headers, body: await req.arrayBuffer() });
@@ -91,6 +92,8 @@ const everyFile = (dir: string): string => readdirSync(dir, { recursive: true, w
 
 storeTest('what an app printed is in the store after its VM is gone, masked, under its own org, and once', async () => {
   const p = await new Box().up(), a = new Vm('sbx_a', 'org_a', 'app_a', 7), b = new Vm('sbx_b', 'org_b', 'app_b');
+  // The old part of its log was given back to the disk, up to the middle of a line.
+  b.file = Buffer.concat([Buffer.alloc(8192), Buffer.from('st of it\n')]);
   a.print('first', `key ${SECRET}`, '{"level":"error","msg":"tëxt ✓"}');
   b.print('of another org');
   await p.feed(a, b);
@@ -109,6 +112,8 @@ storeTest('what an app printed is in the store after its VM is gone, masked, und
   expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0 });
   const [used] = await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_a' AND signal = 'logs' AND reason = 'stored'`);
   expect(Number(used.n)).toBe(3);
+  const [not] = await store.rows(`SELECT sum(bytes) AS n FROM app_usage FINAL WHERE org_id = 'org_b' AND app_id = 'app_b' AND signal = 'logs' AND reason = 'trimmed'`);
+  expect(Number(not.n)).toBe(8192 + 9);
 });
 
 storeTest('a process that is killed, a store that is away and another box in its place lose no line and show none twice', async () => {
@@ -141,6 +146,26 @@ storeTest('a process that is killed, a store that is away and another box in its
   await until('the late batches', async () => one.waiting() === 0);
   expect(await lines('app_c')).toEqual(masked);
   expect(Number((await store.rows(`SELECT count() AS n FROM app_logs WHERE app_id = 'app_c'`))[0].n)).toBeGreaterThan(600);
+  vm.gone();
+});
+
+storeTest('a store that does not answer does not hold up a stop, and the next process goes on where this one was', async () => {
+  const vm = new Vm('sbx_e', 'org_e', 'app_e'), one = await new Box().up();
+  vm.print('one', 'two');
+  await one.feed(vm);
+  await until('the lines', async () => (await lines('app_e')).length === 2);
+  away = 'silent';
+  vm.print('three');
+  await until('the next line', async () => everyFile(one.dir).includes('three'));
+  const at = Date.now();
+  await one.stop();
+  // The unit gives it 15 s, and reporting errors has 2 of them.
+  expect(Date.now() - at).toBeLessThan(8_000);
+  away = false;
+  vm.print('four');
+  await (await new Box(one.dir).up()).feed(vm);
+  await until('all lines', async () => (await lines('app_e')).length === 4);
+  expect(Number((await store.rows(`SELECT count() AS n FROM app_logs WHERE app_id = 'app_e'`))[0].n)).toBe(4);
   vm.gone();
 });
 

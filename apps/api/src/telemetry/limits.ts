@@ -57,6 +57,8 @@ export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, 
 /** How often the process tells the usage table what was left out, and in every fifth round what was stored: one row an
  *  app, signal and reason each time. So an app has at most 288 rows a day, box and signal for what was stored. */
 export const TELL_MS = 60_000, TELL_STORED_EVERY = 5;
+/** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
+export const STOP_MS = 8_000;
 
 // ── the log reader (logReader.ts) ──
 /** Most of one line kept, and what a line counts as beside its text: its row says where, when and whose it is. */
@@ -75,5 +77,3 @@ export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
 export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
 /** Most of the list of VMs that a control plane sends, with the secrets of the releases that are new to it. */
 export const FEED_BYTES = 8 * MiB;
-/** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
-export const STOP_MS = 8_000;

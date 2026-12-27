@@ -12,4 +12,7 @@ test('ranges add up in any order, and progress stops at the first gap', () => {
   // What was read first is not there yet: nothing is done, however much came after it.
   expect(doneTo([[10, 5000]])).toBe(0);
   expect(doneTo([])).toBe(0);
+  // Of very many parts the first are kept: they are what progress goes by.
+  const many = Array.from({ length: 500 }, (_, i): Range => [3 * i, 3 * i + 1]);
+  expect(joined([], many)).toEqual(many.slice(0, 20));
 });

@@ -114,7 +114,7 @@ export async function openTelemetry(o: Options) {
   });
   await books.save().catch(() => {});
 
-  /** Tells the usage table, for the minute of `at`; when it has no room for that, the signal is marked instead. */
+  /** Tells the usage table what was stored or left out, by a reader in this process too, for the minute of `at`; when it has no room for that, the signal is marked instead. */
   function say(kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number, at = Date.now()): void { if (!books.tell(kind, org, app, reason, rows, bytes, at)) lost(kind); }
 
   /** A batch will not be stored. Each app is told, for when its rows were handed over; `head` null: nobody knows whose they were. */
@@ -533,5 +533,5 @@ export async function openTelemetry(o: Options) {
     await Promise.race([server?.stop(true), Bun.sleep(500)]);
   }
 
-  return { ship, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }
