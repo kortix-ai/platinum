@@ -5020,6 +5020,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? body.sandboxStateUpdate.sandboxId : null;
     const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
+    let countWriteOff: (() => void) | undefined;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5042,6 +5043,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
       primed = undefined;         // and its own prime
+      countWriteOff = undefined;  // and its own settlement
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -5503,7 +5505,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // makes this a no-op), and a 'failed-start' box is not terminal — it can
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
-            const { finalizeInterval, isComputeState, noteDeferredSettlement } = await import('../billingFinalize');
+            const { finalizeInterval, isComputeState, noteDeferredSettlement, noteWriteOff } = await import('../billingFinalize');
             // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
             // straight revenue hole: the residual was metered by a promise nobody
             // waited on, whose result nobody read, and which charged nothing at
@@ -5524,6 +5526,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 terminal: false,
                 tx,
               });
+              countWriteOff = () => noteWriteOff(flush);
               // The stop commits either way — it must, or the box wedges in
               // 'stopping' — so a deferral here is the residual of every stop on
               // the fleet going unbilled while the guard is broken. It said
@@ -5672,8 +5675,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
     }).then(
-      // Committed: the prime may store. Rolled back: it stores nothing.
-      (v) => { settlePrime?.(primed); return v; },
+      // Committed: the prime may store, what the stop wrote off counts. Rolled back: neither.
+      (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
     );
     // A branch above that never ran the transaction settles with nothing.

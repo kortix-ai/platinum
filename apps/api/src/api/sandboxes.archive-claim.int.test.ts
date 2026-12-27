@@ -6,6 +6,8 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 import { reconcileStuckArchive } from '../reconciler';
+import { billingSamplerCounters } from '../billingSamplerCounters';
+import { __setConfigValueForTest, K } from '../config';
 import { hostsRoute } from './hosts';
 import { sandboxesRoute } from './sandboxes';
 
@@ -160,4 +162,37 @@ dbTest('the current archive completion commits the new object identity with arch
   const id=await seed();const commandId=(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!;
   expect((await complete(id,commandId)).status).toBe(200);
   expect(await row(id)).toMatchObject({state:'archived',archive_s3_key:'new/archive.tar.zst',archive_s3_etag:'new-etag'});
+});
+
+dbTest('usage an archive or a stop writes off is counted once it commits, and not when it rolls back',async()=>{
+  __setConfigValueForTest(K.BILL_STORAGE,true);
+  const fn='test_refuse_write_off';
+  const forgiven=()=>billingSamplerCounters().forgivenSecs;
+  try{
+    for(const kind of ['archive','stop']){
+      const id=await seed(kind==='archive'?'stopped':'stopping');
+      // 100,000 s owed, against a bound of 86,400.
+      await pg!`UPDATE sandboxes SET billable_since=now()-interval '100000 seconds' WHERE id=${id}`;
+      await pg!`INSERT INTO sandbox_billing_watermark (sandbox_id,billed_through,storage_billed_through) VALUES (${id},now()-interval '100000 seconds',now()-interval '100000 seconds')
+        ON CONFLICT (sandbox_id) DO UPDATE SET billed_through=excluded.billed_through,storage_billed_through=excluded.storage_billed_through,seg_writer_at=clock_timestamp()`;
+      const stop=kind==='stop'?await makeHostCommand(pg!,{hostId,sandboxId:id},{op:'sandbox.stop',status:'in_progress'}):'';
+      const act=async()=>{
+        if(kind==='archive')return claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId});
+        const res=await host.request(`/${hostId}/commands/complete`,{method:'POST',headers:{'content-type':'application/json'},
+          body:JSON.stringify({commandId:stop,status:'done',result:{},sandboxStateUpdate:{sandboxId:id,state:'stopped',snapCaptureToken:stop}})});
+        if(res.status!==200)throw new Error(`stop answered ${res.status}`);
+      };
+      const before=forgiven();
+      // What the transaction writes after its settlement fails.
+      const [table,when]=kind==='archive'?['host_commands',"NEW.op='sandbox.archive'"]:['sandboxes',"NEW.state='stopped'"];
+      await pg!.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$;
+        CREATE TRIGGER ${fn} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW WHEN (NEW.${table==='sandboxes'?'id':'sandbox_id'}='${id}' AND ${when}) EXECUTE FUNCTION ${fn}()`);
+      try{await expect(act()).rejects.toThrow();}
+      finally{await pg!.unsafe(`DROP FUNCTION ${fn}() CASCADE`);}
+      expect([kind,forgiven()-before]).toEqual([kind,0]);
+      await act();
+      expect((await row(id)).state).toBe(kind==='archive'?'archiving':'stopped');
+      expect(Math.abs(forgiven()-before-13_600)).toBeLessThan(60);
+    }
+  }finally{__setConfigValueForTest(K.BILL_STORAGE,undefined);}
 });

@@ -848,7 +848,7 @@ test('a stop is over in its time, whatever hangs', async () => {
   expect(Date.now() - t0).toBeLessThan(900);
 });
 
-test('a full spool is read a file at a time when the process starts', async () => {
+test.skipIf(process.platform !== 'linux')('a full spool is read a file at a time when the process starts', async () => {
   const store = fakeStore(), dir = newDir();
   store.say = (x) => (x ? 'down' : 'yes');
   const t = await start({ writeUrl: store.url, dir, lingerMs: 0 });
@@ -861,15 +861,15 @@ test('a full spool is read a file at a time when the process starts', async () =
   for (let i = 0; i < 400; i++) linkSync(one!, join(dir, 'spool/logs', `${String(1_000 + i).padStart(14, '0')}-copy.seg`));
   const code = `import { openTelemetry } from ${JSON.stringify(join(import.meta.dir, 'process.ts'))};
 const t = await openTelemetry({ writeUrl: ${JSON.stringify(store.url)}, dir: ${JSON.stringify(dir)} });
-console.log(JSON.stringify([t.status().lanes.logs.files, process.resourceUsage().maxRSS]));
+console.log(JSON.stringify([t.status().lanes.logs.files, Number(/VmHWM:\\s+(\\d+)/.exec(require('node:fs').readFileSync('/proc/self/status', 'utf8'))[1])]));
 process.exit(0);`;
   const p = Bun.spawn([process.execPath, '-e', code], { env: { PATH: process.env.PATH! }, stdout: 'pipe', stderr: 'ignore' });
-  const [found, rss] = JSON.parse(await new Response(p.stdout).text()) as [number, number];
-  console.log(`# ${found} files, ${Math.round(rss / 1024)} MiB at most`);
+  const [found, most] = JSON.parse(await new Response(p.stdout).text()) as [number, number];
+  console.log(`# ${found} files, ${Math.round(most / 1024)} MiB at most`);
   expect(found).toBeGreaterThanOrEqual(400);
-  // All heads at once are 400 MiB, and twice that as they are read. Without a limit on the machine the runtime is in no
-  // hurry to free what is read; under the unit's 512 MiB it is (evidence).
-  expect(rss * 1024).toBeLessThan(550 * MiB);
+  // 130 to 160 MiB, and past 700 with all heads kept. Its own peak, from /proc: maxRSS begins at that of the process that
+  // starts it, which here is every test of this file.
+  expect(most * 1024).toBeLessThan(300 * MiB);
 }, 30_000);
 
 test('a route gets the bytes as they were sent, never more than its limit, and only while there is memory', async () => {

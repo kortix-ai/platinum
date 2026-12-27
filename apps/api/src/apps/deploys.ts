@@ -55,9 +55,9 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes boots the template already built, and a release command runs on it.
- * None of either is no field, so a release from before apps had them still
- * equals the app it ran.
+ * volumes or of the start command boots the template already built, and a
+ * release command runs on it. None of one is no field, so a release from before
+ * apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -65,6 +65,7 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   sleep_after_minutes: a.sleepAfterMinutes ?? null,
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
+  ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
 });
 
 /**
@@ -81,10 +82,10 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes and no release command: it is older
- * than all three.
+ * except that it never slept and had no volumes and no command of its own: it is older
+ * than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.

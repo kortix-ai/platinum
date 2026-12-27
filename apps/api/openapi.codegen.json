@@ -11469,6 +11469,414 @@
         }
       }
     },
+    "/v1/apps/{id}/logs/search": {
+      "get": {
+        "operationId": "getV1AppsIdLogsSearch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: an hour before `until`. At most 31 days before it."
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: now."
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Plain text the line has, in any case. A trace id or a VM's id also finds the lines of that trace or VM."
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`info`, `warn`, `error`, or several with commas."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Lines of this VM."
+            }
+          },
+          {
+            "name": "release",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Lines of the release with this number."
+            }
+          },
+          {
+            "name": "trace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Lines with this trace id, 32 hex digits."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Default 200."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it."
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "The same for one line however often it is asked for."
+                              },
+                              "t": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When it was read from the VM, usually within seconds of being printed."
+                              },
+                              "level": {
+                                "type": "string",
+                                "enum": [
+                                  "info",
+                                  "warn",
+                                  "error"
+                                ],
+                                "description": "As the line says it; one that says nothing is info."
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "app",
+                                  "platform"
+                                ],
+                                "description": "`platform`: said about the app, not printed by it."
+                              },
+                              "text": {
+                                "type": "string"
+                              },
+                              "vm": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "Null when it is about the app and not one VM."
+                              },
+                              "release": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "description": "The release's number."
+                              },
+                              "trace": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "cut": {
+                                "type": "integer",
+                                "description": "Bytes left out at the end of a line too long to keep."
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "t",
+                              "level",
+                              "source",
+                              "text",
+                              "vm",
+                              "release",
+                              "trace",
+                              "cut"
+                            ]
+                          }
+                        },
+                        "older": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all."
+                        },
+                        "searched_to": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "tail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`."
+                        },
+                        "kept_since": {
+                          "type": "string",
+                          "format": "date-time",
+                          "description": "Nothing from before this is kept."
+                        },
+                        "capped": {
+                          "type": "array",
+                          "description": "When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "since": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "until": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "bytes": {
+                                "type": "integer",
+                                "description": "Bytes of log text left out."
+                              }
+                            },
+                            "required": [
+                              "since",
+                              "until",
+                              "bytes"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "lines",
+                        "older",
+                        "searched_to",
+                        "tail",
+                        "kept_since",
+                        "capped"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "description": "With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "The same for one line however often it is asked for."
+                              },
+                              "t": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When it was read from the VM, usually within seconds of being printed."
+                              },
+                              "level": {
+                                "type": "string",
+                                "enum": [
+                                  "info",
+                                  "warn",
+                                  "error"
+                                ],
+                                "description": "As the line says it; one that says nothing is info."
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "app",
+                                  "platform"
+                                ],
+                                "description": "`platform`: said about the app, not printed by it."
+                              },
+                              "text": {
+                                "type": "string"
+                              },
+                              "vm": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "Null when it is about the app and not one VM."
+                              },
+                              "release": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "description": "The release's number."
+                              },
+                              "trace": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "cut": {
+                                "type": "integer",
+                                "description": "Bytes left out at the end of a line too long to keep."
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "t",
+                              "level",
+                              "source",
+                              "text",
+                              "vm",
+                              "release",
+                              "trace",
+                              "cut"
+                            ]
+                          },
+                          "description": "One can come twice; its `id` is then the same."
+                        },
+                        "tail": {
+                          "type": "string",
+                          "description": "For the next time. Ask every two seconds or so."
+                        },
+                        "more": {
+                          "type": "boolean",
+                          "description": "There are others already: ask again at once."
+                        },
+                        "skipped": {
+                          "type": "boolean",
+                          "description": "It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them."
+                        }
+                      },
+                      "required": [
+                        "lines",
+                        "tail",
+                        "more",
+                        "skipped"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/metrics": {
       "get": {
         "operationId": "getV1AppsIdMetrics",
@@ -11569,6 +11977,358 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/traces": {
+      "get": {
+        "operationId": "getV1AppsIdTraces",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Requests that began after this. Default: an hour before `until`. At most 31 days before it."
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: now."
+            }
+          },
+          {
+            "name": "min_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Requests that took this long or longer."
+            }
+          },
+          {
+            "name": "errors",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "`true`: failed ones only."
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "One of `routes`."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Requests this VM served."
+            }
+          },
+          {
+            "name": "release",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Requests the release with this number served."
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "new",
+                "slow"
+              ],
+              "description": "The newest first (default) or the slowest."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The requests the app served, as its own OpenTelemetry SDK told of them.",
+                  "properties": {
+                    "traces": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "description": "Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart."
+                          },
+                          "t": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "When it began, by the app's clock, with microseconds."
+                          },
+                          "span": {
+                            "type": "string",
+                            "description": "Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at."
+                          },
+                          "name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "route": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "As the app's framework names it, like `GET /users/:id`. Null where it does not."
+                          },
+                          "status": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Its HTTP status."
+                          },
+                          "ms": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "error": {
+                            "type": "boolean",
+                            "description": "The app said it failed, or answered 500 or more."
+                          },
+                          "spans": {
+                            "type": "integer",
+                            "description": "Steps of the whole trace that are here, itself included."
+                          },
+                          "vm": {
+                            "type": "string"
+                          },
+                          "release": {
+                            "type": "integer",
+                            "description": "The release's number."
+                          },
+                          "partial": {
+                            "type": "boolean",
+                            "description": "Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial."
+                          },
+                          "incomplete": {
+                            "type": "boolean",
+                            "description": "Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "t",
+                          "span",
+                          "name",
+                          "route",
+                          "status",
+                          "ms",
+                          "error",
+                          "spans",
+                          "vm",
+                          "release",
+                          "partial",
+                          "incomplete"
+                        ]
+                      }
+                    },
+                    "older": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all."
+                    },
+                    "kept_since": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Nothing from before this is kept."
+                    },
+                    "capped": {
+                      "type": "array",
+                      "description": "When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until"
+                        ]
+                      }
+                    },
+                    "sampled": {
+                      "type": "array",
+                      "description": "When only some traces were kept, because the app sent more than a day holds: one in `one_of`, whole, so that there are some from all of the day. The oldest first; times close together are one. Between two of these every trace is there. It is no error, and the app was not told of one. Empty on the pages after the first.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "one_of": {
+                            "type": "integer",
+                            "minimum": 2,
+                            "description": "One trace in so many was kept, on average over the spans of that time."
+                          }
+                        },
+                        "required": [
+                          "since",
+                          "until",
+                          "one_of"
+                        ]
+                      }
+                    },
+                    "routes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first."
+                    },
+                    "sends": {
+                      "type": "boolean",
+                      "description": "Whether what the app runs now was told where to send its traces. False: it cannot send any here yet."
+                    }
+                  },
+                  "required": [
+                    "traces",
+                    "older",
+                    "kept_since",
+                    "capped",
+                    "sampled",
+                    "routes",
+                    "sends"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
           }
         }
       }

@@ -17,7 +17,7 @@ import { reapExpiredHostCommands, releasePreviousAgentClaims } from '../hostComm
 import * as billing from '../billingFinalize';
 import * as scheduler from '../scheduler';
 import * as rootVolume from '../vol/rootVolume';
-import { reconcileLostHostSandboxes, revertStaleStartWithoutCommand } from '../reconciler';
+import { reconcileLostHostSandboxes, restoreLostStopSnap, revertStaleStartWithoutCommand } from '../reconciler';
 import { flushAudit } from '../audit';
 import { __resetBucketsForTest } from '../rateLimit';
 
@@ -220,7 +220,7 @@ dbTest('clone and fork of a root volume: refused at the limit before the volume 
 });
 
 /** The host's answer to a sandbox's boot command, as its agent sends it. */
-async function answer(sandboxId: string, commandId: string, up: boolean) {
+async function answer(sandboxId: string, commandId: string, up: boolean, error = 'boom') {
   await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${commandId} AND finished_at IS NULL`;
   const agent = new Hono<{ Variables: { auth: any } }>();
   agent.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, orgId: 'org_admin', scopes: ['host:*'] }); await next(); });
@@ -228,7 +228,7 @@ async function answer(sandboxId: string, commandId: string, up: boolean) {
   const r = await agent.request(`/${HOST}/commands/complete`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(up
       ? { commandId, status: 'done', result: { ok: true }, sandboxStateUpdate: { sandboxId, state: 'running', internalIp: '10.9.0.9' } }
-      : { commandId, status: 'failed', errorMessage: 'boom', sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage: 'boom' } }) });
+      : { commandId, status: 'failed', errorMessage: error, sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage: error } }) });
   expect(r.status, await r.clone().text()).toBe(200);
   invalidateSbx(sandboxId);
 }
@@ -527,6 +527,26 @@ for (const state of ['provisioning', 'starting', 'running']) {
     expect(await stateOf(id!)).toBe('running');
   });
 }
+
+dbTest('a recovery held up while the sandbox is started again and fails the same way restores nothing; the next one restores the new backup', async () => {
+  const error = 'read stop-meta: open /x/stop-meta.json: no such file or directory';
+  const [id] = await made(1, 'failed-start', { stopped_at: new Date(Date.now() - 300_000), error_message: error, backup_s3_key: 'b/old', backup_interval_min: 60, last_backup_at: new Date() });
+  const downAt = async () => (await pg`SELECT stopped_at::text AS at, error_message FROM sandboxes WHERE id = ${id!}`)[0];
+  const before = await downAt();
+  const real = scheduler.schedule;
+  const slow = spyOn(scheduler, 'schedule').mockImplementation(async (req) => {
+    slow.mockRestore();
+    expect((await post(`/${id}/start`)).status).toBeLessThan(300);
+    await answer(id!, await boot(id!), false, error);
+    await pg`UPDATE sandboxes SET backup_s3_key = 'b/new' WHERE id = ${id!}`;
+    return real(req);
+  });
+  const restores = async () => (await pg`SELECT payload->>'s3Key' AS key FROM host_commands WHERE sandbox_id = ${id!} AND op = 'sandbox.restore_from_backup'`).map((c) => c.key);
+  try { await restoreLostStopSnap(); } finally { slow.mockRestore(); }
+  expect([await stateOf(id!), await downAt(), await restores(), await booked()]).toEqual(['failed-start', before, [], 0]);
+  await restoreLostStopSnap();
+  expect([await stateOf(id!), await restores(), await booked()]).toEqual(['restoring', ['b/new'], 1]);
+});
 
 dbTest('the count under the lock asks for no second connection', async () => {
   resetRegionSupplyCache();
