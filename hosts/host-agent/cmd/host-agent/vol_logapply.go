@@ -47,7 +47,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -1068,7 +1067,7 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 	holder := fmt.Sprintf("%s%d", vold.StepHolderPrefix, volLogHolds.Add(1))
 	hctx, cancel := context.WithTimeout(context.Background(), volLogHoldWait)
 	defer cancel()
-	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
+	if err := a.held.take(func(d time.Duration) error { return a.c.HoldAs(hctx, a.mountID, a.gen, holder, d) }, volLogHoldLease); err != nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
 		rcancel()
@@ -1077,7 +1076,6 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 		}
 		return nil, fmt.Errorf("logapply: hold commits: %w", err)
 	}
-	a.held.begin(monoclock.Now(), volLogHoldLease)
 	return func() {
 		if a.held.unsure.Load() {
 			return // the guest agent may be at work still: the hold lapses

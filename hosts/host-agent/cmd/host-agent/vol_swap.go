@@ -42,13 +42,25 @@ type volHeld struct {
 	unsure atomic.Bool
 }
 
-// begin notes a hold of d whose answer came at at: it counts from a moment
-// before (vold's HoldFor), which volSwapAfter covers. extend: it was renewed.
-func (h *volHeld) begin(at int64, d time.Duration) {
+// take has hold(d) take a hold of d. When vold starts to count is not known,
+// only that it is not before the call: a slow answer may be one that waited
+// for a commit to end, and counts from there, or one that was held up. So a
+// slow one is renewed, which waits for nothing.
+func (h *volHeld) take(hold func(time.Duration) error, d time.Duration) error {
 	h.unsure.Store(false)
-	h.extend(at, d)
+	for i := 0; i < 2; i++ {
+		at := monoclock.Now()
+		if err := hold(d); err != nil {
+			return err
+		}
+		if h.extend(at, d); monoclock.Since(at) < time.Second {
+			break
+		}
+	}
+	return nil
 }
 
+// extend notes that vold was asked at at for d, and gave it.
 func (h *volHeld) extend(at int64, d time.Duration) { h.until.Store(at + int64(d)) }
 
 // left is how long a call that starts now may take. nil: under no hold.

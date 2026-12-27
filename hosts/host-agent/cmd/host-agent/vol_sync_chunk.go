@@ -1169,13 +1169,12 @@ func (s *volStepHold) on() error {
 		return nil
 	}
 	h := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
-	if err := s.c.HoldAs(s.ctx, s.mountID, s.gen, h, vold.MaxHold); err != nil {
+	if err := s.held.take(func(d time.Duration) error { return s.c.HoldAs(s.ctx, s.mountID, s.gen, h, d) }, vold.MaxHold); err != nil {
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = s.c.HoldAs(rctx, s.mountID, s.gen, h, 0) // its answer may be what was lost
 		cancel()
 		return fmt.Errorf("sync: hold commits: %w", err)
 	}
-	s.held.begin(monoclock.Now(), vold.MaxHold)
 	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h, &s.held)
 	return nil
 }

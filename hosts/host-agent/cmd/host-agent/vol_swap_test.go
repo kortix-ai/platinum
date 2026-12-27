@@ -506,8 +506,9 @@ func (d *swapDrive) commit(id string, entries ...*volimg.Entry) vold.CommitRef {
 
 // A step that puts a file in place or removes one, of a sync and of a
 // change-log batch, asks the agent only while the hold of the commits it
-// runs under is sure to last. The hold is ended with the step, but not when
-// the agent did not answer: then it runs out, a sync's as soon as a batch's.
+// runs under is sure to last, as it may count from before its answer came. The
+// hold is ended with the step, but not when the agent did not answer: then it
+// runs out, a sync's as soon as a batch's.
 func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 	const old, lease = "old", int64(volLogHoldLease / time.Millisecond)
 	for _, tc := range []struct {
@@ -516,8 +517,10 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 		lease time.Duration
 	}{{"sync", false, vold.MaxHold}, {"log", true, volLogHoldLease}} {
 		for _, del := range []bool{false, true} {
-			// slow: how long the record of the step takes.
-			run := func(name string, slow time.Duration, answers bool, wantAsked bool, wantHold int64) {
+			late := tc.lease - volSwapAfter
+			// slow: how long the record of the step takes. slowHolds: how
+			// many answers to requests for a hold do, until it is ended.
+			run := func(name string, slow time.Duration, slowHolds int, answers bool, wantAsked bool, wantHold int64) {
 				t.Run(fmt.Sprintf("%s, removal %v, %s", tc.name, del, name), func(t *testing.T) {
 					sbx, mount := "sbx_held", fmt.Sprintf("vm_held_%v_%v", tc.log, del)
 					d := newSwapDrive(t, sbx, mount)
@@ -530,9 +533,15 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 					d.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
 					var mu sync.Mutex
 					var holds []int64
+					held := 0
 					d.rig.hold = func(_ http.ResponseWriter, _ *http.Request, ms int64) bool {
 						mu.Lock()
 						defer mu.Unlock()
+						if held++; ms == 0 {
+							held = 0
+						} else if held <= slowHolds {
+							t.Cleanup(monoclock.Advance(late))
+						}
 						holds = append(holds, ms)
 						return false
 					}
@@ -569,9 +578,11 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 					}
 				})
 			}
-			run("in time", 0, true, true, 0)
-			run("too late to ask", tc.lease-volSwapAfter, false, false, 0)
-			run("no answer", tc.lease-volSwapAfter-500*time.Millisecond, false, true, lease)
+			run("in time", 0, 0, true, true, 0)
+			run("too late to ask", late, 0, false, false, 0)
+			run("no answer", late-500*time.Millisecond, 0, false, true, lease)
+			run("slow hold", 0, 1, true, true, 0)
+			run("slow holds", 0, 2, false, false, 0)
 		}
 	}
 }
