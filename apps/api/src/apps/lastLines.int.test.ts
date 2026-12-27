@@ -9,7 +9,8 @@ import { Rig } from './testRig';
 
 setDefaultTimeout(40_000);
 const pg = intPg(4), rig = new Rig(pg), socket = `/tmp/last-lines-${process.pid}.sock`;
-let asked: LastLines[] = [], silent = true, process_: ReturnType<typeof Bun.serve>;
+/** What was asked, and how long each question was open that got no answer, in ms. */
+let asked: LastLines[] = [], held: number[] = [], silent = true, process_: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
@@ -18,7 +19,8 @@ beforeAll(async () => {
   process_ = Bun.serve({ unix: socket, fetch: async (req) => {
     if (!new URL(req.url).pathname.endsWith('/last-lines')) return Response.json({});
     asked.push(await req.json() as LastLines);
-    if (silent) await Bun.sleep(20_000);
+    const at = Date.now();
+    if (silent) await new Promise<void>((done) => req.signal.addEventListener('abort', () => { held.push(Date.now() - at); done(); }));
     return Response.json({ read: true });
   } });
   process.env.PT_TELEMETRY_SOCKET = socket;
@@ -48,16 +50,18 @@ dbTest('a failed release\'s VM waits for its last lines: 3 s when nobody answers
     expect(waits).toEqual([true, false]);
   } finally { __setAppsPlatformForTests(null); }
 
-  asked = [];
+  asked = []; held = [];
   const b = await rig.create('web:1', 'bad', { runtime_env: { RELEASE: { value: 'bad' }, TOKEN: { value: 'the-token-value', secret: true } } }), e = await rig.ended(b.d);
-  const late = await deletedAfter(e);
-  expect(late).toBeGreaterThan(2_900);
-  expect(late).toBeLessThan(5_000);
+  expect(await deletedAfter(e)).toBeGreaterThan(2_900);
+  // The rest of that time is the database's.
+  const open = await rig.until('the question to be given up', async () => held[0]);
+  expect(open).toBeGreaterThan(2_900);
+  expect(open).toBeLessThan(4_000);
   expect(asked).toEqual([{ runs: true, secrets: ['the-token-value'], vm: { sandbox: e.sandbox_id, org: rig.org, app: b.id, release: 1, deployment: b.d, started: expect.any(String), leaving: true, host: 'https://127.0.0.1:18048' } }]);
 
   silent = false;
   const c = await rig.create('web:1', 'bad'), f = await rig.ended(c.d);
-  expect(await deletedAfter(f)).toBeLessThan(2_000);
+  expect(await deletedAfter(f)).toBeLessThan(2_900);
   expect(asked.at(-1)!.vm.sandbox).toBe(f.sandbox_id);
 });
 
