@@ -252,7 +252,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliverie
 curl -X POST -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliveries/whd_01K…/retry"
 ```
 
-Each delivery row has `event`, `status` (`pending`, `success`, `failed`, `dead_letter`), `attempt`, `response_code`, `error_message`, and `next_retry_at`.
+Each delivery row has `event`, `status` (`pending`, `success`, `failed`, `dead_letter`), `attempt`, `response_code`, `error_message`, and `next_retry_at`. Platinum keeps delivery history for 30 days.
 
 ## Pause, change, and delete a webhook
 
