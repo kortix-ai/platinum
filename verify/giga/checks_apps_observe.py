@@ -213,6 +213,9 @@ def requests_metrics(ctx):
             raise Fail(f"no latency or no bytes: {r['total']}")
         if not p.direct and [x["number"] for x in r["releases"]] != [1]:
             raise Fail(f"release 1 went live, and the answer names {r['releases']}")
+        # Where the process that ships rows runs, it says how far it is; where it does not, no count is certain.
+        if p.direct and r["uncertain_before"] is None or not p.direct and any(m["until"] >= r["to"] for m in r["missing"]):
+            raise Fail(f"how far these counts can be trusted: missing {r['missing']}, uncertain before {r['uncertain_before']}")
         if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
             raise Fail("release 2 never ran and has requests")
         return p.how.replace("lines", "visits")
