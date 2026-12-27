@@ -120,6 +120,9 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "only `pt vol` is available inside this sandbox\n"+volHelperUsage)
 		return volExitUsage
 	}
+	if len(args) > 0 && args[0] == volAwaitVerb { // the image's launcher, volwait.go
+		return runVolAwait(args[1:], stderr)
+	}
 	var op, path, commit string
 	asJSON := false
 	timeout, timeoutSet := 30*time.Second, false
