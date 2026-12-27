@@ -42,7 +42,7 @@ export async function sendTraces(from: From, batch: Uint8Array): Promise<Outcome
   const head = Buffer.from(JSON.stringify(from)), size = Buffer.alloc(4);
   size.writeUInt32BE(head.length);
   const res = await handOver(ROUTE, Buffer.concat([size, head, batch]));
-  if (!res?.ok) { await res?.body?.cancel().catch(() => {}); return AWAY; }
+  if (!res?.ok) return (await res?.json().catch(() => null) as { error?: string } | null)?.error === 'memory' ? FULL : AWAY;
   return await res.json().catch(() => AWAY) as Outcome;
 }
 
