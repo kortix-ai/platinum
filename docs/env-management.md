@@ -221,6 +221,10 @@ when each signal is stored. An installation that runs no systemd unit runs
 `bun scripts/telemetry.ts` from `apps/api` itself. One process has the folder at a time; a second
 ends at once.
 
+That process also reads apps' logs from their VMs, through the hosts, so it needs
+`PT_VSOCK_PROXY_TOKEN`. Its unit is not given `ADMIN_TOKEN`: an installation that leaves the
+host token to that one has to set `PT_VSOCK_PROXY_TOKEN` too, or its apps' logs are not saved.
+
 Write it once, by hand, before the first deploy to that node:
 
 ```bash

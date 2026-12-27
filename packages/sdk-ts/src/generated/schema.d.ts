@@ -608,6 +608,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/traces": {
         parameters: {
             query?: never;
@@ -952,6 +968,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1DeployPlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/gpu/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GpuCapacity"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3933,7 +3965,7 @@ export interface components {
             sandbox_id: string | null;
             /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
             event_type: string;
-            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            /** @description The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind. */
             size_class: string | null;
             /** @description Units of size_class. GiB-hours for `volume.storage`. */
             quantity: number;
@@ -4228,6 +4260,8 @@ export interface components {
             gpus?: number;
             /** @description The gpu_type it was created with, kept for every later start; null = any model, or no GPU. */
             gpuType?: string | null;
+            /** @description The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models. */
+            gpu_model?: string | null;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
@@ -4364,6 +4398,25 @@ export interface components {
             gpuAvailable?: boolean;
             /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
             api_url?: string;
+        };
+        /** @description GPUs a sandbox can be placed on in this region now. */
+        GpuCapacity: {
+            gpuTotal: number;
+            gpuAllocated: number;
+            gpuFree: number;
+            models: {
+                /** @description What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one. */
+                type: string;
+                total: number;
+                allocated: number;
+                free: number;
+                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max. */
+                price_usd_hour: number | null;
+                /** @description The lowest price of a board of this type. */
+                price_usd_hour_min: number;
+                /** @description The highest price of a board of this type. */
+                price_usd_hour_max: number;
+            }[];
         };
         TemplateInfo: {
             id: string;
@@ -7928,7 +7981,8 @@ export interface operations {
     getV1AppsIdMetrics: {
         parameters: {
             query?: {
-                range?: string;
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
             };
             header?: never;
             path: {
@@ -7945,8 +7999,9 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @description The oldest first. A time nothing was measured in, as while the app was asleep, has none. */
                         points: {
-                            /** @description Epoch seconds. */
+                            /** @description Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it. */
                             t: number;
                             /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
                             cpu_pct: number | null;
@@ -7956,12 +8011,29 @@ export interface operations {
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
+                            /** @description Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`. */
+                            disk_used_mb: number | null;
+                            /** @description The size of that disk. */
+                            disk_limit_mb: number | null;
                         }[];
+                        /** @description Seconds between two points, while the app runs. */
+                        step_s: number;
+                        /** @description How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it. */
+                        disk_unavailable: boolean;
                         /** @description What the VMs that run now can hold together. */
                         mem_limit_mb: number | null;
                         /** @description How many VMs run now. */
                         vms: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -7970,6 +8042,156 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdRequests: {
+        parameters: {
+            query?: {
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
+                release?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        from: string;
+                        /** Format: date-time */
+                        to: string;
+                        /** @description Seconds a step lasts. */
+                        step_s: number;
+                        /** @description Every step, the oldest first, those without a visit too. The last one is still going on. */
+                        points: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            requests: number;
+                            /** @description Answered 2xx. */
+                            s2: number;
+                            s3: number;
+                            /** @description Answered 4xx, and visitors who left before an answer. */
+                            s4: number;
+                            /** @description Answered 5xx by the app. */
+                            s5: number;
+                            /** @description The app's VM did not answer, and the platform answered 502, 503 or 504 for it. */
+                            no_answer: number;
+                            /** @description Of `requests`, those that found the app asleep. In no latency. */
+                            wakes: number;
+                            /** @description Time to the first byte, within 9.1 %. Null: nothing was measured. */
+                            p50_ms: number | null;
+                            p95_ms: number | null;
+                            p99_ms: number | null;
+                            /** @description Sent by visitors, over WebSockets too. */
+                            bytes_in: number;
+                            /** @description Sent to visitors, over WebSockets too. */
+                            bytes_out: number;
+                        }[];
+                        total: {
+                            requests: number;
+                            /** @description `s5` and `no_answer` together. */
+                            errors: number;
+                            p95_ms: number | null;
+                        };
+                        /** @description Releases that went live in this time, the oldest first. */
+                        releases: {
+                            number: number;
+                            id: string;
+                            /** Format: date-time */
+                            at: string;
+                        }[];
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            requests: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -9370,6 +9592,33 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GpuCapacity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GpuCapacity"];
+                };
             };
             /** @description Unauthorized */
             401: {

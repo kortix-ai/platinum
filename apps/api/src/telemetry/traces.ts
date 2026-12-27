@@ -101,7 +101,7 @@ async function take(t: Pick<Telemetry, 'accept' | 'leftOut'>, thin: ReturnType<t
     const { spans, oneOf } = thin(from.orgId, from.appId, read.spans), sampled = read.spans.length - spans.length;
     // On purpose, so the sender is not told of them: it would send them again, or say that something is wrong. Whoever
     // looks at the traces is. Only once it is settled what becomes of the others: a batch that comes again comes whole.
-    const tellSampled = () => { if (sampled) t.leftOut('spans', from.orgId, from.appId, sampledOut(oneOf), sampled); };
+    const tellSampled = () => { if (sampled) t.leftOut('spans', from.orgId, from.appId, sampledOut(oneOf), sampled, 0); };
     if (!spans.length) { tellSampled(); return { outcome: { kept: 0, rejected, why }, size }; }
     const rows = (await spanRows(from, spans)).map((r) => ({ ...r, one_of: oneOf }));
     try {

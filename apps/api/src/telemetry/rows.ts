@@ -17,6 +17,8 @@ export type LogRow = Of & {
   ts: string; sandbox_id?: string; boot?: string; pos?: number; event_key?: string; release?: number;
   source?: 'app' | 'platform'; level?: 'unknown' | 'debug' | 'info' | 'warn' | 'error'; trace_id?: string; line: string; cut_bytes?: number;
 };
+/** app_log_progress, which only the log reader writes: every byte of that boot's log before `done_to` is in the store, or was left out for a reason that was counted. `emptied_from`: logReader.ts Cursor.was. */
+export type ProgressRow = Of & { sandbox_id: string; boot: string; done_to: number; emptied_from: number; ts: string };
 export type RequestRow = Of & {
   minute: string; release: number; sandbox_id: string; kind: 'http' | 'static' | 'websocket' | 'wake'; answered_by: 'app' | 'platform'; status: number;
   requests: number; bytes_in: number; bytes_out: number; messages?: number; sockets_open?: number; open_at?: string; latency_ms_sum?: number; bucket?: number[]; bucket_count?: number[];
