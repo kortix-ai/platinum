@@ -9833,7 +9833,7 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, previews: !!me.features.appPreviews, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
         orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
       body = h(OfOrg, { org: me.activeOrgId }, body);
     }

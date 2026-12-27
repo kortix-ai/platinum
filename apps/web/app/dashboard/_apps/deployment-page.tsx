@@ -11,7 +11,7 @@ import {
   appsHref, canCancel, canRollBack, deploymentState, durationOf, elapsed, errorOf, ERROR_TITLE, fmtDuration, isActive, releaseTitle, STEP_LABEL, stepsOf, type App, type Deployment, type Step,
 } from '@/lib/apps';
 import { Ago, Blank, CommitMeta, DeployBadge, hostOf, LinkButton, LoadError, NewTab, StaleNote, StepIcon, Trigger, useApps, useAppActions, useLive, useNow } from './parts';
-import { Crumbs } from './app-page';
+import { appCrumbs, Crumbs } from './app-page';
 import { LogView } from './log-view';
 import { ReleaseOutput } from './observe-page';
 
@@ -45,13 +45,13 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
       {error && <StaleNote error={error} retry={reload} />}
       <header className="ap-head">
         <div className="min-w-0">
-          <Crumbs items={[{ label: 'Apps', href: '#apps' }, { label: app.slug, href: appsHref({ page: 'app', id: app.id, tab: 'overview' }) }, { label: 'Deployments', href: all }, { label: `#${d.seq}` }]} />
+          <Crumbs items={[...appCrumbs(app), { label: 'Deployments', href: all }, { label: `#${d.seq}` }]} />
           <div className="ap-title"><h1 title={releaseTitle(d)}>{releaseTitle(d)}</h1><span role="status"><DeployBadge d={d} app={app} /></span></div>
           <div className="ap-meta ap-meta-head"><CommitMeta d={d} /><Trigger name={d.trigger} /><Ago at={d.createdAt} />{took && <span className="ap-took tabular-nums">{took}</span>}</div>
         </div>
         <div className="ap-actions">
           {canCancel(d) && <Button loading={actions.busy === 'cancel'} disabled={!!actions.busy} onClick={() => change(() => actions.cancel(d))}><X aria-hidden />Cancel</Button>}
-          {canRollBack(d) && <Button loading={actions.busy === 'rollback'} disabled={!!actions.busy} onClick={() => actions.rollBack(d)}><ClockCounterClockwise aria-hidden />Roll back to this</Button>}
+          {canRollBack(d) && !app.preview_of && <Button loading={actions.busy === 'rollback'} disabled={!!actions.busy} onClick={() => actions.rollBack(d)}><ClockCounterClockwise aria-hidden />Roll back to this</Button>}
           {!active && newest && <Button variant={d.status === 'failed' || d.status === 'cancelled' ? 'accent' : 'secondary'} loading={actions.busy === 'deploy'} disabled={!!actions.busy} onClick={actions.deploy}><Rocket aria-hidden />Redeploy</Button>}
           {isLive && app.url && app.state !== 'stopped' && <LinkButton href={app.url} target="_blank" rel="noopener noreferrer"><ArrowSquareOut aria-hidden />Visit<span className="sr-only"> {hostOf(app.url)}</span><NewTab /></LinkButton>}
         </div>
@@ -59,7 +59,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
       <div className="ap-stack">
         {e && d.status === 'failed' && (
           <Alert variant="destructive" title={(e.code && ERROR_TITLE[e.code]) || 'This deployment failed'}
-            actions={(e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Settings</LinkButton>}>
+            actions={(e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.preview_of?.app_id ?? app.id, tab: 'settings' })}>Settings</LinkButton>}>
             <span className="block whitespace-pre-wrap break-words">{sentence(e.message)}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
           </Alert>
         )}

@@ -48,6 +48,10 @@ export type App = {
   release_cmd?: string[] | null;
   /** The VMs that serve it now. An older API leaves it out. */
   vms?: Array<{ id: string; state: string }>;
+  /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
+  github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
+  /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
+  preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
 };
 
 /** A release in the list of every app's: the API says which app it is of. */
@@ -55,12 +59,16 @@ export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name'
 
 /* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
-export const APP_TABS = ['overview', 'observability', 'deployments', 'logs', 'alerts', 'variables', 'settings'] as const;
+export const APP_TABS = ['overview', 'observability', 'deployments', 'previews', 'logs', 'alerts', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
-/** The tabs an app has. `telemetry`: its output is saved, and Observability shows it in place of Logs. Files served as
- *  they are write no log and read no variables. */
-export const appTabs = (a: App, telemetry: boolean): AppTab[] =>
-  APP_TABS.filter((t) => (t === 'observability' ? telemetry : t === 'logs' ? !telemetry && runsInVm(a) : t !== 'variables' || runsInVm(a)));
+/** The tabs an app has. `telemetry`: its output is saved, and Observability shows it in place of Logs. `previews`: pull
+ *  requests can have one here. Files served as they are write no log and read no variables. */
+export const appTabs = (a: App, telemetry: boolean, previews = false): AppTab[] => APP_TABS.filter((t) => {
+  if (t === 'observability') return telemetry;
+  if (t === 'logs') return !telemetry && runsInVm(a);
+  if (a.preview_of) return t === 'overview' || t === 'deployments';   // it has no settings of its own
+  return t === 'previews' ? previews && !!a.github_access : t !== 'variables' || runsInVm(a);
+});
 export type AppsRoute =
   | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
   | { page: 'app'; id: string; tab: AppTab }
