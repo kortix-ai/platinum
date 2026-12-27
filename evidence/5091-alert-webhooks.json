@@ -1,0 +1,64 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "alert-webhooks",
+ "pr": 5091,
+ "commit": "09f16d394837a7f9d71333c7adfa6a5a7598a584",
+ "claim": "A failed deploy reached the webhook that asks for app alerts 10.0 s after it failed, the good deploy after it sent the second call, and nothing was sent twice.",
+ "metrics": [
+  {
+   "name": "time from a deploy failing to the signed call at the webhook",
+   "unit": "s",
+   "after": 10.0,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy, metric called_after_s; run 20261226T235427-e5ffc3 on a single-server install with real VMs. No before: there was no call"
+  },
+  {
+   "name": "calls for one failed deploy and the good one after it, 35 s later",
+   "unit": "calls",
+   "before": 0,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric calls; before: run 20261226T235256-3ea88a on the parent commit"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_webhook",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit 73f76152e: fail, \"POST /v1/webhooks ['app.alert_fired', 'app.alert_resolved'] -> HTTP 400 (wanted 201): {\"error\": \"events.0: Invalid option: expected one of \\\"sandbox.created\\\"|\\\"sandbox.state_updated\\\"|\\\"sandbox.deleted\\\"|\\\"sandbox.volum\" (run 20261226T235256-3ea88a)"
+  },
+  {
+   "id": "apps/api/src/apps/alertNotify.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/alertNotify.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit's source 5 pass and 1 fails: \"a webhook gets both ends of every alert\", which finds no webhook that would get one (expected true, received false)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "09f16d394837a7f9d71333c7adfa6a5a7598a584",
+   "result": "pass",
+   "detail": "apps.alert_webhook passed against a single-server install of this commit with real VMs (run 20261226T235427-e5ffc3).",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "a control plane that dies between writing the delivery and marking the alert as told, on a live install",
+   "why": "the moment cannot be hit from outside; alertNotify.int.test.ts tells the same alert twice and finds one delivery"
+  }
+ ],
+ "rollback": "Revert the commit. Deliveries already written are still retried, and new alerts send no webhook."
+}
