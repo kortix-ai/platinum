@@ -3635,15 +3635,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters, each in the bucket of its time.', properties: {
     step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
-    buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too.', items: { type: 'object', properties: {
+    not_counted: { type: ['string', 'null'], description: 'Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted.' },
+    buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too. None when nothing is counted.', items: { type: 'object', properties: {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
     }, required: ['t', 'info', 'warn', 'error'] } },
-    total: { type: 'integer' },
+    total: { type: ['integer', 'null'], description: 'Null when nothing is counted.' },
     missing: TELEMETRY_MISSING,
-    vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.', items: { type: 'object', properties: {
+    vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.', items: { type: 'object', properties: {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
-  }, required: ['step_s', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
     from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
     points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
