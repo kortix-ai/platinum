@@ -275,14 +275,17 @@ describe('a deploy failed', () => {
   });
 
   dbTest('those not to be told of never keep another waiting, however many there are', async () => {
-    const [quiet, a] = [await live('crowd'), await live('behind')];
-    await rig.call('PUT', `/${quiet.id}/alerts/deploy_failed`, { on: false });
-    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, created_at, finished_at)
-      SELECT 'dpl_crowd_' || n || ${quiet.id}, ${quiet.id}, ${rig.org}, 100 + n, '{}'::jsonb, 'failed', now(), now() FROM generate_series(1, 600) n`;
+    const crowd = `app_crowd_${process.pid}_`;
+    await pg`INSERT INTO apps (id, org_id, slug, source, port, alerts) SELECT ${crowd} || n, ${rig.org}, ${`crowd-${process.pid}-`} || n, '{}'::jsonb, 80, '{"deploy_failed":{"on":false}}'::jsonb FROM generate_series(1, 600) n`;
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, finished_at) SELECT 'dpl_' || id, id, org_id, 1, '{}'::jsonb, 'failed', now() FROM apps WHERE id LIKE ${`${crowd}%`}`;
+    await pg`UPDATE apps SET deleted_at = now() WHERE id LIKE ${`${crowd}%`}`; // out of the way of this one's creation
+    const a = await live('behind');
     await fails(a.id);
-    await alerts.alertsPass();
-    expect([(await failed(a.id)).length, (await failed(quiet.id)).length]).toEqual([1, 0]);
-    for (const x of [quiet, a]) await remove(x.id);
+    await pg`UPDATE apps SET deleted_at = NULL WHERE id LIKE ${`${crowd}%`}`;
+    try { await alerts.alertsPass(); } finally { await pg`UPDATE apps SET deleted_at = now() WHERE id LIKE ${`${crowd}%`}`; }
+    expect(await failed(a.id)).toHaveLength(1);
+    expect(await pg`SELECT 1 FROM app_alert_events WHERE app_id LIKE ${`${crowd}%`}`).toHaveLength(0);
+    await remove(a.id);
   });
 
   dbTest('one a dead control plane left behind counts; one that ended over an hour ago, or before this ran, does not', async () => {
