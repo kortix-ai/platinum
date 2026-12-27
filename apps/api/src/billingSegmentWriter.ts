@@ -84,8 +84,10 @@ function rowsFor(op: OpenOp): string {
     `${lit(iso(op.settledThroughMs))}::timestamptz`,
     op.closeReason == null ? 'NULL::text' : lit(op.closeReason),
     numLit(op.segmentVersion, 'segment_version'),
-    // Its GPU-seconds are billed_secs * gpus, at no price (usageSource.ts).
+    // Its GPU-seconds are billed_secs * gpus (usageSource.ts).
     numLit(op.gpus ?? 0, 'gpus'),
+    op.gpuModel == null ? 'NULL::text' : lit(op.gpuModel),
+    op.gpuPriceMicros == null ? 'NULL::bigint' : numLit(op.gpuPriceMicros, 'gpu_price_micros'),
   ].join(',') + ')';
 }
 
@@ -158,7 +160,7 @@ function segmentStatements(plans: readonly SegmentPlan[]): { query: SQL; op: str
         (id, sandbox_id, org_id, user_id, started_at, ended_at, period_start, bill_state,
          cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros, storage_price_micros,
          cpu_secs, ram_gib_secs, storage_gib_secs, accrued_micros, billed_secs,
-         settle_count, settled_through, close_reason, segment_version, gpus)
+         settle_count, settled_through, close_reason, segment_version, gpus, gpu_model, gpu_price_micros)
       VALUES ${sql.raw(values)}
       RETURNING id`;
     statements.push({ query, op: 'open', expected: open.length });
