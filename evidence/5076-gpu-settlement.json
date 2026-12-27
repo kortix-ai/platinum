@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-settlement",
   "pr": 5076,
-  "commit": "ae532b3672397ed78606839201cb45e110120085",
+  "commit": "3f32371ac65984e68c91bbbece9d86c49cb7e761",
   "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and across a price change at each price to the second; with the shipped prices, all 0, the GPU cost is 0.",
   "metrics": [
     {
@@ -30,7 +30,16 @@
       "after": 0.998,
       "n": 1,
       "where": "local",
-      "source": "300.5 s before the first price, then $3.60 and from 400 s $7.20 per GPU-hour. Postgres 17, src/gpuBilling.int.test.ts, accumulators mode, one unsettled interval; due: 2 x (99 x 1000 + 200 x 2000) micros = 0.998; before = the same run with the price change check of the one-batch DELETE taken out, which charges the last price for all of it"
+      "source": "300.5 s before the first price, then $3.60 and from 400 s $7.20 per GPU-hour. Postgres 17, src/gpuBilling.int.test.ts, accumulators mode, one unsettled interval; due: 2 x (99 x 1000 + 200 x 2000) micros = 0.998; before = the same run at 62bea586b with the price change check of the one-batch DELETE taken out, which charged the last price for all of it"
+    },
+    {
+      "name": "Compute charged for 100,000 s owed with a price change at 50,000 s and an arrears bound of 86,400 s",
+      "unit": "s",
+      "before": 100000,
+      "after": 86400,
+      "n": 3,
+      "where": "local",
+      "source": "Postgres 17, src/gpuBilling.int.test.ts, terminal flush, once per write mode; before = the same test with billingFinalize.ts, billingDeleteTail.ts and gpuPricing.ts of 62bea586b"
     }
   ],
   "tests": [
@@ -40,7 +49,15 @@
       "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuBilling.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "One part out at a time: no model in the DELETE's read, 1.23 USD where 1.32 is due; no gpu divisor in the readers, NaN; old formula in the parent budget, off by 4750680000 micros; price left out of the segment merge, 1 fails; no split at a price change, 9 fail; no price change check in the one-batch DELETE, 2.4 USD where 0.998 is due."
+      "without_change": "With the three billing files of 62bea586b 5 tests fail: 100,000 s charged where the bound is 86,400 (3 modes), a DELETE under a slow clock free where 3 s are due, h100 at the default. One part out at a time: no gpu divisor in the readers, NaN; no split at a price change, 9 fail; price left out of the segment merge, 1 fails."
+    },
+    {
+      "id": "apps/api/src/gpuPricing.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/gpuPricing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gpuPricing.ts of 62bea586b 3 tests fail: a from without a time zone or on a day that does not exist is taken or left out silently, a repeated one too, and the name h100 costs the default 9 in place of 5."
     },
     {
       "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts",
@@ -68,7 +85,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ae532b3672397ed78606839201cb45e110120085",
+      "commit": "3f32371ac65984e68c91bbbece9d86c49cb7e761",
       "result": "pass",
       "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. The GPU line of the cost is there and is 0 for a sandbox without GPUs.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
@@ -88,7 +105,7 @@
       "why": "the release gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the squash commit only while no GPU price was ever above 0. After that this is the oldest version a control plane may run: append a table of zeros to stop charging. Going below it needs a data migration, which is not written.",
+  "rollback": "Revert the squash commit only while no GPU price was ever above 0. After that this is the oldest version a control plane may run: append a table of zeros to stop charging. Going below it needs a data migration, which is not written. Before the first price above 0 the activation guard of docs/billing-rollout-internal.md is required; it is not built.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/5076",
     "https://github.com/kortix-ai/platinum/pull/5056"
