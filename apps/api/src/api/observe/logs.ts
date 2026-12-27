@@ -6,10 +6,12 @@ import { NOT_SHOWN } from '../../apps/log';
 import { MARK, redact } from '../../apps/redact';
 import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
-import { TelemetryUnavailable, TooBroad, TooMany, query } from '../../telemetry/store';
+import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { type Live, type Place, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, past, sealLive } from './live';
-import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
+import { FILTERS, RANGE, SPAN_MAX, againFrom, filterParams, rangeOf } from './logFilters';
+import { cursorZ, isoOf, keptSince, nextDay, sealCursor } from './params';
+import { inTime, late, observe } from './read';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 /** How far back the first look goes. While there are not enough lines each next one goes four times as far, up to a day. */
@@ -17,16 +19,10 @@ const SPAN = 15 * MIN;
 const SPAN_MIN = 1_000;
 /** For everything one answer asks the store. */
 export const LOOK_MS = { max: 4_000 };
-const SPAN_MAX = 31 * DAY;
 /** The most lines one query returns. At 16 KiB a line that is just under the 2 MiB the store may answer; JSON can make them longer, and then fewer are asked for. */
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
-/**
- * How far back a copy of a line makes it the same line again, read by another reader: 24 hours, from the start of the
- * hour, so that counting (logs_counted) can go by whole hours. Read again later than that, it is one more line.
- */
-const againFrom = (ms: number): number => ms - (ms % HOUR) - DAY;
 /** A live view leaves out what was read longer ago than this: it is no news. */
 const NEWS_MS = 15 * MIN;
 
@@ -78,35 +74,12 @@ const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128)
   // A search ends when it was asked for, looks back no further than one may, and has got to a time in between.
   .refine(({ s, u, p: [at] }) => s <= u && u - s <= SPAN_MAX && u <= Date.now() + AHEAD_MS && at >= s && at <= u + 1);
 
-/** The filters, which every route over the same lines takes. */
-export const FILTERS = {
-  q: z.string().max(256).regex(/^[^\0]*$/, 'no NUL characters').optional(),
-  level: z.string().transform((s) => s.split(',')).pipe(z.array(z.enum(['info', 'warn', 'error'])).min(1).max(3)).optional(),
-  vm: VmZ.optional(),
-  release: ReleaseZ.optional(),
-  trace: z.string().regex(/^[0-9a-f]{32}$/i, 'a trace is 32 hex digits').transform((s) => s.toLowerCase()).optional(),
-};
-const TimeZ = z.iso.datetime({ offset: true }).transform((s) => Date.parse(s));
-export const RANGE = { since: TimeZ.optional(), until: TimeZ.optional() };
 const limit = z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(1).max(1000)).default(200);
 const Search = z.strictObject({
   ...RANGE, ...FILTERS, limit,
   cursor: cursorZ(Older).optional(),
 });
 const Follow = z.strictObject({ ...FILTERS, limit, tail: LiveZ });
-type Filters = { q?: string; level?: ('info' | 'warn' | 'error')[]; vm?: string; release?: number; trace?: string };
-/** A line that names no level reads as info, and so does one for debugging: each line has one of the three. */
-const LEVELS = { info: ['unknown', 'debug', 'info'], warn: ['warn'], error: ['error'] };
-export const filterParams = (f: Filters) => ({ q: f.q ?? '', vm: f.vm ?? '', release: f.release ?? 0, trace: f.trace ?? '', levels: (f.level ?? []).flatMap((l) => LEVELS[l]) });
-
-/** The range asked for: the last hour unless it says, and nothing from before what is kept. */
-export function rangeOf(p: { since?: number; until?: number }, now: number): { since: number; until: number } {
-  const until = Math.min(p.until ?? now, now), since = p.since ?? until - HOUR;
-  if (since >= until) throw new z.ZodRealError([{ code: 'custom', path: ['since'], message: 'must be before `until`, and in the past', input: since }]);
-  if (until - since > SPAN_MAX) throw new z.ZodRealError([{ code: 'custom', path: ['since'], message: 'at most 31 days before `until`', input: since }]);
-  return { since: Math.max(since, keptSince('logs', now)), until };
-}
-
 /** Before every line of this millisecond. */
 const before = (ms: number): Place => [ms, '', '', '0', ''];
 const placeOf = (r: Row): Place => [r.at_ms, r.vm, r.vm_boot, r.place, r.event];
@@ -190,12 +163,6 @@ async function cappedIn(app: AppRow, { since, until }: { since: number; until: n
     if (last && from <= last[1]) { last[1] = to; last[2] += d.left_out; } else all.push([from, to, d.left_out]);
   }
   return all.map(([from, to, bytes]) => ({ since: isoOf(from), until: isoOf(to), bytes }));
-}
-
-/** Out of time, and not because whoever asked has left: to them that is a store that is too slow. */
-const late = (e: unknown, time: AbortSignal, signal: AbortSignal): unknown => (time.aborted && !signal.aborted ? new TelemetryUnavailable() : e);
-async function inTime<T>(time: AbortSignal, signal: AbortSignal, ask: () => Promise<T>): Promise<T> {
-  try { return await ask(); } catch (e) { throw late(e, time, signal); }
 }
 
 async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSignal): Promise<LogSearch> {

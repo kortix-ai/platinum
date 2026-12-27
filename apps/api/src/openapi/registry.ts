@@ -3361,6 +3361,9 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
+  since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+}, required: ['since', 'until'] } };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -3708,6 +3711,18 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     more: { type: 'boolean', description: 'There are others already: ask again at once.' },
     skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters, each in the bucket of its time.', properties: {
+    step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
+    not_counted: { type: ['string', 'null'], description: 'Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted.' },
+    buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too. None when nothing is counted.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
+    }, required: ['t', 'info', 'warn', 'error'] } },
+    total: { type: ['integer', 'null'], description: 'Null when nothing is counted.' },
+    missing: TELEMETRY_MISSING,
+    vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.', items: { type: 'object', properties: {
+      id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
+    }, required: ['id', 'release', 'last_at'] } },
+  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4296,6 +4311,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
     q('tail', 'string', false, { description: '`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`.' }),
+  ],
+  'GET /v1/apps/{id}/logs/summary': [
+    q('since', 'string', false, { format: 'date-time', description: 'Default: an hour before `until`. At most 31 days before it.' }),
+    q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
+    ...LOG_FILTERS,
   ],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/apps/{id}/traces': [
