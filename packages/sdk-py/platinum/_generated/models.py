@@ -13,6 +13,8 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
 class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'
+    cpu = 'cpu'
+    disk = 'disk'
 
 
 class State(Enum):
