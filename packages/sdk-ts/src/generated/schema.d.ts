@@ -7752,14 +7752,14 @@ export interface operations {
                             /** Format: date-time */
                             at: string;
                         }[];
-                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
                         missing: {
                             /** Format: date-time */
                             since: string;
                             /** Format: date-time */
                             until: string;
                         }[];
-                        /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on. */
+                        /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on. */
                         capped: {
                             /** Format: date-time */
                             since: string;
