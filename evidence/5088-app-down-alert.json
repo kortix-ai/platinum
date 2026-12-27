@@ -2,21 +2,21 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "app-down-alert",
  "pr": 5088,
- "commit": "1e0bb0a18bcfa6fce8875098c7bf79c832c41444",
- "claim": "An app whose page was gone got one alert after 147.7 s (1 minute rule), over 90.7 s after the page was back. 5,000 apps down at once made 1 operator alert and 0 for customers.",
+ "commit": "337eb9f303fcb0d27c97724fe9139ce68238e7eb",
+ "claim": "An app whose page was gone got one alert after 147.6 s (1 minute rule). A frozen VM and a silent host made none. 5,000 apps down at once made 0 alerts for customers for 30 minutes, and 2 for us.",
  "metrics": [
   {
    "name": "time from the page going away to the alert, with a 1 minute rule",
    "unit": "s",
-   "after": 147.7,
+   "after": 147.6,
    "n": 1,
    "where": "local",
-   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy, metric fired_after_s; run 20261227T004344-f04e42 on a single-server install with real VMs. The restarts the monitor makes meanwhile are no evidence and do not count. No before: there was no alert"
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy, metric fired_after_s; run 20261227T021945-438c22 on a single-server install with real VMs. The restarts the monitor makes meanwhile are no evidence and do not count. No before: there was no alert"
   },
   {
    "name": "time from the page being put back to the end of the alert",
    "unit": "s",
-   "after": 90.7,
+   "after": 90.5,
    "n": 1,
    "where": "local",
    "source": "the same run, metric over_after_s"
@@ -31,20 +31,76 @@
    "source": "the same run, metric events"
   },
   {
-   "name": "longest of three rounds over 5,000 apps: all up, all down, all with old checks",
+   "name": "time from the app leaving its port, with its VM alive, to the alert, 1 minute rule",
    "unit": "s",
-   "after": 0.65,
-   "n": 3,
+   "after": 148.8,
+   "n": 1,
    "where": "local",
-   "source": "cd apps/api && bun test over a file of 5,000 apps with one VM each on Postgres 16, timed around one round; 16 busy CPUs, load over 20"
+   "source": "the same install of this commit, a script that watches the alert, the check and the host every 3 s: nginx moved from port 80 to 8080"
   },
   {
-   "name": "alerts for customers when 5,000 of 5,000 apps go down together",
+   "name": "alerts while the VM is frozen, so that neither app nor agent answers, until the monitor restarted it 87 s later",
+   "unit": "alerts",
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "the same install of this commit, a script that watches the alert, the check and the host every 3 s: SIGSTOP to the VM's process; the monitor then put another in its place"
+  },
+  {
+   "name": "alerts while the host's edge and agent are stopped for 423 s, past the 5 minutes after which the host is called lost",
+   "unit": "alerts",
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "the same install of this commit, a script that watches the alert, the check and the host every 3 s: both services stopped. For us: one host_lost, one edge_unreachable and one proxy_unreachable, all errors"
+  },
+  {
+   "name": "longest round of the alerts over 5,000 apps, all up, all down or all with old checks",
+   "unit": "s",
+   "after": 0.25,
+   "n": 64,
+   "where": "local",
+   "source": "cd apps/api && bun test over a file of 5,000 apps in 6 organizations with one VM each on Postgres 16, timed around each round of the alerts"
+  },
+  {
+   "name": "the one round that writes 4,999 alerts",
+   "unit": "s",
+   "after": 3.88,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test over a file of 5,000 apps in 6 organizations with one VM each on Postgres 16, timed around each round of the alerts"
+  },
+  {
+   "name": "alerts for customers in the first 30 minutes with 5,000 of 5,000 apps down",
    "unit": "alerts",
    "after": 0,
    "n": 5000,
    "where": "local",
-   "source": "the same timing, all down for longer than the 2 minutes: 1 operator alert, 0 rows in app_alert_events"
+   "source": "cd apps/api && bun test over a file of 5,000 apps in 6 organizations with one VM each on Postgres 16, timed around each round of the alerts: rounds 30 s apart by the clock of the test. Operator alerts: one as it begins, one after 30 minutes, when the 4,999 are written"
+  },
+  {
+   "name": "one pass of the monitor over 5,000 apps, each answer after 100 ms",
+   "unit": "s",
+   "after": 67.8,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test over a file of 5,000 apps, timed around one pass of the monitor, 8 at a time, with a probe that takes this long"
+  },
+  {
+   "name": "one pass of the monitor over 5,000 apps, no answer after 100 ms and the VM asked for another 100 ms",
+   "unit": "s",
+   "after": 130.7,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test over a file of 5,000 apps, timed around one pass of the monitor, 8 at a time, with a probe that takes this long"
+  },
+  {
+   "name": "one pass of the monitor over 5,000 apps, each answer after 1 s",
+   "unit": "s",
+   "after": 631.2,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test over a file of 5,000 apps, timed around one pass of the monitor, 8 at a time, with a probe that takes this long. 479 checks of 4,999 were less than a minute old at its end: the others are unknown, and we are told"
   }
  ],
  "tests": [
@@ -62,15 +118,15 @@
    "command": "cd apps/api && bun test src/apps/alerts.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "on this branch's source as it was before the review fixes 6 of its tests fail, among them \"an app that could not be asked is not down\", \"the host's edge says no for itself\", \"two lost at once are our trouble\" and \"five apps down at once are our trouble\""
+   "without_change": "on this branch's source as it was pushed before the second review 5 of its 13 tests fail, among them \"no answer counts only while its VM answers another way\", \"a host that says nothing: its apps are not down\", \"it is kept from them for half an hour at most\" and \"five apps of one organization are its own trouble\""
   }
  ],
  "eval": [
   {
    "kind": "giga",
-   "commit": "1e0bb0a18bcfa6fce8875098c7bf79c832c41444",
+   "commit": "337eb9f303fcb0d27c97724fe9139ce68238e7eb",
    "result": "pass",
-   "detail": "apps.alert_app_down passed in 425 s against a single-server install of this commit with real VMs (run 20261227T004344-f04e42).",
+   "detail": "apps.alert_app_down passed in 420.7 s against a single-server install of this commit with real VMs (run 20261227T021945-438c22).",
    "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy"
   }
  ],
@@ -84,12 +140,12 @@
    "why": "the install has one control plane; two evaluators at the same moment run in alerts.int.test.ts and make one alert"
   },
   {
-   "what": "a lost host on real machines",
-   "why": "the install has one host, which also runs the control plane; one and two lost hosts run in alerts.int.test.ts"
+   "what": "the brake on real VMs",
+   "why": "it takes five apps of three organizations down at once on an install with little memory; alerts.int.test.ts runs it with the real monitor over Postgres"
   },
   {
-   "what": "the brake on real VMs",
-   "why": "it takes five apps down at once on an install with little memory; alerts.int.test.ts runs it with the real monitor over Postgres"
+   "what": "an edge that tells a refused port from a VM out of reach",
+   "why": "it cannot: Bun 1.4.2 and 1.4.3 give ECONNREFUSED with errno -111 for both, after 0 ms and after 3.1 s. So the VM's agent is asked instead"
   }
  ],
  "rollback": "Revert the commit. The rows in app_alert_events and app_alert_state stay, and nothing acts on them."
