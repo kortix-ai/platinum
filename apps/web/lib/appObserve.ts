@@ -1,0 +1,168 @@
+// The Observability page's pure logic: what it asks the API and how it reads the answers. No React, no fetch, so every
+// rule here is tested directly (test/app-observe.test.ts). The page is app/dashboard/_apps/observe-*.tsx.
+//
+// What it reads was kept by a store some installations do not have. me.features.appsTelemetry says whether this one
+// does; a control plane that is older than the page can still answer 404 while a release rolls out.
+
+import { errText, logLines, type App } from './apps';
+
+/* ── time ─────────────────────────────────────────────────────────────────── */
+
+export const RANGES = { '1h': 3_600_000, '6h': 21_600_000, '24h': 86_400_000, '7d': 604_800_000, '30d': 2_592_000_000 } as const;
+export type Range = keyof typeof RANGES;
+/** A stretch of time picked on the page, in ms. */
+export type Span = [from: number, to: number];
+
+const clock = (t: number, seconds: boolean) => new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', ...(seconds ? { second: '2-digit' } : {}) });
+const day = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+/** A moment, with its day when it is not of the last 20 hours. */
+export const fmtAt = (t: number, now: number, seconds = false): string => (now - t > 20 * 3_600_000 ? `${day(t)} ` : '') + clock(t, seconds);
+export function fmtSpan([a, b]: Span, now: number): string {
+  const seconds = b - a < 180_000;
+  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? clock(b, seconds) : fmtAt(b, now, seconds)}`;
+}
+
+export function fmtBytes(n: number): string {
+  const i = n < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(n) / 3)), v = n / 1000 ** i;
+  return `${i && v < 99.5 ? v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+}
+
+/* ── saved log lines: GET /v1/apps/:id/logs/search ────────────────────────── */
+
+export type LogLine = { id: string; t: number; level: 'error' | 'warn' | 'info'; platform: boolean; text: string; /** Bytes missing at its end: it was too long to keep whole. */ cut: number; vm: string; release: number | null; trace: string | null };
+/** What to look for. `level` is the least one: `warn` shows errors too. */
+export type LogFilter = { q: string; level: '' | 'warn' | 'error'; vm: string; trace: string };
+export const NO_FILTER: LogFilter = { q: '', level: '', vm: '', trace: '' };
+export const filtered = (f: LogFilter): boolean => !!(f.q.trim() || f.level || f.vm || f.trace);
+
+export type LogPage = {
+  lines: LogLine[];   // newest first
+  /** Where to go on, further back; null: that is all there is in the range. */
+  older: string | null;
+  /** How far back it looked, for a search that stopped before the range did. */
+  searchedTo: number | null;
+  keptSince: number | null;
+  /** Over the daily limit only some lines are kept, from `since` on. `until` is null while that goes on. */
+  capped: { since: number; until: number | null; bytes: number } | null;
+};
+
+const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
+
+export const logLine = (l: any): LogLine => ({
+  id: String(l.id), t: ms(l.t) ?? 0, level: l.level === 'error' || l.level === 'warn' ? l.level : 'info', platform: l.source === 'platform', text: logLines(String(l.text ?? '')).join('\n'), cut: Number(l.cut) || 0,
+  vm: l.vm || '', release: typeof l.release === 'number' ? l.release : null, trace: l.trace || null,
+});
+export function logPage(raw: any): LogPage {
+  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until);
+  return {
+    lines: (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine), older: raw?.older || null, searchedTo: ms(raw?.searched_to), keptSince: ms(raw?.kept_since),
+    capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null, bytes: Number(raw.capped.bytes) || 0 },
+  };
+}
+/** The next page back, under what is shown. A line that came twice all the same is shown once; only a first page says
+ *  what was left out. */
+export function withOlder(shown: LogPage, next: LogPage): LogPage {
+  const have = new Set(shown.lines.map((l) => l.id));
+  return { ...next, capped: shown.capped, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+}
+
+/** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back. */
+export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number }): string {
+  const p = new URLSearchParams();
+  if ('cursor' in at) p.set('cursor', at.cursor);
+  else {
+    p.set('since', new Date(at.span ? at.span[0] : at.now - RANGES[at.range]).toISOString());
+    if (at.span) p.set('until', new Date(at.span[1]).toISOString());
+  }
+  const q = f.q.trim().slice(0, 256);
+  if (q) p.set('q', q);
+  if (f.level) p.set('level', f.level === 'warn' ? 'warn,error' : 'error');
+  if (f.vm) p.set('vm', f.vm);
+  if (f.trace) p.set('trace', f.trace);
+  p.set('limit', String(at.limit ?? 200));
+  return `/v1/apps/${encodeURIComponent(app)}/logs/search?${p}`;
+}
+
+/** The shortest range that goes back to `since`. */
+export const rangeBackTo = (since: number | null, now: number): Range =>
+  since == null ? '30d' : (Object.keys(RANGES) as Range[]).find((r) => RANGES[r] >= now - since) ?? '30d';
+
+/** The lines as text, oldest first, to keep in a file. */
+export const logText = (lines: LogLine[]): string =>
+  [...lines].reverse().map((l) => [new Date(l.t).toISOString(), l.level.toUpperCase().padEnd(5), l.vm || '-', l.text, l.trace && `trace=${l.trace}`].filter(Boolean).join(' ') + '\n').join('');
+
+/* ── a VM's name ──────────────────────────────────────────────────────────── */
+
+/** The end of a VM's id: ids made close together begin alike. */
+export const vmName = (id: string): string => id.replace(/^sbx_/, '').slice(-6);
+export const vmRuns = (app: Pick<App, 'vms'>, id: string): boolean => !!app.vms?.some((v) => v.id === id);
+
+/* ── reading ──────────────────────────────────────────────────────────────── */
+
+/**
+ * `off`: this control plane has no saved logs. A 404 is asked again, for an older one says it too while a release rolls
+ * out; a 501 is not. `down`: the store, or the way to it, does not answer. `broad`: too much for one question.
+ * `again`: when to ask next, in ms; null: only when someone asks.
+ */
+export type Problem = { kind: 'off' | 'down' | 'busy' | 'broad' | 'failed'; again: number | null; says: string };
+export function problemOf(e: any): Problem {
+  const wait = Number(e?.retryAfter) > 0 ? Math.min(60, Number(e.retryAfter)) * 1000 : 5000;
+  if (e?.status === 404) return { kind: 'off', again: 15_000, says: 'Not available right now. Trying again…' };
+  if (e?.status === 501) return { kind: 'off', again: null, says: 'Not available here.' };
+  if (e?.status === 429) return { kind: 'busy', again: wait, says: 'Too many searches at once. Trying again…' };
+  if (e?.status === 400 && e?.body?.code === 'too_broad') return { kind: 'broad', again: null, says: 'That is too much to search at once. Pick a shorter time.' };
+  if (!e?.status || e.status === 503) return { kind: 'down', again: wait, says: 'Not available right now. Trying again…' };
+  return { kind: 'failed', again: null, says: errText(e) };
+}
+
+/** Reads of saved data that run at once: as many as the API lets an organization have. The others wait their turn here. */
+export const AT_ONCE = 2;
+let running = 0;
+const waiting: Array<() => void> = [];
+async function inTurn<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  if (running < AT_ONCE) running++;
+  // Who is let in takes over the place of the one that is done.
+  else await new Promise<void>((go, no) => {
+    const enter = () => { signal?.removeEventListener('abort', leave); go(); };
+    const leave = () => { waiting.splice(waiting.indexOf(enter), 1); no(signal!.reason); };
+    waiting.push(enter);
+    signal?.addEventListener('abort', leave, { once: true });
+  });
+  try { return await read(); } finally { const next = waiting.shift(); if (next) next(); else running--; }
+}
+const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((go, no) => {
+  const t = setTimeout(go, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); }, { once: true });
+});
+/** One read of saved data, in its turn. An API that is busy or down is asked again after the time it names, `tries`
+ *  times in all; `signal` ends the read, the waiting too. */
+export async function readSaved(api: any, path: string, signal?: AbortSignal, tries = 1): Promise<any> {
+  for (let n = 1; ; n++) {
+    try { return await inTurn(() => api.get(path, { quiet: true, signal }), signal); } catch (e) {
+      const { kind, again } = problemOf(e);
+      if (signal?.aborted || n >= tries || again == null || (kind !== 'busy' && kind !== 'down')) throw e;
+      await pause(again, signal);
+    }
+  }
+}
+
+/** What a download holds at most. */
+export const DOWNLOAD = { lines: 10_000, bytes: 20_000_000 };
+/** The newest lines, page by page, until that is all of them or `most` is reached: `cut` says which limit it was. */
+export async function readBack(ask: (cursor: string | null, limit: number) => Promise<LogPage>, most = DOWNLOAD): Promise<{ lines: LogLine[]; cut: keyof typeof DOWNLOAD | null }> {
+  const lines: LogLine[] = [], have = new Set<string>(), size = new TextEncoder();
+  for (let bytes = 0, cursor: string | null = null; ;) {
+    const page: LogPage = await ask(cursor, Math.min(1000, most.lines - lines.length));
+    for (const l of page.lines) {
+      if (have.has(l.id)) continue;
+      if (lines.length >= most.lines) return { lines, cut: 'lines' };
+      bytes += size.encode(logText([l])).length;
+      if (bytes > most.bytes) return { lines, cut: 'bytes' };
+      have.add(l.id); lines.push(l);
+    }
+    if (!page.older) return { lines, cut: null };
+    if (lines.length >= most.lines) return { lines, cut: 'lines' };
+    cursor = page.older;
+  }
+}
