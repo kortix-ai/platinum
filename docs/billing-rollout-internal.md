@@ -155,9 +155,17 @@ The table is `pricing.gpu_hour_micros` in `BILLING_POLICY` (`apps/api/src/config
 - **Minimum version:** once any GPU price has been above 0, never run a control
   plane older than the one that added `from`. Setting the price to 0 does not
   lift this, because what was already charged is still read. Older code:
+  - prices a `gpu_model` that is a name (`h100`, a host with several boards of
+    one type) at the default;
   - multiplies a `gpu` row's GPU-seconds by the price per hour ($10,800 for $3);
   - leaves the GPU part out of priced segments, in usage and in spend limits;
   - extends an open priced segment and ignores its frozen GPU price.
+- **Required before the first price above 0: an activation guard. Not built.**
+  Today only this page enforces the minimum version. It needs three parts:
+  - the deploy workflow records that the whole fleet can read GPU prices, after
+    its per-node SHA check has passed;
+  - a rate above 0 is refused while that is not recorded;
+  - from then on the workflow refuses to deploy anything below that version.
 - **To stop charging:** append a table of zeros. Open priced segments close at
   that instant, and earlier time still reads at what it was charged.
 - **To go below the minimum version** a data migration has to come first: close

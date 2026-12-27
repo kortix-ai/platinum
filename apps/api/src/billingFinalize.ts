@@ -54,7 +54,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan, computeSettledThroughMs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -669,16 +669,19 @@ export async function finalizeInterval(args: {
   return finalizeOwnedInterval(args);
 }
 
+/** What billing.max_arrears_secs lets the WHOLE interval bill, as the instant each resource stops at. */
+type ArrearsEnd = { computeMs: number; storageMs: number };
+
 /** The interval crosses a GPU price change at `at` and nothing was written: it takes two settlements (billingMeter.ts gpuPriceSpan). */
 class PriceChangeInside extends Error {
-  constructor(readonly at: Date) { super('a GPU price changed inside this interval'); }
+  constructor(readonly at: Date, readonly arrearsEnd: ArrearsEnd) { super('a GPU price changed inside this interval'); }
 }
 
-/** The interval up to a GPU price change, leaving the sandbox as it is, then the rest. */
-async function finalizeAcrossPriceChange(args: IntervalArgs, at: Date): Promise<FinalizeResult> {
-  const before = await finalizeOwnedInterval({ ...args, endAt: at, terminal: false, untilPriceChange: true });
+/** The interval up to a GPU price change, leaving the sandbox as it is, then the rest. Both share one arrears bound. */
+async function finalizeAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: PriceChangeInside): Promise<FinalizeResult> {
+  const before = await finalizeOwnedInterval({ ...args, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
   if (before.deferred) return before; // still owed, whole
-  const rest = await finalizeOwnedInterval(args);
+  const rest = await finalizeOwnedInterval({ ...args, arrearsEnd });
   if (!before.billed) return rest;
   const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
   return {
@@ -694,7 +697,9 @@ async function finalizeAcrossPriceChange(args: IntervalArgs, at: Date): Promise<
   };
 }
 
-async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: boolean }, owned?: OwnedDelete): Promise<FinalizeResult> {
+type PartArgs = IntervalArgs & { untilPriceChange?: boolean; arrearsEnd?: ArrearsEnd };
+
+async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
   const fromArchived = args.fromArchived ?? null;
@@ -929,10 +934,14 @@ async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: b
     // sampler had fallen behind on (prod 2026-10-28: ~54,000 s per archived box).
     const capSecs = catchUpCapSecs(Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS))));
     const span = computeUntil ? gpuPriceSpan(shape, allPrices, computeBaseMs, endMs) : { prices: allPrices, endMs };
-    if (span.endMs < endMs) throw new PriceChangeInside(new Date(span.endMs));
+    // Part of a split interval: bounded where the whole one is, not again from here.
+    const part = args.arrearsEnd;
+    if (span.endMs < endMs) {
+      throw new PriceChangeInside(new Date(span.endMs), part ?? { computeMs: computeBaseMs + capSecs * 1000, storageMs: storageBaseMs + capSecs * 1000 });
+    }
     const { prices } = span;
-    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs, capSecs) : 0;
-    const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs, capSecs) : 0;
+    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, Math.min(endMs, part?.computeMs ?? endMs), capSecs) : 0;
+    const storageSecs = billStorage ? boundedSecs(storageBaseMs, Math.min(endMs, part?.storageMs ?? endMs), capSecs) : 0;
 
     // WHAT THE CLAMP LEFT BEHIND, AND WHICH HALF OF IT CAN STILL BE RECOVERED.
     //
@@ -954,8 +963,10 @@ async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: b
     // Nor on an archive flush: storage stops accruing at endAt, so no later
     // settlement owns anything past it.
     const canDeferStorage = !terminal && !archive && billStorage;
+    // A part goes exactly as far as it billed, however short it is: what is left
+    // is the next part's, or past the bound.
     const newStorageMs = canDeferStorage
-      ? settledThroughMs(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
+      ? (part ? computeSettledThroughMs : settledThroughMs)(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
       : endMs;
     const forgiven =
       (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)
@@ -971,8 +982,10 @@ async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: b
 
     // Advance only the watermarks we actually billed, and only from the value we
     // observed. GREATEST keeps the watermark monotonic if endAt is somehow older.
-    const newCompute = computeSecs > 0 ? endAt.toISOString() : String(wm.billed_txt);
-    const newStorage = storageSecs > 0
+    // A part wholly past the arrears bound bills nothing and still moves on:
+    // those seconds are written off above.
+    const newCompute = computeSecs > 0 || (part && computeUntil && endMs > computeBaseMs) ? endAt.toISOString() : String(wm.billed_txt);
+    const newStorage = storageSecs > 0 || (part && billStorage && !canDeferStorage && endMs > storageBaseMs)
       ? new Date(newStorageMs).toISOString()
       : String(wm.storage_txt ?? wm.billed_txt);
 
@@ -1218,7 +1231,7 @@ async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: b
     result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
   } catch (e) {
     // An owner's transaction is theirs to roll back; they retry through finalizeInterval.
-    if (e instanceof PriceChangeInside && !owned) return finalizeAcrossPriceChange(args, e.at);
+    if (e instanceof PriceChangeInside && !owned) return finalizeAcrossPriceChange(args, e);
     throw e;
   }
   if (!result.settlement) return result;
