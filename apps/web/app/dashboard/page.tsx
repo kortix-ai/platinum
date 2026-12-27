@@ -11,6 +11,8 @@
 
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
+import { GpuCell, GpuPips, NvidiaLogo } from '@/components/gpu';
+import { gpuName, gpuText, gpuTotal } from '@/lib/gpu';
 import { reportPageError } from '@/lib/page-error';
 import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
 import { InlineError } from '@/components/inline-error';
@@ -27,7 +29,7 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './_apps/AppsTab';
+import { AppsTab, OfOrg } from './_apps/AppsTab';
 import { AppsSubnav } from './_apps/across';
 import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
@@ -1505,6 +1507,7 @@ function useApi(onAuthFail) {
         const err = new Error(msg);
         err.status = r.status;
         err.body = body;
+        err.retryAfter = Number(r.headers.get('retry-after')) || undefined;   // seconds
         // A page that reports its own failure (lib/page-error.ts) skips the toast this one already showed.
         err.toasted = toasted;
         throw err;
@@ -2140,6 +2143,8 @@ function Sandboxes({ api, me, authedAt }) {
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
+  // The GPU column: an org with GPU access, or one that still has a GPU sandbox from when it did.
+  const gpuCol = gpuEnabled || data.rows.some(s => s.gpus > 0);
   if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
   // Load templates + secrets once + on org switch. Independent GETs
@@ -2162,6 +2167,22 @@ function Sandboxes({ api, me, authedAt }) {
       .then(r => setVolumes(r?.volumes || []))
       .catch(() => setVolumes([]));
   }, [api, volumesEnabled, spawnOpen]);
+
+  // The GPUs on offer and the org's limits, read on every open of the New-sandbox drawer. undefined = still loading: the
+  // form offers no GPU until both have answered. null = could not be read, and the server alone decides.
+  const [gpuCapacity, setGpuCapacity] = useState(undefined);
+  const [gpuQuota, setGpuQuota] = useState(undefined);
+  const platformAdmin = me?.role === 'admin';   // held to no per-sandbox cap
+  useEffect(() => {
+    if (!gpuEnabled || !spawnOpen) return;
+    let alive = true;
+    setGpuCapacity(undefined); setGpuQuota(undefined);
+    api.get('/v1/gpu/capacity', { quiet: true }).then(r => { if (alive) setGpuCapacity(r); }).catch(() => { if (alive) setGpuCapacity(null); });
+    api.get('/v1/auth/orgs/quota', { quiet: true })
+      .then(q => { if (alive) setGpuQuota({ gpus: q?.pool?.gpus ?? null, perSandbox: platformAdmin ? null : q?.perSandbox ?? null }); })
+      .catch(() => { if (alive) setGpuQuota(null); });
+    return () => { alive = false; };
+  }, [api, authedAt, gpuEnabled, spawnOpen, platformAdmin]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
@@ -2375,6 +2396,8 @@ function Sandboxes({ api, me, authedAt }) {
     runtimes,
     secrets,
     gpuEnabled,
+    gpuCapacity,
+    gpuQuota,
     residentialProxyEnabled,
     volumes: volumesEnabled ? volumes : [],
     volumesEnabled,
@@ -2447,6 +2470,7 @@ function Sandboxes({ api, me, authedAt }) {
             // Merged identity col — sorts by name; nameless units last (￿) so named group.
             h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
+            gpuCol && h(SortTh, { sort, onSort, k: gpuText, label: 'GPU' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
@@ -2456,9 +2480,9 @@ function Sandboxes({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, ...(gpuCol ? [{ w: 80 }] : []), { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: gpuCol ? 9 : 8, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -2505,6 +2529,7 @@ function Sandboxes({ api, me, authedAt }) {
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
                     }, '↻') : null,
                   ),
+                  gpuCol && h('td', null, h(GpuCell, { text: gpuText(s) })),
                   // Template — truncated; full on hover.
                   h('td', { className: 'text-zinc-400 text-[13px] max-w-[190px]' },
                     h('div', { className: 'truncate', title: s.templateName || s.template_name || s.template || '' },
@@ -2805,7 +2830,7 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       chip((s.cpu ?? '—') + ' vCPU'),
       chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
       chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
-      (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+      (s.gpus > 0) ? chip(gpuText(s)) : null,
     )),
     // Volumes: live mounts, with attach/unmount (orgs with Volumes; a cell mounts none)
     volumesEnabled && !isCell ? h(SandboxVolumes, { api, sandbox: s, ui: { Modal, confirm, toast } }) : null,
@@ -4951,7 +4976,7 @@ function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '
     h('div', { className: 'dx-kpi-label truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.75rem', marginTop: '0.5rem' } })
-      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone }, value),
+      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone, style: { '--len': String(value).length } }, value),
     hint && h('div', { className: 'dx-kpi-hint truncate' }, hint));
 }
 
@@ -6712,6 +6737,9 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // Counted server-side from the sandboxes table; no billing event marks a create.
   sbxCreated = Number(usage?.sandboxes_created ?? 0);
   const ready = usage != null;
+  // An org with neither GPU access nor GPU time sees nothing of GPUs.
+  const gpuUse = byEvent['sandbox.uptime/gpu'];
+  const showGpu = !!me?.features?.gpuEnabled || gpuTotal({ units: gpuUse?.units, bySandbox }).seconds > 0;
 
   // Usage — the history chart renders at once (its own fetch); the totals and
   // tables below it fill in from the roll-up, each skeletoned at its final
@@ -6719,6 +6747,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   return h(React.Fragment, null,
     banners,
     tabBar,
+    showGpu && !err && h(GpuUsageCard, { api, authedAt, ready: ready && !!(bySandbox || bySandboxErr), units: gpuUse?.units, micros: gpuUse?.micros || 0, bySandbox }),
     h(UsageHistoryChart, { api, authedAt }),
     err
       ? h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err)
@@ -6727,7 +6756,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' },
+          h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' + (showGpu ? ' dx-kpis-gpu' : '') },
             h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + fmtUsd(total) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
@@ -6736,10 +6765,65 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
-            truncated: !!bySandbox?.truncated, runners: bySandbox?.runners || null,
+            truncated: !!bySandbox?.truncated, runners: bySandbox?.runners || null, showGpu,
           }),
           h(BillingByEventTable, { byEvent: ready ? byEvent : null }),
         ),
+  );
+}
+
+// The org's GPUs over the last 30 days, on top of Usage: what they cost (their hours while GPUs have no price), a bar
+// a day, and how many of the org's limit are in use now. The bars are hours: the series has no cost of its own per
+// resource. Whatever the server does not send yet (hours by day, the limit) is left out.
+function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
+  const [points, setPoints] = useState(null);
+  const [gpus, setGpus] = useState(null);
+  const range = USAGE_RANGES[2];
+  useEffect(() => {
+    let alive = true;
+    setPoints(null); setGpus(null);
+    api.get(`/v1/billing/usage?series=${range.bucket}&since_ms=${Date.now() - range.windowMs}`, { quiet: true })
+      .then(r => { if (alive) setPoints(r?.points || []); }).catch(() => { if (alive) setPoints([]); });
+    api.get('/v1/auth/orgs/quota', { quiet: true }).then(q => { if (alive) setGpus(q?.pool?.gpus || null); }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, authedAt]);
+  // A day the server could not count (null) stays null: no bar, and no "0 GPU-hours" on hover.
+  const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
+    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p.gpu_seconds === null ? null : (p.gpu_seconds || 0) / 3600 })), [points]);
+  const uncounted = (points || []).some(p => p.gpu_seconds === null);
+  const { seconds, partial } = gpuTotal({ units, bySandbox, points });
+  const hours = !ready || !points ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
+  const figure = micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h';
+  const unpriced = seconds > 0 && !(micros > 0);
+  const capped = gpus && gpus.cap > 0;
+  return h('section', { className: 'dx-bcard dx-gpu-card mb-4', 'aria-label': 'GPU usage' },
+    h('div', null,
+      h('h2', { className: 'dx-card-title flex items-center gap-2' }, h(NvidiaLogo, { size: 18 }), 'GPU'),
+      hours == null
+        ? h('span', { className: 'skeleton block', style: { width: 140, height: 40, marginTop: 14 } })
+        : h('div', { className: 'dx-gpu-figure tabular-nums', style: { '--len': figure.length } }, figure),
+      hours != null && h('div', { className: 'dx-gpu-note' },
+        micros > 0 ? `${hours} GPU-hours in 30 days` : 'GPU-hours in 30 days' + (unpriced ? ', price not set' : '')),
+      hours != null && partial && h('div', { className: 'dx-gpu-note' }, bySandbox
+        ? 'GPU time without a price is only known for your 200 costliest sandboxes. There may be more.'
+        : 'Hours per sandbox are unavailable right now. There may be more.'),
+      gpus && h('div', { className: 'dx-gpu-now' },
+        capped && gpus.cap <= 16 && h(GpuPips, { used: gpus.used, cap: gpus.cap }),
+        h('span', { className: 'tabular-nums whitespace-nowrap' }, capped ? `${gpus.used} of ${gpus.cap} in use` : `${gpus.used} in use`))),
+    data.some(d => d.value > 0) && h('div', { className: 'min-w-0' },
+     h('div', { style: { height: 132 }, role: 'img', 'aria-label': 'GPU-hours per day, last 30 days' },
+      h(ResponsiveContainer, { width: '100%', height: '100%' },
+        h(BarChart, { data, margin: { top: 8, right: 0, left: 0, bottom: 0 } },
+          h(XAxis, { hide: true, dataKey: 'label' }),
+          h(Tooltip, {
+            cursor: { fill: ct.cursor },
+            contentStyle: { background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 },
+            labelStyle: { color: ct.ttLabel },
+            formatter: v => [fmtQty(v) + ' GPU-hours', 'GPU'],
+          }),
+          h(Bar, { dataKey: 'value', fill: '#db2777', maxBarSize: 44, isAnimationActive: false })))),
+     uncounted && h('div', { className: 'dx-gpu-note' }, 'Some days could not be counted and show no bar.')),
   );
 }
 
@@ -6748,7 +6832,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 // burned what, not just the org total. Runner VMs (the CI runners) are
 // sandboxes billed like any other; the API marks each with its label and
 // repository and totals them all in `runners`, which the title carries.
-function BillingBySandboxTable({ rows, error = '', truncated = false, runners = null }) {
+function BillingBySandboxTable({ rows, error = '', truncated = false, runners = null, showGpu = false }) {
   const [query, setQuery] = useState('');
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
@@ -6757,6 +6841,8 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
     disk_gb_hours: r.disk_gb_hours || 0,
+    gpu_hours: gpuHoursOf(r),
+    gpu: gpuHoursOf(r) > 0 ? gpuText(r) || gpuName(r.gpu_model) : '',
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
@@ -6769,8 +6855,8 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'Runner label', 'Runner repository', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'Runner label', 'Runner repository', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', ...(showGpu ? ['GPU', 'GPU (GPU-hours)'] : []), 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.runner?.label || '', r.runner?.repo || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, ...(showGpu ? [r.gpu, r.gpu_hours] : []), r.requests, r.cost_usd]));
 
   const body = error
     ? h(UiAlert, { variant: 'destructive' }, error)
@@ -6793,9 +6879,11 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
                     h('tr', null,
                       h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
+                      showGpu && h(SortTh, { sort, onSort, k: 'gpu', label: 'GPU' }),
                       h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'disk_gb_hours', label: 'disk · GiB-h', align: 'right' }),
+                      showGpu && h(SortTh, { sort, onSort, k: 'gpu_hours', label: 'GPU · h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6810,9 +6898,11 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
                             ? h('span', { className: 'inline-flex items-center gap-1.5', title: 'Runner VM · ' + r.runner.label + ' · ' + r.runner.repo },
                                 h('span', { className: 'text-zinc-500' }, Ico.github()), r.runner.repo)
                             : r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
+                        showGpu && h('td', null, h(GpuCell, { text: r.gpu })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        showGpu && h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.gpu ? r.gpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '—'),
                         h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
@@ -6851,6 +6941,7 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
   // Before the generic '/storage' line: snapshot rows are storage rows too.
   { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/gpu',     label: 'GPU compute',       unit: 'GPU-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
   { match: k => k === 'sandbox.residential_proxy/residential_bytes', label: 'Residential proxy', unit: 'GiB', qty: u => u / 1024 ** 3 },
@@ -6872,6 +6963,8 @@ const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
   label: (() => { const ev = String(k).split('/')[0].split('.').pop() || 'Other'; return ev.charAt(0).toUpperCase() + ev.slice(1).replace(/_/g, ' '); })(),
   unit: '', qty: u => u,
 };
+// GPU-hours of one row of the per-sandbox usage; a server without GPU prices sends only the seconds.
+const gpuHoursOf = (r) => r.gpu_hours ?? (r.gpu_seconds || 0) / 3600;
 const fmtQty = (n) => Number(n).toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 1000 ? 1 : 0 });
 
 // Cost by resource — sortable, searchable. Default sort is cost desc.
@@ -9739,8 +9832,9 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
         orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
+      body = h(OfOrg, { org: me.activeOrgId }, body);
     }
   }
   else if (tab === 'workers') {

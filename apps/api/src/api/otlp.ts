@@ -21,9 +21,9 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { discardUnreadBody } from '../drainBody';
 import { rateCheck } from '../rateLimit';
-import type { Sender } from '../telemetry/spans';
 import { telemetryOn } from '../telemetry/store';
 import { maskable, sendTraces } from '../telemetry/traces';
+import { type Known, senders } from './otlpSenders';
 
 export const OTLP_TRACES_PATH = '/v1/otlp/v1/traces';
 
@@ -33,8 +33,6 @@ const VM_RATE = 5, VM_BURST = 20, ORG_RATE = 20, ORG_BURST = 60;
 const READING = 64, READING_ORG = 16, READ_MS = 10_000;
 /** Batches at the telemetry process at a time. Each holds one of the 256 requests this process can have open to anyone. */
 const HANDING = 32, HANDING_ORG = 8;
-/** How long a VM that was deleted can go on sending. */
-const KNOWN_MS = 30_000, KNOWN = 10_000;
 
 /** So many at a time, and of one org. Null, or what to call when one is over. */
 function slots(all: number, ofOrg: number): (org: string) => (() => void) | null {
@@ -49,22 +47,6 @@ function slots(all: number, ofOrg: number): (org: string) => (() => void) | null
 }
 const reading = slots(READING, READING_ORG), handing = slots(HANDING, HANDING_ORG);
 
-/** `null` secrets: one of them cannot be read, or there are too many to look for. */
-type Known = Omit<Sender, 'secrets'> & { secrets: string[] | null };
-const known = new Map<string, { at: number; sender: Promise<Known | null> }>();
-
-/** Whose VM a row of app_vms is, by our database alone. Only ids we signed come here, so what is asked for is bounded by what exists. */
-function senderOf(vmId: string): Promise<Known | null> {
-  const was = known.get(vmId), now = Date.now();
-  if (was && now - was.at < KNOWN_MS) return was.sender;
-  known.delete(vmId);
-  if (known.size >= KNOWN) known.delete(known.keys().next().value!);
-  const sender = lookUp(vmId);
-  known.set(vmId, { at: now, sender });
-  sender.catch(() => { if (known.get(vmId)?.sender === sender) known.delete(vmId); });
-  return sender;
-}
-
 async function lookUp(vmId: string): Promise<Known | null> {
   const [r] = await db.select({
     orgId: apps.orgId, appId: apps.id, sandboxId: sandboxes.id, release: appDeployments.seq,
@@ -78,6 +60,7 @@ async function lookUp(vmId: string): Promise<Known | null> {
   const { d, ...sender } = r, secrets = releaseSecrets(d);
   return { ...sender, secrets: secrets && maskable(secrets) ? [...new Set(secrets)] : null };
 }
+const known = senders(lookUp);
 
 /** The body, or why there is none. It is never held past MAX_SENT, nor waited for past READ_MS. */
 async function bodyOf(req: Request): Promise<Uint8Array | 413 | 408> {
@@ -119,6 +102,9 @@ function refused(format: Format, status: number, why: string, againS?: number): 
   return answer(format, status, () => Buffer.concat([Buffer.from([8, code]), text(2, why)]), { code, message: why }, againS ? { 'retry-after': String(againS) } : {});
 }
 
+/** Seconds to wait where it is over in a moment. Not all of them come after the same one. */
+const soon = () => 1 + Math.floor(5 * Math.random());
+
 async function take(req: Request): Promise<Response> {
   const format = FORMATS[(req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()];
   const no = (status: number, why: string, againS?: number) => refused(format ?? 'json', status, why, againS);
@@ -130,8 +116,10 @@ async function take(req: Request): Promise<Response> {
   const encoding = (req.headers.get('content-encoding') ?? 'identity').trim().toLowerCase();
   if (encoding !== 'gzip' && encoding !== 'identity') return no(415, 'a batch can be packed with gzip only');
 
+  const asked = known.of(vmId);
+  if (!asked) return no(503, 'too many VMs begin to send at the moment', soon());
   let from: Known | null;
-  try { from = await senderOf(vmId); } catch { return no(503, 'traces cannot be taken at the moment', 10); }
+  try { from = await asked; } catch { return no(503, 'traces cannot be taken at the moment', 10); }
   if (!from || !appsEnabled(from.orgId)) return no(401, 'the VM this trace token is of is gone');
   if (!from.secrets) return no(403, 'the secrets of this app cannot be looked for in its traces: one cannot be read, or there are more than 500');
   const org = rateCheck(`otlp-org:${from.orgId}`, ORG_RATE, ORG_BURST);
@@ -148,7 +136,7 @@ async function take(req: Request): Promise<Response> {
   if (!hand) return no(429, 'too many batches at a time', 1);
   try {
     const r = await sendTraces({ ...from, secrets: from.secrets, format, gzip: encoding === 'gzip' }, body);
-    if ('refused' in r) return no(r.refused, r.why, r.refused === 429 ? 2 : r.refused === 503 ? 10 : undefined);
+    if ('refused' in r) return no(r.refused, r.why, r.refused === 429 ? 2 : r.refused !== 503 ? undefined : r.soon ? soon() : 10);
     return taken(format, r.rejected, r.why);
   } finally { hand(); }
 }

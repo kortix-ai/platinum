@@ -23,6 +23,7 @@ Open these paths between the machines:
 | Host | Control plane | 443 | Install, registration and heartbeats |
 | Host | Control plane | 5432 | Postgres, read by the edge proxy |
 | Host | Control plane | 9000 | The bundled object store, if you run it |
+| Host | Control plane | 7600, 7601 | [Drives](object-storage.md#run-drives) |
 | Control plane | Host | 18048 | Exec, files and terminals |
 | Control plane | Host | 80 | Preview traffic, through the edge proxy |
 
@@ -31,7 +32,7 @@ Open these paths between the machines:
 The one-command install prints an install command. To mint another, run the installer again, or call the admin API with `ADMIN_TOKEN` from `.env`:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/admin/hosts/bootstrap-tokens \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \

@@ -22,6 +22,7 @@ import { err } from '../apiError';
 import { cellRuntimeEnabled, inlineStatefulEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
+import { gpuTemplateListedSql } from '../gpu';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { COUNTS_IN_TEMPLATE_LIMIT, REBUILD_BACKOFF_MS, markRebuilt, rebuildOf, rebuildRefused, rebuildWaits, type Rebuild } from '../contractRebuild';
@@ -47,6 +48,7 @@ import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, capture
 export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
+import { gitTokenField } from '../gitToken';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
@@ -1135,7 +1137,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     const runners = adminCrossOrg || cellRuntimeEnabled(auth.orgId)
       ? sqlExpr`true`
       : sqlExpr`NOT (org_id IS NULL AND name IN (${sqlExpr.join(cellTemplateAllowlist().map((n) => sqlExpr`${n}`), sqlExpr`, `)}))`;
-    const visible = sqlExpr`${scope} AND ${runners} AND state <> 'deprecated'`;
+    // The global GPU templates only to an org with GPU access.
+    const gpuOnes = adminCrossOrg ? sqlExpr`true` : gpuTemplateListedSql(auth.orgId);
+    const visible = sqlExpr`${scope} AND ${runners} AND ${gpuOnes} AND state <> 'deprecated'`;
     const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
     // A plain list (no limit, offset or paginated) is every template the org can see: it is what
     // `client.templates.list()` in both SDKs, MCP template_list, `pt template ls`, `pt sandbox create`'s default
@@ -1753,7 +1757,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       // Private-repo access token — travels the authenticated internal build
       // channel to the host, injected as x-access-token into the clone. Not
       // persisted on the template row; redacted from build logs on the host.
-      token:           z.string().min(1).max(512).optional(),
+      token:           gitTokenField().optional(),
       size_mb:         z.number().int().min(128).max(512000).default(8192),
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),

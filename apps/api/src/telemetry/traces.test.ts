@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { DAY } from './limits';
 import type { SpanRow } from './rows';
+import { keptTo } from './sampling';
 import { Refused } from './spool';
 import { type From, type Outcome, maskable, takeTraces, turns } from './traces';
 
@@ -10,10 +11,12 @@ const FROM: From = { orgId: 'org_1', appId: 'app_1', sandboxId: 'sbx_1', release
 const spans = (n: number, at = Date.now()) => Buffer.from(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: Array.from({ length: n }, (_, i) => (
   { traceId: 'a'.repeat(32), spanId: (i + 1).toString(16).padStart(16, '0'), name: 'GET /', kind: 2, startTimeUnixNano: `${at}000000`, endTimeUnixNano: `${at}000000` })) }] }] }));
 
+/** What the usage table was told was left out on purpose. */
+let told: unknown[] = [];
 /** Hands one batch to the route takeTraces() registers, with `accept` in the place of the process's. */
 async function taken(batch: Uint8Array, accept: (rows: readonly SpanRow[]) => Promise<number>, from: Partial<From> = {}, left = { ...DAY.spans.app, by: 'app_day' }): Promise<Outcome> {
   let call!: (c: any) => any, most = 0;
-  takeTraces({ route: (_name: string, maxBytes: number, f: any) => { call = f; most = maxBytes; }, accept: (_kind: string, rows: any) => accept(rows), dayLeft: () => left } as any);
+  takeTraces({ route: (_name: string, maxBytes: number, f: any) => { call = f; most = maxBytes; }, accept: (_kind: string, rows: any) => accept(rows), dayLeft: () => left, leftOut: (...x: unknown[]) => { told.push(x); } } as any);
   const head = Buffer.from(JSON.stringify({ ...FROM, ...from })), size = Buffer.alloc(4);
   size.writeUInt32BE(head.length);
   // As it comes off a socket: a view into a larger buffer, that does not begin at a multiple of 4.
@@ -33,18 +36,35 @@ test('rows are the sender\'s, and what was kept and what was not add up', async 
 test('a process that takes nothing now is one to come back to, a full one is not, and a broken batch is neither', async () => {
   const refuses = (reason: ConstructorParameters<typeof Refused>[0]) => taken(spans(4), async () => { throw new Refused(reason); });
   for (const r of ['starting', 'stopping'] as const) expect(await refuses(r)).toMatchObject({ refused: 503 });
-  for (const r of ['memory', 'spool_full', 'disk'] as const) expect(await refuses(r)).toMatchObject({ kept: 0, rejected: 4 });
+  // Its memory is free again in a moment: sooner than a process that starts is there.
+  expect(await refuses('memory')).toEqual({ refused: 503, soon: true, why: expect.any(String) });
+  for (const r of ['spool_full', 'org_full'] as const) expect(await refuses(r)).toMatchObject({ kept: 0, rejected: 4 });
   expect(await taken(Buffer.from('{'), async () => 0)).toMatchObject({ refused: 400 });
   expect(await taken(gzipSync(Buffer.alloc(9_000_000)), async () => 0, { gzip: true })).toMatchObject({ refused: 413 });
 });
 
-test('of an app far ahead of its day a trace in so many is kept, and its rows say so; nothing is called rejected', async () => {
+test('of an app far ahead of its day a trace in so many is kept, and its rows say so; the others are counted and not called rejected', async () => {
   const spent = { rows: 1, bytes: 1, by: 'app_day' }, stored: SpanRow[] = [], keep = async (r: readonly SpanRow[]) => { stored.push(...r); return r.length; };
-  // Every span of spans() is of one trace, whose id ends in aaaaaaaa: 0xaa is not a multiple of 128.
+  const ofTrace = (id: string) => Buffer.from(spans(3).toString().replaceAll('a'.repeat(32), id));
+  const lucky = Array.from({ length: 2_000 }, (_, i) => (i + 1).toString(16).padStart(32, '0')).find((t) => keptTo(t) === 128)!;
+  told = [];
+  // The sender is told that all went well, or it would send them again.
   expect(await taken(spans(3), keep, {}, spent)).toEqual({ kept: 0, rejected: 0, why: '' });
-  const lucky = Buffer.from(spans(3).toString().replaceAll('a'.repeat(32), `${'a'.repeat(30)}80`));
-  expect(await taken(lucky, keep, {}, spent)).toEqual({ kept: 3, rejected: 0, why: '' });
-  expect(stored.map((r) => r.one_of)).toEqual([128, 128, 128]);
+  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3]]);
+  told = [];
+  expect(await taken(ofTrace(lucky), keep, {}, spent)).toEqual({ kept: 3, rejected: 0, why: '' });
+  expect([stored.map((r) => r.one_of), told]).toEqual([[128, 128, 128], []]);
+  // A batch the sender brings again is counted when it is taken, not each time.
+  const both = Buffer.from(JSON.stringify({ resourceSpans: [spans(3), ofTrace(lucky)].flatMap((b) => JSON.parse(b.toString()).resourceSpans) }));
+  for (const r of ['starting', 'stopping', 'memory'] as const) expect([r, await taken(both, async () => { throw new Refused(r); }, {}, spent), told]).toEqual([r, expect.objectContaining({ refused: 503 }), []]);
+  // One that is not kept for good does not come again: those that were not chosen are counted now, apart from the others.
+  for (const r of ['spool_full', 'org_full'] as const) {
+    expect(await taken(both, async () => { throw new Refused(r); }, {}, spent)).toMatchObject({ kept: 0, rejected: 3 });
+    expect([r, told]).toEqual([r, [['spans', 'org_1', 'app_1', 'sampled_128', 3]]]);
+    told = [];
+  }
+  expect(await taken(both, keep, {}, spent)).toMatchObject({ kept: 3 });
+  expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3]]);
 });
 
 test('orgs take turns, so one with a full queue holds up another by one batch', async () => {

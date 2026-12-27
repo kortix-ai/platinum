@@ -65,6 +65,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
+import { GPU_BOOT_OPS } from '../gpu';
 import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -750,6 +751,9 @@ const HeartbeatBody = z.object({
   volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
   volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
+  // The agent reaps the VM its beat reported and no later one, and syncs a GPU guest first
+  // (host-agent staleReapWireVersion). Sent on every beat; absent = an older agent. Read off the beat, not stored.
+  staleReapV: z.number().int().min(0).max(1000).optional(),
   // The agent honours sandbox.stop keepForkMemory (host stop_discard_memory.go). Sent on every
   // beat, so absent = an older agent; verify/giga browsers.pause_keeps_tabs reads it.
   forkKeepMemoryV: z.number().int().min(0).max(1000).optional(),
@@ -2303,7 +2307,12 @@ const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(
 // VM the control plane now records as running. Ids are unnested rather than
 // matched against sandboxes, so a row that was deleted or moved to another host
 // is still answered.
-async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
+//
+// Nor is one with GPUs that is down and has no boot or teardown left to run here: a VM it still has is that of a boot
+// nobody waits for any more, on GPUs nobody counts (orgPool.ts orgGpusHeld). A sandbox with GPUs never hot-pauses
+// (sandboxStopAdmission.ts), so none is meant to be there; without GPUs a stopped one may be hot-paused. Its disk is
+// kept and it can start again at any moment, so only an agent with staleReapV (reapsStoppedGpus) is told.
+async function staleAmong(hostId: string, owned: string[], reapsStoppedGpus: boolean): Promise<string[]> {
   const arrLit = `{${owned.join(',')}}`;
   // failed-start is NOT live: the host already gave up on that VM (or the
   // phantom reaper marked it). Treating it as live kept a kernel-panicked
@@ -2321,7 +2330,11 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
                         WHERE s.id = o.id
                           AND s.host_id = ${hostId}
                           AND s.deleted_at IS NULL
-                          AND s.state NOT IN ('deleted', 'failed-start'))
+                          AND s.state NOT IN ('deleted', 'failed-start')
+                          AND NOT (${reapsStoppedGpus}::boolean AND s.gpus > 0 AND s.state IN ('stopped', 'archiving', 'archived') AND NOT EXISTS (
+                            SELECT 1 FROM ${hostCommands} hc
+                             WHERE hc.sandbox_id = s.id AND hc.host_id = ${hostId} AND hc.finished_at IS NULL
+                               AND hc.op IN ${STALE_DEFER_OPS_SQL})))
   `) as any[];
   const booting = rows.filter(r => r.booting === true).map(r => String(r.id));
   if (booting.length) {
@@ -2331,9 +2344,6 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   const stale = new Set(rows.filter(r => r.booting !== true).map(r => String(r.id)));
   return owned.filter(sid => stale.has(sid));
 }
-
-// What boots a sandbox with GPUs (gpu.ts refuses the other boots).
-const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
 
 /**
  * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
@@ -2345,7 +2355,7 @@ const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume
 async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
   const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
   for (const r of claimed) {
-    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.includes(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
     delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
   }
   if (!boots.size) return claimed;
@@ -3486,7 +3496,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const owned = body.ownedSandboxes.slice(0, 2000)
         .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
       if (owned.length) {
-        stale = await staleAmong(id, owned);
+        stale = await staleAmong(id, owned, (body.staleReapV ?? 0) >= 1);
       }
     }
     // Inverse direction: reap PHANTOMS — sandboxes the DB thinks are running
@@ -5010,6 +5020,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? body.sandboxStateUpdate.sandboxId : null;
     const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
+    let countWriteOff: (() => void) | undefined;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5032,6 +5043,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
       primed = undefined;         // and its own prime
+      countWriteOff = undefined;  // and its own settlement
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -5493,7 +5505,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // makes this a no-op), and a 'failed-start' box is not terminal — it can
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
-            const { finalizeInterval, isComputeState, noteDeferredSettlement } = await import('../billingFinalize');
+            const { finalizeInterval, isComputeState, noteDeferredSettlement, noteWriteOff } = await import('../billingFinalize');
             // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
             // straight revenue hole: the residual was metered by a promise nobody
             // waited on, whose result nobody read, and which charged nothing at
@@ -5514,6 +5526,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 terminal: false,
                 tx,
               });
+              countWriteOff = () => noteWriteOff(flush);
               // The stop commits either way — it must, or the box wedges in
               // 'stopping' — so a deferral here is the residual of every stop on
               // the fleet going unbilled while the guard is broken. It said
@@ -5662,8 +5675,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
     }).then(
-      // Committed: the prime may store. Rolled back: it stores nothing.
-      (v) => { settlePrime?.(primed); return v; },
+      // Committed: the prime may store, what the stop wrote off counts. Rolled back: neither.
+      (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
     );
     // A branch above that never ran the transaction settles with nothing.

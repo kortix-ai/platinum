@@ -55,6 +55,32 @@ dbTest('saving one plain variable keeps every secret the client could not send b
   expect((await call('PATCH', `/${a.body.id}`, { runtime_env: { NOPE: { keep: true } } })).body.code).toBe('env_key_not_stored');
 });
 
+dbTest('an app and the list leave its alert settings to their own route', async () => {
+  const a = await call('POST', '/', { slug: uniq(), port: 80 });
+  const list = await call('GET', '/');
+  for (const x of [a.body, (await call('GET', `/${a.body.id}`)).body, list.body.find((r: any) => r.id === a.body.id)]) {
+    expect(x.id).toBe(a.body.id);
+    expect(x).not.toHaveProperty('alerts');
+  }
+});
+
+dbTest('no answer shows what an app keeps for previews: its variables for them, or what a preview is of', async () => {
+  const { id } = (await call('POST', '/', { slug: uniq(), port: 80 })).body;
+  try {
+    const parent = { previews: pg.json({ on_since: null, repo: { repositoryId: 700, installationId: 90 }, runtime_env: { KEY: { value: 'plain' } } }) };
+    for (const kept of [parent, { previews: null, preview_of: 'app_parent', preview_repository: 700, preview_number: 12 }]) {
+      await pg`UPDATE apps SET ${pg(kept)} WHERE id = ${id}`;
+      const list = (await call('GET', '/')).body;
+      for (const x of [(await call('GET', `/${id}`)).body, list.find((r: any) => r.id === id), (await call('PATCH', `/${id}`, { name: 'n' })).body]) {
+        expect(x.id).toBe(id);
+        expect(Object.keys(x).filter((k) => /preview/i.test(k))).toEqual([]);
+      }
+    }
+  } finally {
+    await pg`DELETE FROM apps WHERE id = ${id}`;
+  }
+});
+
 dbTest('a 63-character slug is accepted and names a template the build accepts; a longer or dash-ended one is refused', async () => {
   const slug = `${uniq()}-`.padEnd(63, 'x');
   const a = await call('POST', '/', { slug, port: 80 });

@@ -202,7 +202,7 @@ dbTest('two live claimants route nowhere, however many VMs one of them has; a VM
   await pg!`DROP INDEX apps_live_slug_uniq`;
   const extra: string[] = [];
   try {
-    await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+    await pg!`UPDATE apps SET deleted_at = NULL, current_deployment_id = 'dpl_x' WHERE id = ${ATTACKER.app}`;
     const [tpl] = made.tpls, [host] = made.hosts;
     await pg!`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) VALUES (${`avm_a0_${P}`}, ${ATTACKER.app}, 'dpl_x', ${ATTACKER.sbx}, 'serving')`;
     for (let i = 1; i < 45; i++) {
@@ -213,7 +213,7 @@ dbTest('two live claimants route nowhere, however many VMs one of them has; a VM
     await Bun.sleep(1100);
     expect((await resolveViaCP()).refused?.status).toBe(404);
 
-    // One of them with nothing that runs is no claimant.
+    // One of them with nothing that runs is no claimant, though a release of it is live.
     await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ANY(${[ATTACKER.sbx, ...extra]})`;
     await Bun.sleep(1100);
     expect((await resolveViaCP()).hint.orgId).toBe(VICTIM.org);
@@ -225,7 +225,7 @@ dbTest('two live claimants route nowhere, however many VMs one of them has; a VM
     await Bun.sleep(1100);
     expect((await resolveViaCP()).refused?.status).toBe(404);
   } finally {
-    await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
+    await pg!`UPDATE apps SET deleted_at = now(), current_deployment_id = NULL WHERE id = ${ATTACKER.app}`;
     await pg!`UPDATE apps SET current_sandbox_id = ${VICTIM.sbx} WHERE id = ${VICTIM.app}`;
     await pg!`DELETE FROM app_vms WHERE app_id = ${ATTACKER.app}`;
     await pg!`CREATE UNIQUE INDEX apps_live_slug_uniq ON apps (lower(slug)) WHERE deleted_at IS NULL`;
