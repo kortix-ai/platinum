@@ -21,6 +21,8 @@ MARKERS = (
     "Lines over time",
     "Show only the logs",
     "Nothing is kept that this release printed.",
+    "No traces received.",
+    "No samples in this time.",
 )
 
 

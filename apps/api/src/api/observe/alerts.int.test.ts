@@ -49,10 +49,12 @@ const stored = async (id: string) => (await pg`SELECT alerts FROM apps WHERE id 
 
 const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'no_data', since: null, value: null };
 
-dbTest('an app nobody touched: both alerts on, nothing fired, nothing stored', async () => {
+const OFF = (kind: string, threshold: number) => ({ ...DOWN, kind, on: false, threshold, unit: '%', for_minutes: 10, state: 'off' });
+
+dbTest('an app nobody touched: down and deploy failed on, CPU and disk off, nothing fired, nothing stored', async () => {
   const id = await app();
   expect(await call('GET', `/${id}/alerts`)).toEqual({ status: 200, body: {
-    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }], events: [], channels: { email: false, webhook: false },
+    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }, OFF('cpu', 90), OFF('disk', 80)], events: [], channels: { email: false, webhook: false },
   } });
   expect(await stored(id)).toEqual({});
 });
@@ -115,7 +117,7 @@ dbTest('what is firing shows since when, and the last events come newest first',
   const { alerts, events } = (await call('GET', `/${id}/alerts`)).body;
   expect(alerts[0]).toMatchObject({ kind: 'app_down', state: 'firing', since: events[0].fired_at });
   expect(events).toHaveLength(50);
-  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused' });
+  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused', notices: [] });
   expect(events[1].ref).toBe(`dpl_${id}_0`);
 });
 

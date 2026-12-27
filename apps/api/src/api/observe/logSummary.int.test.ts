@@ -131,8 +131,9 @@ storeTest('an answer names at most 100 such times: past that the closest are one
   const at = Array.from({ length: 130 }, (_, i) => start + (2 * Math.min(i, 40) + 5 * Math.max(0, i - 40)) * MIN);
   await on.store.insert('usage', at.map((ms, row) => ({ org_id: on.orgs[0]!, app_id: app, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 1, bytes: 9, writer: 'w', flush: 1, row })));
   const { missing } = await summary(app, { since: iso(start - HOUR) });
-  expect(missing).toEqual([...at.slice(0, 10).map((ms) => [ms, ms]), [at[10]!, at[40]!], ...at.slice(41).map((ms) => [ms, ms])].map(([a, b]) => ({ since: iso(a!), until: iso(b! + MIN) })));
-  expect(missing).toHaveLength(100);
+  // One is kept for what is not stored yet.
+  expect(missing).toEqual([...at.slice(0, 9).map((ms) => [ms, ms]), [at[9]!, at[40]!], ...at.slice(41).map((ms) => [ms, ms])].map(([a, b]) => ({ since: iso(a!), until: iso(b! + MIN) })));
+  expect(missing).toHaveLength(99);
 });
 
 storeTest('it counts what the search finds with the same filters, and names the other VMs too', async () => {

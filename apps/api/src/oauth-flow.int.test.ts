@@ -14,6 +14,7 @@ let server: ReturnType<typeof Bun.serve> | undefined;
 let auth: any;
 let authenticateRequest: typeof import('./auth')['authenticateRequest'];
 let MCP_OAUTH_SCOPES: readonly string[];
+let purgeExpiredTokens: typeof import('./auth/tokenPurge')['purgeExpiredTokens'];
 
 function cookieHeader(headers: Headers): string {
   const values = typeof (headers as any).getSetCookie === 'function'
@@ -46,6 +47,7 @@ beforeAll(async () => {
   ({ auth } = await import('./auth/index'));
   ({ authenticateRequest } = await import('./auth'));
   ({ MCP_OAUTH_SCOPES } = await import('./oauth'));
+  ({ purgeExpiredTokens } = await import('./auth/tokenPurge'));
   server = late.serve((req) => auth.handler(req));
 });
 
@@ -285,16 +287,31 @@ describe('agent OAuth flow', () => {
     expect(ctx?.scopes).toEqual(expect.arrayContaining(['sandboxes:write', 'volumes:write', 'browsers:write']));
 
     // The connector's next access token, 15 minutes on.
-    const refreshed = await request('/oauth2/token', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token', client_id: clientId, refresh_token: tokens.refresh_token, resource,
-      }),
-    });
-    expect(refreshed.status).toBe(200);
-    const next = await refreshed.json() as any;
+    const refresh = async (refresh_token: string) => {
+      const res = await request('/oauth2/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', client_id: clientId, refresh_token, resource }),
+      });
+      return { status: res.status, ...await res.json() as any };
+    };
+    const next = await refresh(tokens.refresh_token);
+    expect(next.status).toBe(200);
     expect(next.access_token).not.toBe(tokens.access_token);
     expect((await authenticateRequest(`Bearer ${next.access_token}`, undefined, mcpRequest(next.access_token)))?.orgId).toBe(ctx?.orgId);
+
+    // Two months on, the used token's row goes (auth/tokenPurge.ts). Whoever still sends it gets the answer of
+    // before, and the connector stays signed in.
+    await pg`UPDATE bauth_oauth_refresh_token SET expires_at = now() - interval '31 days' WHERE client_id = ${clientId} AND revoked IS NOT NULL`;
+    expect(await refresh(tokens.refresh_token)).toMatchObject({ status: 400, error: 'invalid_grant' });
+    await purgeExpiredTokens();
+    expect([...await pg`SELECT revoked FROM bauth_oauth_refresh_token WHERE client_id = ${clientId}`]).toEqual([{ revoked: null }]);
+    expect(await refresh(tokens.refresh_token)).toMatchObject({ status: 400, error: 'invalid_grant' });
+    const last = await refresh(next.refresh_token);
+    expect(last.status).toBe(200);
+    // A used one that has not expired is noticed as ever, and ends the sign-in.
+    await purgeExpiredTokens();
+    expect((await refresh(next.refresh_token)).status).toBe(400);
+    expect(await refresh(last.refresh_token)).toMatchObject({ status: 400, error: 'invalid_grant' });
   });
 });

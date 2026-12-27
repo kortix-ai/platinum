@@ -349,6 +349,11 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/platinum/data/builds/invm-agent
     fi
+    # The new agent, under a name nothing runs: /tmp/pt-staging is gone by the
+    # time it is swapped in (agent-binary, below).
+    # -- BEGIN agent-staged --
+    sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/.host-agent.new
+    # -- END agent-staged --
     # Static RX-stall keepalive — template builds bake it into every rootfs
     # (template-from-docker.sh), freeing the keepalive from its python3
     # dependency. Optional: older bundles don't carry it.
@@ -845,9 +850,7 @@ for H in "${HOSTS[@]}"; do
     # tree under /opt/platinum. Only now, with every gate above passed and what it
     # needs in place: the unit has Restart=always, so a binary put here earlier is
     # what runs after any crash, also on a host whose roll stopped halfway.
-    if [ -s /tmp/pt-staging/dist/host-agent ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
-    fi
+    sudo mv -f /usr/local/bin/.host-agent.new /usr/local/bin/host-agent
     # -- END agent-binary --
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is

@@ -6,7 +6,7 @@ import { appDeployments } from '../../apps/schema';
 import { type AppRow, served } from '../../apps/state';
 import { bucketMs } from '../../telemetry/requests';
 import { query } from '../../telemetry/store';
-import { type Missing, cappedOf, leftOut, missingOf } from './missing';
+import { type Missing, cappedOf, lacking } from './missing';
 import { ReleaseZ, VmZ, isoOf, keptSince } from './params';
 import { inTime, observe } from './read';
 
@@ -35,6 +35,8 @@ export type AppRequests = {
   releases: Array<{ number: number; id: string; at: string }>;
   /** When some requests were not counted, the oldest first: a step there has too few, and one of zeros says nothing. Outside of these a zero is a zero. */
   missing: Missing[];
+  /** Rows of the region were lost, last then, and nobody knows whose: any count of a time before it can be too low. Null: none were. */
+  uncertain_before: string | null;
   /** Requests of the app that were served and not counted, each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on. */
   capped: Array<{ since: string; until: string; requests: number }>;
 };
@@ -60,9 +62,9 @@ export function percentile(counts: Map<number, number>, part: number): number | 
 async function requests(app: AppRow, p: z.infer<typeof Asked>, signal: AbortSignal): Promise<AppRequests> {
   const now = Date.now(), { step, from, count } = stepsOf(p.range, Math.floor(now / 1000)), since = Math.max(from * 1000, keptSince('metrics', now));
   const time = AbortSignal.timeout(READ_MS), by = AbortSignal.any([signal, time]), range = { app: app.id, since: new Date(since), until: new Date(now + MIN * 1000) };
-  const [rows, left, releases] = await inTime(time, signal, async () => [
+  const [rows, { left, missing, uncertain_before }, releases] = await inTime(time, signal, async () => [
     await query<Step>(app.orgId, 'requests_by_time', { ...range, step, vm: p.vm ?? '', release: p.release ?? 0 }, { signal: by }),
-    await leftOut(app, 'requests', range, by),
+    await lacking(app, 'requests', { since: range.since, until: new Date(now) }, by),
     await wentLive(app.id, since, now),
   ] as const);
   const at = new Map(rows.map((r) => [r.t_s, r])), all = new Map<number, number>();
@@ -81,7 +83,7 @@ async function requests(app: AppRow, p: z.infer<typeof Asked>, signal: AbortSign
     from: isoOf(from * 1000), to: isoOf(now), step_s: step, points,
     total: { requests: sum((x) => x.requests), errors: sum((x) => x.s5 + x.no_answer), p95_ms: percentile(all, 0.95) },
     releases,
-    missing: missingOf(left, { since: range.since, until: new Date(now) }),
+    missing, uncertain_before,
     capped: cappedOf(left, since).map(({ left_out, ...time }) => ({ ...time, requests: left_out })),
   };
 }
