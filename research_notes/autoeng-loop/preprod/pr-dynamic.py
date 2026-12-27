@@ -237,7 +237,7 @@ WEB_INPUTS = ("apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts"
 # Sources a light check reads or runs (verify/giga checks_ptxp_housekeeping.py runs ptxp's own pace.sh, rebuildable.sh
 # and cleanup.sh in a box). 2026-12-11: without them every light proof from 24b6b1ce7 (#3979) failed
 # ptxp.housekeeping.* with "pace.sh is not in .../ptxp/crates/ptxp/src", the release gate and every PR lane alike.
-CHECK_SOURCES = ("ptxp/crates/ptxp/src", "hosts/host-agent")
+CHECK_SOURCES = ("ptxp/crates/ptxp/src", "hosts/host-agent", "infra/templates")
 PR_RUNS = "/var/lib/giga-pr/runs"
 
 
@@ -263,7 +263,7 @@ if [ ! -f $G/giga.py ]{restage}; then rm -rf $T.stage && mkdir -p $T.stage && ta
   rm -rf $T && mkdir -p $T/verify && mv $T.stage/verify/giga $G && mv $T.stage/verify/compat $G/compat
   [ ! -d $T.stage/packages ] || mv $T.stage/packages $T/packages
   [ ! -d $T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || true
-  for d in apps docs skills ptxp reports hosts; do [ ! -e $T.stage/$d ] || mv $T.stage/$d $T/$d; done
+  for d in apps docs skills ptxp reports hosts infra; do [ ! -e $T.stage/$d ] || mv $T.stage/$d $T/$d; done
   rm -rf $T.stage; else cat > /dev/null; fi
 """ + (f"""cp /etc/{owner}/targets.json $G/targets.json && chown -R {owner}:{owner} $T && chmod -R go-rwx $T"""
        if owner else "cp -p /opt/giga/targets.json $G/targets.json")

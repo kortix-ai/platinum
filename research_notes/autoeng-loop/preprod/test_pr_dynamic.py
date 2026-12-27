@@ -736,9 +736,9 @@ class StageGigaWebInputs(unittest.TestCase):
         with patch.object(prd, "run", side_effect=fake_run), patch.object(prd.subprocess, "run", side_effect=fake_sub):
             prd.stage_giga(SHA, base="/tmp/x", owner="giga-pr")
         paths = archived[0][archived[0].index(SHA) + 1:]
-        for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience"):
+        for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience", "infra/templates"):
             self.assertIn(w, paths)
-        self.assertIn("for d in apps docs skills ptxp reports hosts; do", scripts[0])
+        self.assertIn("for d in apps docs skills ptxp reports hosts infra; do", scripts[0])
 
 
 class RelevantRoundsAtOnce(unittest.TestCase):
