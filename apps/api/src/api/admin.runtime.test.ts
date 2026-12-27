@@ -34,3 +34,8 @@ test('runtimeUnit names the systemd unit from the cgroup, and null outside one',
   expect(runtimeUnit('0::/pt-work\n')).toBeNull();
   expect(runtimeUnit('')).toBeNull();
 });
+
+test('without a telemetry store it says off, and nothing more', async () => {
+  delete process.env.PT_TELEMETRY_READ_URL;
+  expect((await (await adminRoute.request('/runtime')).json() as any).telemetry).toEqual({ on: false });
+});

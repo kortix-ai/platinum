@@ -1,0 +1,125 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-file-bound",
+  "pr": 5048,
+  "commit": "e6c60be34a8bd3852f21c0bab1cd8ae8546642e9",
+  "claim": "An app's log no longer fills its VM's disk: 32 MiB of it stay, and an app that floods with 20 MiB/s has at most 228 MiB on the disk and loses no write.",
+  "metrics": [
+    {
+      "name": "disk taken by an app's log after 200 MiB of lines, Debian slim",
+      "unit": "MiB",
+      "before": 200.0,
+      "after": 32.0,
+      "n": 1,
+      "where": "local",
+      "source": "container of debian:trixie-slim: 2097200 lines of 100 bytes in /var/log/pt-app.log, stat -c '%s %b' before and after one logTrimTick() with the shipped limits: 409616 then 65544 blocks of 512 bytes, length 209720000 both times"
+    },
+    {
+      "name": "most disk an app's log took in a flood of 20 MiB/s for 40 s, Debian app in a VM of the Apps rig",
+      "unit": "MiB",
+      "after": 193.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.log_file_bounded,apps.choose_vm, run 20261227T015858-8ba8a6, the app's own stat of its log every 50 ms"
+    },
+    {
+      "name": "the same, Alpine app",
+      "unit": "MiB",
+      "after": 228.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.log_file_bounded,apps.choose_vm, run 20261227T015858-8ba8a6, the app's own stat of its log every 50 ms"
+    },
+    {
+      "name": "writes that failed in those floods, both apps",
+      "unit": "writes",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.log_file_bounded,apps.choose_vm, run 20261227T015858-8ba8a6, counted by the app"
+    },
+    {
+      "name": "control-plane CPU of one round, every 8 s, over 2,000 running VMs",
+      "unit": "ms",
+      "after": 285,
+      "n": 5,
+      "where": "local",
+      "source": "bun: logTrimTick() until all is done, 5 rounds after the first, the real call over TLS to a stand-in host in another process; process.cpuUsage() around each round: 341, 326, 251, 269, 240 ms, and one database query a round"
+    },
+    {
+      "name": "the same with every log past 64 MiB",
+      "unit": "ms",
+      "after": 751,
+      "n": 5,
+      "where": "local",
+      "source": "bun: logTrimTick() until all is done, 5 rounds after the first, the real call over TLS to a stand-in host in another process; process.cpuUsage() around each round: 751, 743, 866, 703, 691 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_logs.py::apps.log_file_bounded",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.log_file_bounded",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/logTrim.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/logTrim.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the trim taken out both tests of two trims and a cold boot fail: no command to trim reached the VM (0 pass, 2 fail)"
+    },
+    {
+      "id": "apps/api/src/apps/logTrimFlood.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/logTrimFlood.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the trim taken out the first 128 MiB are never given back and the test fails after 100 s. With a look a minute in place of one every 8 s: the disk of 640 MiB is full and 593 writes fail"
+    },
+    {
+      "id": "apps/api/src/apps/logTrim.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/logTrim.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/invmAgent.upkeep.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/invmAgent.upkeep.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e6c60be34a8bd3852f21c0bab1cd8ae8546642e9",
+      "result": "pass",
+      "detail": "2 of 2 against a control plane and a host VM of the Apps rig: apps.log_file_bounded in 152.4 s, a Debian and an Alpine app that print 200 MiB, flood and are trimmed to 32 MiB with their last lines still read; apps.choose_vm in 69.6 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.log_file_bounded,apps.choose_vm, run 20261227T015858-8ba8a6"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs apps.log_file_bounded on staging's head before the release; no lane has run this commit"
+    },
+    {
+      "what": "the write speed that still fills a 2 GB disk",
+      "why": "it is calculated: free space, less the 64 MiB the log may already have, over 10 s; no flood that fast was run"
+    },
+    {
+      "what": "the cost at 2,000 VMs on real hosts",
+      "why": "there is no lane with that many apps; it was measured against a stand-in host"
+    },
+    {
+      "what": "how much the apps in production print",
+      "why": "nothing counts it before this change; its hourly log line does from the first hour on"
+    }
+  ],
+  "rollback": "Revert the commit. There is no migration and no setting; what was trimmed stays trimmed."
+}

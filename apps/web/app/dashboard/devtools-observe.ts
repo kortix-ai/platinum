@@ -9,6 +9,8 @@ export type Observed = {
   slug: string; port: number; unhealthy: boolean; asleepSince: number | null;
   /** The two ways a read can go wrong: the organization is over its limit, or the store does not answer. */
   saved?: 'capped' | 'down';
+  /** It has secrets, so a search by text is not counted. */
+  secrets: boolean;
   vms: Array<{ id: string; release: number; from: number; to: number | null }>;
   releases: Array<{ number: number; id: string; at: number }>;
 };
@@ -72,12 +74,14 @@ export function logSummary(o: Observed, q: URLSearchParams, now: number): any {
   const buckets = new Map<number, any>(), vms = new Map<string, any>();
   for (let t = first(step); t <= until; t += step) buckets.set(t, { t: iso(t), info: 0, warn: 0, error: 0 });
   let total = 0;
-  for (const l of matching(o, q, since, until, now)) {
+  const none = o.secrets && q.get('q') ? 'A search by text is not counted for an app that has secrets, as the count could tell what was taken out of its lines.' : null;
+  const of = new URLSearchParams(q); if (none) of.delete('q');
+  for (const l of matching(o, of, since, until, now)) {
     if (o.saved === 'capped' && l.t > now - CAPPED) continue;
     buckets.get(Math.floor(l.t / step) * step)[l.level]++; total++;
     vms.set(l.vm, { id: l.vm, release: l.release, last_at: iso(l.t) });
   }
-  return { step_s: step / S, buckets: [...buckets.values()], total, missing: leftOut(o, now), vms: [...vms.values()].slice(-50) };
+  return { step_s: step / S, not_counted: none, buckets: none ? [] : [...buckets.values()], total: none ? null : total, missing: leftOut(o, now), vms: [...vms.values()].slice(-50) };
 }
 
 const STEP: Record<string, [span: number, step: number]> = { '1h': [HOUR, MIN], '6h': [6 * HOUR, 5 * MIN], '24h': [DAY, 15 * MIN], '7d': [7 * DAY, HOUR], '30d': [30 * DAY, 6 * HOUR] };
@@ -115,7 +119,7 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   const lines = found.slice(0, limit), end = lines[lines.length - 1], full = found.length > limit;
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
-    searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
+    searched_to: iso(full ? end.t : look), tail: cursor || q.get('until') ? null : String(now), kept_since: iso(now - KEPT),
     capped: o.saved === 'capped' ? [{ since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), bytes: 3_412_000_000 }] : [],
   };
 }

@@ -95,18 +95,22 @@ func sweepOrphanCH() {
 	// CH (it's tracked, so the orphan sweep above skips it). Reap it like a
 	// stale VM: kill CH, drop the entry, tear down the TAP.
 	vmsMu.Lock()
-	tracked := make(map[string]string, len(vms))
-	for id, v := range vms {
-		tracked[id] = v.jailDir
+	tracked := make(map[string]reportedVM, len(vms))
+	for id := range vms {
+		tracked[id] = reportedVMLocked(id)
 	}
 	vmsMu.Unlock()
-	for id, dir := range tracked {
+	for id, seen := range tracked {
+		dir := seen.vm.jailDir
 		if dir == "" {
 			continue
 		}
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", dir, id)
-			reapStaleVM(id)
+			if unlock, ok := staleReapFence(id); ok {
+				reapStaleVM(id, seen)
+				unlock()
+			}
 		}
 	}
 }

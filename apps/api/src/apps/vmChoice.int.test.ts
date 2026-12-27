@@ -42,7 +42,7 @@ dbTest('an app with one VM: as before, and the answer names it', async () => {
   const a = await live(1), [vm] = a.vms;
   expect((await rig.app(a.id)).current_sandbox_id).toBe(vm);
   expect((await run(a.id)).body).toMatchObject({ exit_code: 0, stdout: `from ${vm}`, vm, other_vms: 0 });
-  expect((await logs(a.id)).body).toEqual({ logs: `from ${vm}`, exit_code: 0, vm, other_vms: 0 });
+  expect((await logs(a.id)).body).toEqual({ logs: `from ${vm}`, truncated: false, exit_code: 0, vm, other_vms: 0 });
   await uses(vm!, 40, 100, 512);
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();

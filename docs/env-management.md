@@ -180,6 +180,7 @@ unaffected. Keys that belong there, and only these:
 | `EDGE_HINT_SECRET` | matching CP/host regional hint secret, or unset (derived from `EDGE_HMAC_SECRET` on both ends) | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 | `PT_SHAREDFS_WRITERS_PER_VOLUME` | unset (the global `vol.sharedfs_writers_per_volume` row applies) | the shared-volume writer cap follows the region's metadata store; set it on a region whose metad runs a store that takes more writers |
+| `PT_TELEMETRY_READ_URL`, `PT_TELEMETRY_WRITE_URL` | this region's telemetry store, `https://user:password@host:port/database` | app logs and charts never cross regions; a store remembers the region it was made for and refuses another |
 
 Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every
 region), and the code reads it as the lane marker: the alert-cron's capacity
@@ -199,6 +200,26 @@ by the serving process. Deploy resolves it before runtime credentials and
 checks the target against the active database. Keep the app role distinct from
 the owner and reconcile regional grants/publication membership after schema
 changes. A running replication worker alone is not proof of applied progress.
+
+The telemetry store (saved app logs, requests and resource use) is optional. With
+none of its three variables set, nothing of it runs. `PT_TELEMETRY_OWNER_URL`, the
+login that may create tables and users, belongs only in `/etc/platinum/migrate.env`.
+Each deploy uses it before the swap to apply `apps/api/clickhouse/*.sql`, to make the
+two logins the other URLs name, and to prove that one org cannot read another's rows.
+All three URLs name the same database and three different users. A step that fails is
+reported and never stops the deploy. `GET /internal/admin/runtime` says under
+`telemetry` whether the process may read the store, and if not why.
+
+Where `PT_TELEMETRY_WRITE_URL` is set, a deploy also runs `platinum-telemetry.service` on the
+box. The deploy copies the few lines this service needs from `/etc/platinum.env` and
+`/etc/platinum/node.env` to `/etc/platinum/telemetry.env`, the only file it reads, so a change
+to one of them reaches it with the next deploy. It takes rows from the control planes over a root-only socket, keeps them under
+`/var/lib/platinum/telemetry` (2 GiB at most) until the store has them, and may use 512 MiB
+of memory and one core. A store that is down for hours, or a process that is gone, costs
+apps nothing: `telemetry.process` on the same page says what waits, since when, and up to
+when each signal is stored. An installation that runs no systemd unit runs
+`bun scripts/telemetry.ts` from `apps/api` itself. One process has the folder at a time; a second
+ends at once.
 
 Write it once, by hand, before the first deploy to that node:
 
