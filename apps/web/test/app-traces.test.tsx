@@ -353,6 +353,11 @@ test('a step that ran again and again is one row until it is opened, whatever th
   assert.deepEqual(drawn(t, ['q1×']), ['root', ' SELECT ×4', '  SELECT', '  SELECT', '   in', '  SELECT', '  SELECT', ' SELECT']);
 });
 
+test('requests one request made are rows of their own, however alike', () => {
+  const t = whole([span('root', null, 0, 100), ...[1, 2, 3].map((n) => span(`r${n}`, 'root', n * 10, 8, { name: 'GET /a', entry: true })), ...[4, 5, 6].map((n) => span(`s${n}`, 'root', n * 10, 8, { name: 'GET /a' })), span('in', 'r2', 21, 1)]);
+  assert.deepEqual(drawn(t), ['root', ' GET /a', ' GET /a', '  in', ' GET /a', ' GET /a ×3']);
+});
+
 test('what to look at first: what failed, what ran again and again, where most of the time went, or nothing', () => {
   const says = (...a: Parameters<typeof whole>) => { const t = whole(...a), w = whereItWent(t, entryOf(t, 'root')); return w && `${w.name} ${w.says}`.trim(); };
   const bad = { error: true };

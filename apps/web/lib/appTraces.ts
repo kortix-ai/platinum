@@ -134,9 +134,9 @@ export function wholeTrace(raw: any): WholeTrace | null {
 
 /** A row of the steps: one step, or a step that ran again and again, folded into one. */
 export type StepRow = { key: string; depth: number; step: SpanStep; again: SpanStep[] | null };
-/** As many as this, side by side and the same but for their numbers, are one row. */
+/** As many as this, side by side and the same but for their numbers, are one row. A request always has its own. */
 const FOLD = 3;
-const sameAs = (s: SpanStep) => `${s.name}\n${s.what.replace(/'[^']*'/g, '?').replace(/\b[\da-f]{8,}(?:-[\da-f]+)*\b|\d+/gi, '?')}`;
+const sameAs = (s: SpanStep) => s.entry ? s.id : `${s.name}\n${s.what.replace(/'[^']*'/g, '?').replace(/\b[\da-f]{8,}(?:-[\da-f]+)*\b|\d+/gi, '?')}`;
 
 function childrenOf(spans: SpanStep[]) {
   const ids = new Set(spans.map((s) => s.id)), under = new Map<string, SpanStep[]>(), roots: SpanStep[] = [];
