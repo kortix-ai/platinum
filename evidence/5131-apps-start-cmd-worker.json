@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd-worker",
+  "pr": 5131,
+  "commit": "f66b0154e9d70ac49cb7c4afafabc14cda14b62f",
+  "claim": "The deploy worker starts an app with the command its release carries: 3 of 3 such starts on real VMs ran it word for word, where main's worker ran the image's own command.",
+  "metrics": [
+    {
+      "name": "starts of an app with a command set in the database whose program got all 13 words as written",
+      "unit": "starts",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the steps of the live check apps.start_cmd with the command written into the app's row by hand: when it was set, after a restart, and beside a failed release. On main 2bf537394 the run ends at the first of them, which ran the image's own command"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploys",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/startCmd.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/startCmd.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with platform.ts, deploys.ts and api/apps.ts of main 2bf537394: 0 pass, 3 fail. No VM gets the command, and a rollback does not bring it back."
+    },
+    {
+      "id": "apps/api/src/apps/startCmd.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/startCmd.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f66b0154e9d70ac49cb7c4afafabc14cda14b62f",
+      "result": "pass",
+      "detail": "One app on real VMs, 5 starts in 83 s: with its image's command, with one of 13 words set, after a restart, beside a release whose build failed, and after a rollback. Its program saw the words as written, the image's user (4321), its folder and both environments each time. An image that names no command failed at its build, which said so. apps.deploys passed too, in 60 s: deploys without a command work as before.",
+      "source": "the live check apps.start_cmd of the next change with its API call replaced by an UPDATE of apps.start_cmd, and the giga command in tests[], on a local stack with real VMs, 2026-12-27 01:17 to 01:29 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a start command given through the API",
+      "why": "the API has no field for it until the next change, which ships the live check apps.start_cmd"
+    },
+    {
+      "what": "this worker beside main's on one database",
+      "why": "main's worker does not know the command, which is why the API comes in a change of its own"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit, after the API change and with start_cmd cleared on every app: an older worker starts the image's own command instead. The column of migration 0286 can stay."
+}
