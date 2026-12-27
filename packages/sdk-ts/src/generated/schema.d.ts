@@ -2871,6 +2871,7 @@ export interface components {
              * @enum {string|null}
              */
             resolution: "recovered" | "asleep" | "stopped" | "off" | null;
+            /** @description For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
             value: number | null;
             limit: number | null;
             detail: string | null;

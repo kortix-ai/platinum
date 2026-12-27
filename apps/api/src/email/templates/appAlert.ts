@@ -9,6 +9,7 @@ export type AppAlertEmailProps = {
   kind: AppAlertKind;
   step: 'fired' | 'resolved';
   app: string;
+  /** What we saw. Of CPU and disk only that a VM said nothing: then `value` is the least it can be. */
   detail: string | null;
   /** What was measured as it fired and its limit, in percent; null for a kind without a number. */
   value: number | null;
@@ -31,9 +32,10 @@ type Says = { subject: string; figure: string; label: string; body: [string, str
 function level(p: AppAlertEmailProps, over: Date | null): Says {
   const what = p.kind === 'cpu' ? 'CPU' : 'disk', label = p.kind === 'cpu' ? 'of its cpu' : 'of its disk';
   const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : 'the disk of its fullest VM';
+  const least = p.detail ? 'at least ' : '';
   return over // Not under which: its owner may have raised it since.
     ? { subject: `${p.app} is back under its ${what} limit`, figure: 'OK', label: what.toLowerCase(), body: ['', ` is back under the limit for ${whose}, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
-    : { subject: `${p.app} uses ${p.value}% of its ${what}`, figure: `${p.value}%`, label, body: ['', ` uses ${p.value}% of ${whose}, and its limit is ${p.limit}%. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
+    : { subject: `${p.app} uses ${least}${p.value}% of its ${what}`, figure: `${least && '≥ '}${p.value}%`, label, body: ['', ` uses ${least}${p.value}% of ${whose}, and its limit is ${p.limit}%. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
 }
 
 export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; html: string; text: string } {

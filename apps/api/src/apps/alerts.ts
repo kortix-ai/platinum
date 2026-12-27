@@ -255,14 +255,15 @@ async function appsDown(now: Date): Promise<void> {
 
 type Level = 'cpu' | 'disk';
 
-/** What each VM last reported, in percent, if that is of now: nothing is measured for this. The charts' points are older than what is in them. */
-async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<string, number>> {
-  const out = new Map<string, number>(), ids = vms.map((s) => s.v.sandboxId!);
+type Sample = { value: number; at: number };
+/** What each VM last reported, in percent and when, if that is of now: nothing is measured for this. The charts' points are older than what is in them. */
+async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<string, Sample>> {
+  const out = new Map<string, Sample>(), ids = vms.map((s) => s.v.sandboxId!);
   for (let i = 0; i < ids.length; i += 500) {
     const from = kind === 'cpu' ? sql<any>`${sandboxes.metadata} -> 'res'` : sql<any>`${sandboxes.metadata} -> 'vmDisk'`;
     for (const { id, said } of await db.select({ id: sandboxes.id, said: from }).from(sandboxes).where(and(inArray(sandboxes.id, ids.slice(i, i + 500)), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt)))) {
-      const age = now.getTime() - Date.parse(said?.at), value = kind === 'cpu' ? said?.cpuPct : guestDiskUsedPct(said);
-      if (age <= ALERTS.measuredMs && age >= -ALERTS.aheadMs && typeof value === 'number') out.set(id, value);
+      const at = Date.parse(said?.at), age = now.getTime() - at, value = kind === 'cpu' ? said?.cpuPct : guestDiskUsedPct(said);
+      if (age <= ALERTS.measuredMs && age >= -ALERTS.aheadMs && typeof value === 'number') out.set(id, { value, at });
     }
   }
   return out;
@@ -272,46 +273,52 @@ async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<stri
  * One number for the app: of CPU the average over its VMs, of disk the fullest,
  * as an average would hide the one that is about to fail. `least`: with a VM that
  * said nothing, it is at least that much. So it can be over the limit then, and
- * never under it.
+ * never under it. `first` and `last`: the oldest and the newest sample in it.
  */
-function levelOf(kind: Level, vms: Served[], said: Map<string, number>): { value: number; least: boolean } | null {
+function levelOf(kind: Level, vms: Served[], said: Map<string, Sample>): { value: number; least: string | null; first: number; last: number } | null {
   const known = vms.flatMap((s) => said.get(s.v.sandboxId!) ?? []);
   if (!known.length) return null;
-  return { value: kind === 'cpu' ? known.reduce((a, b) => a + b, 0) / vms.length : Math.max(...known), least: known.length < vms.length };
+  const of = known.map((k) => k.value), at = known.map((k) => k.at), missing = vms.length - known.length;
+  return {
+    value: kind === 'cpu' ? of.reduce((a, b) => a + b, 0) / vms.length : Math.max(...of),
+    least: missing ? `${missing} of its ${vms.length} VMs said nothing, so it may be more` : null, first: Math.min(...at), last: Math.max(...at),
+  };
 }
 
 /**
  * Only of apps whose owner has ever asked: nobody else's are read. A number that
  * is missing neither starts an alert nor ends one, and what is counted starts
- * again after it: a stretch with a hole in it is no stretch.
+ * again after it: a stretch with a hole in it is no stretch. It is as long as what
+ * was measured says, from its first number to its last: a number that several looks
+ * see is one moment.
  */
 async function levels(kind: Level, now: Date): Promise<void> {
   const looked = (await lookAtApps(kind)).filter((a) => appsEnabled(a.orgId));
   if (!looked.length) return;
   const last = await lastRound(kind), went = !!last && now.getTime() - last.at <= ALERTS.gapMs;
   const served = await servedBy(inArray(appVms.appId, looked.map((a) => a.id))), said = await reported(kind, looked.flatMap(served), now);
-  const turns: Turn[] = [], ends = new Map<AppAlertResolution, string[]>(), due: { a: Looked; value: number; since: Date }[] = [];
-  const lasted = (since: Date, settings: AppAlertSettings) => now.getTime() - Math.max(since.getTime(), countedFrom(settings, kind));
-  const ripe = (since: Date, settings: AppAlertSettings) => lasted(since, settings) >= ruleOf(settings, kind).for_minutes! * MIN;
+  const turns: Turn[] = [], ends = new Map<AppAlertResolution, string[]>(), due: { a: Looked; level: NonNullable<ReturnType<typeof levelOf>>; since: Date }[] = [];
+  const lasted = (since: Date, to: number, settings: AppAlertSettings) => to - Math.max(since.getTime(), countedFrom(settings, kind));
+  const ripe = (since: Date, to: number, settings: AppAlertSettings) => lasted(since, to, settings) >= ruleOf(settings, kind).for_minutes! * MIN;
   for (const a of looked) {
     const vms = served(a), hush = quiet(a, kind, !a.siteId && upOf(vms, sleepMinutesOf(a) > 0, lastPassAt(), now).is === 'asleep');
     // Files alone use nothing, what a release before them left open included.
-    const level = a.siteId ? { value: 0, least: false } : levelOf(kind, vms, said), limit = ruleOf(a.alerts, kind).threshold!;
+    const level = a.siteId ? { value: 0, least: null, first: now.getTime(), last: now.getTime() } : levelOf(kind, vms, said), limit = ruleOf(a.alerts, kind).threshold!;
     const state = hush ? 'ok' : level && level.value > limit ? 'bad' : level && !level.least ? 'ok' : 'unsure';
-    const since = a.state === state && (went || hush) ? a.since! : now;
-    if (since === now) turns.push({ appId: a.id, kind, orgId: a.orgId, state, since });
-    const end = hush ?? (state === 'ok' && lasted(since, a.alerts) >= ALERTS.backMs ? 'recovered' : null);
+    const goesOn = a.state === state && (went || hush), since = goesOn ? a.since! : state === 'unsure' || hush ? now : new Date(level!.last);
+    if (!goesOn) turns.push({ appId: a.id, kind, orgId: a.orgId, state, since });
+    const end = hush ?? (state === 'ok' && lasted(since, level!.first, a.alerts) >= ALERTS.backMs ? 'recovered' : null);
     if (a.open && end) ends.set(end, [...ends.get(end) ?? [], a.open]);
-    if (!a.open && state === 'bad' && ripe(since, a.alerts)) due.push({ a, value: level!.value, since });
+    if (!a.open && state === 'bad' && ripe(since, level!.first, a.alerts)) due.push({ a, level: level!, since });
   }
   await saveTurns(turns);
   for (const [why, ids] of ends) await over(ids, why, now);
   await saveRound(kind, { at: now.getTime(), from: 0, many: 0, blind: null });
   const written = await stillSo(due.map((d) => d.a), kind);
-  for (const { a, value, since } of due) {
+  for (const { a, level: { value, least, first }, since } of due) {
     const settings = written.get(a.id), limit = settings && ruleOf(settings, kind).threshold!;
-    if (!settings || value <= limit! || !ripe(since, settings)) continue;
-    await fire({ appId: a.id, orgId: a.orgId, kind, value: Math.round(value * 10) / 10, threshold: limit }, now).catch((e) => console.warn(`[apps] alerts of ${a.id}: ${e?.message ?? e}`));
+    if (!settings || value <= limit! || !ripe(since, first, settings)) continue;
+    await fire({ appId: a.id, orgId: a.orgId, kind, value: Math.round(value * 10) / 10, threshold: limit, detail: least }, now).catch((e) => console.warn(`[apps] alerts of ${a.id}: ${e?.message ?? e}`));
   }
 }
 

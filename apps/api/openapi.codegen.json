@@ -155,7 +155,8 @@
             "type": [
               "number",
               "null"
-            ]
+            ],
+            "description": "For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
           },
           "limit": {
             "type": [

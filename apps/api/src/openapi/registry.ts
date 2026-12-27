@@ -82,7 +82,7 @@ export const COMPONENTS: Record<string, JSON> = {
       fired_at: { type: 'string', format: 'date-time' },
       resolved_at: { type: ['string', 'null'], format: 'date-time' },
       resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
-      value: { type: ['number', 'null'] },
+      value: { type: ['number', 'null'], description: 'For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.' },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
       notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
