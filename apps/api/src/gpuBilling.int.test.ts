@@ -15,6 +15,8 @@ import { __resetPolicyForTest, __setPolicyForTest, K, loadConfig } from './confi
 import { flushAudit } from './audit';
 import { db } from './db/client';
 import { billingSamplerCounters } from './billingSamplerCounters';
+import { writerFenceHits } from './billingCutover';
+import { closeDeletedWatermarks } from './reconciler';
 
 const H100 = '10de:2330', UNLISTED = '10de:ffff';
 /** Per GPU-hour, so an h100 is 1000 µ$ a second and any other model 250. */
@@ -93,6 +95,7 @@ afterAll(async () => {
   await pg`DELETE FROM app_config WHERE key = ANY(${KEYS})`;
   for (const r of saved) await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at})`;
   await loadConfig();
+  await pg`DELETE FROM billing_writer_fence_hits WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ANY(${orgs}))`;
   for (const t of ['billing_settlement_outbox', 'billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ANY(${orgs})`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ANY(${orgs}))`;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
@@ -394,3 +397,47 @@ dbTest('a merge keeps segments of different GPU prices and models apart', async 
   await mergeCapSegmentsChunk(pg as any, { after: id.slice(0, -1), sandboxes: 1, apply: true });
   expect((await segments(id)).map((s) => [s.model, s.price, s.secs])).toEqual([[H100, 5, 120], [H100, 7, 60], [UNLISTED, 7, 60], [UNLISTED, null, 120]]);
 });
+
+// The billing fence itself (migration 0085): with the compact-read boundary set it refuses a watermark update that writes
+// no segment, which is every one in events mode, and leaves a row behind. That row has to outlive the split's rollback.
+for (const changes of [[50_000], [50_000, 70_000]]) {
+  dbTest(`a delete across ${changes.length} price change(s) the billing fence refuses stays owed, past the reconciler's deadline too`, async () => {
+    for (const inside of [false, true]) {
+      await mode('events');
+      const { id } = await running(1, H100);
+      const deleted = new Date(Date.now() - 25 * 3_600_000), from = new Date(deleted.getTime() - 80_000_000);
+      const at = (secs: number) => new Date(from.getTime() + secs * 1000);
+      await pg`UPDATE sandboxes SET started_at = ${from}, created_at = ${from}, billable_since = ${from} WHERE id = ${id}`;
+      await pg`UPDATE sandboxes SET gpu_model = ${H100} WHERE id = ${id}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${id}`;
+      await pg`UPDATE sandboxes SET deleted_at = ${deleted} WHERE id = ${id}`;
+      await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${K.COMPACT_READ_FROM}, ${pg.json(from.toISOString())}, 'gpu-billing')`;
+      await loadConfig();
+      setPrices([EPOCH, { default: 0 }], ...changes.map((secs) => [at(secs), { default: 0, h100: 3_600_000 }] as [Date, Record<string, number>]));
+      const flush = (terminal: boolean, tx?: any) =>
+        finalizeInterval({ spec: { sandboxId: id, orgId: ORG, userId: 'u_gpu', cpu: 1, ramMb: 512, diskGb: 2 }, endAt: deleted, computeUntil: true, terminal, tx });
+      const hits = () => pg`SELECT terminal, write_mode, old_billed_through = ${from} AS whole, position('sandbox_billing_watermark' IN query) > 0 AS query, backend_pid > 0 AS pid
+        FROM billing_writer_fence_hits WHERE sandbox_id = ${id} ORDER BY id` as Promise<any[]>;
+      const mark = async () => (await pg`SELECT billed_through = ${from} AS owed, finalized_at IS NOT NULL AS closed FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`)[0];
+      const hit = { write_mode: 'events', whole: true, query: true, pid: true };
+
+      const refused = async (terminal: boolean) => inside ? db.transaction((tx) => flush(terminal, tx)) : flush(terminal);
+      expect((await refused(false)).billed).toBe(false);
+      expect([...await hits()]).toEqual([{ terminal: false, ...hit }]);
+      expect((await refused(true)).billed).toBe(false);
+      expect([...await hits()]).toEqual([{ terminal: false, ...hit }, { terminal: true, ...hit }]);
+      // What refuses the accumulators cutover counts them.
+      expect((await writerFenceHits(undefined, { sandboxIds: [id] })).count).toBe(2);
+      await closeDeletedWatermarks();
+      expect({ ...await mark() }).toEqual({ owed: true, closed: false });
+
+      // A control plane that writes segments settles all of it: 80,000 s, the GPU from 50,000 s on.
+      await pg`UPDATE app_config SET value = ${pg.json('dual')} WHERE key = ${K.BILLING_WRITE_MODE}`;
+      await loadConfig();
+      const r = await flush(true);
+      expect([r.computeSecs, (await mark()).closed]).toEqual([80_000, true]);
+      expect((await segments(id)).filter((g) => g.price > 0).reduce((n, g) => n + g.secs, 0)).toBe(30_000);
+      expect((await hits()).length).toBe(2);
+    }
+  });
+}

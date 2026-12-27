@@ -694,9 +694,10 @@ class PriceChangeInside extends Error {
   constructor(readonly at: Date, readonly arrearsEnd: ArrearsEnd) { super('a GPU price changed inside this interval'); }
 }
 
-/** Rolls a split interval back whole; `result` is its answer. */
+/** Rolls a split interval back whole. `result` is its answer; without one the refusal is an error. `hit` is the row the
+ *  billing fence (trg_billing_refuse_unstamped_settlement) left when it was the one that refused, or null. */
 class SplitUndone extends Error {
-  constructor(readonly result: FinalizeResult) { super('a split interval was not settled'); }
+  constructor(readonly result: FinalizeResult | undefined, readonly hit: string | null) { super('a split interval was not settled'); }
 }
 
 /**
@@ -705,14 +706,17 @@ class SplitUndone extends Error {
  * of its own, and a retry would give the rest a whole new bound.
  */
 async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: PriceChangeInside): Promise<FinalizeResult> {
+  const whole = !args.arrearsEnd; // not itself the rest of a longer split
   try {
     return await (args.tx ?? db).transaction(async (tx: any) => {
+      const undone = async (result?: FinalizeResult) => new SplitUndone(result, ((await tx.execute(sql`
+        SELECT to_jsonb(f)::text AS hit FROM billing_writer_fence_hits f
+         WHERE f.sandbox_id = ${args.spec.sandboxId} AND f.txid = txid_current() ORDER BY f.id DESC LIMIT 1`)) as any[])[0]?.hit ?? null);
       const before = await settleInterval({ ...args, tx, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
-      if (!before.claimed) throw new SplitUndone(before);
+      if (!before.claimed) throw await undone(whole || before.deferred ? before : undefined);
       const rest = await settleInterval({ ...args, tx, arrearsEnd });
-      if (rest.deferred) throw new SplitUndone(rest);
-      // No race can take it: the first part holds the watermark's lock. The interval is still owed, so not a quiet NONE.
-      if (!rest.claimed) throw new Error(`the rest of a split interval of ${args.spec.sandboxId} was refused; none of it is settled`);
+      // No race can take the rest: the first part holds the watermark's lock. It is still owed, so not a quiet NONE.
+      if (!rest.claimed) throw await undone(rest.deferred ? rest : undefined);
       const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
       const writeOff = rest.writeOff ?? before.writeOff;
       return {
@@ -727,9 +731,28 @@ async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: Price
       };
     });
   } catch (e) {
-    if (e instanceof SplitUndone) return e.result;
-    throw e;
+    // A split inside a split is undone with the whole of it.
+    if (!(e instanceof SplitUndone) || !whole) throw e;
+    if (e.hit) await keepFenceHit(args, e.hit);
+    if (e.result) return e.result;
+    throw new Error(`the rest of a split interval of ${args.spec.sandboxId} was refused; none of it is settled`);
   }
+}
+
+/**
+ * Write the fence's row again: the rollback took it too. It is what keeps a deleted sandbox's interval open past the
+ * reconciler's deadline and what refuses the accumulators cutover. `terminal` is the whole flush's: the refused part
+ * may have been the first, which never is.
+ */
+async function keepFenceHit(args: PartArgs, hit: string): Promise<void> {
+  await (args.tx ?? db).transaction((tx: any) => tx.execute(sql`
+    INSERT INTO billing_writer_fence_hits (sandbox_id, old_billed_through, new_billed_through, old_storage_billed_through,
+           new_storage_billed_through, seg_writer_at, terminal, boundary, write_mode, db_user, application, client_addr,
+           client_port, backend_pid, txid, statement_start, query, refused_at)
+    SELECT sandbox_id, old_billed_through, new_billed_through, old_storage_billed_through,
+           new_storage_billed_through, seg_writer_at, ${args.terminal}, boundary, write_mode, db_user, application, client_addr,
+           client_port, backend_pid, txid, statement_start, query, refused_at
+      FROM jsonb_populate_record(NULL::billing_writer_fence_hits, ${hit}::text::jsonb)`));
 }
 
 /** `enforced` is resolved once, before the transaction the parts share opens. */
