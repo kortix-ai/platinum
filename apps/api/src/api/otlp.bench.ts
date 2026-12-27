@@ -72,7 +72,7 @@ try {
     const said = sender ? JSON.parse(await new Response(sender.stdout).text()) : (await Bun.sleep(SECONDS * 1000), {});
     const used = process.cpuUsage(cpu);
     on = false; clearInterval(tick); await pinging;
-    console.log(JSON.stringify({ name, cpu_pct: Math.round((used.user + used.system) / 10 / (performance.now() - t0)), held_p99_ms: quantile(held, 0.99), held_max_ms: quantile(held, 1), ping_p50_ms: quantile(pings, 0.5), ping_p99_ms: quantile(pings, 0.99), ...said }));
+    console.log(JSON.stringify({ name, cpu_pct: Math.round((used.user + used.system) / 10 / (performance.now() - t0)), held_p99_ms: quantile(held, 0.99), held_max_ms: quantile(held, 1), holds: held.length, pings: pings.length, ping_p50_ms: quantile(pings, 0.5), ping_p99_ms: quantile(pings, 0.99), ...said }));
   }
   await server.stop(true);
   await Bun.sleep(2_000);

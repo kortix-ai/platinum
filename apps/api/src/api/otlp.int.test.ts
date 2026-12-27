@@ -162,6 +162,16 @@ it('a body that says nothing of its length is read to the limit, and no further'
   expect(given).toBeLessThan(2 * 1024 * 1024);
 }, 15_000);
 
+it('a body that never ends is given up after ten seconds, and other batches are taken meanwhile', async () => {
+  const slow = await vmOf(), other = await vmOf(), t0 = performance.now();
+  let gone = false;
+  const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([123])); }, cancel() { gone = true; } });
+  const never = send(slow.token, body as any);
+  expect((await send(other.token, batch(span('GET /')))).status).toBe(200);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  expect([(await never).status, gone]).toEqual([408, true]);
+  expect(performance.now() - t0).toBeLessThan(14_000);
+}, 20_000);
 it('too many batches are told to wait: of one VM first, and other VMs go on', async () => {
   const loud = await vmOf(orgs[1]), quiet = await vmOf();
   const all = await Promise.all(Array.from({ length: 40 }, () => send(loud.token, batch(span('x')))));
