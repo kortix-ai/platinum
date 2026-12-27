@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-renamed-repository",
+  "pr": 5179,
+  "commit": "0f616e2884eca7221f5f1c9354d2b3155afc8405",
+  "claim": "A push to a repository that was renamed on GitHub deploys the app built from its old address: of 2 pushes, one before and one after the rename, 2 deploy it, where it was 1.",
+  "metrics": [
+    {
+      "name": "pushes that deploy the app, of one before and one after the repository was renamed",
+      "unit": "pushes",
+      "before": 1,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, on this commit and on its parent (metric push_deployments)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github.py::apps.github_push",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of the parent commit: the push after the rename answered 200 with no app, and the app had its first deploy and the one of the push before"
+    },
+    {
+      "id": "apps/api/src/apps/commitRepo.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/commitRepo.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with repositories found by name only: 5 pass, 1 fails, the new test, in which no app is found for the push after the rename"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0f616e2884eca7221f5f1c9354d2b3155afc8405",
+      "result": "pass",
+      "detail": "apps.github_push passed in 48.0 s against a local control plane on Postgres, with GitHub stood in for: a push before the rename and one after it each queued their commit for the app, a push to another repository or installation queued nothing, and an unsigned one was a 401.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261227T092219-86ff00"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a rename on github.com itself",
+      "why": "no target has a GitHub account with the App installed; a stand-in answers the old address with a redirect to the new name, as GitHub documents it, and keeps the repository's number"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting, no migration and nothing new is stored."
+}

@@ -94,13 +94,14 @@ export type AppAlertKind = 'app_down' | 'deploy_failed';
  */
 export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
-/** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
-export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
+/** Why an alert is over. Only `recovered` is mailed: the owner knows of the others. */
+export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off' | 'deleted';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ * `untold`: how many alerts like it nobody was told of. `via`: by whom, which mail provider gave no clear answer.
  */
-export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string; untold?: number; via?: Record<string, string> };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
 
 /**
@@ -407,7 +408,7 @@ export const appAlertState = pgTable('app_alert_state', {
 }));
 
 // A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the
-// code host last said of it, and what became of it. Nothing writes it yet.
+// code host last said of it, and what became of it. Only the code host's messages write it yet (apps/previews.ts).
 //
 // A message adds 1 to `gen` and makes the row due, no more. The work is done after, by who holds the lease, and is over
 // once `done_gen` has caught up: two messages at once are one piece of work, and one that comes meanwhile is not lost.
@@ -415,8 +416,8 @@ export const appAlertState = pgTable('app_alert_state', {
 // Global, and read and written through dbGlobal only, so a preview and its row here are made in one transaction. No
 // foreign key, as for a preview (above).
 //
-// What will write it holds it to 1,000 rows an organization, 20,000 in all and 8 KiB of `apps` each, and deletes a row
-// at most a day after its pull request has closed.
+// At most 1,000 rows an organization and 20,000 in all (previews.ts PREVIEWS). What will write `apps` holds it to 8 KiB
+// each, and what will do the work deletes a row at most a day after its pull request has closed.
 export const appPullRequests = pgTable('app_pull_requests', {
   // The code host's own numbers: a repository can be renamed, and its address given to another.
   repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),

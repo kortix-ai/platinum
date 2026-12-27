@@ -14,6 +14,8 @@
 // ours: for half an hour nobody but whoever runs the platform is told
 // (ALERTS.many).
 //
+// NO PREVIEW. Nobody is told about one, and it does not count as one of the many.
+//
 // ONCE. The row is the alert, and an index allows one (apps/schema.ts). So a
 // process that is no longer the leader, or two of them, still make one.
 import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
@@ -23,6 +25,7 @@ import { K, appsEnabled, cfgBool } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, regionState, sandboxes } from '../db/schema';
+import { notifyPass } from './alertNotify';
 import { countedFrom, isOnSql, ruleOf } from './alertRules';
 import { errorOf } from './deploys';
 import { NOTHING_ANSWERS, hasEnded, lastPassAt, serving } from './monitor';
@@ -31,7 +34,7 @@ import { sleepMinutesOf } from './sleep';
 import { RUNTIME, withHealth, type VmRow } from './vms';
 
 export const ALERTS = {
-  everyMs: 30_000,
+  everyMs: 30_000, tellEveryMs: 10_000,
   /** A check older than this says nothing about now. */
   freshMs: 60_000,
   /** After a longer pause between two rounds, the pause counts towards no alert. */
@@ -68,15 +71,15 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
   return new Date(at!);
 }
 
-/** The alert as it fires, or null when it has already. */
+/** The alert as it fires, and that it is to be told of, in one row; or null when it has already. */
 async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'refSeq' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
-  const [row] = await db.insert(appAlertEvents).values({ firedAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
+  const [row] = await db.insert(appAlertEvents).values({ firedAt: now, notifyAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
 }
 
 const over = async (ids: string[], resolution: AppAlertResolution, now: Date) => {
-  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
+  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution, notifyAt: now }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
 };
 
 // ── the rounds ────────────────────────────────────────────────────────────
@@ -148,7 +151,7 @@ async function lookAtApps() {
     .innerJoin(appDeployments, eq(appDeployments.id, apps.currentDeploymentId))
     .leftJoin(appAlertState, and(eq(appAlertState.appId, apps.id), eq(appAlertState.kind, 'app_down')))
     .leftJoin(appAlertEvents, and(eq(appAlertEvents.appId, apps.id), eq(appAlertEvents.kind, 'app_down'), isNull(appAlertEvents.resolvedAt)))
-    .where(and(isNull(apps.deletedAt), or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
+    .where(and(isNull(apps.deletedAt), isNull(apps.previewOf), or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
 }
 type Looked = Awaited<ReturnType<typeof lookAtApps>>[number];
 
@@ -254,7 +257,7 @@ async function deploysFailed(now: Date): Promise<void> {
     SELECT d.id, a.org_id FROM apps a
       CROSS JOIN LATERAL (SELECT finished_at FROM app_deployments WHERE app_id = a.id AND finished_at IS NOT NULL ORDER BY seq DESC LIMIT 1) last
       JOIN app_deployments d ON d.app_id = a.id AND d.status = 'failed' AND d.finished_at > ${after}::timestamptz
-     WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
+     WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.preview_of IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
        AND d.finished_at >= coalesce((a.alerts -> 'deploy_failed' ->> 'on_since')::timestamptz, '-infinity')
        AND NOT EXISTS (SELECT 1 FROM app_alert_events e WHERE e.kind = 'deploy_failed' AND e.ref = d.id)
      ORDER BY d.app_id, d.seq`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));
@@ -278,8 +281,12 @@ async function deploysFailed(now: Date): Promise<void> {
 
 // ── what is kept ──────────────────────────────────────────────────────────
 
-/** Nothing more is to be sent for it, and it is no outage that goes on. A deploy that failed is history as it fails. */
-const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt))!;
+/**
+ * Nothing more is to be sent for it, its mails no longer count towards the day's limit, and it is no outage that
+ * goes on. A deploy that failed is history as it fails.
+ */
+const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt),
+  sql`(${appAlertEvents.mailedAt} IS NULL OR ${appAlertEvents.mailedAt} < now() - interval '24 hours')`)!;
 
 /** The newest of an app's alerts, as another one is written. A deploy that failed is kept while it could fire again without its row, and an hour more for clocks. */
 async function trim(appId: string, now: Date): Promise<void> {
@@ -287,13 +294,13 @@ async function trim(appId: string, now: Date): Promise<void> {
     db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
 }
 
-/** The old ones, and those a delete of their app raced with. In batches, each found by an index. */
+/** The old ones, and those of deleted apps once their end is told. In batches, each found by an index. */
 export async function pruneAlerts(now = new Date()): Promise<number> {
   const old = new Date(now.getTime() - ALERTS.keepDays * 24 * 60 * MIN);
   let n = 0;
   for (const which of [
     and(settled, lt(appAlertEvents.firedAt, old)),
-    sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`,
+    and(isNull(appAlertEvents.notifyAt), sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`),
   ]) {
     for (;;) {
       const gone = await db.delete(appAlertEvents).where(inArray(appAlertEvents.id, db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(which).orderBy(appAlertEvents.firedAt).limit(ALERTS.pruneBatch))).returning({ id: appAlertEvents.id });
@@ -329,5 +336,7 @@ export function startAppsAlerts(isLeader: () => boolean): void {
     }
     void alertsPass().then(() => { finished = Date.now(); }, (e) => console.warn(`[apps] alerts: ${e?.message ?? e}`));
   }, ALERTS.everyMs).unref?.();
+  // Apart from the look, which must not wait for a slow mail provider.
+  setInterval(() => { if (mine()) void notifyPass().catch((e) => console.warn(`[apps] telling of alerts: ${e?.message ?? e}`)); }, ALERTS.tellEveryMs).unref?.();
   setInterval(() => { if (mine()) void pruneAlerts().catch((e) => console.warn(`[apps] alerts prune: ${e?.message ?? e}`)); }, ALERTS.pruneEveryMs).unref?.();
 }

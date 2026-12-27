@@ -40,6 +40,7 @@ import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
+import { deletePreview, previewMessage } from '../apps/previews';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -81,6 +82,7 @@ import { logsSearch } from './observe/logs';
 import { logsSummary } from './observe/logSummary';
 import { appMetrics } from './observe/metrics';
 import { appRequests } from './observe/requests';
+import { appTelemetry } from './observe/usage';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -539,6 +541,8 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
     for (;;) {
       const seen = (await newestRelease(app.id, db))?.id;
       const commit = await commitOfPush(app, payload, branch, until, repo);
+      // After a rename, another repository can get the name that is in the app's address: then the app is built from that one.
+      if (repo && commit.repo && commit.repo.repositoryId !== repo.repositoryId) return c.json({ ok: true, ignored: BUILT_ELSEWHERE });
       const answer = await act(app.id, async (x): Promise<Response | null> => {
         // The commit is of the repository that was pushed to.
         const now = pushTo(x.app, payload, app.source);
@@ -556,11 +560,11 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
 }
 
 /**
- * A delivery's payload. Of one longer than is kept, what comes before its commits: the ref, both ends of the push, the
+ * A delivery's payload. Of one longer than is kept, what comes before its long list: of a push the ref, both ends, the
  * repository, and not its message. (Inside a string the quotes would be escaped, so the first match is the key.)
  */
-export function pushPayload(read: { head: string; complete: boolean }): any {
-  const cut = read.complete ? -1 : read.head.indexOf('"commits":[');
+export function pushPayload(read: { head: string; complete: boolean }, list = '"commits":['): any {
+  const cut = read.complete ? -1 : read.head.indexOf(list);
   if (!read.complete && cut < 0) return null;
   try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
 }
@@ -568,17 +572,27 @@ export function pushPayload(read: { head: string; complete: boolean }): any {
 /** owner/name of a github.com address, as GitHub compares them. */
 const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
 
-/** The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs. */
-async function appsOfPush(installationId: number, fullName: string): Promise<AppRow[]> {
-  const rows = await db.select({ app: apps }).from(apps).innerJoin(gitConnections, and(
+/**
+ * The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs.
+ * After a rename GitHub sends the new name, while an app keeps the address with the old one, from which GitHub still
+ * leads to the repository. So an app is found by the repository's number too: the last that GitHub gave for that address,
+ * looked for in the app's 20 newest releases.
+ */
+async function appsOfPush(installationId: number, fullName: string, repositoryId: number | undefined): Promise<AppRow[]> {
+  const rows = await db.select({ app: apps, number: sqlExpr<string | null>`(
+      SELECT d.commit->'repo'->>'repositoryId' FROM (SELECT * FROM app_deployments WHERE app_id = ${apps.id} ORDER BY seq DESC LIMIT 20) d
+       WHERE d.source->>'repo' = ${apps.source}->>'repo' AND d.commit->'repo' IS NOT NULL ORDER BY d.seq DESC LIMIT 1)`,
+  }).from(apps).innerJoin(gitConnections, and(
     eq(gitConnections.id, sqlExpr`${apps.source}->>'connection_id'`), eq(gitConnections.orgId, apps.orgId),
   )).where(and(isNull(apps.deletedAt), isNull(apps.previewOf), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
-  return rows.map((r) => r.app).filter((a) => a.source.kind === 'git' && gitHubName(a.source.repo) === fullName.toLowerCase() && appsEnabled(a.orgId));
+  return rows.filter(({ app: a, number }) => a.source.kind === 'git' && appsEnabled(a.orgId)
+    && (gitHubName(a.source.repo) === fullName.toLowerCase() || number === String(repositoryId))).map((r) => r.app);
 }
 
 // PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
 // given, so an app connected that way deploys on push with nothing to set up in the repository. Signed with
-// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs.
+// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs. It is also told of
+// pull requests, and of an installation that is no more (apps/previews.ts).
 export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const secret = githubWebhookSecret();
@@ -588,14 +602,17 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature', code: 'bad_signature' }, 401);
   const event = c.req.header('x-github-event') || '';
   if (event === 'ping') return c.json({ ok: true, pong: true });
+  const saysTooLittle = () => read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
+  if (event === 'pull_request' || event === 'installation') {
+    const payload = pushPayload(read, '"repositories":[');
+    return payload ? c.json({ ok: true, ...await previewMessage(event, payload) }) : saysTooLittle();
+  }
   if (event !== 'push') return c.json({ ok: true, ignored: event });
   const payload = pushPayload(read);
   const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
-  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
-    return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
-  }
+  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') return saysTooLittle();
   const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
-  const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
+  const results = await Promise.all((await appsOfPush(installation, repo, from?.repositoryId)).map(async (app) => {
     try {
       const r = await deployPush(c, app, payload, false, from);
       return { app: app.id, status: r.status, ...await r.json() as object };
@@ -608,9 +625,10 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   return c.json({ ok: results.every((r) => r.status < 500), apps: results }, results.some((r) => r.status >= 500) ? 500 : 200);
 }
 
+const BUILT_ELSEWHERE = 'the app is built from something else now';
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
 function pushTo(app: AppRow, payload: any, from: AppSource = app.source): ReturnType<typeof pushTarget> {
-  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: 'the app is built from something else now' };
+  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: BUILT_ELSEWHERE };
   if (!autoDeploys(app)) return { ignored: app.autoDeployHold ? 'auto-deploy is paused since a rollback' : 'auto-deploy is off' };
   if (app.stoppedAt) return { ignored: 'the app is stopped' };
   return pushTarget(payload, app.source.ref);
@@ -1159,7 +1177,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const pending = await deleteApp(app);
+    const pending = await (app.previewOf ? deletePreview(app.id) : deleteApp(app.id));
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
@@ -1419,6 +1437,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/requests', (c) => appRequests(c))
+  .get('/:id/telemetry', (c) => appTelemetry(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

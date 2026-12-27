@@ -27,6 +27,7 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_capped: range,
   requests_by_time: { ...range, step: 60, vm: '', release: 0 },
   samples_by_time: { ...range, step: 60, vm: '' },
+  usage_by_signal: range,
   traces_new: { ...all, with_open: 1 }, traces_slow: { ...all, at_took: 1e12 },
   traces_beside: { ...spans, ids: [TRACE], first: 1, join_s: 60 },
   trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
