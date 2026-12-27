@@ -108,6 +108,17 @@ storeTest('what was served and not counted is said, not shown as a dip', async (
   expect((await read(app, { range: '7d' })).capped[0]).toEqual({ since: iso(before), until: iso(Math.floor(before / DAY) * DAY + DAY), requests: 7 });
 });
 
+storeTest('two losses hours apart in one step are two times, unless a limit of the day joins them', async () => {
+  const app = await on.app(), day = Math.floor(Date.now() / DAY) * DAY - 10 * DAY, HOUR = 60 * MIN, iso = (ms: number) => new Date(ms).toISOString();
+  const lost = (ms: number, rows: number, reason = 'behind') => ({ org_id: on.orgs[0]!, app_id: app, minute: iso(ms), signal: 'requests' as const, reason, rows, bytes: 0, writer: 'w1', flush: ++flush, row: 0 });
+  const minute = (ms: number) => ({ since: iso(ms), until: iso(ms + MIN) });
+  await on.store.insert('usage', [lost(day + HOUR, 3), lost(day + 5 * HOUR, 4), lost(day + DAY + HOUR, 5, 'app_day'), lost(day + DAY + 5 * HOUR, 6)]);
+  const r = await read(app, { range: '30d' });
+  expect(r.step_s).toBe(6 * 3600);
+  expect(r.missing).toEqual([day + HOUR, day + 5 * HOUR, day + DAY + HOUR, day + DAY + 5 * HOUR].map(minute));
+  expect(r.capped).toEqual([{ ...minute(day + HOUR), requests: 3 }, { ...minute(day + 5 * HOUR), requests: 4 }, { since: iso(day + DAY + HOUR), until: iso(day + 2 * DAY), requests: 11 }]);
+});
+
 storeTest('the releases that went live in this time, and not those that never served', async () => {
   const app = await on.app();
   const release = async (seq: number, status: string, ago: number, switched: string) => {

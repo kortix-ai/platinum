@@ -81,6 +81,28 @@ storeTest('a line read again later counts once, when it was first read, as the s
   }
 });
 
+storeTest('lines read again after minutes or after days are counted as the search shows them, in every bucket', async () => {
+  const app = await on.app(), until = Date.now() - MIN, levels = ['info', 'warn', 'error'] as const;
+  let seed = 7;
+  const any = (n: number) => (seed = (seed * 48_271) % 2_147_483_647) % n;
+  const rows = Array.from({ length: 600 }, (_, pos) => {
+    const copies = [until - any(6 * DAY)];
+    for (let n = any(4); n > 0; n--) copies.push(copies.at(-1)! + any([10 * MIN, 5 * HOUR, 3 * DAY][any(3)]!));
+    return copies.filter((ms) => ms <= until).map((ms) => row(app, ms, pos, { level: levels[pos % 3], sandbox_id: VM[pos % 2] }));
+  }).flat();
+  await put(rows);
+  const iso = (ms: number) => new Date(ms).toISOString(), totals = [];
+  for (const span of [5 * HOUR, 30 * HOUR, 3 * DAY + 7 * MIN, 6 * DAY + HOUR]) {
+    const range = { since: iso(until - span), until: iso(until) }, lines = [];
+    for (let p: Record<string, string | number> = { ...range, limit: 1000 }; ;) { const r = (await on.get(`${app}/logs/search`, p)).body; lines.push(...r.lines); if (!r.older) break; p = { limit: 1000, cursor: r.older }; }
+    const r = await summary(app, range), shown = r.buckets.map((b, i) => { const to = r.buckets[i + 1]?.t ?? '9', of = lines.filter((l: any) => l.t >= b.t && l.t < to); return { t: b.t, ...Object.fromEntries(levels.map((v) => [v, of.filter((l: any) => l.level === v).length])) }; });
+    expect([span, r.total, r.buckets]).toEqual([span, lines.length, shown as any]);
+    totals.push(r.total);
+  }
+  // Some came again more than a day later, which is one more line; most that came again did not.
+  expect(totals[3]! > 600 && totals[3]! < rows.length - 200).toBe(true);
+});
+
 storeTest('a time in which lines were left out is named, so that its empty buckets are not read as quiet', async () => {
   const app = await on.app(), other = await on.app(), minute = Math.floor((Date.now() - 50 * MIN) / MIN) * MIN, iso = (ms: number) => new Date(ms).toISOString();
   const lost = (of: string, ms: number, row: number, x: object = {}) => ({ org_id: on.orgs[0]!, app_id: of, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 3, bytes: 90, writer: 'w', flush: 1, row, ...x });
@@ -94,6 +116,21 @@ storeTest('a time in which lines were left out is named, so that its empty bucke
   expect(r.missing).toEqual([{ since: iso(minute), until: iso(minute + 3 * MIN) }, { since: iso(minute + 20 * MIN), until: iso(minute + 21 * MIN) }]);
   expect([r.total, sums(r)]).toEqual([0, [0, 0, 0]]);
   expect((await summary(app, { since: iso(minute + 30_000), until: iso(minute + 90_000) })).missing).toEqual([{ since: iso(minute + 30_000), until: iso(minute + 90_000) }]);
+  // Hours apart within one bucket are two times, not all of the hours between them.
+  const day = Math.floor(Date.now() / DAY) * DAY - 5 * DAY, far = await on.app();
+  await on.store.insert('usage', [lost(far, day + HOUR, 8), lost(far, day + 3 * HOUR, 9)]);
+  const days = await summary(far, { since: iso(day - DAY) });
+  expect([days.step_s, days.missing]).toEqual([4 * 3600, [day + HOUR, day + 3 * HOUR].map((ms) => ({ since: iso(ms), until: iso(ms + MIN) }))]);
+});
+
+storeTest('an answer names at most 100 such times: past that the closest are one', async () => {
+  const app = await on.app(), start = Math.floor(Date.now() / MIN) * MIN - 12 * HOUR, iso = (ms: number) => new Date(ms).toISOString();
+  // 130 single minutes: the first 41 two minutes apart, the others five.
+  const at = Array.from({ length: 130 }, (_, i) => start + (2 * Math.min(i, 40) + 5 * Math.max(0, i - 40)) * MIN);
+  await on.store.insert('usage', at.map((ms, row) => ({ org_id: on.orgs[0]!, app_id: app, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 1, bytes: 9, writer: 'w', flush: 1, row })));
+  const { missing } = await summary(app, { since: iso(start - HOUR) });
+  expect(missing).toEqual([...at.slice(0, 10).map((ms) => [ms, ms]), [at[10]!, at[40]!], ...at.slice(41).map((ms) => [ms, ms])].map(([a, b]) => ({ since: iso(a!), until: iso(b! + MIN) })));
+  expect(missing).toHaveLength(100);
 });
 
 storeTest('it counts what the search finds with the same filters, and names the other VMs too', async () => {

@@ -5,8 +5,11 @@ import { ReleaseZ, VmZ, keptSince } from './params';
 const HOUR = 3_600_000;
 /** The longest time one search looks through. */
 export const SPAN_MAX = 31 * 24 * HOUR;
-/** How long after it was first read a line that is read again is known to be the same one. */
-export const AGAIN_MS = 24 * HOUR;
+/**
+ * How far back a copy of a line makes it the same line again, read by another reader: 24 hours, from the start of the
+ * hour, so that counting (logs_counted) can go by whole hours. Read again later than that, it is one more line.
+ */
+export const againFrom = (ms: number): number => ms - (ms % HOUR) - 24 * HOUR;
 
 /** The filters, which every route over the same lines takes. */
 export const FILTERS = {
