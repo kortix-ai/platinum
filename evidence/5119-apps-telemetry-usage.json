@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-telemetry-usage",
+  "pr": 5119,
+  "commit": "802802b583100e85a803565d68e77013e1f2ff31",
+  "claim": "The API tells of 3 signals of an app how long they are kept, what was stored today of which limit, and what was left out; before, of 0.",
+  "metrics": [
+    {
+      "name": "signals of an app whose use, limit and time kept the API tells",
+      "unit": "signals",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/observe/usage.int.test.ts, its first storeTest; before: with the route removed, 404"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_observe.py::apps.telemetry_usage",
+      "kind": "giga",
+      "command": "LOCAL: python3 verify/giga/giga.py run --target rig --match apps.telemetry_usage against a control plane from this commit (bun src/server.ts, postgres:16, all migrations) beside a throwaway store container; the check put the rows in with the store's own write login",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/observe/usage.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/usage.int.test.ts: 4 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the route removed 0 of 4 pass: 404"
+    },
+    {
+      "id": "apps/api/src/telemetry/walls.int.test.ts: the question of this route with the org filter gone, and with the store's own policy gone",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_TELEMETRY_URL=... bun test src/telemetry/walls.int.test.ts: 3 pass; its list names usage_by_signal",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "result": "pass",
+      "detail": "Local control plane and store on one build machine, no hosts: 10 lines stored and 4 left out over the day's limit, each row put in twice, are told as 10 and 4, resuming when the day ends; an app that never ran has used nothing.",
+      "source": "giga run 20261227T002639-9c96a9, --target rig --match apps.telemetry_usage",
+      "commit": "802802b583100e85a803565d68e77013e1f2ff31"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the same beside the running process that ships rows",
+      "why": "the local control plane of the check ran without it; the tests write its rows and its word on how far it is themselves"
+    },
+    {
+      "what": "the routes against a managed store, on the lane or on Dev",
+      "why": "none has a store yet"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; without a store the check skips there and says so"
+    },
+    {
+      "what": "how long the route takes for an organization with many apps",
+      "why": "no benchmark was run for it; it asks one question about one day of the usage table and gives up after 4 seconds"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
