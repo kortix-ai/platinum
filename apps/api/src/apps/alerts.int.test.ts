@@ -581,8 +581,8 @@ test('one VM that answers is enough, and an app is down only when every one of i
   for (const state of ['stopped', 'archived', 'failed-start', 'deleted', null]) expect(up([vm(unasked, state)]).is).toBe('down');
   for (const state of ['starting', 'stopping', 'restoring', 'migrating']) expect(up([{ ...sick, state }]).is).toBe('unknown');
   expect([up([vm(unasked, 'stopped')], true).is, up([vm(unasked, 'deleted')], true).is]).toEqual(['unknown', 'down']);
-  // Its host has said nothing for long: neither has anyone else about it.
-  expect([up([vm(unasked, 'failed-start', true)]).is, up([vm({}, 'running', true)]).is, up([vm({ ...sick.v }, 'running', true)]).is]).toEqual(['unknown', 'unknown', 'unknown']);
+  // Its host has said nothing for long: that it has ended is a guess then. What the app itself answers is none.
+  expect([up([vm(unasked, 'failed-start', true)]).is, up([vm(unasked, 'running', true)]).is, up([vm({}, 'running', true)]).is, up([{ ...sick, silent: true }]).is]).toEqual(['unknown', 'unknown', 'up', 'down']);
   expect(up([vm({ health: 'unknown', healthySince: null, unhealthySince: ago(MIN), restart: 'cold' })]).is).toBe('unknown');
   expect(up([vm({ ...unasked, restart: 'start' }, 'stopped')])).toMatchObject({ is: 'down', restarting: true });
   expect(up([vm({ ...unasked, restart: 'start', restarts: 2 }, 'stopped')])).toMatchObject({ is: 'down', restarting: false });
