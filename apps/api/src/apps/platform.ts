@@ -29,11 +29,13 @@ import { decryptEnv, secretNames } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
+import { lastLines } from './logFeed';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
+import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
@@ -165,6 +167,10 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
     envVars: { ...own.envVars as Record<string, string>, PT_APP_CMD: 'true' },
   };
 }
+
+/** The body of a VM that serves, told where its traces go. A release command's VM is not: it has no row, so no key. */
+const withTraceVars = (body: Record<string, unknown>, cfg: ReleaseConfig, vmId: string): Record<string, unknown> =>
+  (cfg.traces_to ? { ...body, envVars: { ...traceVars(cfg.traces_to, vmId), ...body.envVars as Record<string, string> } } : body);
 
 /** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
 const vmOfRelease = (sandboxId: string): SQL =>
@@ -358,7 +364,7 @@ export const platform = {
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
   createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(d, cfg, { key: vmKey(d, v), body: vmCreateBody(app, d, cfg), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+    return makeVm(d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -423,8 +429,10 @@ export const platform = {
     return k?.id ?? null;
   },
 
-  /** Delete a release's VM. Throws until it is gone, so the caller tries again. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string): Promise<void> {
+  /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+    const last = lastLines(sandboxId);
+    if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
     const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
@@ -433,6 +441,8 @@ export const platform = {
 
   /** Stop without the memory image, so the next start is a fresh boot of the app. */
   async stopVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
+    // Its log goes with the next boot. Nobody waits.
+    void lastLines(sandboxId);
     const { sandboxesRoute } = await import('../api/sandboxes');
     return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/stop?memory=discard`);
   },

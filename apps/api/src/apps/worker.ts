@@ -46,6 +46,7 @@ import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
+import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
@@ -65,7 +66,7 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
-  /** The host gives a build 90 minutes of wall time; past this it is not coming back. */
+  /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
   buildMaxMs: 100 * 60_000,
   bootMaxMs: 10 * 60_000,
   /** The release command's wall time, after its VM is running. */
@@ -395,9 +396,9 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     await pause('build:saved', c.d);
     return TUNING.pollMs;
   }
-  const templateId = c.d.templateId;
+  const templateId = c.d.templateId, maxMs = app.previewOf ? PREVIEWS.buildMaxMs : TUNING.buildMaxMs;
   let b = await on.buildState(templateId);
-  const late = b.state === 'building' && since(c.d, 'build') >= TUNING.buildMaxMs;
+  const late = b.state === 'building' && since(c.d, 'build') >= maxMs;
   if (b.state === 'building' && !late) {
     // Most looks see nothing new, and those end here.
     if (lastLook.get(c.d.id) !== b.logs) {
@@ -417,7 +418,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }) }, { also: close });
     return 0;
   }
-  if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
+  if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(maxMs / 60_000)} minutes` }, close);
   const why = secrets && b.state !== 'gone' ? buildFailure(endedLog(b.logs, secrets)) : null;
   if (why?.startsWith(NO_RAILPACK_HOST)) {
     return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
@@ -839,7 +840,8 @@ async function again(c: Claim, v: VmRow, said: string): Promise<number> {
 /** Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. */
 async function discard(c: Claim, v: VmRow): Promise<boolean> {
   await db.transaction((tx) => c.hold(tx));
-  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId); }
+  // What a failed release printed last says why it failed: worth a wait, once.
+  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
   catch (e: any) {
     await setVm(v, { deleteFailures: v.deleteFailures + 1, error: storable(String(e?.message ?? e).slice(0, 500), c.d) });
     console.warn(`[apps] ${v.appId}: ${e?.message ?? e}`);
@@ -1016,13 +1018,14 @@ async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
  * The releases an app keeps the image of to go back to: the last keepReleases
  * that can be (state.ts restorable). Which old images are kept is said here and
  * nowhere else. An older one can be gone back to until its image goes, and a
- * rollback that comes first keeps it.
+ * rollback that comes first keeps it. Nobody goes back to a preview's: it keeps
+ * the last, which is the one it runs.
  */
 async function rollbackTargets(appId: string, on: Pick<Tx, 'select'> = db): Promise<string[]> {
-  const rows = await on.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps, templateId: appDeployments.templateId, siteId: appDeployments.siteId, templateDeletedAt: appDeployments.templateDeletedAt })
-    .from(appDeployments).where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, ['live', 'superseded']), isNull(appDeployments.templateDeletedAt)))
+  const rows = await on.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps, templateId: appDeployments.templateId, siteId: appDeployments.siteId, templateDeletedAt: appDeployments.templateDeletedAt, previewOf: apps.previewOf })
+    .from(appDeployments).leftJoin(apps, eq(apps.id, appId)).where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, ['live', 'superseded']), isNull(appDeployments.templateDeletedAt)))
     .orderBy(desc(appDeployments.seq));
-  return rows.filter(restorable).slice(0, TUNING.keepReleases).map((r) => r.id);
+  return rows.filter(restorable).slice(0, rows[0]?.previewOf ? 1 : TUNING.keepReleases).map((r) => r.id);
 }
 
 /**
@@ -1293,6 +1296,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
     const minute = n % 12 === 0, hour = n++ % 720 === 0;
     // With Apps off too: a domain proved before must not come back proved when Apps does, if its DNS moved on meanwhile.
     if (minute) void recheckDomains().catch((e) => console.warn(`[apps] domain checks: ${e?.message ?? e}`));
+    if (minute) void dropPullRequests().catch((e) => console.warn(`[apps] pull requests: ${e?.message ?? e}`));
     if (!cfgBool(K.APPS_ENABLED)) return;
     kickApps();
     if (minute) {

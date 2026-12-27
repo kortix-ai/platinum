@@ -9,7 +9,11 @@ export type AppAlertEmailProps = {
   kind: AppAlertKind;
   step: 'fired' | 'resolved';
   app: string;
+  /** What we saw. Of CPU and disk only that a VM said nothing: then `value` is the least it can be. */
   detail: string | null;
+  /** What was measured as it fired and its limit, in percent; null for a kind without a number. */
+  value: number | null;
+  limit: number | null;
   firedAt: Date;
   resolvedAt: Date | null;
   /** How many alerts like it, in the last day, were not mailed. */
@@ -24,13 +28,24 @@ const RED = { color: '#ef4444', tint: '#321719', glyph: '▲' }, GREEN = { color
 const at = (d: Date) => d.toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) + ' UTC';
 const took = (ms: number) => { const m = Math.max(1, Math.round(ms / 60_000)), h = Math.floor(m / 60); return h ? `${h} h ${m % 60} min` : `${m} min`; };
 
+type Says = { subject: string; figure: string; label: string; body: [string, string]; cta: string };
+function level(p: AppAlertEmailProps, over: Date | null): Says {
+  const what = p.kind === 'cpu' ? 'CPU' : 'disk', label = p.kind === 'cpu' ? 'of its cpu' : 'of its disk';
+  const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : 'the disk of its fullest VM';
+  const least = p.detail ? 'at least ' : '';
+  return over // Not under which: its owner may have raised it since.
+    ? { subject: `${p.app} is back under its ${what} limit`, figure: 'OK', label: what.toLowerCase(), body: ['', ` is back under the limit for ${whose}, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
+    : { subject: `${p.app} uses ${least}${p.value}% of its ${what}`, figure: `${least && '≥ '}${p.value}%`, label, body: ['', ` uses ${least}${p.value}% of ${whose}, and its limit is ${p.limit}%. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
+}
+
 export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; html: string; text: string } {
   const over = p.step === 'resolved' && p.resolvedAt ? p.resolvedAt : null;
-  const texts: Record<AppAlertKind, () => { subject: string; figure: string; label: string; body: [string, string]; cta: string }> = {
+  const texts: Record<AppAlertKind, () => Says> = {
     deploy_failed: () => ({ subject: `A deploy of ${p.app} failed`, figure: 'Failed', label: 'deploy', body: ['A deploy of ', ` failed on ${at(p.firedAt)}. ${p.serves ? 'What was live before it still is.' : 'The app has no live release yet.'}`], cta: 'See the deploy' }),
     app_down: () => (over
       ? { subject: `${p.app} is up again`, figure: 'Up', label: 'app', body: ['', ` answers its health check again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
       : { subject: `${p.app} is down`, figure: 'Down', label: 'app', body: ['', ` does not answer its health check. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' }),
+    cpu: () => level(p, over), disk: () => level(p, over),
   };
   if (!Object.hasOwn(texts, p.kind)) throw new Error(`no mail is written for the alert "${p.kind}"`);
   const says = texts[p.kind]();
