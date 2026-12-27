@@ -105,7 +105,7 @@
       "why": "the release gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the squash commit only while no GPU price was ever above 0. After that this is the oldest version a control plane may run: append a table of zeros to stop charging. Going below it needs a data migration, which is not written. Before the first price above 0 the activation guard of docs/billing-rollout-internal.md is required; it is not built.",
+  "rollback": "Revert only while no GPU price was ever above 0. After that this is the oldest version a control plane may run: append a table of zeros to stop charging. Below it needs a data migration, not written. An activation guard is required before the first price and not built.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/5076",
     "https://github.com/kortix-ai/platinum/pull/5056"
