@@ -173,13 +173,16 @@ export function covered(steps: SpanStep[], within: SpanStep | null = null): numb
   return sum;
 }
 /** The request a row of the list stands for: its step, or the request that step is part of. A trace can hold more than
- *  one: an app that calls itself. Null: not here, or not known which. */
+ *  one: an app that calls itself. Null: not here, or not known which. An older API names no step: then the only one is it. */
 export function entryOf(t: WholeTrace, span: string): SpanStep | null {
-  const by = new Map(t.spans.map((s) => [s.id, s])), seen = new Set<string>(), row = by.get(span);
-  for (let s = row; s && !seen.has(s.id); s = by.get(s.parent ?? '')) { if (s.entry) return s; seen.add(s.id); }
+  const by = new Map(t.spans.map((s) => [s.id, s])), seen = new Set<string>();
+  for (let s = by.get(span); s && !seen.has(s.id); s = by.get(s.parent ?? '')) { if (s.entry) return s; seen.add(s.id); }
   const entries = t.spans.filter((s) => s.entry);
-  return !row && !t.truncated && entries.length === 1 ? entries[0] : null;
+  return !span && !t.truncated && entries.length === 1 ? entries[0] : null;
 }
+/** Each began once the one before was over, but for the rounding of a time to the µs. */
+const inTurn = (steps: SpanStep[]) => [...steps].sort((a, b) => a.from - b.from).every((s, i, all) => !i || s.from >= all[i - 1].from + all[i - 1].ms - 0.001);
+
 /** The row, with what its request says once that has arrived. */
 export function arrived(row: Trace, t: WholeTrace, entry: SpanStep | null): Trace {
   if (!row.partial || !entry) return row;
@@ -207,12 +210,14 @@ export function whereItWent(t: WholeTrace, entry: SpanStep | null): { name: stri
   const its = new Set<SpanStep>();
   const take = (s: SpanStep) => { for (const c of under.get(s.id) ?? []) if (c !== entry && c.vm === entry.vm && !its.has(c)) { its.add(c); take(c); } };
   take(entry);
-  const steps = [...its], of = (ms: number) => `${fmtTook(ms)} of ${fmtTook(entry.ms)}`;
+  const steps = [...its], request = fmtTook(entry.ms);
   const many = stepRows(steps, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!, entry) })).sort((a, b) => b.ms - a.ms)[0];
   if (many && many.ms >= entry.ms * 0.3) {
-    const all = many.r.again!, inTurn = all.reduce((n, s) => n + s.ms, 0) <= many.ms * 1.05;
-    return { name: many.r.step.name, says: `ran ${all.length} times${inTurn ? ', one after another' : ''}: ${of(many.ms)}.` };
+    const all = many.r.again!;
+    return { name: many.r.step.name, says: `ran ${all.length} times${inTurn(all) ? ', one after another' : ''}: ${fmtTook(many.ms)} of ${request}.` };
   }
   const own = steps.map((s) => ({ s, ms: covered([s], entry) - covered((under.get(s.id) ?? []).filter((c) => its.has(c)), s) })).sort((a, b) => b.ms - a.ms)[0];
-  return own && own.ms >= entry.ms * 0.5 ? { name: own.s.name, says: `took ${of(own.ms)}.` } : null;
+  if (!own || own.ms < entry.ms * 0.5) return null;
+  const [took, during, alone] = [own.s.ms, covered([own.s], entry), own.ms].map(fmtTook);
+  return { name: own.s.name, says: during !== took ? `took ${took}, ${during} of it in the request’s ${request}.` : `took ${took} of ${request}${alone === took ? '' : `, ${alone} of it outside its own steps`}.` };
 }

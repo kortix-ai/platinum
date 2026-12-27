@@ -43,17 +43,19 @@ export const PARTIAL = [15_000, 30_000, 60_000];
 /** An app without traces is asked this seldom. */
 const NONE = 300_000;
 
-/** The requests that answer `q`; null: nothing is asked. What was found before stays while another question is asked
- *  (`current` is not set). With `every`, the first page is read again that often, until someone goes on under it. */
+const ASKING = { problem: null, waiting: false, asking: true, further: false };
+
+/** The requests that answer `q`, and no other question: while the same one is asked again (`asking`) they stay. Null:
+ *  nothing is asked. With `every`, the first page is read again that often, until someone goes on under it. */
 export function useTraces(app: string, q: TracesQuery | null, every?: number) {
   const { api, ui } = useApps();
   const key = JSON.stringify([app, q]);
-  const [s, setS] = useState<Found>({ key, problem: null, waiting: false, asking: true, further: false });
+  const [s, setS] = useState<Found>({ key, ...ASKING });
   const reads = useRef<AbortController>(null);
   const first = useRef(true);   // only the first page is read again
   const [turn, setTurn] = useState(0);
   useEffect(() => {
-    if (!q) { setS({ key, problem: null, waiting: false, asking: true, further: false }); return; }
+    if (!q) { setS({ key, ...ASKING }); return; }
     const mine = (reads.current = new AbortController()), { signal } = mine;
     first.current = true;
     const read = async (f: TracesQuery['filter'], now: number) => tracePage(await readPatiently(api, tracesPath(app, f, { span: q.span, range: q.range, now }), signal, (problem, n) => {
@@ -96,6 +98,6 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
       ui.toast.error(`Could not show more requests: ${errText(e)}`);
     }
   };
-  return { ...s, current: s.key === key, asking: s.asking || s.key !== key, more, refresh: () => setTurn((n) => n + 1) };
+  return { ...(s.key === key ? s : { key, page: undefined, ...ASKING }), more, refresh: () => setTurn((n) => n + 1) };
 }
 export type Traced = ReturnType<typeof useTraces>;
