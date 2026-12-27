@@ -23,7 +23,7 @@ beforeAll(async () => {
   await alerts.alertsPass(); // every app of these tests is made after the first look
 });
 // Each test starts at its own `now`: the last round of the one before it was in its future.
-const forget = () => pg`DELETE FROM region_state WHERE key = 'app_alerts:round'`;
+const forget = () => pg`DELETE FROM region_state WHERE key = 'app_alerts:app_down:round'`;
 afterEach(async () => { rig.answers.clear(); monitor.__setMonitorPlatformForTests(null); if (DB_READY) await forget(); });
 afterAll(async () => { if (DB_READY) { await rig.down(); await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; } await pg.end(); });
 
@@ -95,6 +95,7 @@ describe('the app is down', () => {
     await every30s(10 * MIN + 30 * S, 11 * MIN + 30 * S);
     unreachable();
     await every30s(12 * MIN, 22 * MIN);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[0]).toMatchObject({ kind: 'app_down', state: 'no_data', since: null });
     monitor.__setMonitorPlatformForTests(null);
     await every30s(22 * MIN + 30 * S, 23 * MIN);
     expect(await events(a.id)).toHaveLength(0);
