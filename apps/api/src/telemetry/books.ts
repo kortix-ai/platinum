@@ -2,54 +2,68 @@
 //
 // `mine` is what this box took today. `others` is what the usage table says every other writer stored today, so a box
 // that takes over from another goes on from there; it is asked again every few minutes. Both are saved beside the spool
-// every few seconds and survive a restart; batches written after the last save are counted again from their files. A
-// box that lost its file asks the store before it takes a row: work nobody accounts for is not taken.
+// every few seconds and survive a restart; batches written after the last save are counted again from their files. So a
+// crash gives back at most what was both taken and stored since that save, 5 s of it. A box whose file is gone or cut
+// asks the store before it takes a row, for what it stored itself too: work nobody accounts for is not taken. What it
+// stored in the last few minutes is not told there yet, and that much it may give twice.
 import { readFileSync } from 'node:fs';
-import { open, rename } from 'node:fs/promises';
 import { APPS_A_DAY, DAY } from './limits';
 import { statement } from './http';
 import type { Kind, UsageRow } from './rows';
-import type { Count, Head, Segment } from './spool';
+import { type Count, type Head, type Segment, writeWhole } from './spool';
 
 export type LeftOut = 'app_day' | 'org_day';
 type Sum = { rows: number; bytes: number };
 type Sums = Map<string, Sum>;
-type Saved = { v: 1; day: string; upto: string; mine: [string, Sum][]; others: [string, Sum][]; untold: [string, Sum][] };
+/** A row for the usage table with its identity: told twice, it counts once. */
+type Told = UsageRow & { writer: string; flush: number; row: number };
+/** `ended`: the process that wrote it stopped in order after that, so nothing it had to tell is missing. */
+type Saved = { v: 1; ended: boolean; day: string; upto: string; mine: [string, Sum][]; others: [string, Sum][]; untold: [string, Sum][]; telling: Told[] };
 
-/** Usage nobody has been told yet is held for at most this many apps and reasons. */
+/** Usage nobody has been told yet is held for at most this many apps, reasons and minutes. */
 const UNTOLD_MAX = 50_000;
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const minuteOf = (ms: number) => `${new Date(ms).toISOString().slice(0, 16)}:00Z`;
 const add = (m: Sums, key: string, rows: number, bytes: number) => { const s = m.get(key); if (s) { s.rows += rows; s.bytes += bytes; } else m.set(key, { rows, bytes }); };
 
 export class Books {
   /** Whether what was used today is known well enough to go on from. */
   known = false;
+  /** Whether the process before this one left its books in order. */
+  whole = false;
+  /** The last batch that is in them. */
+  upto = '';
   private today: string;
   private mine: Sums = new Map();
   private others: Sums = new Map();
+  /** By signal, org, app, reason and the minute it was left out in; what was stored has no minute until it is told. */
   private untold: Sums = new Map();
-  private upto = '';
+  /** On its way to the usage table, unchanged from the first save to the last try. */
+  private telling: Told[] = [];
   private dirty = false;
 
-  constructor(private path: string, private box: string, waiting: readonly { segment: Segment; head: Head }[], private now: () => number = Date.now) {
+  constructor(private path: string, private box: string, private now: () => number = Date.now) {
     this.today = day(now());
     try {
       const s = JSON.parse(readFileSync(path, 'utf8')) as Saved;
-      if (s.v === 1 && Array.isArray(s.mine)) {
-        this.known = true;
-        this.upto = s.upto;
-        this.untold = new Map(s.untold);
-        if (s.day === this.today) { this.mine = new Map(s.mine); this.others = new Map(s.others); }
-      }
-    } catch { /* no file, or one cut by a disk: the store is asked */ }
-    for (const { segment, head } of waiting) {
-      if (segment.id > this.upto && day(segment.at) === this.today) for (const c of head.counts) this.charge(head.kind, c.org, c.app, c.rows, c.bytes);
-    }
+      if (s.v !== 1) return;
+      const mine = new Map(s.mine), others = new Map(s.others);
+      this.untold = new Map(s.untold); this.telling = [...s.telling];
+      this.upto = s.upto; this.whole = s.ended; this.known = this.dirty = true;
+      // Of a later day than today only when the clock went back.
+      if (s.day >= this.today) { this.today = s.day; this.mine = mine; this.others = others; }
+    } catch { /* no file, or one that cannot be read: the store is asked */ }
   }
 
+  /** A batch that waits from before the start: one that was written after the last save is not in the books yet. */
+  found(s: Segment, head: Head): void {
+    if (s.id > this.upto && day(s.at) === this.today) for (const c of head.counts) this.charge(head.kind, c.org, c.app, c.rows, c.bytes);
+  }
+
+  /** A new day begins with new allowances. A clock that goes back changes nothing. */
   private turn(): void {
     const d = day(this.now());
-    if (d === this.today) return;
+    if (d <= this.today) return;
     this.today = d; this.mine = new Map(); this.others = new Map(); this.dirty = true;
   }
 
@@ -73,15 +87,15 @@ export class Books {
     return { rows: Math.min(app_.rows, org_.rows), bytes: Math.min(app_.bytes, org_.bytes), by: org_.rows < app_.rows || org_.bytes < app_.bytes ? 'org_day' : 'app_day' };
   }
 
-  /** Takes a row out of today's allowance, or says which one is used up. */
-  take(kind: Kind, org: string, app: string, bytes: number): LeftOut | null {
+  /** Takes `rows` rows out of today's allowance, all of them; or none, and says which one they are too much for. */
+  take(kind: Kind, org: string, app: string, bytes: number, rows = 1): LeftOut | null {
     this.turn();
     const appKey = `${kind}\t${org}\t${app}`;
     const a = this.used(appKey), o = this.used(`${kind}\t${org}`), d = DAY[kind];
-    if (a.rows + 1 > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
-    if (o.rows + 1 > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
+    if (a.rows + rows > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
+    if (o.rows + rows > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
     if (!this.mine.has(appKey) && this.mine.size >= 2 * APPS_A_DAY) return 'org_day';
-    this.charge(kind, org, app, 1, bytes);
+    this.charge(kind, org, app, rows, bytes);
     return null;
   }
 
@@ -97,58 +111,68 @@ export class Books {
   /** A batch is on the disk. */
   written(id: string): void { if (id > this.upto) this.upto = id; this.dirty = true; }
 
-  /** For the usage table: what was stored of an app, or left out and why. Usage of the usage table is not kept. False:
-   *  there is no room to say it. */
-  tell(kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number): boolean {
+  /** For the usage table: what was stored of an app, or left out, why, and when (ms). Usage of the usage table is not
+   *  kept. False: there is no room to say it. */
+  tell(kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number, at: number): boolean {
     if (kind === 'usage' || (!rows && !bytes)) return true;
-    const key = `${kind}\t${org}\t${app}\t${reason}`;
-    if (this.untold.size >= UNTOLD_MAX && !this.untold.has(key)) return false;
+    const key = `${kind}\t${org}\t${app}\t${reason}\t${reason === 'stored' ? '' : minuteOf(Math.min(at || Infinity, this.now()))}`;
+    if (this.untold.size + this.telling.length >= UNTOLD_MAX && !this.untold.has(key)) return false;
     add(this.untold, key, rows, bytes);
     return this.dirty = true;
   }
 
-  /** What was not told yet, as rows of this minute; without `all` only what was left out. */
-  drain(all: boolean): UsageRow[] {
-    const minute = `${new Date(this.now()).toISOString().slice(0, 16)}:00Z`, rows: UsageRow[] = [];
+  /** Makes rows of what was not told yet, of what was stored only when `all`, and returns every row on its way. Save the
+   *  books before a row leaves, and say told() once it is safe: a crash in between sends it again as it was. */
+  seal(all: boolean, writer: string, flush: number): readonly Told[] {
+    let row = 0;
     for (const [k, s] of this.untold) {
-      const [signal, org_id, app_id, reason] = k.split('\t') as [UsageRow['signal'], string, string, string];
+      const [signal, org_id, app_id, reason, minute] = k.split('\t') as [UsageRow['signal'], string, string, string, string];
       if (!all && reason === 'stored') continue;
-      rows.push({ org_id, app_id, minute, signal, reason, ...s });
+      this.telling.push({ org_id, app_id, minute: minute || minuteOf(this.now()), signal, reason, ...s, writer, flush, row: row++ });
       this.untold.delete(k); this.dirty = true;
     }
-    return rows;
+    return this.telling;
+  }
+  /** The first `n` rows on their way are safe. */
+  told(n: number): void { this.telling.splice(0, n); this.dirty = true; }
+
+  /** The start of the first minute something was left out in and is not told yet, in ms. */
+  oldest(): number {
+    let first = '~';
+    for (const k of this.untold.keys()) { const m = k.slice(k.lastIndexOf('\t') + 1); if (m && m < first) first = m; }
+    for (const r of this.telling) if (r.reason !== 'stored' && r.minute < first) first = r.minute;
+    return first === '~' ? Infinity : Date.parse(first);
   }
 
-  /** What every other writer stored today. Throws StoreError. */
+  /** What every other writer stored today; and this box itself, while its own books are missing. Throws StoreError. */
   async askOthers(writeUrl: string): Promise<void> {
     this.turn();
-    const asked = this.today, since = new Date(`${asked}T00:00:00Z`);
-    const text = await statement(writeUrl, `SELECT signal, org_id, app_id, sum(rows), sum(bytes) FROM app_usage FINAL
-WHERE minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND reason = 'stored' AND NOT startsWith(writer, {me:String})
-GROUP BY signal, org_id, app_id FORMAT TSVRaw`, {
-      params: { since, until: new Date(since.getTime() + 86_400_000), me: `${this.box}.` }, timeoutMs: 10_000,
+    const asked = this.today, since = new Date(`${asked}T00:00:00Z`), known = this.known;
+    const text = await statement(writeUrl, `SELECT signal, org_id, app_id, sum(rows), sum(bytes), startsWith(writer, {me:String}) AS own FROM app_usage FINAL
+WHERE minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND reason = 'stored' AND NOT (own AND {known:UInt8})
+GROUP BY signal, org_id, app_id, own FORMAT TSVRaw`, {
+      params: { since, until: new Date(since.getTime() + 86_400_000), me: `${this.box}.`, known: Number(known) }, timeoutMs: 10_000,
       settings: { max_execution_time: 8, max_memory_usage: 268_435_456, max_threads: 2, max_result_rows: 200_000, result_overflow_mode: 'throw' },
     });
     this.turn();
-    if (asked !== this.today) return;
+    if (asked !== this.today || known !== this.known) return;
     const next: Sums = new Map();
     for (const l of text.split('\n')) {
-      const [kind, org, app, rows, bytes] = l.split('\t');
-      if (bytes === undefined) continue;
+      const [kind, org, app, rows, bytes, own] = l.split('\t');
+      if (own === undefined) continue;
+      if (own === '1') { this.charge(kind as Kind, org!, app!, Number(rows), Number(bytes)); continue; }
       add(next, `${kind}\t${org}\t${app}`, Number(rows), Number(bytes)); add(next, `${kind}\t${org}`, Number(rows), Number(bytes));
     }
-    this.others = next; this.known = true; this.dirty = true;
+    this.others = next; this.known = this.dirty = true;
   }
 
-  async save(): Promise<void> {
-    if (!this.dirty || !this.known) return;
+  private saving: Promise<void> = Promise.resolve();
+  /** One after the other: whoever asked for it finds what it changed on the disk. `ended`: nothing comes after this. */
+  save(ended = false): Promise<void> { return this.saving = this.saving.catch(() => {}).then(() => this.write(ended)); }
+  private async write(ended: boolean): Promise<void> {
+    if (!this.known || !(this.dirty || ended)) return;
     this.dirty = false;
-    const s: Saved = { v: 1, day: this.today, upto: this.upto, mine: [...this.mine], others: [...this.others], untold: [...this.untold] };
-    const tmp = `${this.path}.tmp`;
-    try {
-      const f = await open(tmp, 'w', 0o600);
-      try { await f.writeFile(JSON.stringify(s)); await f.sync(); } finally { await f.close(); }
-      await rename(tmp, this.path);
-    } catch (e) { this.dirty = true; throw e; }
+    const s: Saved = { v: 1, ended, day: this.today, upto: this.upto, mine: [...this.mine], others: [...this.others], untold: [...this.untold], telling: this.telling };
+    try { await writeWhole(this.path, [Buffer.from(JSON.stringify(s))]); } catch (e) { this.dirty = true; throw e; }
   }
 }
