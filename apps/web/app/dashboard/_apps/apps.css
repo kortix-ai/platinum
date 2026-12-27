@@ -301,7 +301,7 @@ html.pt-boot-light .ap-vol-warn { color: #a14e00; }
   .ap-event { grid-template-columns: 18px minmax(0, 1fr) auto; align-items: start; }
   .ap-event > svg { grid-row: 1 / span 2; margin-top: 1px; }
   .ap-event > .ap-row-main { grid-column: 2; }
-  .ap-event-for { grid-column: 2; grid-row: 2; }
+  .ap-event-for { grid-column: 2; grid-row: 2; white-space: normal; }
   .ap-event > .ap-row-age { grid-column: 3; grid-row: 1; }
   .ap-event-act { grid-column: 3; grid-row: 2; }
   .ap-log-box { height: 60dvh; }

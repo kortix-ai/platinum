@@ -559,16 +559,18 @@ export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${
 
 /* ── alerts ───────────────────────────────────────────────────────────────── */
 
-/** One of the alerts every app has. `threshold` and `for_minutes` are null for a kind that has none. `no_data`: it is on,
- *  and there is nothing to judge yet. */
+/** One of the alerts of an app. `threshold` and `for_minutes` are null for a kind that has none. `no_data`: it is on, and
+ *  nothing measured says how it stands. `value` is what was measured when it fired, null while it does not. */
 export type AppAlert = {
   kind: string; on: boolean; is_default?: boolean; threshold: number | null; unit?: string | null; for_minutes: number | null;
   email: boolean; webhook: boolean; state: 'ok' | 'firing' | 'off' | 'no_data'; since?: string | null; value?: number | null;
 };
-/** One time an alert went off. `ref` is the release of a failed deploy; `limit` is what the threshold was then. */
+/** What became of telling one channel. `sent`: how many have it. `skipped`: why it is not sent. */
+export type AppAlertNotice = { channel: string; of: string; to: number; sent: number; skipped?: string | null };
+/** One time an alert went off. `ref` is the release of a failed deploy; `limit` is what the threshold was then; `resolution` is why it is over. */
 export type AppAlertEvent = {
   id: string; kind: string; ref?: string | null; fired_at: string; resolved_at?: string | null;
-  value?: number | null; limit?: number | null; detail?: string | null;
+  resolution?: string | null; value?: number | null; limit?: number | null; detail?: string | null; notices?: AppAlertNotice[];
 };
 /** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
 export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
@@ -612,6 +614,27 @@ export function alertPatch(a: AppAlert, f: AlertForm): Partial<Pick<AppAlert, 't
 /** The alerts with the one a change answered with. */
 export const withAlert = (d: AppAlerts | undefined, now: any): AppAlerts | undefined =>
   (d && now?.kind ? { ...d, alerts: d.alerts.map((a) => (a.kind === now.kind ? { ...a, ...now } : a)) } : d);
+const ENDED: Record<string, string> = { recovered: 'Recovered', asleep: 'App fell asleep', stopped: 'App stopped', off: 'Alert turned off', deleted: 'App deleted' };
+/** Why it is over and when that was: "Recovered after 4 min". */
+export const alertEnded = (e: AppAlertEvent): string => (e.resolved_at ? `${ENDED[e.resolution ?? ''] ?? 'Ended'} after ${alertLasted(e.fired_at, e.resolved_at)}` : 'Ongoing');
+
+const UNTOLD: Record<string, string> = {
+  no_mail: 'email is not set up', over: 'it was over first', newer: 'a later alert was told', stopped: 'the app was stopped', late: 'sending failed for 24 hours', off: 'turned off',
+};
+/** Who was told that it fired; or, once every channel is done with, that nobody was and why. Nothing while it may still go out. */
+export function alertTold(e: AppAlertEvent): { email?: string; webhook?: string; nobody?: string } {
+  const [email, webhook] = ['email', 'webhook'].map((c) => e.notices?.find((n) => n.channel === c && n.of === 'fired'));
+  if (email?.sent || webhook?.sent) {
+    return {
+      ...(email?.sent ? { email: `Emailed ${email.sent} ${email.sent === 1 ? 'person' : 'people'}` } : {}),
+      ...(webhook?.sent ? { webhook: `Sent to ${webhook.sent} ${webhook.sent === 1 ? 'webhook' : 'webhooks'}` } : {}),
+    };
+  }
+  if (!email?.skipped || !webhook?.skipped) return {};
+  const why = email.skipped !== 'off' ? email : webhook;   // a channel that is off is off on purpose
+  const reason = why.skipped === 'nobody' ? (why === email ? 'there is nobody to email' : 'no webhook takes it') : UNTOLD[why.skipped!];
+  return { nobody: `Told nobody${reason ? `: ${reason}` : ''}` };
+}
 /** How long it lasted: "4 min", "2 h 5 min". */
 export function alertLasted(from: string, to: string): string {
   const m = Math.max(1, Math.round((elapsed(from, to, 0) ?? 0) / 60_000)), h = Math.floor(m / 60);

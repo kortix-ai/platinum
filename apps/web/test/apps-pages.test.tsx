@@ -415,35 +415,36 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
   }
 });
 
-const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, for_minutes: 2, email: true, webhook: true, state: 'ok', since: null, value: null };
-const ERRORS = { kind: 'error_rate', on: false, is_default: true, threshold: 5, unit: 'percent', for_minutes: 5, email: true, webhook: false, state: 'off', since: null, value: null };
+// As the API sends them: `value` is null unless it fires.
+const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'ok', since: null, value: null };
+const CPU = { kind: 'cpu', on: false, is_default: true, threshold: 90, unit: '%', for_minutes: 10, email: true, webhook: true, state: 'off', since: null, value: null };
 const switches = (node: any) => [...node.querySelectorAll('[role="switch"]')].map((s: any) => `${s.getAttribute('aria-label')}: ${s.getAttribute('aria-checked')}`);
 
 test('alerts: the switch turns one on, an edit sends only what changed, and Reset puts the default back', async () => {
-  let rows: any[] = [DOWN, ERRORS]; const sent: any[] = [];
+  let rows: any[] = [DOWN, CPU]; const sent: any[] = [];
   const put = async (p: string, body: string, o: any) => {
     assert.equal(o.headers['content-type'], 'application/json');
     const kind = p.split('/').pop(), now = { ...rows.find((r) => r.kind === kind), ...JSON.parse(body), is_default: false };
     sent.push([p, JSON.parse(body)]); rows = rows.map((r) => (r.kind === kind ? now : r));
     return now;
   };
-  const del = async (p: string) => { sent.push([p, null]); rows = [DOWN, ERRORS]; return ERRORS; };
-  const at = '/v1/apps/app_1/alerts/error_rate';
+  const del = async (p: string) => { sent.push([p, null]); rows = [DOWN, CPU]; return CPU; };
+  const at = '/v1/apps/app_1/alerts/cpu';
   await mount({ get: reads(() => APP, (p) => (p === '/v1/apps/app_1/alerts' ? { alerts: rows, events: [], channels: { email: true, webhook: true } } : undefined)), put, del }, page('alerts'), async ({ node, press, field, type, settle, text }) => {
     await settle();
-    assert.deepEqual(switches(node), ['App down for 2 min: true', 'Error rate above 5% for 5 min: false']);
+    assert.deepEqual(switches(node), ['App down for 2 min: true', 'CPU above 90% for 10 min: false']);
     assert.match(text(), /No alert has gone off\./);
     await act(async () => node.querySelectorAll('[role="switch"]')[1].click());
     assert.deepEqual(sent, [[at, { on: true }]]);
-    await press(/^Edit Error rate/); await type('Above', '500'); await press(/^Save$/);
+    await press(/^Edit CPU/); await type('Above', '500'); await press(/^Save$/);
     assert.equal(sent.length, 1); assert.match(text(), /Enter a number from 1 to 100\./);
-    await type('Above', '12'); await press(/^Save$/); await settle();
-    assert.deepEqual(sent[1], [at, { threshold: 12 }]);
-    assert.deepEqual(switches(node)[1], 'Error rate above 12% for 5 min: true');
+    await type('Above', '80'); await press(/^Save$/); await settle();
+    assert.deepEqual(sent[1], [at, { threshold: 80 }]);
+    assert.deepEqual(switches(node)[1], 'CPU above 80% for 10 min: true');
     assert.throws(() => field('Above'), /no field/, 'the form closed');
-    await press(/^Edit Error rate/); await press(/^Reset to default$/); await settle();
+    await press(/^Edit CPU/); await press(/^Reset to default$/); await settle();
     assert.deepEqual(sent[2], [at, null]);
-    assert.deepEqual(switches(node)[1], 'Error rate above 5% for 5 min: false');
+    assert.deepEqual(switches(node)[1], 'CPU above 90% for 10 min: false');
     // An alert with no number has none to edit, and one that is as it came has nothing to reset.
     await press(/^Edit App down/);
     assert.throws(() => field('Above'), /no field/);
@@ -464,15 +465,15 @@ test('an alert that is on says so with its number, and its history leads to the 
   const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
   const app: App = { ...APP, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_2', seq: 2, status: 'failed' }, { id: 'dpl_1', seq: 1, status: 'live' }] };
   const events = [
-    { id: 'ale_3', kind: 'error_rate', fired_at: ago(4), resolved_at: null, value: 12.4, limit: 5 },
-    { id: 'ale_2', kind: 'deploy_failed', ref: 'dpl_2', fired_at: ago(200), resolved_at: ago(75), detail: 'The build failed' },
+    { id: 'ale_3', kind: 'cpu', ref: null, fired_at: ago(4), resolved_at: null, resolution: null, value: 96.4, limit: 90, detail: null, notices: [] },
+    { id: 'ale_2', kind: 'deploy_failed', ref: 'dpl_2', fired_at: ago(200), resolved_at: ago(75), resolution: 'recovered', value: null, limit: null, detail: 'The build failed', notices: [] },
   ];
-  await mount({ get: reads(() => app, (p) => (p.endsWith('/alerts') ? { alerts: [{ ...ERRORS, on: true, state: 'firing', value: 12.4 }], events, channels: { email: false, webhook: false } } : undefined)) }, page('alerts'), async ({ node, press, settle }) => {
+  await mount({ get: reads(() => app, (p) => (p.endsWith('/alerts') ? { alerts: [{ ...CPU, on: true, state: 'firing', value: 96.4 }], events, channels: { email: false, webhook: false } } : undefined)) }, page('alerts'), async ({ node, press, settle }) => {
     await settle();
-    assert.match(node.querySelector('.ap-alert-row').textContent, /Shown here only.*Alerting, 12\.4%/);
+    assert.match(node.querySelector('.ap-alert-row').textContent, /Shown here only.*Alerting, reached 96\.4%/);
     const [now, before] = [...node.querySelectorAll('.ap-event')] as any[];
-    assert.match(now.textContent, /Error rate12\.4%, limit 5%Ongoing.*View logs/);
-    assert.match(before.textContent, /Deploy failed #2The build failed2 h 5 min/);
+    assert.match(now.textContent, /CPU96\.4%, limit 90%Ongoing.*View logs/);
+    assert.match(before.textContent, /Deploy failed #2The build failedRecovered after 2 h 5 min/);
     assert.equal(before.querySelector('a').getAttribute('href'), '#apps/app_1/deployments/dpl_2');
     await press(/^Edit/);   // nothing to send mail with, and no webhook yet
     assert.equal(node.querySelectorAll('.ap-alert-tell [role="checkbox"]').length, 0);
@@ -488,5 +489,50 @@ test('an API from before alerts is not an error, and can be asked again', async 
     there = true;
     await press(/^Try again$/); await settle();
     assert.deepEqual(switches(node), ['App down for 2 min: true']);
+  });
+});
+
+test('an alert with nothing to judge by is neither fine nor down, and neither is a state this page does not know', async () => {
+  const rows = [{ ...DOWN, state: 'no_data' }, { ...DOWN, kind: 'deploy_failed', for_minutes: null, state: 'ok' }, { ...CPU, on: true, state: 'paused' }, { ...CPU, kind: 'disk', threshold: 80 }];
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: rows, events: [], channels: { email: true, webhook: true } } : undefined)) }, page('alerts'), async ({ node, settle }) => {
+    await settle();
+    const states = [...node.querySelectorAll('.ap-alert-row')].map((r: any) => { const s = r.querySelector('.ui-status'); return s && [s.textContent, s.getAttribute('data-tone')]; });
+    assert.deepEqual(states, [['No recent data', 'neutral'], ['OK', 'ok'], ['No recent data', 'neutral'], null]);
+    assert.deepEqual(switches(node)[3], 'Disk above 80% for 10 min: false');
+  });
+});
+
+test('history says why each alert ended, and only a recovery is ticked off', async () => {
+  const at = new Date(Date.now() - 60 * 60_000).toISOString(), end = new Date(Date.now() - 39 * 60_000).toISOString();
+  const events = ['recovered', 'asleep', 'stopped', 'off', 'deleted', 'moved', null].map((resolution, i) => ({ id: `ale_${i}`, kind: 'disk', ref: null, fired_at: at, resolved_at: end, resolution, value: 91, limit: 80, detail: null, notices: [] }));
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [DOWN], events } : undefined)) }, page('alerts'), async ({ node, settle }) => {
+    await settle();
+    assert.deepEqual([...node.querySelectorAll('.ap-event-for')].map((x: any) => x.textContent), [
+      'Recovered after 21 min', 'App fell asleep after 21 min', 'App stopped after 21 min', 'Alert turned off after 21 min', 'App deleted after 21 min', 'Ended after 21 min', 'Ended after 21 min',
+    ]);
+    const [tick, ...rest] = [...node.querySelectorAll('.ap-event > svg')].map((x: any) => x.innerHTML);
+    assert.ok(rest.every((icon) => icon === rest[0] && icon !== tick));
+  });
+});
+
+test('history says who was told that an alert fired, or why nobody was', async () => {
+  const n = (channel: string, sent: number, skipped: string | null = null, of = 'fired', to = sent) => ({ channel, of, at: '2026-12-27T08:00:00Z', to, sent, skipped });
+  const said = [
+    [[n('email', 2), n('webhook', 1)], 'Emailed 2 people|Sent to 1 webhook'],
+    [[n('email', 1), n('email', 1, null, 'resolved'), n('webhook', 0, 'nobody')], 'Emailed 1 person'],
+    [[n('email', 0, 'no_mail'), n('webhook', 0, 'nobody')], 'Told nobody: email is not set up'],
+    [[n('email', 0, 'off'), n('webhook', 0, 'nobody')], 'Told nobody: no webhook takes it'],
+    [[n('email', 0, 'nobody'), n('webhook', 0, 'off')], 'Told nobody: there is nobody to email'],
+    [[n('email', 0, 'over'), n('webhook', 0, 'off')], 'Told nobody: it was over first'],
+    [[n('email', 0, 'off'), n('webhook', 0, 'off')], 'Told nobody: turned off'],
+    [[n('email', 0, 'some_new_reason'), n('webhook', 0, 'off')], 'Told nobody'],
+    [[n('email', 0, null, 'fired', 2), n('webhook', 0, 'nobody')], ''],   // still on its way
+    [[n('webhook', 0, 'nobody')], ''],   // the mail waits for its turn and is not written yet
+    [[], ''],
+  ] as const;
+  const events = said.map(([notices], i) => ({ id: `ale_${i}`, kind: 'app_down', ref: null, fired_at: '2026-12-27T08:00:00Z', resolved_at: null, resolution: null, value: null, limit: null, detail: 'refused', notices }));
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [DOWN], events } : undefined)) }, page('alerts'), async ({ node, settle }) => {
+    await settle();
+    assert.deepEqual([...node.querySelectorAll('.ap-event')].map((x: any) => [...x.querySelectorAll('.ap-meta-item')].map((m: any) => m.textContent).join('|')), said.map(([, words]) => words));
   });
 });

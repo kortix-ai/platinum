@@ -112,7 +112,7 @@ function build(now: number): MockApp[] {
       { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
     ]),
     add({
-      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy',
+      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', alerts: { cpu: { on: true } },
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
     // First deploy failed its health check: no live release at all.
@@ -393,21 +393,31 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
 type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
 const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
 const ALERTS: Record<string, Alert & { unit?: string }> = {
-  app_down: alertOf(true, 2), deploy_failed: alertOf(true), error_rate: { ...alertOf(false, 5, 5), unit: 'percent' }, latency: { ...alertOf(false, 5, 1000), unit: 'ms' },
-  requests: { ...alertOf(false, 5, 100), unit: 'per_second' }, cpu: { ...alertOf(false, 10, 90), unit: 'percent' }, disk: { ...alertOf(false, 10, 80), unit: 'percent' },
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
 };
+const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
 function alertEvents(a: MockApp, now: number) {
-  const event = (kind: string, fired: number, resolved: number | null, more = {}) => ({ id: `ale_dev${a.id.slice(-4)}${kind}${Math.round((now - fired) / MIN)}`, kind, ref: null, fired_at: iso(fired), resolved_at: iso(resolved), value: null, limit: null, detail: null, ...more });
+  const event = (kind: string, fired: number, resolved: number | null, more = {}) => ({
+    id: `ale_dev${a.id.slice(-4)}${kind}${Math.round((now - fired) / MIN)}`, kind, ref: null, fired_at: iso(fired), resolved_at: iso(resolved), resolution: resolved == null ? null : 'recovered', value: null, limit: null, detail: null, notices: told(fired, 2, 1), ...more,
+  });
   const failed = a.dpls.filter((d) => ended(d, now) && d.start != null && d.cancelled == null && d.outcome !== 'live').map((d) => {
     const end = plan(d).end, next = a.dpls.find((x) => x.seq > d.seq && succeeded(x, now));
-    return event('deploy_failed', end, next ? plan(next).end : null, { ref: dplId(a, d.seq), detail: `The ${d.outcome} step failed` });
+    return event('deploy_failed', end, next ? plan(next).end : null, { ref: dplId(a, d.seq), detail: errorFor(a, d).message });
   });
-  const down = a.health === 'unhealthy' ? [event('app_down', now - 12 * MIN, null, { detail: `${a.healthPath} on port ${a.port} answered 503` }), event('error_rate', now - 5 * DAY, now - 5 * DAY + 21 * MIN, { value: 12.4, limit: 5 })] : [];
-  return [...failed, ...down].sort((x, y) => Date.parse(y.fired_at!) - Date.parse(x.fired_at!)).slice(0, 50);
+  const past = a.health !== 'unhealthy' ? [] : [
+    event('app_down', now - 12 * MIN, null, { detail: `${a.healthPath} on port ${a.port} answered 503` }),
+    event('cpu', now - 5 * DAY, now - 5 * DAY + 21 * MIN, { value: 96.4, limit: 90, notices: told(now - 5 * DAY, 2, 0) }),
+    event('disk', now - 8 * DAY, now - 8 * DAY + 3 * HOUR, { value: 83, limit: 80, resolution: 'off' }),
+    event('app_down', now - 9 * DAY, now - 9 * DAY + 6 * MIN, { detail: 'connection refused', resolution: 'stopped', notices: told(now - 9 * DAY, 0, 0) }),
+    event('cpu', now - 11 * DAY, now - 11 * DAY + 14 * MIN, { value: 91, limit: 90, resolution: 'asleep' }),
+  ];
+  return [...failed, ...past].sort((x, y) => Date.parse(y.fired_at!) - Date.parse(x.fired_at!)).slice(0, 50);
 }
 function alertView(a: MockApp, kind: string, now: number) {
-  const set = a.alerts?.[kind], x = { ...ALERTS[kind], ...set }, open = alertEvents(a, now).find((e) => e.kind === kind && !e.resolved_at);
-  return { kind, unit: null, ...x, is_default: !set, state: !x.on ? 'off' : open ? 'firing' : liveOf(a, now) ? 'ok' : 'no_data', since: open?.fired_at ?? null, value: open?.value ?? null };
+  const set = a.alerts?.[kind], x = { ...ALERTS[kind], ...set }, open = x.on ? alertEvents(a, now).find((e) => e.kind === kind && !e.resolved_at) : undefined;
+  // An app that is down measures nothing.
+  const known = !!liveOf(a, now) && (kind === 'deploy_failed' || a.health === 'healthy');
+  return { kind, unit: null, ...x, is_default: !set, state: !x.on ? 'off' : open ? 'firing' : known ? 'ok' : 'no_data', since: open?.fired_at ?? null, value: open?.value ?? null };
 }
 
 export class MockReply { constructor(readonly status: number, readonly body: any) {} }

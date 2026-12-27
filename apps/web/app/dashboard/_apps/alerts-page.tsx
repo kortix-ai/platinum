@@ -3,7 +3,7 @@
 // An app's alerts: one switch for each kind, what sets it off and who is told, and the times one went off.
 
 import { useState, type FormEvent } from 'react';
-import { BellSimple, CheckCircle, EnvelopeSimple, WarningCircle, WebhooksLogo } from '@phosphor-icons/react';
+import { BellSimple, BellSlash, CheckCircle, EnvelopeSimple, MinusCircle, WarningCircle, WebhooksLogo } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Switch } from '@/components/base/switch';
@@ -13,7 +13,7 @@ import { Skeleton, Status } from '@/components/ui/feedback';
 import { Field } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  ALERT_MINUTES, alertForm, alertKind, alertLasted, alertPatch, alertProblem, alertRule, alertValue, appsHref, errText, runsInVm, withAlert,
+  ALERT_MINUTES, alertEnded, alertForm, alertKind, alertPatch, alertProblem, alertRule, alertTold, alertValue, appsHref, errText, runsInVm, withAlert,
   type AlertForm, type App, type AppAlert, type AppAlertEvent, type AppAlerts,
 } from '@/lib/apps';
 import { Ago, Blank, LoadError, StaleNote, useApps, useDraft, useLive, type Change } from './parts';
@@ -116,22 +116,27 @@ function AlertRow({ a, base, channels, change, open, setOpen }: { a: AppAlert; b
 }
 
 function AlertState({ a }: { a: AppAlert }) {
-  if (a.state === 'firing') return <Status tone="danger">Alerting{a.value != null && `, ${alertValue(a.kind, a.value)}`}</Status>;
-  return a.state === 'no_data' ? <Status>No data yet</Status> : <Status tone="ok">OK</Status>;
+  if (a.state === 'firing') return <Status tone="danger">Alerting{a.value != null && `, reached ${alertValue(a.kind, a.value)}`}</Status>;
+  return a.state === 'ok' ? <Status tone="ok">OK</Status> : <Status>No recent data</Status>;   // fine only when the API says so
 }
 
 function EventRow({ e, app }: { e: AppAlertEvent; app: App }) {
   const release = e.kind === 'deploy_failed' ? app.deployments?.find((d) => d.id === e.ref) : undefined;
-  const open = !e.resolved_at;
+  const open = !e.resolved_at, told = alertTold(e), Ended = e.resolution === 'recovered' ? CheckCircle : MinusCircle;
   const over = [e.value != null && alertValue(e.kind, e.value), e.limit != null && `limit ${alertValue(e.kind, e.limit)}`].filter(Boolean).join(', ');
   return (
     <li className="ap-event">
-      {open ? <WarningCircle size={18} weight="fill" aria-hidden className="ap-danger" /> : <CheckCircle size={18} aria-hidden className="ap-muted" />}
+      {open ? <WarningCircle size={18} weight="fill" aria-hidden className="ap-danger" /> : <Ended size={18} aria-hidden className="ap-muted" />}
       <span className="ap-row-main">
         <span className="ap-alert-rule">{alertKind(e.kind).label}{release && ` #${release.seq}`}</span>
         {(over || e.detail) && <span className="ap-event-why">{[over, e.detail].filter(Boolean).join('. ')}</span>}
+        {(told.email || told.webhook || told.nobody) && <span className="ap-meta">
+          {told.email && <span className="ap-meta-item"><EnvelopeSimple size={14} aria-hidden />{told.email}</span>}
+          {told.webhook && <span className="ap-meta-item"><WebhooksLogo size={14} aria-hidden />{told.webhook}</span>}
+          {told.nobody && <span className="ap-meta-item"><BellSlash size={14} aria-hidden />{told.nobody}</span>}
+        </span>}
       </span>
-      <span className="ap-event-for tabular-nums">{e.resolved_at ? alertLasted(e.fired_at, e.resolved_at) : 'Ongoing'}</span>
+      <span className="ap-event-for tabular-nums">{alertEnded(e)}</span>
       <span className="ap-row-age"><Ago at={e.fired_at} /></span>
       <span className="ap-event-act">
         {release ? <a className="ap-link" href={appsHref({ page: 'deployment', id: app.id, deployment: release.id })}>View deployment</a>
