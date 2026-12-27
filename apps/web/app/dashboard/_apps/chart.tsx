@@ -10,7 +10,7 @@ import { fmtAt, type Span } from '@/lib/appObserve';
 /** One line. Where there are several, `label` names each, and a `look` keeps the others behind the one that matters. */
 export type Series<P> = { value: (p: P) => number | null; label?: string; look?: 'quiet' | 'dashed' };
 
-/** One of what the lines are made of: a request that was slow. */
+/** One of what the lines are made of: a request that was slow. `label` is read out while it is pointed at or focused. */
 export type Dot = { key: string; t: number; v: number; label: string; onOpen: () => void };
 
 /** Something that happened: a release. */
@@ -45,7 +45,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   whole?: { values: Array<number | null>; note?: string };
   /** `named` writes their labels too. */
   marks?: Mark[]; named?: boolean;
-  /** Each opens on a click. Not a stop for Tab: whoever draws them also lists them. */
+  /** Each opens on a click. Together they are one stop for Tab: the arrow keys go from one to the next, Enter opens it. */
   dots?: { label: string; all: Dot[] };
   /** The time picked, here or elsewhere on the page. */
   picked?: Span | null; onPick?: (s: Span) => void;
@@ -101,7 +101,16 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
     else if (next != null && seen.length) { e.preventDefault(); onAt(seen[Math.min(last, Math.max(0, next))].t); }
   };
   const left = cur ? `${(x(cur.t) / W) * 100}%` : 0, shown = drawn ?? picked, pct = (t: number) => (Math.min(W, Math.max(0, x(t))) / W) * 100;
-  const spots = dots?.all.filter((d) => d.t >= from && d.t <= to) ?? [];
+  const spots = dots?.all.filter((d) => d.t >= from && d.t <= to) ?? [], inTime = [...spots].sort((a, b) => a.t - b.t);
+  const [stop, setStop] = useState(''), [told, setTold] = useState('');
+  const tab = spots.some((d) => d.key === stop) ? stop : inTime.at(-1)?.key, spot = spots.find((d) => d.key === told);
+  const step = (e: KeyboardEvent<HTMLDivElement>) => {
+    const k = inTime.findIndex((d) => d.key === tab), next = { ArrowLeft: k - 1, ArrowRight: k + 1, Home: 0, End: inTime.length - 1 }[e.key];
+    if (next == null) return;
+    e.preventDefault();
+    const to = inTime[Math.min(inTime.length - 1, Math.max(0, next))];
+    (e.currentTarget.children[spots.indexOf(to)] as HTMLElement).focus();
+  };
   return (
     <figure className="ap-chart">
       <figcaption>
@@ -113,7 +122,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
           </span>
         ))}
         {spots.length > 0 && <span className="ap-chart-v"><i className="ap-chart-key" data-look="spot" aria-hidden /><small>{dots!.label}</small></span>}
-        <span className="ap-chart-t tabular-nums">{when}</span>
+        <span className="ap-chart-t tabular-nums" data-spot={!!spot || undefined}>{spot ? spot.label : when}</span>
       </figcaption>
       <div className="ap-plotted">
         {/* A slider over the samples, so a screen reader says each one it is moved to. */}
@@ -132,9 +141,9 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
           <span className="ap-max tabular-nums" aria-hidden>{fmt(max)}</span>
         </div>
         {/* Beside the slider, for what is in a slider cannot be reached. One over the top of the axis points up from it. */}
-        {spots.length > 0 && <div className="ap-spots">{spots.map((d) => (
-          <button key={d.key} type="button" tabIndex={-1} className="ap-spot" data-over={d.v > max || undefined} style={{ left: `${pct(d.t)}%`, top: `${(y(d.v) / H) * 100}%` }}
-            aria-label={d.label} title={d.label} onClick={d.onOpen} />
+        {spots.length > 0 && <div className="ap-spots" role="group" aria-label={`${dots!.label}, ${over}`} onKeyDown={step}>{spots.map((d) => (
+          <button key={d.key} type="button" tabIndex={d.key === tab ? 0 : -1} className="ap-spot" data-over={d.v > max || undefined} style={{ left: `${pct(d.t)}%`, top: `${(y(d.v) / H) * 100}%` }}
+            aria-label={d.label} onClick={d.onOpen} onPointerEnter={() => setTold(d.key)} onPointerLeave={() => setTold('')} onFocus={() => { setStop(d.key); setTold(d.key); }} onBlur={() => setTold('')} />
         ))}</div>}
       </div>
       <div className="ap-axis tabular-nums" aria-hidden><span>{clock(from)}</span><span>{clock(to)}</span></div>

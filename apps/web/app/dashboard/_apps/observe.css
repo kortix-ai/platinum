@@ -59,6 +59,8 @@ html.pt-boot-light .ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color:
 .ob-requests .ap-chart { position: relative; }
 .ob-requests figcaption { height: 22px; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
 .ob-requests .ap-chart-t { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); font-size: 11px; color: var(--dx-text); }
+/* Between the ends of the axis. */
+.ob-requests .ap-chart-t[data-spot] { max-width: calc(100% - 170px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ob-charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px 32px; margin-top: 24px; }
 .ob-note { margin: 12px 0 0; font-size: 13px; color: var(--dx-muted); }
 .ob-note.ob-skipped { color: var(--dx-orange); }

@@ -9,10 +9,11 @@ import { Sheet, SheetPopup, SheetTitle } from '@/components/base/sheet';
 import { Button } from '@/components/ui/button';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { usePortalContainer } from '@/components/ui/portal';
-import { fmtAt, logPage, NO_FILTER, problemOf, readSaved, searchPath, vmName, vmRuns, type LogFilter, type LogLine, type Span } from '@/lib/appObserve';
-import { ARRIVING, fmtTook, stepRows, tracePath, whereItWent, wholeTrace, type SpanStep, type StepRow, type Trace, type WholeTrace } from '@/lib/appTraces';
+import { fmtAt, logPage, NO_FILTER, problemOf, searchPath, vmName, vmRuns, type LogFilter, type LogLine, type Span } from '@/lib/appObserve';
+import { ARRIVING, arrived, covered, entryOf, fmtTook, stepRows, tracePath, whereItWent, wholeTrace, type SpanStep, type StepRow, type Trace, type WholeTrace } from '@/lib/appTraces';
 import { appsHref, type App } from '@/lib/apps';
 import { useApps } from './parts';
+import { gaveUp, PARTIAL, pause, readPatiently } from './use-traces';
 
 /** Rows drawn at first; a trace can hold thousands. */
 const ROWS = 300;
@@ -24,40 +25,39 @@ function useTrace(app: string, t: Trace) {
   const [s, setS] = useState<Read>({ trace: null, says: '', retry: false });
   const [turn, setTurn] = useState(0);
   useEffect(() => {
-    const stop = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const ask = async () => {
-      if (document.hidden) { timer = setTimeout(ask, 1000); return; }
+    const stop = new AbortController(), { signal } = stop;
+    (async () => {
       try {
-        const trace = wholeTrace(await readSaved(api, tracePath(app, t.id), stop.signal));
-        if (stop.signal.aborted) return;
-        setS({ trace, says: trace ? '' : 'Its steps are not kept.', retry: false });
-        if (trace?.partial && t.t > Date.now() - ARRIVING) timer = setTimeout(ask, 15_000);
+        for (const again of [...PARTIAL, null]) {
+          const trace = wholeTrace(await readPatiently(api, tracePath(app, t.id, t.span), signal, (p, n) => { if (n > 2) setS((v) => ({ ...v, says: p.says })); }));
+          if (signal.aborted) return;
+          setS({ trace, says: trace ? '' : 'Its steps are not kept.', retry: false });
+          if (again == null || !trace?.partial || t.t < Date.now() - ARRIVING) return;
+          await pause(again, signal);
+        }
       } catch (e: any) {
-        if (stop.signal.aborted) return;
-        if (e?.body?.code === 'trace_not_found') { setS({ trace: null, says: 'This request is no longer kept.', retry: false }); return; }
-        const p = problemOf(e);
-        setS((v) => ({ ...v, says: p.again != null ? p.says : `The steps could not be loaded: ${p.says}`, retry: p.again == null }));
-        if (p.again != null) timer = setTimeout(ask, p.again);
+        if (signal.aborted) return;
+        if (e?.body?.code === 'trace_not_found') setS({ trace: null, says: 'This request is no longer kept.', retry: false });
+        else setS((v) => ({ ...v, says: `The steps could not be loaded: ${gaveUp(problemOf(e))}`, retry: true }));
       }
-    };
-    ask();
-    return () => { stop.abort(); clearTimeout(timer); };
-  }, [app, t.id, turn]);
+    })();
+    return () => stop.abort();
+  }, [app, t.id, t.span, t.t, turn]);
   return { ...s, again: () => { setS((v) => ({ ...v, says: '', retry: false })); setTurn((n) => n + 1); } };
 }
 
-/** The lines that carry the trace. Null: not known (yet). */
-function useLines(app: string, id: string, during: Span): LogLine[] | null {
+/** The lines that carry the trace; null: not known yet. `failed` says why they never will be, until `again`. */
+function useLines(app: string, id: string, [from, to]: Span): { lines: LogLine[] | null; failed: string; again: () => void } {
   const { api } = useApps();
-  const [lines, setLines] = useState<LogLine[] | null>(null);
+  const [s, setS] = useState<{ lines: LogLine[] | null; failed: string }>({ lines: null, failed: '' });
+  const [turn, setTurn] = useState(0);
   useEffect(() => {
-    const stop = new AbortController();
-    readSaved(api, searchPath(app, { ...NO_FILTER, trace: id }, { span: during, range: '1h', now: during[1] }), stop.signal, 3)
-      .then((r) => { if (!stop.signal.aborted) setLines(logPage(r).lines.reverse()); }, () => {});   // the page's own log says what is wrong
+    const stop = new AbortController(), { signal } = stop;
+    readPatiently(api, searchPath(app, { ...NO_FILTER, trace: id }, { span: [from, to], range: '1h', now: to }), signal)
+      .then((r) => { if (!signal.aborted) setS({ lines: logPage(r).lines.reverse(), failed: '' }); }, (e) => { if (!signal.aborted) setS({ lines: null, failed: gaveUp(problemOf(e)) }); });
     return () => stop.abort();
-  }, [app, id]);
-  return lines;
+  }, [app, id, from, to, turn]);
+  return { ...s, again: () => { setS({ lines: null, failed: '' }); setTurn((n) => n + 1); } };
 }
 
 /** `onLogs` shows lines in the page's log, which the drawer then makes way for. */
@@ -83,19 +83,18 @@ export function TraceDrawer({ app, t, onClose, onLogs }: { app: App; t: Trace | 
 }
 
 /** What the drawer holds. */
-export function Request({ app, t, title, onLogs }: { app: App; t: Trace; title?: RefObject<HTMLHeadingElement | null>; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
-  const { trace, says, retry, again } = useTrace(app.id, t);
+export function Request({ app, t: row, title, onLogs }: { app: App; t: Trace; title?: RefObject<HTMLHeadingElement | null>; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
+  const { trace, says, retry, again } = useTrace(app.id, row);
+  const entry = trace && entryOf(trace, row.span), t = trace ? arrived(row, trace, entry) : row, { ms } = t, partial = t.partial || !!trace?.partial;
   const during: Span = [t.t - 60_000, t.t + Math.max(600_000, (t.ms ?? 0) + 60_000)];
-  const lines = useLines(app.id, t.id, during);
-  // A row that was partial when it was opened learns the rest from the trace.
-  const entry = trace?.spans.find((s) => s.entry), ms = t.ms ?? (trace && !trace.partial ? entry?.ms ?? trace.ms : null);
-  const partial = trace ? trace.partial : t.partial, release = app.deployments?.find((d) => d.seq === t.release), went = trace && whereItWent(trace), failed = t.error || !!entry?.error;
+  const log = useLines(app.id, t.id, during), { lines } = log;
+  const release = app.deployments?.find((d) => d.seq === t.release), went = trace && whereItWent(trace, entry);
   return (
     <div className="td-in">
       <header className="td-head">
-        <SheetTitle ref={title} tabIndex={-1} className="td-title">{t.title || entry?.name || 'Unknown request'}</SheetTitle>
+        <SheetTitle ref={title} tabIndex={-1} className="td-title">{t.title || 'Unknown request'}</SheetTitle>
         <p className="td-facts tabular-nums">
-          {t.status != null ? <span data-bad={failed || undefined}>{t.status}</span> : failed && <span data-bad>Failed</span>}
+          {t.status != null ? <span data-bad={t.error || undefined}>{t.status}</span> : t.error && <span data-bad>Failed</span>}
           {ms != null && <span>{fmtTook(ms)}</span>}
           <span>{fmtAt(t.t, Date.now(), true)}</span>
           {t.vm && <span title={t.vm}>VM {vmName(t.vm)}{!vmRuns(app, t.vm) && ' (retired)'}</span>}
@@ -105,15 +104,16 @@ export function Request({ app, t, title, onLogs }: { app: App; t: Trace; title?:
       </header>
       <div className="td-body">
         {says && <p className="td-note" role="status">{says} {retry && <button type="button" className="ap-link hit-area-y-3" onClick={again}>Try again</button>}</p>}
-        {went && <p className="td-went" data-bad={failed || undefined}>{went.name && <code>{went.name}</code>} {went.says}</p>}
-        {partial && <p className="td-note">Its first step has not arrived. These are the steps so far.</p>}
+        {went && <p className="td-went" data-bad={t.error || undefined}>{went.name && <code>{went.name}</code>} {went.says}</p>}
+        {partial && <p className="td-note">Its first step has not arrived. These are the steps so far. <button type="button" className="ap-link hit-area-y-3" onClick={again}>Look again</button></p>}
         {trace?.truncated && <p className="td-note">It has more steps than are shown: the first {trace.spans.length.toLocaleString()} are here.</p>}
-        {trace ? <Steps trace={trace} /> : !says && <div className="grid gap-2" aria-label="Loading the steps">{[70, 52, 60, 38].map((w) => <Skeleton key={w} className="h-4" style={{ width: `${w}%` }} />)}</div>}
+        {trace ? <Steps trace={trace} entry={entry} /> : !says && <div className="grid gap-2" aria-label="Loading the steps">{[70, 52, 60, 38].map((w) => <Skeleton key={w} className="h-4" style={{ width: `${w}%` }} />)}</div>}
         <section className="td-lines">
           <div className="ap-hrow"><h3 className="ap-h">Logs</h3><div className="flex flex-wrap gap-2">
             {!!lines?.length && <Button size="sm" onClick={() => onLogs({ trace: t.id }, during)}>Open in Logs</Button>}
             <Button size="sm" onClick={() => onLogs({ vm: t.vm }, [t.t - 30_000, t.t + (ms ?? 0) + 30_000])}>Everything around it</Button>
           </div></div>
+          {log.failed && <p className="td-note" role="status">The logs could not be loaded: {log.failed} <button type="button" className="ap-link hit-area-y-3" onClick={log.again}>Try again</button></p>}
           {lines && !lines.length && <p className="td-note">No line carries this trace.</p>}
           {!!lines?.length && <ol className="td-log" tabIndex={0} aria-label="Lines of this request">
             {lines.map((l) => <li key={l.id} data-level={l.level}><span className="tabular-nums">{fmtAt(l.t, Date.now(), true)}</span><span>{l.text}</span></li>)}
@@ -124,25 +124,26 @@ export function Request({ app, t, title, onLogs }: { app: App; t: Trace; title?:
   );
 }
 
-function Steps({ trace }: { trace: WholeTrace }) {
+function Steps({ trace, entry }: { trace: WholeTrace; entry: SpanStep | null }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [all, setAll] = useState(false);
   const toggle = (key: string) => setOpen((v) => { const n = new Set(v); if (!n.delete(key)) n.add(key); return n; });
   const rows = stepRows(trace.spans, open), total = Math.max(trace.ms, 0.001), shown = all ? rows : rows.slice(0, ROWS);
+  const several = trace.spans.filter((s) => s.entry).length > 1;
   return (
     <section>
       <div className="td-ruler tabular-nums"><h3 className="ap-h">{trace.spans.length === 1 ? '1 step' : `${trace.spans.length.toLocaleString()} steps`}</h3><div aria-hidden>{[0, 0.25, 0.5, 0.75].map((x) => <span key={x} style={{ left: `${x * 100}%` }}>{x ? fmtTook(total * x) : '0'}</span>)}</div></div>
-      <ol className="td-steps">{shown.map((r) => <Step key={r.key} r={r} total={total} open={open.has(r.key)} onToggle={() => toggle(r.key)} />)}</ol>
+      <ol className="td-steps">{shown.map((r) => <Step key={r.key} r={r} total={total} open={open.has(r.key)} here={several && r.step === entry} onToggle={() => toggle(r.key)} />)}</ol>
       {shown.length < rows.length && <Button size="sm" className="mt-3" onClick={() => setAll(true)}>Show {(rows.length - shown.length).toLocaleString()} more steps</Button>}
     </section>
   );
 }
 
-function Step({ r: { step: s, depth, again }, total, open, onToggle }: { r: StepRow; total: number; open: boolean; onToggle: () => void }) {
-  const steps = again ?? [s], bad = steps.some((x) => x.error), took = steps.reduce((n, x) => n + x.ms, 0);
+function Step({ r: { step: s, depth, again }, total, open, here, onToggle }: { r: StepRow; total: number; open: boolean; /** The request that was opened, of several. */ here: boolean; onToggle: () => void }) {
+  const steps = again ?? [s], bad = steps.some((x) => x.error), took = covered(steps);
   return (
     <li>
-      <button type="button" className="td-step" aria-expanded={open} onClick={onToggle} data-bad={bad || undefined} data-again={!!again || undefined}>
+      <button type="button" className="td-step" aria-expanded={open} aria-current={here || undefined} onClick={onToggle} data-bad={bad || undefined} data-again={!!again || undefined}>
         <span className="td-name" style={{ paddingLeft: Math.min(depth, 12) * 14 }}>
           <CaretRight size={11} aria-hidden data-open={open || undefined} />
           <code title={s.what ? `${s.name}\n${s.what}` : s.name}>{s.name}</code>{again && <b>×{again.length}</b>}
