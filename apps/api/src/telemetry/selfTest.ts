@@ -17,7 +17,9 @@ export const TEST_DAY = '2100-01-01';
 export const VERSION_TABLE = 'schema_version';
 /** What a row policy says, without the brackets and spaces a server may write it with. */
 export const plainFilter = (s: string) => s.replace(/[\s()]/g, '');
-const ONE_ORG = plainFilter(`org_id = getSetting('SQL_org_id')`);
+export const ONE_ORG = plainFilter(`org_id = getSetting('SQL_org_id')`);
+/** The row policies of the store that apply to who asks. One on the whole database has no table's name. */
+export const MY_POLICIES = 'system.row_policies WHERE database = currentDatabase() AND (apply_to_all OR hasAny(apply_to_list, arrayPushBack(enabledRoles(), currentUser())))';
 
 const UNKNOWN_SETTING = 115, READONLY = 164;
 const TIMEOUT_MS = 6_000;
@@ -51,11 +53,10 @@ export async function selfTest(readUrl: string, signal?: AbortSignal): Promise<S
   const missing = tables.filter((t) => seen.get(t) !== TEST_ORGS[0]);
   if (missing.length) return bad(`the test row is missing in ${missing.join(', ')}`, missing);
 
-  // Two rows stand for all others only if the policy treats all rows alike, so its text is read too. One on the
-  // whole database has no table's name.
-  const policies = lines(await ask(`SELECT table, is_restrictive, select_filter FROM system.row_policies WHERE database = currentDatabase() AND (apply_to_all OR hasAny(apply_to_list, arrayPushBack(enabledRoles(), currentUser()))) FORMAT TSVRaw`, TEST_ORGS[0]))
-    .map((l) => /^([^\t]*)\t(\d)\t(.*)$/.exec(l)!).map(([, table, narrows, filter]) => ({ table: table!, is: `${narrows} ${plainFilter(filter!)}` }));
-  const others = tables.filter((t) => policies.filter((p) => [t, ''].includes(p.table)).map((p) => p.is).join() !== `0 ${ONE_ORG}`);
+  // Two rows stand for all others only if the policy treats all rows alike, so its text is read too.
+  const policies = lines(await ask(`SELECT table, is_restrictive, select_filter FROM ${MY_POLICIES} FORMAT TSVRaw`, TEST_ORGS[0]))
+    .map((l) => /^([^\t]*)\t(\d)\t(.*)$/.exec(l)!).map(([, table, narrows, filter]) => ({ table: table!, is: `${table} ${narrows} ${plainFilter(filter!)}` }));
+  const others = tables.filter((t) => policies.filter((p) => [t, ''].includes(p.table)).map((p) => p.is).join() !== `${t} 0 ${ONE_ORG}`);
   if (others.length) return bad(`the row policies of ${others.join(', ')} are not the one that keeps orgs apart`);
 
   const refused = async (code: number, q: string, org: string | null) => {
