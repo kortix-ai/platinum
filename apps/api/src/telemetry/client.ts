@@ -23,8 +23,9 @@ const MESSAGE_ROWS = 5_000, MESSAGE_BYTES = MiB;
 const ANSWER_MS = 15_000, RETRY_MAX_MS = 15_000;
 const BEAT_MS = 15_000, PAGE_AFTER_MS = 5 * 60_000;
 
-/** Rows as they are sent, one JSON a line. Once `sent` it stays as it is, so its rows keep their identity when it goes again. */
-type Message = { lines: string[]; bytes: number; at: number; sent: boolean };
+/** Rows as they are sent, one JSON a line. Once `sent` it stays as it is and goes again until there is an answer, under its
+ *  number `n`: the process takes it once. `at`: since when it holds something, or the earliest minute it tells of (ms). */
+type Message = { n: number; lines: string[]; bytes: number; at: number; sent: boolean };
 const me = crypto.randomUUID().slice(0, 13);
 const waiting = new Map<Kind, Message[]>(KINDS.map((k) => [k, []]));
 const held = new Map<Kind, number>(KINDS.map((k) => [k, 0]));
@@ -32,8 +33,9 @@ const held = new Map<Kind, number>(KINDS.map((k) => [k, 0]));
 const lostKinds = new Map<Kind, number>();
 let losses = 0;
 const lose = (kind: Kind, rows = 0) => { refusedRows += rows; lostKinds.set(kind, ++losses); };
-let flushes = 0, timer: Timer | null = null, sending: Promise<void> | null = null, failures = 0, refusedRows = 0;
-let ended = false, end = new AbortController();
+let flushes = 0, messages = 0, timer: Timer | null = null, sending: Promise<void> | null = null, failures = 0, refusedRows = 0;
+/** `leaving`: goodbye() sends what waits, and nobody else. `end`: aborted once that is over. */
+let leaving = false, end = new AbortController();
 
 /** Its name says that this control plane may hold rows; what is in it, of which kinds some are lost (process.ts rollCall). */
 const file = () => join(process.env.PT_TELEMETRY_DIR || DIR, 'state', 'clients', me);
@@ -55,7 +57,7 @@ export function offer<K extends Kind>(kind: K, rows: readonly RowOf[K][]): numbe
   if (!on()) return 0;
   try {
     const queue = waiting.get(kind)!, stamp = kind === 'requests' || kind === 'usage', flush = ++flushes;
-    let room = ended ? 0 : OFFER[kind] - held.get(kind)!, n = 0;
+    let room = end.signal.aborted ? 0 : OFFER[kind] - held.get(kind)!, n = 0;
     for (; n < rows.length && room > 0; n++) {
       let line: string;
       try { line = JSON.stringify(stamp ? { ...rows[n], writer: me, flush, row: n } : rows[n]); } catch { lose(kind, 1); continue; }
@@ -63,7 +65,9 @@ export function offer<K extends Kind>(kind: K, rows: readonly RowOf[K][]): numbe
       if (bytes > room) break;
       room -= bytes;
       let m = queue.at(-1);
-      if (!m || m.sent || m.lines.length >= MESSAGE_ROWS || m.bytes >= MESSAGE_BYTES) queue.push(m = { lines: [], bytes: 0, at: Date.now(), sent: false });
+      if (!m || m.sent || m.lines.length >= MESSAGE_ROWS || m.bytes >= MESSAGE_BYTES) queue.push(m = { n: ++messages, lines: [], bytes: 0, at: Date.now(), sent: false });
+      // What was left out of a minute is not known there before this arrives.
+      if (kind === 'usage') m.at = Math.min(m.at, Date.parse((rows[n] as RowOf['usage']).minute) || m.at);
       m.lines.push(line); m.bytes += bytes; held.set(kind, held.get(kind)! + bytes);
     }
     if (queue.length) soon(GATHER_MS);
@@ -81,38 +85,39 @@ export function markLost(kind: Kind, _since?: string): boolean {
   if (!on()) return true;
   lose(kind);
   // Too late for the socket: the process reads the file.
-  if (ended) writeFile(lostKinds.keys());
+  if (end.signal.aborted) writeFile(lostKinds.keys());
   return true;
 }
 
 function soon(ms: number): void {
-  if (timer || sending) return;
-  timer = setTimeout(() => { timer = null; sending = send().catch(() => {}).finally(() => { sending = null; if (KINDS.some(left)) soon(failures ? Math.min(RETRY_MAX_MS, GATHER_MS * 2 ** Math.min(failures, 4)) : GATHER_MS); }); }, ms);
+  if (timer || sending || leaving) return;
+  timer = setTimeout(() => { timer = null; sending = send().catch(() => { failures++; }).finally(() => { sending = null; if (KINDS.some(left)) soon(failures ? Math.min(RETRY_MAX_MS, GATHER_MS * 2 ** Math.min(failures, 4)) : 0); }); }, ms);
   timer.unref?.();
 }
 const left = (k: Kind) => waiting.get(k)!.length > 0;
 
-/** Sends what waits, one message at a time. A kind the process has no room for waits for the next round. */
+/** A round: the oldest message of each kind, one after the other. So a kind that never runs dry, or that the process has no
+ *  room for, does not keep the others waiting. */
 async function send(): Promise<void> {
+  const { signal } = end;
   for (const kind of KINDS) {
-    const queue = waiting.get(kind)!;
-    for (let m = queue[0]; m; m = queue[0]) {
-      m.sent = true;
-      const res = await call(`/v1/rows/${kind}`, m.lines.join('\n'), {}, ANSWER_MS, end.signal);
-      if (ended) return;
-      if (!res) { failures++; return; }
-      if (res.status >= 500) { failures++; await res.body?.cancel(); break; }
-      if (!res.ok) { lose(kind, m.lines.length); console.warn(`[telemetry] ${m.lines.length} ${kind} rows were not understood (HTTP ${res.status}) and are lost`); }
-      void res.body?.cancel();
-      failures = 0;
-      queue.shift(); held.set(kind, held.get(kind)! - m.bytes);
-    }
+    const queue = waiting.get(kind)!, m = queue[0];
+    if (!m) continue;
+    m.sent = true;
+    const res = await call(`/v1/rows/${kind}`, m.lines.join('\n'), { 'x-message': String(m.n) }, ANSWER_MS, signal);
+    if (signal.aborted) return;
+    if (!res) { failures++; return; }
+    if (res.status >= 500) { failures++; await res.body?.cancel(); continue; }
+    if (!res.ok) { lose(kind, m.lines.length); console.warn(`[telemetry] ${m.lines.length} ${kind} rows were not understood (HTTP ${res.status}) and are lost`); }
+    void res.body?.cancel();
+    failures = 0;
+    queue.shift(); held.set(kind, held.get(kind)! - m.bytes);
   }
 }
 
 /** One call to the process. null: it could not be reached, or did not answer in time. */
 async function call(path: string, body: Bun.BodyInit | undefined, headers: Record<string, string>, timeoutMs: number, signal?: AbortSignal): Promise<Response | null> {
-  const oldest = Math.min(Date.now(), ...[...waiting.values()].flatMap((q) => (q[0] ? [q[0].at] : [])));
+  const oldest = Math.min(Date.now(), ...[...waiting.values()].flat().map((m) => m.at));
   const lost = [...lostKinds];
   const timeout = AbortSignal.timeout(timeoutMs);
   try {
@@ -128,8 +133,9 @@ async function call(path: string, body: Bun.BodyInit | undefined, headers: Recor
 }
 
 /**
- * Gives bytes to a route of the process (process.ts route()), which reads them there and not here. null: it cannot be
- * reached, or there is no store; then nothing was taken. A 5xx was not taken either. Never throws.
+ * Gives bytes to a route of the process (process.ts route()), which reads them there and not here. null: there is no
+ * store, it cannot be reached, or it did not answer in time; in the last case it may have taken them. A 5xx was not taken.
+ * Never throws.
  */
 export async function handOver(route: string, bytes: Uint8Array, o: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Response | null> {
   return on() ? call(`/v1/call/${route}`, bytes as Uint8Array<ArrayBuffer>, o.headers ?? {}, o.timeoutMs ?? ANSWER_MS, o.signal) : null;
@@ -153,7 +159,7 @@ let beats: Timer | null = null;
 /** Says every 15 s that this control plane is there and how far it is. Does nothing without a store. */
 export function startTelemetryClient(): void {
   if (!on() || beats) return;
-  ended = false; end = new AbortController();
+  leaving = false; end = new AbortController();
   since = Date.now();
   writeFile([]);
   void beat();
@@ -172,14 +178,14 @@ export async function stopTelemetryClient(ms: number): Promise<void> {
 }
 
 async function goodbye(ms: number): Promise<void> {
-  const until = Date.now() + ms, bye = Math.min(500, ms / 4);
+  const until = Date.now() + ms, bye = Math.min(500, ms / 4), { signal } = end;
+  leaving = true;
   if (timer) { clearTimeout(timer); timer = null; }
   if (beats) { clearInterval(beats); beats = null; }
   // A process that is being restarted is away for a few seconds: ask again until the time is over.
-  await Promise.race([(async () => { await sending; while (!ended && KINDS.some(left)) { await send().catch(() => {}); if (KINDS.some(left)) await Bun.sleep(100); } })(), Bun.sleep(until - bye - Date.now())]);
+  await Promise.race([(async () => { await sending; while (!signal.aborted && KINDS.some(left)) { await send().catch(() => { failures++; }); if (failures) await Bun.sleep(100); } })(), Bun.sleep(until - bye - Date.now())]);
   const over = KINDS.filter(left);
-  ended = true; end.abort();
-  if (timer) { clearTimeout(timer); timer = null; }
+  end.abort();
   if (over.length) {
     console.warn(`[telemetry] this control plane stops with rows it could not hand over: ${over.map((k) => `${Math.ceil(held.get(k)! / KiB)} KiB of ${k}`).join(', ')}. They are lost, and the time is marked as not whole`);
     for (const k of over) { lose(k); waiting.set(k, []); held.set(k, 0); }

@@ -6,11 +6,14 @@
 // crash gives back at most what was both taken and stored since that save, 5 s of it. A box whose file is gone or cut
 // asks the store before it takes a row, for what it stored itself too: work nobody accounts for is not taken. What it
 // stored in the last few minutes is not told there yet, and that much it may give twice.
+//
+// A control plane whose answer was lost sends its message again. So what it was told is kept here too, and in the file of
+// the batch: it is told the same, and nothing is taken twice.
 import { readFileSync } from 'node:fs';
 import { APPS_A_DAY, DAY } from './limits';
 import { statement } from './http';
 import type { Kind, UsageRow } from './rows';
-import { type Count, type Head, type Segment, writeWhole } from './spool';
+import { type Answer, type Count, type Head, type Segment, writeWhole } from './spool';
 
 export type LeftOut = 'app_day' | 'org_day';
 type Sum = { rows: number; bytes: number };
@@ -18,13 +21,14 @@ type Sums = Map<string, Sum>;
 /** A row for the usage table with its identity: told twice, it counts once. */
 type Told = UsageRow & { writer: string; flush: number; row: number };
 /** `ended`: the process that wrote it stopped in order after that, so nothing it had to tell is missing. */
-type Saved = { v: 1; ended: boolean; day: string; upto: string; mine: [string, Sum][]; others: [string, Sum][]; untold: [string, Sum][]; telling: Told[] };
+type Saved = { v: 1; ended: boolean; day: string; upto: string; mine: [string, Sum][]; others: [string, Sum][]; untold: [string, Sum][]; telling: Told[]; answers: Answer[] };
 
 /** Usage nobody has been told yet is held for at most this many apps, reasons and minutes. */
 const UNTOLD_MAX = 50_000;
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const minuteOf = (ms: number) => `${new Date(ms).toISOString().slice(0, 16)}:00Z`;
 const add = (m: Sums, key: string, rows: number, bytes: number) => { const s = m.get(key); if (s) { s.rows += rows; s.bytes += bytes; } else m.set(key, { rows, bytes }); };
+const both = (kind: Kind, org: string, app: string) => [`${kind}\t${org}\t${app}`, `${kind}\t${org}`];
 
 export class Books {
   /** Whether what was used today is known well enough to go on from. */
@@ -35,11 +39,15 @@ export class Books {
   upto = '';
   private today: string;
   private mine: Sums = new Map();
+  /** Taken, and not on the disk yet: not saved, as a crash loses it. */
+  private open: Sums = new Map();
   private others: Sums = new Map();
   /** By signal, org, app, reason and the minute it was left out in; what was stored has no minute until it is told. */
   private untold: Sums = new Map();
   /** On its way to the usage table, unchanged from the first save to the last try. */
   private telling: Told[] = [];
+  /** The last message of each control plane and kind. It sends the next only once it has the answer, so no other can come again. */
+  private answers = new Map<string, Answer>();
   private dirty = false;
 
   constructor(private path: string, private box: string, private now: () => number = Date.now) {
@@ -48,7 +56,7 @@ export class Books {
       const s = JSON.parse(readFileSync(path, 'utf8')) as Saved;
       if (s.v !== 1) return;
       const mine = new Map(s.mine), others = new Map(s.others);
-      this.untold = new Map(s.untold); this.telling = [...s.telling];
+      this.untold = new Map(s.untold); this.telling = [...s.telling]; this.answers = new Map(s.answers.map((a) => [a.key, a]));
       this.upto = s.upto; this.whole = s.ended; this.known = this.dirty = true;
       // Of a later day than today only when the clock went back.
       if (s.day >= this.today) { this.today = s.day; this.mine = mine; this.others = others; }
@@ -57,25 +65,27 @@ export class Books {
 
   /** A batch that waits from before the start: one that was written after the last save is not in the books yet. */
   found(s: Segment, head: Head): void {
-    if (s.id > this.upto && day(s.at) === this.today) for (const c of head.counts) this.charge(head.kind, c.org, c.app, c.rows, c.bytes);
+    if (s.id <= this.upto) return;
+    for (const a of head.answers) this.answers.set(a.key, a);
+    if (day(s.at) === this.today) for (const c of head.counts) this.charge(head.kind, c.org, c.app, c.rows, c.bytes);
   }
 
   /** A new day begins with new allowances. A clock that goes back changes nothing. */
   private turn(): void {
     const d = day(this.now());
     if (d <= this.today) return;
-    this.today = d; this.mine = new Map(); this.others = new Map(); this.dirty = true;
+    this.today = d; this.mine = new Map(); this.open = new Map(); this.others = new Map(); this.dirty = true;
   }
 
   private charge(kind: Kind, org: string, app: string, rows: number, bytes: number): void {
-    add(this.mine, `${kind}\t${org}\t${app}`, rows, bytes);
-    add(this.mine, `${kind}\t${org}`, rows, bytes);
+    for (const key of both(kind, org, app)) add(this.mine, key, rows, bytes);
     this.dirty = true;
   }
 
   private used(key: string): Sum {
-    const a = this.mine.get(key), b = this.others.get(key);
-    return { rows: (a?.rows ?? 0) + (b?.rows ?? 0), bytes: (a?.bytes ?? 0) + (b?.bytes ?? 0) };
+    const all = { rows: 0, bytes: 0 };
+    for (const m of [this.mine, this.open, this.others]) { const s = m.get(key); if (s) { all.rows += s.rows; all.bytes += s.bytes; } }
+    return all;
   }
 
   /** What an app may still store today: the smaller of its own rest and its org's. */
@@ -87,29 +97,43 @@ export class Books {
     return { rows: Math.min(app_.rows, org_.rows), bytes: Math.min(app_.bytes, org_.bytes), by: org_.rows < app_.rows || org_.bytes < app_.bytes ? 'org_day' : 'app_day' };
   }
 
-  /** Takes a row out of today's allowance, or says which one is used up. */
+  /** Takes a row out of today's allowance, until written() or giveBack(), or says which one is used up. */
   take(kind: Kind, org: string, app: string, bytes: number): LeftOut | null {
     this.turn();
-    const appKey = `${kind}\t${org}\t${app}`;
-    const a = this.used(appKey), o = this.used(`${kind}\t${org}`), d = DAY[kind];
+    const [appKey, orgKey] = both(kind, org, app) as [string, string];
+    const a = this.used(appKey), o = this.used(orgKey), d = DAY[kind];
     if (a.rows + 1 > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
     if (o.rows + 1 > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
-    if (!this.mine.has(appKey) && this.mine.size >= 2 * APPS_A_DAY) return 'org_day';
-    this.charge(kind, org, app, 1, bytes);
+    if (!this.mine.has(appKey) && !this.open.has(appKey) && this.mine.size + this.open.size >= 2 * APPS_A_DAY) return 'org_day';
+    add(this.open, appKey, 1, bytes); add(this.open, orgKey, 1, bytes);
     return null;
   }
 
   /** The batch these were taken for was not kept. */
   giveBack(kind: Kind, counts: readonly Count[]): void {
-    for (const c of counts) for (const key of [`${kind}\t${c.org}\t${c.app}`, `${kind}\t${c.org}`]) {
-      const s = this.mine.get(key);
-      if (s) { s.rows = Math.max(0, s.rows - c.rows); s.bytes = Math.max(0, s.bytes - c.bytes); }
+    for (const c of counts) for (const key of both(kind, c.org, c.app)) {
+      const s = this.open.get(key);
+      // None: the day is over.
+      if (s && (s.rows -= c.rows) <= 0) this.open.delete(key); else if (s) s.bytes -= c.bytes;
     }
+  }
+
+  /** A batch is on the disk, with what was taken for it and what was told of it. */
+  written(id: string, kind: Kind, counts: readonly Count[], answers: readonly Answer[]): void {
+    this.giveBack(kind, counts);
+    for (const c of counts) this.charge(kind, c.org, c.app, c.rows, c.bytes);
+    for (const a of answers) this.answers.set(a.key, a);
+    if (id > this.upto) this.upto = id;
     this.dirty = true;
   }
 
-  /** A batch is on the disk. */
-  written(id: string): void { if (id > this.upto) this.upto = id; this.dirty = true; }
+  /** How many rows of a message were taken, if that is known. */
+  answer(key: string, n: number): number | undefined { const a = this.answers.get(key); return a?.n === n ? a.taken : undefined; }
+  /** None of its rows were taken, so no file says it. */
+  tookNone(key: string, n: number): void { this.answers.set(key, { key, n, taken: 0 }); this.dirty = true; }
+  /** Those of control planes that are not there any more. */
+  forget(gone: (client: string) => boolean): void { for (const key of this.answers.keys()) if (gone(key.split(' ')[0]!)) { this.answers.delete(key); this.dirty = true; } }
+  get answered(): number { return this.answers.size; }
 
   /** For the usage table: what was stored of an app, or left out, why, and when (ms). Usage of the usage table is not
    *  kept. False: there is no room to say it. */
@@ -172,7 +196,7 @@ GROUP BY signal, org_id, app_id, own FORMAT TSVRaw`, {
   private async write(ended: boolean): Promise<void> {
     if (!this.known || !(this.dirty || ended)) return;
     this.dirty = false;
-    const s: Saved = { v: 1, ended, day: this.today, upto: this.upto, mine: [...this.mine], others: [...this.others], untold: [...this.untold], telling: this.telling };
+    const s: Saved = { v: 1, ended, day: this.today, upto: this.upto, mine: [...this.mine], others: [...this.others], untold: [...this.untold], telling: this.telling, answers: [...this.answers.values()] };
     try { await writeWhole(this.path, [Buffer.from(JSON.stringify(s))]); } catch (e) { this.dirty = true; throw e; }
   }
 }
