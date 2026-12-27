@@ -23,6 +23,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Config configures the daemon.
@@ -544,6 +545,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			release()
 		}
 	}()
+	if !spec.ReadOnly && policyDurability(spec.Policy) == DurabilityPeer {
+		if _, ok := d.cfg.Store.(volimg.FlushChainStore); !ok {
+			return nil, nil, ErrNoFlushChain
+		}
+	}
 	d.mu.Lock()
 	old := d.mounts[key]
 	if old != nil && !old.closed.Load() {

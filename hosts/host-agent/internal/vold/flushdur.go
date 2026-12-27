@@ -97,7 +97,12 @@ func (m *Mount) durability() string {
 	if m.st.ReadOnly || m.st.LocalWrites {
 		return DurabilityCommit
 	}
-	if d, ok := validDurability(m.st.Policy.Durability); ok {
+	return policyDurability(m.st.Policy)
+}
+
+// policyDurability is the level a policy gives a writable mount.
+func policyDurability(p Policy) string {
+	if d, ok := validDurability(p.Durability); ok {
 		return d
 	}
 	return hostDurability
