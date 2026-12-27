@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-after-volumes",
+  "pr": 5151,
+  "commit": "89f6325ba8a0",
+  "claim": "An app's program starts once its volumes are mounted: 0 of 100 boots looked too early, where 8 of 100 did, and it is back 74 to 88 s after a kernel reset.",
+  "metrics": [
+    {
+      "name": "boots whose program looked for its volume before it was mounted",
+      "unit": "boots",
+      "before": 8,
+      "after": 0,
+      "n": 100,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "before: a test program in 100 VMs' boots on a shared test host with main's control plane and image, 44 creates and 56 restarts; after: 100 boots of 10 apps on real VMs, 50 of them with every mount made 0.5 s later. The program notes at its first statement whether /data is mounted"
+    },
+    {
+      "name": "boots whose program looked too early while every mount was made 1.5 s later",
+      "unit": "boots",
+      "before": 75,
+      "after": 0,
+      "n": 75,
+      "where": "local",
+      "source": "the test program in 25 boots each with a read-only, a writable and a shared volume, on real VMs: an image of main against one built with #5147 and told by this change what to wait for"
+    },
+    {
+      "name": "first writes of the program that reached the volume while every mount was made 1.5 s later",
+      "unit": "writes",
+      "before": 0,
+      "after": 50,
+      "n": 50,
+      "where": "local",
+      "source": "the 50 of those boots that had a writable or a shared volume: the line the program writes first, read back from the volume afterwards"
+    },
+    {
+      "name": "kernel reset inside the VM until the app answers from its volume again",
+      "unit": "s",
+      "after": 81.1,
+      "n": 4,
+      "where": "local",
+      "source": "median of 88, 82, 74.1 and 80.1 s; the last two are apps_kernel_reset_recovery_s of the check in tests[]. Without this change the program runs on the bare folder and nothing brings the volume back"
+    },
+    {
+      "name": "visits that failed while an app on an image from before was edited, rolled back and restarted",
+      "unit": "visits",
+      "after": 0,
+      "n": 296,
+      "where": "local",
+      "source": "one visit after the other during each of the three, 96, 95 and 105 of them, on real VMs, by hand"
+    },
+    {
+      "name": "restarts of a live app whose volume never comes back, in 4,167 s",
+      "unit": "restarts",
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "one app watched every 5 s: restarted after 68, 191, 430, 909 and 1868 s; a sixth was allowed from 3666 s on and none came"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_volumes_first.py::apps.starts_after_volumes",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.starts_after_volumes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane of main 215db3fea and the same host: after a kernel reset the program found the bare folder where its volume belongs"
+    },
+    {
+      "id": "apps/api/src/apps/volumesFirst.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/volumesFirst.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "6 of its 7 tests fail with the code of main; the one that passes holds what stays: a VM of an app without volumes is told of none."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "89f6325ba8a0",
+      "result": "pass",
+      "detail": "apps.starts_after_volumes passed on real VMs in 148.7 s: the program found its volume at each of 6 starts, which were the first deploy, three restarts, an edit that built nothing and a kernel reset inside the VM. It answered from the volume again 80.1 s after the reset.",
+      "source": "the giga command in tests[], on a local stack with real VMs whose host builds images with #5147, 2026-12-27 05:42 to 05:45 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app with several VMs on an image from before",
+      "why": "it takes the same path as one with one VM, and the local stack has one host"
+    },
+    {
+      "what": "a fleet whose hosts build images with #5147",
+      "why": "that needs every host updated first; the local stack's host was given the same agent and build script"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. VMs made meanwhile keep waiting for their volumes, which is harmless."
+}
