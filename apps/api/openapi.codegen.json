@@ -11061,7 +11061,7 @@
                   "oneOf": [
                     {
                       "type": "object",
-                      "description": "What the app printed, over all its VMs, those that are gone included. Newest first.",
+                      "description": "What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.",
                       "properties": {
                         "lines": {
                           "type": "array",
