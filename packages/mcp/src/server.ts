@@ -71,7 +71,7 @@ export const SANDBOX_BOUND_TOOLS: string[] = [
 
 export interface BuildServerOpts {
   /** Template for the auto-created default sandbox. Unset → resolve a usable
-   *  one at create time (a ready pt-base, else the first ready template). */
+   *  one at create time (a ready pt-base, else the first ready template that is not a GPU one). */
   defaultTemplate?: string;
   /** auto_stop_minutes for the auto-created default sandbox (default: 15). */
   autoStopMinutes?: number;

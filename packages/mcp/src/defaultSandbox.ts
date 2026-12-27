@@ -17,6 +17,9 @@ import { NotFoundError, type Platinum, type SandboxState } from '@platinum-dev/s
 
 export const DEFAULT_TAG = 'mcp_default';
 
+/** A template with the NVIDIA driver, by its name: GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts. */
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8})$/i;
+
 // Bounded lifecycle for a box this server manages on the agent's behalf, sent
 // as explicit day counts on every create.
 //
@@ -200,16 +203,16 @@ export class DefaultSandboxManager {
   /** Resolve which template the auto-created default box uses. An explicit
    *  opts.template is trusted as-is (512 MB floor, unchanged behavior). With no
    *  pin, resolve a USABLE template once via templates.list(): prefer a ready
-   *  `pt-base`, else the first ready template — hardcoding `pt-base` 404s on
-   *  orgs that don't have it. No ready template at all → a prescriptive error. */
+   *  `pt-base`, else the first ready template but a GPU one (this box has no
+   *  GPU) — hardcoding `pt-base` 404s on orgs that don't have it. No ready template at all → a prescriptive error. */
   private async resolveTemplate(): Promise<{ name: string; ramMb: number }> {
     if (this.opts.template) return { name: this.opts.template, ramMb: 512 };
     if (this.tpl) return this.tpl;
     const rows = await this.client.templates.list();
-    const ready = rows.filter((t) => t.state === 'ready');
+    const ready = rows.filter((t) => t.state === 'ready' && !GPU_TEMPLATE_NAME.test(t.name));
     const pick = ready.find((t) => t.name === 'pt-base') ?? ready[0];
     if (!pick) {
-      throw new Error('No ready template in this org to auto-create a default sandbox — '
+      throw new Error('No ready template without a GPU driver in this org to auto-create a default sandbox — '
         + 'create one with sandbox_create and pass its sandbox_id, or add a template.');
     }
     // Honor the template's own default RAM (falls back to 512), floored so a
