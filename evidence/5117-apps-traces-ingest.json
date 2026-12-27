@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-ingest",
   "pr": 5117,
-  "commit": "d44640c9db4989ad640fb88f4f421dcf00681b2a",
+  "commit": "c36d8bb2da3534365ba6d51448de7247bbeb9c82",
   "claim": "Where a store is configured, spans sent with the token of an app's VM are saved: 16 of 16 spans of three stock SDKs, 0 before. Strangers, broken batches and bombs are refused.",
   "metrics": [
     {
@@ -17,37 +17,54 @@
     {
       "name": "small request to the control plane beside a flood of 400 batches a second of 500 spans, p99",
       "unit": "ms",
-      "before": 1.2,
-      "after": 6.2,
-      "n": 1063,
+      "before": 2.8,
+      "after": 3.5,
+      "n": 1165,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
     },
     {
       "name": "the control plane's thread held during that flood, p99",
       "unit": "ms",
-      "before": 0.8,
-      "after": 3.6,
-      "n": 9194,
+      "before": 1.8,
+      "after": 1.8,
+      "n": 10610,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
     },
     {
       "name": "small request beside 400 zip bombs a second of 32 MiB each, p99",
       "unit": "ms",
-      "before": 1.2,
-      "after": 3.7,
-      "n": 897,
+      "before": 2.8,
+      "after": 4,
+      "n": 863,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
     },
     {
       "name": "answer to a batch of 100 spans at 20 batches a second, median",
       "unit": "ms",
-      "after": 4,
+      "after": 5.3,
       "n": 161,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own)"
+    },
+    {
+      "name": "a real request to the control plane (GET of an app) while 3,000 VMs it does not know begin to send within 2 seconds, p99",
+      "unit": "ms",
+      "before": 107.2,
+      "after": 33.1,
+      "n": 365,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... bun src/api/otlpCold.bench.ts 3000 (Postgres 16 with 6 ms of distance added to every question; the middle one of 3 runs: 33.0, 33.1 and 34.2; a fourth, with load of others at 27 on 16 CPUs, had 60); before: this change with a question to Postgres for every sender at once, as first pushed (076510379)"
+    },
+    {
+      "name": "of those 3,000 VMs, known and taken from within 10 seconds",
+      "unit": "%",
+      "after": 98.5,
+      "n": 3000,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... bun src/api/otlpCold.bench.ts 3000, the middle one of 3 runs; the last VM is known after 13 to 15 s"
     }
   ],
   "tests": [
@@ -60,9 +77,17 @@
       "without_change": "with the route removed the check fails: a protobuf batch is answered as application/json by the API's own sign-in"
     },
     {
+      "id": "verify/giga/checks_apps_traces.py::apps.traces_strangers",
+      "kind": "giga",
+      "command": "LOCAL: python3 verify/giga/giga.py run --target rig --match apps.traces_strangers against a control plane and a telemetry process from this commit; it needs no VM and no token, so it runs wherever traces are on",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the route removed the check fails: a protobuf batch without a token is answered as application/json by the API's own sign-in"
+    },
+    {
       "id": "apps/api/src/api/otlp.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/otlp.int.test.ts: 10 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/otlp.int.test.ts: 13 pass",
       "result": "pass",
       "fails_without_change": false
     },
@@ -72,22 +97,29 @@
       "command": "cd apps/api && bun test src/apps/traceToken.test.ts: 2 pass",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/otlpSenders.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/otlpSenders.test.ts: 4 pass",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
     {
       "kind": "giga",
       "result": "pass",
-      "detail": "Local control plane, telemetry process and store on one build machine, no hosts: strangers and a forged token are refused in both formats, 100 spans with a VM's token are all taken, a broken batch answers 400 and 32 MiB in 32 KiB answers 413.",
-      "source": "giga run 20261227T002603-2d1a8e, --target rig --match apps.traces_ingest",
-      "commit": "d44640c9db4989ad640fb88f4f421dcf00681b2a"
+      "detail": "Local control plane, telemetry process and store on one build machine, no hosts: strangers and a forged token are refused in both formats, 100 spans with a VM's token are all taken and read back through the API as one trace, a broken batch answers 400 and 32 MiB in 32 KiB answers 413.",
+      "source": "giga runs 20261227T020122-700c30 (apps.traces_ingest) and 20261227T020122-f8ba86 (apps.traces_strangers), --target rig",
+      "commit": "c36d8bb2da3534365ba6d51448de7247bbeb9c82"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "400 batches a second of 500 spans: 90 kept and 3,111 told to come back in 8 s, the control plane at 12% of a CPU, its thread held 12.1 ms at most.",
+      "detail": "400 batches a second of 500 spans: 95 kept and 3,106 told to come back in 8 s, the control plane at 12% of a CPU, its thread held 6.2 ms at most. The commit is the one before #5111's last head was merged in.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/otlp.bench.ts 8",
-      "commit": "82932ccad2db813b30b6e6e28a7501ff041e7aa1"
+      "commit": "abea6abd981fba92df947a6a7c9bae5c6e09525d"
     }
   ],
   "not_measured": [
