@@ -4966,7 +4966,7 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
-  flushRequestCounts();
+  try { await flushRequestCounts(); } catch {}
   // Shadow delivery drains after native settlement, never before: an abandoned
   // export lease is reclaimed by the next worker, but unsettled usage is money.
   try { await drainUsageExport(5_000); } catch {}

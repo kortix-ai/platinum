@@ -2188,6 +2188,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, 'failed');
     releaseTransfer();
+    visit?.sent(); // it may have failed before anything was there to say so
     if (e instanceof NotConnected && appId !== undefined) {
       // Nothing was sent, and the body was not read.
       shun(sbxId);
