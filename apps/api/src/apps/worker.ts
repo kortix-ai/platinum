@@ -44,7 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
-import { platformLine } from './platformLines';
+import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
@@ -602,8 +602,8 @@ export function healthHint(seen: { kind: string; status?: number }, cfg: { port:
   return 'The app is up but answers with an error. Its own log is below the build log.';
 }
 
-/** `printed`: what the app itself said, for the release's log. */
-type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string };
+/** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
 /** One VM after a look at it: what it came to, or why it will not serve. */
 type Look = { v: VmRow } | { v: VmRow; failed: Failure };
 
@@ -651,7 +651,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (spent() < TUNING.healthMaxMs) return { v };
   const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
-  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg), printed } };
+  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
 }
 
 /** Bring up every VM of a release on its way, beside those that serve. It switches once all of them passed; one that cannot ends it. */
@@ -717,7 +717,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     c.d = row;
     return r;
   });
-  if (r.ok) platformLine(app, `release_live:${c.d.id}`, `release ${c.d.seq} is live${vms > 1 ? ` on ${vms} VMs` : ''}`, { release: c.d.seq });
+  if (r.ok) platformLine(app, c.d.id, { what: 'release_live', vms }, { release: c.d.seq });
   if (!r.ok) {
     return r.reason === 'newer_live' ? end(c, 'superseded', null)
       : end(c, 'cancelled', { code: 'cancelled', message: r.reason === 'gone' ? 'its VMs were deleted' : `the app was ${r.reason}` });
@@ -780,7 +780,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
       if (!(e instanceof Refused)) throw e;
       look = { v, failed: { code: e.code, message: e.message } };
     }
-    if ('failed' in look) { wait.push(await again(c, look.v, look.failed.message)); return; }
+    if ('failed' in look) { wait.push(await again(c, look.v, look.failed)); return; }
     if (look.v.state === 'ready') came = await serve(c, look.v) || came;
     wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
   }));
@@ -792,18 +792,21 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
 
 /** A VM of the live release passed its check: it serves, if it is still wanted. */
 async function serve(c: Claim, v: VmRow): Promise<boolean> {
-  return !!await withVms(v.appId, async (tx, a) => {
+  const serves = !!await withVms(v.appId, async (tx, a) => {
     await c.hold(tx);
     if (a.currentDeploymentId !== v.deploymentId || a.stoppedAt) return false;
     if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx)) return false;
     await repoint(tx, a);
     return true;
   });
+  // In place of one that was lost, or did not come up.
+  if (serves && v.restarts > 0) platformLine({ orgId: c.d.orgId, id: v.appId }, v.id, { what: 'recovered' }, { vm: v.sandboxId, release: c.d.seq });
+  return serves;
 }
 
 /** A VM of the live release did not come up: another is tried in its place, after a wait that grows. How long that is. */
-async function again(c: Claim, v: VmRow, said: string): Promise<number> {
-  const why = storable(said, c.d), ms = backoffMs(v.restarts);
+async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
+  const why = storable(failed.message, c.d), ms = backoffMs(v.restarts);
   const next = { restarts: v.restarts + 1, nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
   const done = await withVms(v.appId, async (tx) => {
     await c.hold(tx);
@@ -811,7 +814,7 @@ async function again(c: Claim, v: VmRow, said: string): Promise<number> {
   });
   if (!done) return TUNING.pollMs;
   console.warn(`[apps] ${v.appId}: a VM did not come up (${v.restarts + 1}/${HEALTH.maxRecoveries}): ${why}`);
-  platformLine({ orgId: c.d.orgId, id: v.appId }, `vm_failed:${v.id}:${next.nextRestartAt.getTime()}`, `a VM did not come up (try ${v.restarts + 1} of ${HEALTH.maxRecoveries}): ${why}`, { vm: v.sandboxId, release: c.d.seq, level: 'error' });
+  platformLine({ orgId: c.d.orgId, id: v.appId }, `${v.id}:${next.nextRestartAt.getTime()}`, { what: 'vm_failed', why: failed.why ?? failed.code, try: { n: next.restarts, of: HEALTH.maxRecoveries } }, { vm: v.sandboxId, release: c.d.seq });
   return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
 }
 
@@ -875,7 +878,7 @@ const ERROR_MAX = 500;
  * End the release without it going live, and add the last of its log (`also`, or
  * `ran`: how its release command ended). It stays due until it holds nothing.
  */
-async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
   const said = e && { message: headBytes(storable(e.message.replaceAll('\0', ''), c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
@@ -885,8 +888,8 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
   };
   await (ran ? c.writeOutcome(patch, ran) : c.write(patch, { also }));
   const { orgId, appId: id, seq: release } = c.d;
-  platformLine({ orgId, id }, `release_${status}:${c.d.id}`, status === 'superseded' ? `release ${release} was replaced by a newer one before it went live` : `release ${release} ${status === 'failed' ? 'failed' : 'was cancelled'}${said ? `: ${said.message}` : ''}`,
-    { release, level: status === 'failed' ? 'error' : 'info' });
+  if (status === 'failed') console.warn(`[apps] ${id}: release ${release} failed (${e?.code}): ${said?.message}`);
+  platformLine({ orgId, id }, c.d.id, status === 'failed' ? { what: 'release_failed', why: e?.why ?? e?.code ?? 'internal' } : { what: `release_${status}` }, { release });
   await refreshAppState(id);
   return 0;
 }

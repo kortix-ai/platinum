@@ -41,7 +41,7 @@ dbTest('a release that went live and one that failed are each said once, without
   expect((await rig.ended(bad)).status).toBe('failed');
   const failed = await until(a.id, /release 2/);
   expect(failed).toMatchObject({ event_key: `release_failed:${bad}`, level: 'error', release: 2 });
-  expect(failed.line).toStartWith('platinum: release 2 failed: ');
+  expect(failed.line).toBe('platinum: release 2 failed: the image could not be built or pulled');
   expect(JSON.stringify(rows)).not.toContain('the-token-value');
   rig.builds.set('docker.io/library/web:3', { ms: 60_000 });
   const gone = await rig.deploy(a.id, 'web:3');
@@ -65,11 +65,61 @@ dbTest('asleep, awake and restarted are said as they happen, of the VM they are 
   for (let i = 0; i < 3; i++) await monitorPass();
   await until(a.id, /awake again/);
   __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'no response within 8 s' }) });
-  try { await monitorPass(); await monitorPass(new Date(Date.now() + 61_000)); } finally { __setMonitorPlatformForTests(null); }
-  expect(await until(a.id, /restarted/)).toMatchObject({ sandbox_id: a.vm, level: 'error', line: 'platinum: the VM was restarted (no response within 8 s; try 1 of 5)' });
+  try {
+    await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
+    expect(await until(a.id, /restart/)).toMatchObject({ sandbox_id: a.vm, level: 'error', line: 'platinum: the app did not answer its health check; a restart of its VM was requested (try 1 of 5)' });
+    // Its VM is stopped, and started again. That is not yet an app that works.
+    await rig.until('the VM to run again', async () => { await monitorPass(new Date(Date.now() + 62_000)); return (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${a.vm} AND op = 'sandbox.start' AND status = 'done' AND finished_at > now() - interval '5 seconds'`).length > 0; }, 10_000);
+    await Bun.sleep(1_200);
+    expect(said(a.id).map((r) => r.event_key!.split(':')[0])).toEqual(['release_live', 'asleep', 'awake', 'recovery']);
+  } finally { __setMonitorPlatformForTests(null); }
+  for (let i = 0; i < 3; i++) await monitorPass(new Date(Date.now() + 63_000 + i));
+  expect(await until(a.id, /again$/)).toBeDefined();
   await Bun.sleep(1_200);
-  expect(said(a.id).map((r) => r.event_key!.split(':')[0])).toEqual(['release_live', 'asleep', 'awake', 'recovery']);
+  expect(said(a.id).map((r) => r.event_key!.split(':')[0])).toEqual(['release_live', 'asleep', 'awake', 'recovery', 'recovered']);
+  expect(said(a.id).at(-1)).toMatchObject({ sandbox_id: a.vm, level: 'info', line: 'platinum: the health check passes again' });
   await rig.call('DELETE', `/${a.id}`);
+});
+
+dbTest('what a host, a build or our own code said of a failure is in our logs, and never in a line', async () => {
+  const { __setAppsPlatformForTests } = await import('./worker'), { platform, Refused } = await import('./platform'), { __setMonitorPlatformForTests } = await import('./monitor');
+  const RAW = 'ECONNREFUSED 10.9.8.7:18048 /var/lib/raw-internal-7f3a', ours: string[] = [], warn = console.warn;
+  console.warn = (...x: unknown[]) => { ours.push(x.join(' ')); };
+  const lines = (app: string) => said(app).map((r) => r.line.replace('platinum: ', ''));
+  try {
+    // A VM's own error, of a release on its way.
+    __setAppsPlatformForTests({ vmState: async () => ({ state: 'error', error: RAW }) as any });
+    const a = await rig.create('web:1', 'x');
+    expect((await rig.ended(a.d)).status).toBe('failed');
+    await until(a.id, /release 1/);
+    // A reason that is on no list.
+    __setAppsPlatformForTests({ createVm: async () => { throw new Refused('some_new_code' as any, RAW); } });
+    const b = await rig.create('web:1', 'x');
+    expect((await rig.ended(b.d)).status).toBe('failed');
+    await until(b.id, /release 1/);
+    __setAppsPlatformForTests(null);
+    expect([lines(a.id), lines(b.id)]).toEqual([['release 1 failed: its VM did not start, or did not stay up'], ['release 1 failed: something went wrong on our side']]);
+
+    // An app that does not answer, and a VM that cannot be stopped.
+    const c = await live();
+    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: RAW }), stopVm: async () => ({ status: 502, body: { error: RAW }, retryAfterS: null }) });
+    await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
+    await until(c.id, /restart/);
+    expect(lines(c.id).at(-1)).toBe('the app did not answer its health check, and its VM could not be restarted now (try 1 of 5)');
+
+    // A second VM of a live release that does not come up.
+    __setMonitorPlatformForTests(null);
+    __setAppsPlatformForTests({ createVm: async () => { throw new Refused('boot_failed', RAW); } });
+    await pg`UPDATE apps SET replicas = 2 WHERE id = ${c.id}`;
+    await monitorPass();
+    await until(c.id, /did not come up/);
+    expect(lines(c.id).at(-1)).toBe('a VM did not come up (try 1 of 5)');
+    await Bun.sleep(1_200);
+    expect(JSON.stringify(rows)).not.toContain('raw-internal');
+    for (const id of [a.id, b.id, c.id]) expect(ours.some((l) => l.includes(id) && l.includes('raw-internal'))).toBe(true);
+    __setAppsPlatformForTests(null);
+    for (const id of [a.id, b.id, c.id]) await rig.call('DELETE', `/${id}`);
+  } finally { console.warn = warn; __setAppsPlatformForTests(null); __setMonitorPlatformForTests(null); }
 });
 
 dbTest('without a store nothing is said, and nothing waits', async () => {

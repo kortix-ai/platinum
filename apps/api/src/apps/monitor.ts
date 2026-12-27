@@ -28,7 +28,7 @@ import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
-import { platformLine } from './platformLines';
+import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
 import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
@@ -181,7 +181,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
       const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
-      if (said && rt.health === 'sleeping') platformLine(app, `awake:${id}:${now.getTime()}`, 'awake again', { vm: id, release: d.seq });
+      if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
+      // Down for as long as a recovery takes to begin, and up for the first time since.
+      if (said && rt.restarts > 0 && rt.health !== 'healthy' && rt.healthySince === null) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
       return;
     }
     const detail = storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
@@ -195,7 +197,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
       if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.status < 400 ? null : refusal(r, d);
-    }, 'restarted', detail, d.seq);
+    }, 'restart', answer.kind === 'answered' ? answer.status : 'no_answer', d.seq);
     return;
   }
   if (MOVING.includes(vm.state)) {
@@ -207,7 +209,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
   if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart)) {
     // Written once as it falls asleep, not on every look at a sleeping app.
     if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null })) {
-      platformLine(app, `asleep:${id}:${now.getTime()}`, `asleep after ${sleepMinutesOf(app)} min without a request; the next one wakes it`, { vm: id, release: d.seq });
+      platformLine(app, `${id}:${now.getTime()}`, { what: 'asleep', minutes: sleepMinutesOf(app) }, { vm: id, release: d.seq });
     }
     return;
   }
@@ -225,7 +227,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
     if (!gone) await conclude(seen, { health: 'unknown', unhealthySince: null });
     return null;
   };
-  await recover(seen, now, start, gone ? 'booted again' : 'started', gone ? 'it no longer exists' : `it was ${vm.state}`, d.seq);
+  await recover(seen, now, start, gone ? 'boot' : 'start', gone ? 'gone' : 'down', d.seq);
 }
 
 /** What a VM's own route said no with, as it may be kept: it can hold one of the release's secrets. */
@@ -373,21 +375,20 @@ function offPolicy(app: AppRow, vm: VmState): boolean {
 /** The VM went down before a recovery reached it, or its owner acted on the app since: what they asked for is the next look's. */
 const NOT_OURS: unique symbol = Symbol('not ours');
 /** Run one bounded recovery, if one is allowed now. */
-async function recover(seen: Seen, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, what: string, wrong: string, release: number): Promise<void> {
+async function recover(seen: Seen, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, by: 'restart' | 'start' | 'boot', wrong: Wrong, release: number): Promise<void> {
   const { v } = seen, { appId } = v, done = v.restarts;
   if (done >= HEALTH.maxRecoveries || (v.nextRestartAt && v.nextRestartAt > now)) return;
   // Counted before it runs: a recovery that takes this process down with it still counts.
   // So is the start that a stop is to be followed by: who keeps the app's health can change during the stop (vms.ts
   // rowsDecide), and what is concluded after it is then lost.
-  const stops = what === 'restarted';
+  const stops = by === 'restart', what = { restart: 'restarted', start: 'started', boot: 'booted again' }[by];
   if (!await conclude(seen, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)), ...(stops ? { restart: 'start' as const } : {}) })) return;
   const why = await act();
   const asBefore = stops ? { restart: v.restart, detail: v.detail } : {};
   // Not a recovery then, and nothing for the next look to start.
   if (why === NOT_OURS) { await conclude(seen, { restarts: done, nextRestartAt: v.nextRestartAt, ...asBefore }); return; }
   console.warn(`[apps] ${appId}: unhealthy, ${why ? `could not be ${what}: ${why}` : `${what} (${done + 1}/${HEALTH.maxRecoveries})`}`);
-  const last = done + 1 === HEALTH.maxRecoveries ? ', the last one' : '';
-  platformLine(seen.app, `recovery:${v.id}:${now.getTime()}`, `${why ? `the VM could not be ${what}: ${why}` : `the VM was ${what}`} (${wrong}; try ${done + 1} of ${HEALTH.maxRecoveries}${last})`, { vm: v.sandboxId, release, level: 'error' });
+  platformLine(seen.app, `${v.id}:${now.getTime()}`, { what: 'recovery', wrong, by, asked: !why, try: { n: done + 1, of: HEALTH.maxRecoveries } }, { vm: v.sandboxId, release });
   if (why) await conclude(seen, { ...asBefore, detail: why });
   else if (stops) await conclude(seen, { detail: null, restart: 'start', unhealthySince: null, health: 'unknown' });
 }

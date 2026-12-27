@@ -117,13 +117,13 @@ def log_limits(ctx):
 
 @check("apps.platform_lines", "lifecycle", kind="correctness", cost="light", serial=True)
 def platform_lines(ctx):
-    """A release that went live and one that failed are lines in the app's log, once each and marked as the platform's."""
+    """A release that went live and one that failed are lines in the app's log, once each, marked as the platform's and in its own words."""
     with apps_on(ctx) as apps:
         a = _app(ctx, apps)
         d = apps.call("POST", f"/{a['id']}/deploy", {"source": {"kind": "image", "image": "nginx:giga-no-such-tag"}})["deployment"]
         if apps.ended(a["id"], d["id"])["status"] != "failed":
             raise Fail("a release of an image that does not exist did not fail")
-        for text, release in (("release 1 is live", 1), ("release 2 failed", 2)):
+        for text, release in (("release 1 is live", 1), ("release 2 failed: the image could not be built or pulled", 2)):
             lines = _until(f"'{text}' in the log", lambda: _kept(ctx, a, text), STORED_S, 1)
             if len(lines) != 1 or (lines[0]["source"], lines[0]["release"]) != ("platform", release):
                 raise Fail(f"'{text}' is kept as {str(lines)[:300]}")
