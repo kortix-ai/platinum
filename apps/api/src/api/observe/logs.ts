@@ -64,7 +64,7 @@ export type LogTail = {
   tail: string;
   /** There are others already: ask again at once. */
   more: boolean;
-  /** It was so far behind that it goes on from now: lines before these were left out. */
+  /** It was so far behind that lines before these were left out, or can have been. */
   skipped: boolean;
 };
 
@@ -236,7 +236,7 @@ async function arrived(app: AppRow, v: Live, max: number, filters: ReturnType<ty
     let rows: Row[], first: Set<Row>;
     try {
       rows = await query<Row>(app.orgId, 'logs_after', {
-        app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + DAY), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
+        app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + AHEAD_MS), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
         seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ms: new Date(older.ms), limit, ...filters,
       }, { signal: by });
       first = new Set(await firsts(app, rows, keptSince('logs', now), by, 'arrived_ms'));
@@ -262,7 +262,8 @@ async function follow(app: AppRow, p: z.infer<typeof Follow>, signal: AbortSigna
   const now = Date.now(), secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
   if (asksForSecret(filters.q, secrets)) return { lines: [], tail: sealLive(next(p.tail, [], false, now)), more: false, skipped: false };
   const time = AbortSignal.timeout(LOOK_MS.max);
-  let from = p.tail, skipped = false, { read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal);
+  // Away for longer than a live view goes back: lines from before that can be missing, and nobody looks whether any are.
+  let from = p.tail, skipped = from.from[0] < now - NEWS_MS, { read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal);
   if (more && read.at(-1)!.arrived_ms < now - BEHIND_MS) {
     from = fromNow(now); skipped = true;
     ({ read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal));

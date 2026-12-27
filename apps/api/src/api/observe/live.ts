@@ -52,8 +52,8 @@ export const AHEAD_MS = 60_000;
 const ENTRY = 10, AHEAD_MAX = 0xffff;
 const Ms = z.number().int().min(0).max(8.64e15), Text = z.string().max(256);
 const Head = z.tuple([z.tuple([Ms, Ms, Text, Text, z.string().regex(/^\d{1,20}$/), Text]), z.strictObject({ at: Ms, ms: Ms }).nullable()])
-  // A view has got to now at most, by the clock of the server that made it.
-  .refine(([from, older]) => { const now = Date.now() + AHEAD_MS; return from[0] <= now && (!older || (older.at <= now && older.ms <= now)); });
+  // A view has got to now at most, by the clock of the server that made it, and shows no line read after that (logs.ts arrived).
+  .refine(([from, older]) => { const now = Date.now() + AHEAD_MS; return from[0] <= now && from[1] <= now && (!older || (older.at <= now && older.ms <= now)); });
 
 export function sealLive(v: Live): string {
   // One too far ahead of the rest is left out: it may come again, and has the same id.

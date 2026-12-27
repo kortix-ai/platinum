@@ -3627,7 +3627,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
     tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
     more: { type: 'boolean', description: 'There are others already: ask again at once.' },
-    skipped: { type: 'boolean', description: 'It was more than 30 s behind and goes on from now: lines before these were left out. The search has them.' },
+    skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },

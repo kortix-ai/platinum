@@ -294,6 +294,28 @@ storeTest('live: far behind with more to come it goes on from now, and says so; 
   expect((await follow(app, r.tail)).lines).toEqual([]);
 });
 
+storeTest('live: away for longer than it goes back, it says that lines can be missing, however few came', async () => {
+  const app = await on.app(), now = Date.now(), away = (ms: number) => follow(app, sealLive(fromNow(now - ms)));
+  const missed = row(app, now - 18 * MIN, 0, 'missed', came(18 * MIN));
+  await put([missed]);
+  const r = await away(20 * MIN);
+  expect([r.lines, r.skipped, r.more]).toEqual([[], true, false]);
+  expect(await follow(app, r.tail)).toMatchObject({ lines: [], skipped: false });
+  // Not so long: all that came is in the answer.
+  expect(await away(14 * MIN)).toMatchObject({ lines: [], skipped: false });
+  await put([row(app, now - 10 * MIN, 10, 'seen', came(10 * MIN))]);
+  expect([texts((await away(14 * MIN)).lines), (await away(14 * MIN)).skipped]).toEqual([['seen'], false]);
+});
+
+storeTest('live: no cursor it gives is one it refuses, though a line says it was read tomorrow', async () => {
+  const app = await on.app(), now = Date.now(), tail = sealLive(fromNow(now));
+  // More than a cursor holds, all at one moment: it goes on right after the last of them.
+  await put([...Array.from({ length: 700 }, (_, i) => row(app, now - 100, i, `l${i}`, came(50))), row(app, now + 12 * HOUR, 9_000, 'tomorrow', came(50))]);
+  let r = await follow(app, tail, { limit: 600 }), n = r.lines.length;
+  for (let k = 0; k < 5 && r.more; k++) { r = await follow(app, r.tail, { limit: 600 }); n += r.lines.length; }
+  expect([n, r.lines.some((l) => l.text === 'tomorrow')]).toEqual([700, false]);
+});
+
 storeTest('live: the same filters and the same secrets, and nothing of another organization', async () => {
   const [, theirs] = on.orgs as [string, string], app = await on.app(undefined, { KEY: { secret: encrypt('hunter2-hunter2') } }), other = await on.app(theirs), { tail } = await search(app);
   await put([row(app, Date.now() - 2_000, 0, 'key hunter2-hunter2', { level: 'error', ...came(1_000) }), row(app, Date.now() - 2_000, 30, 'plain', came(1_000))]);
