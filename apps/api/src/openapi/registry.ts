@@ -85,8 +85,16 @@ export const COMPONENTS: Record<string, JSON> = {
       value: { type: ['number', 'null'] },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
+      notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
+        channel: { type: 'string', enum: ['email', 'webhook'] },
+        of: { type: 'string', enum: ['fired', 'resolved'] },
+        at: { type: 'string', format: 'date-time' },
+        to: { type: 'integer', description: 'How many it is for.' },
+        sent: { type: 'integer', description: 'How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.' },
+        skipped: { type: ['string', 'null'], description: 'Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.' },
+      }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },
-    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail'],
+    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail', 'notices'],
   },
   // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
   RunnerSpec: {
@@ -1064,7 +1072,7 @@ export const COMPONENTS: Record<string, JSON> = {
       cursor: { type: 'string', description: 'Pass back as `?cursor=` to read the events after this one.' },
       sandbox_id: { type: ['string', 'null'] },
       event_type: { type: 'string', description: 'The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.' },
-      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.' },
+      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.' },
       quantity: { type: 'number', description: 'Units of size_class. GiB-hours for `volume.storage`.' },
       unit_price_micros: { type: 'number', description: 'µ$ per unit (per GiB-hour for `volume.storage`).' },
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
@@ -1340,6 +1348,7 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       gpus: { type: 'integer', description: 'GPUs held while it runs.' },
       gpuType: { type: ['string', 'null'], description: 'The gpu_type it was created with, kept for every later start; null = any model, or no GPU.' },
+      gpu_model: { type: ['string', 'null'], description: 'The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
@@ -1453,6 +1462,28 @@ export const COMPONENTS: Record<string, JSON> = {
       api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
+  },
+  GpuCapacity: {
+    type: 'object',
+    description: 'GPUs a sandbox can be placed on in this region now.',
+    properties: {
+      gpuTotal: { type: 'integer' }, gpuAllocated: { type: 'integer' }, gpuFree: { type: 'integer' },
+      models: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: 'What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.' },
+            total: { type: 'integer' }, allocated: { type: 'integer' }, free: { type: 'integer' },
+            price_usd_hour: { type: ['number', 'null'], description: 'USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.' },
+            price_usd_hour_min: { type: 'number', description: 'The lowest price of a board of this type.' },
+            price_usd_hour_max: { type: 'number', description: 'The highest price of a board of this type.' },
+          },
+          required: ['type', 'total', 'allocated', 'free', 'price_usd_hour', 'price_usd_hour_min', 'price_usd_hour_max'],
+        },
+      },
+    },
+    required: ['gpuTotal', 'gpuAllocated', 'gpuFree', 'models'],
   },
   TemplateInfo: {
     type: 'object',
@@ -3361,6 +3392,8 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_AMOUNT: JSON = { type: 'object', properties: { rows: { type: 'integer' }, bytes: { type: 'integer', description: 'As JSON, with the names of its fields.' } }, required: ['rows', 'bytes'] };
+const TELEMETRY_UNCERTAIN: JSON = { type: ['string', 'null'], format: 'date-time', description: 'Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.' };
 const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
@@ -3386,10 +3419,24 @@ const APP_TRACE: JSON = { type: 'object', properties: {
   ms: { type: ['number', 'null'] },
   error: { type: 'boolean', description: 'The app said it failed, or answered 500 or more.' },
   spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
-  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before.' },
   partial: { type: 'boolean', description: 'Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial.' },
   incomplete: { type: 'boolean', description: 'Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own.' },
 }, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial', 'incomplete'] };
+
+const APP_SPAN: JSON = { type: 'object', properties: {
+  id: { type: 'string', description: '16 hex digits.' },
+  parent: { type: ['string', 'null'], description: 'The span that called it. Null when that one is not in this answer.' },
+  name: { type: 'string' }, kind: { type: 'string', enum: ['internal', 'server', 'client', 'producer', 'consumer'] },
+  start_ms: { type: 'number', description: 'Milliseconds since 1970, with a fraction.' }, ms: { type: 'number' },
+  error: { type: 'boolean' }, message: { type: ['string', 'null'], description: 'What the app said of the error.' },
+  attributes: { type: 'object', additionalProperties: { type: 'string' } },
+  events: { type: 'array', items: { type: 'object', properties: {
+    at_ms: { type: 'number' }, name: { type: 'string' }, attributes: { type: 'object', additionalProperties: { type: 'string' } },
+  }, required: ['at_ms', 'name', 'attributes'] } },
+  entry: { type: 'boolean', description: 'A request the app served; the others are steps.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+}, required: ['id', 'parent', 'name', 'kind', 'start_ms', 'ms', 'error', 'message', 'attributes', 'events', 'entry', 'vm', 'release'] };
 
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers': {
@@ -3718,11 +3765,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
     }, required: ['t', 'info', 'warn', 'error'] } },
     total: { type: ['integer', 'null'], description: 'Null when nothing is counted.' },
-    missing: TELEMETRY_MISSING,
+    missing: TELEMETRY_MISSING, uncertain_before: TELEMETRY_UNCERTAIN,
     vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.', items: { type: 'object', properties: {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
-  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'uncertain_before', 'vms'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
     from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
     points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
@@ -3735,11 +3782,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     }, required: ['t', 'requests', 's2', 's3', 's4', 's5', 'no_answer', 'wakes', 'p50_ms', 'p95_ms', 'p99_ms', 'bytes_in', 'bytes_out'] } },
     total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
     releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
-    missing: TELEMETRY_MISSING,
+    missing: TELEMETRY_MISSING, uncertain_before: TELEMETRY_UNCERTAIN,
     capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
     }, required: ['since', 'until', 'requests'] } },
-  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
+  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'uncertain_before', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -3758,6 +3805,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/telemetry': { '200': { type: 'object', properties: {
+    day: { type: 'object', description: 'The UTC day that `stored`, `left_out` and the limits are of.', properties: { since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' } }, required: ['since', 'until'] },
+    signals: { type: 'array', items: { type: 'object', properties: {
+      signal: { type: 'string', enum: ['logs', 'requests', 'samples'], description: '`samples`: CPU, memory and disk of the VMs.' },
+      kept_days: { type: 'integer' }, kept_since: { type: 'string', format: 'date-time' },
+      stored: { type: 'object', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      limit: { type: 'object', description: 'What one day may hold: of one app, and of all apps of the organization in this region.', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      left_out: { type: 'array', description: 'What was not stored, the most bytes first.', items: { type: 'object', properties: {
+        reason: { type: 'string', description: '`app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment.' },
+        since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+        rows: { type: 'integer', description: '0 for text that was passed over unread.' }, bytes: { type: 'integer' },
+      }, required: ['reason', 'since', 'until', 'rows', 'bytes'] } },
+      resumes_at: { type: ['string', 'null'], format: 'date-time', description: 'Over a limit of the day: until then only part is stored, or nothing.' },
+    }, required: ['signal', 'kept_days', 'kept_since', 'stored', 'limit', 'left_out', 'resumes_at'] } },
+  }, required: ['day', 'signals'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.', properties: {
     points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
       t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
@@ -3790,6 +3852,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
     sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
   }, required: ['traces', 'older', 'kept_since', 'capped', 'sampled', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/traces/{trace}': { '200': { type: 'object', description: 'Every span of one trace that this app sent, in the order they began.', properties: {
+    id: { type: 'string' },
+    partial: { type: 'boolean', description: 'Said of all the trace, also where not all of it is in the answer: steps of it came and no request of it did. That is not over, or its VM ended first.' },
+    incomplete: { type: 'boolean', description: 'Spans of the app were left out while this trace came in, as `sampled` or `capped` of the list says, and some can have been its own.' },
+    truncated: { type: 'boolean', description: 'There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace.' },
+    spans: { type: 'array', items: APP_SPAN },
+  }, required: ['id', 'partial', 'incomplete', 'truncated', 'spans'] }, ...OBSERVE_REFUSALS },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
@@ -4276,6 +4345,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/gpu/capacity': { '200': ref('GpuCapacity') },
   'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
   'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
   'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
@@ -4363,6 +4433,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 100, description: 'Default 50.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it.' }),
   ],
+  'GET /v1/apps/{id}/traces/{trace}': [q('span', 'string', false, { description: 'The request it is opened at, 16 hex digits: `span` of a row in the list. A trace can hold several. It is here even where not all of the trace is.' })],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
   ],

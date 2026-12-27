@@ -4,7 +4,7 @@
 // What it reads was kept by a store some installations do not have. me.features.appsTelemetry says whether this one
 // does; a control plane that is older than the page can still answer 404 while a release rolls out.
 
-import { errText, logLines, type App } from './apps';
+import { errText, logLines, wasLive, type App, type Deployment } from './apps';
 
 /* ── time ─────────────────────────────────────────────────────────────────── */
 
@@ -19,19 +19,59 @@ const day = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'sho
 export const fmtAt = (t: number, now: number, seconds = false): string => (now - t > 20 * 3_600_000 ? `${day(t)} ` : '') + clock(t, seconds);
 export function fmtSpan([a, b]: Span, now: number): string {
   const seconds = b - a < 180_000;
-  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? clock(b, seconds) : fmtAt(b, now, seconds)}`;
+  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? '' : `${day(b)} `}${clock(b, seconds)}`;
 }
 
 export function fmtBytes(n: number): string {
   const i = n < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(n) / 3)), v = n / 1000 ** i;
-  return `${i && v < 99.5 ? v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+  return `${v < 99.5 ? +v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+}
+
+/** Milliseconds, as a person says them. */
+export const fmtMs = (v: number): string => (v < 999.5 ? `${Math.round(v)} ms` : `${+(v / 1000).toFixed(v < 10_000 ? 1 : 0)} s`);
+/** The top of a chart's axis: the next round number, `least` at the lowest. */
+export function axisTop(v: number, least: number): number {
+  const n = Math.max(v, least), p = 10 ** Math.floor(Math.log10(n));
+  return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map((k) => k * p).find((k) => k >= n) ?? n;
+}
+
+/* ── requests: GET /v1/apps/:id/requests ──────────────────────────────────── */
+
+/** One step. `errors` are the app's 5xx and the visits its VM did not answer. What woke the app is in no latency. */
+export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** how many there were is not known: many were not counted, or some where it has none */ short: boolean };
+export type Visits = {
+  from: number; to: number; step: number; points: Visit[];
+  total: { requests: number; errors: number; p95: number | null };
+  releases: Array<{ number: number; t: number }>;
+  /** When visits were not counted: no line is drawn there. */
+  missing: Span[];
+  /** Some were lost, last then, and nobody knows whose: a count of an earlier time can be too low. */
+  unsure: number | null;
+  /** Visits there was no room to count; `until` is null while that goes on. */
+  capped: Array<Stretch & { requests: number }>;
+};
+export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
+export function visits(raw: any): Visits {
+  const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const missing = spans(raw?.missing), step = n(raw?.step_s) * 1000;
+  // A minute without counts is nothing in a step of hours that has others, and everything in one of minutes.
+  const short = (t: number, requests: number) => { const lost = missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0); return lost > (requests ? step / 20 : 0); };
+  const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
+    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t, p.requests) })).sort((a, b) => a.t - b.t);
+  const to = ms(raw?.to) ?? 0;
+  return {
+    points, from: ms(raw?.from) ?? 0, to, step, missing, unsure: ms(raw?.uncertain_before),
+    total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
+    releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
+    capped: stretches(raw?.capped, to, (c) => ({ requests: n(c.requests) })),
+  };
 }
 
 /* ── saved log lines: GET /v1/apps/:id/logs/search ────────────────────────── */
 
 export type LogLine = { id: string; t: number; level: 'error' | 'warn' | 'info'; platform: boolean; text: string; /** Bytes missing at its end: it was too long to keep whole. */ cut: number; vm: string; release: number | null; trace: string | null };
 /** What to look for. `level` is the least one: `warn` shows errors too. */
-export type LogFilter = { q: string; level: '' | 'warn' | 'error'; vm: string; trace: string };
+export type LogFilter = { q: string; level: '' | 'warn' | 'error'; vm: string; trace: string; /** a release's number, where the page is of one */ release?: number };
 export const NO_FILTER: LogFilter = { q: '', level: '', vm: '', trace: '' };
 export const filtered = (f: LogFilter): boolean => !!(f.q.trim() || f.level || f.vm || f.trace);
 
@@ -82,7 +122,7 @@ const DAY = 86_400_000;
 /** What tells a row from the others: a line that was read again after more than a day is there twice, with one id. */
 export const rowOf = (l: LogLine): string => `${l.id} ${l.t}`;
 /** Whether these have a line. Followed, it can have come with a time a little off from the one the search gives it. */
-const holds = (lines: LogLine[]) => {
+export const holds = (lines: LogLine[]) => {
   const times = new Map<string, number[]>();
   const add = (l: LogLine) => { const at = times.get(l.id); if (at) at.push(l.t); else times.set(l.id, [l.t]); };
   lines.forEach(add);
@@ -92,7 +132,7 @@ const holds = (lines: LogLine[]) => {
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
   const have = holds(shown.lines);
-  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l))] };
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: latest([...shown.lines, ...next.lines.filter((l) => !have.has(l))]) };
 }
 
 /** Lines the page holds at most while it follows an app. */
@@ -120,6 +160,15 @@ export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): Log
   return { ...shown, lines: lines.slice(0, max), ...(shown.older && shown.searchedTo != null && shown.searchedTo > cutAt ? { cutAt: undefined } : cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
 }
 
+/** The page after its time was read again (`next`, the newest lines of it). What came in waits, and reading back goes on
+ *  below `next`: further down nobody knows what came late, also where the page was at its end. `over`: more came in than
+ *  one answer holds, on top of what was shown. The page starts anew, for those between would seem not to be there. */
+export function withAgain(shown: LogPage, waiting: LogLine[], next: LogPage): { page: LogPage; fresh: LogLine[]; over: boolean } {
+  const all = [...waiting, ...shown.lines], have = holds(all), last = next.lines.at(-1);
+  if (next.older && last && !have.has(last) && all.some((l) => l.t < last.t)) return { page: { ...next, tail: shown.tail, from: shown.from }, fresh: [], over: true };
+  return { page: { ...next, tail: shown.tail, from: shown.from, lines: shown.lines }, ...withWaiting(waiting, next.lines.filter((l) => !have.has(l))) };
+}
+
 /** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
  *  `tail` asks for what came in since. */
 export function searchPath(app: string, f: LogFilter, at: During & { limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
@@ -142,6 +191,7 @@ function setFilter(p: URLSearchParams, f: LogFilter) {
   if (f.level) p.set('level', f.level === 'warn' ? 'warn,error' : 'error');
   if (f.vm) p.set('vm', f.vm);
   if (f.trace) p.set('trace', f.trace);
+  if (f.release) p.set('release', String(f.release));
 }
 
 /* ── how many lines, and when: GET /v1/apps/:id/logs/summary ──────────────── */
@@ -179,6 +229,14 @@ export const linesIn = (bars: LogBar[], level: LogFilter['level']): number =>
 export const rangeBackTo = (since: number | null, now: number): Range =>
   since == null ? '30d' : (Object.keys(RANGES) as Range[]).find((r) => RANGES[r] >= now - since) ?? '30d';
 
+/** The time a release's VMs can have printed in: from its start until it failed, or a while after another took its place.
+ *  Of more than 30 days the last 30: no question may be longer. Null: it runs, or when it ended is not known. */
+export function ranDuring(app: Pick<App, 'deployments'>, d: Deployment): Span | null {
+  const next = (app.deployments ?? []).filter((x) => x.seq > d.seq && wasLive(x)).sort((a, b) => a.seq - b.seq)[0];
+  const from = ms(d.started_at ?? d.createdAt), end = d.status === 'failed' || d.status === 'cancelled' ? ms(d.finished_at) : next ? ms(next.finished_at) : null;
+  return from == null || end == null ? null : [Math.max(from, end + 600_000 - RANGES['30d']), end + 600_000];
+}
+
 /** The lines as text, oldest first, to keep in a file. */
 export const logText = (lines: LogLine[]): string =>
   [...lines].reverse().map((l) => [new Date(l.t).toISOString(), l.level.toUpperCase().padEnd(5), l.vm || '-', l.text, l.trace && `trace=${l.trace}`].filter(Boolean).join(' ') + '\n').join('');
@@ -215,7 +273,7 @@ export const AT_ONCE = 2;
 /** After this long a read is given up. The API ends its own sooner, so only one that hangs gets here. */
 const READ_MS = 10_000;
 /** Whose turn comes first, before all others. */
-const FIRST = ['/logs/search'];
+const FIRST = ['/logs/search', '/requests'];
 let running = 0;
 const waiting: Array<{ rank: number; go: () => void }> = [];
 function letIn() {

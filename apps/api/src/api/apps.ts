@@ -27,7 +27,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
@@ -40,6 +40,7 @@ import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
+import { deletePreview, previewMessage } from '../apps/previews';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -72,6 +73,7 @@ import { gitTokenField } from '../gitToken';
 import { imageRefZ } from '../imageRef';
 import { MAX_STATIC_BUNDLE_BYTES, isForeignUpload, uploadKey, uploadKeyField } from '../apps/siteUpload';
 import { bucketKey } from '../apps/siteStore';
+import { traceRead } from './observe/trace';
 import { tracesList } from './observe/traces';
 import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
@@ -80,6 +82,7 @@ import { logsSearch } from './observe/logs';
 import { logsSummary } from './observe/logSummary';
 import { appMetrics } from './observe/metrics';
 import { appRequests } from './observe/requests';
+import { appTelemetry } from './observe/usage';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -325,7 +328,8 @@ function gitWebhookSecret(a: Pick<AppRow, 'id' | 'volumes'>): string {
   return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + a.id + mounts).digest('hex').slice(0, 32);
 }
 function gitWebhookInfo(a: typeof apps.$inferSelect) {
-  if ((a.source as AppSource)?.kind !== 'git') return undefined;
+  // No push deploys a preview: the pull request does.
+  if (a.previewOf || (a.source as AppSource)?.kind !== 'git') return undefined;
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
@@ -537,6 +541,8 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
     for (;;) {
       const seen = (await newestRelease(app.id, db))?.id;
       const commit = await commitOfPush(app, payload, branch, until, repo);
+      // After a rename, another repository can get the name that is in the app's address: then the app is built from that one.
+      if (repo && commit.repo && commit.repo.repositoryId !== repo.repositoryId) return c.json({ ok: true, ignored: BUILT_ELSEWHERE });
       const answer = await act(app.id, async (x): Promise<Response | null> => {
         // The commit is of the repository that was pushed to.
         const now = pushTo(x.app, payload, app.source);
@@ -554,11 +560,11 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
 }
 
 /**
- * A delivery's payload. Of one longer than is kept, what comes before its commits: the ref, both ends of the push, the
+ * A delivery's payload. Of one longer than is kept, what comes before its long list: of a push the ref, both ends, the
  * repository, and not its message. (Inside a string the quotes would be escaped, so the first match is the key.)
  */
-export function pushPayload(read: { head: string; complete: boolean }): any {
-  const cut = read.complete ? -1 : read.head.indexOf('"commits":[');
+export function pushPayload(read: { head: string; complete: boolean }, list = '"commits":['): any {
+  const cut = read.complete ? -1 : read.head.indexOf(list);
   if (!read.complete && cut < 0) return null;
   try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
 }
@@ -566,17 +572,27 @@ export function pushPayload(read: { head: string; complete: boolean }): any {
 /** owner/name of a github.com address, as GitHub compares them. */
 const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
 
-/** The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs. */
-async function appsOfPush(installationId: number, fullName: string): Promise<AppRow[]> {
-  const rows = await db.select({ app: apps }).from(apps).innerJoin(gitConnections, and(
+/**
+ * The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs.
+ * After a rename GitHub sends the new name, while an app keeps the address with the old one, from which GitHub still
+ * leads to the repository. So an app is found by the repository's number too: the last that GitHub gave for that address,
+ * looked for in the app's 20 newest releases.
+ */
+async function appsOfPush(installationId: number, fullName: string, repositoryId: number | undefined): Promise<AppRow[]> {
+  const rows = await db.select({ app: apps, number: sqlExpr<string | null>`(
+      SELECT d.commit->'repo'->>'repositoryId' FROM (SELECT * FROM app_deployments WHERE app_id = ${apps.id} ORDER BY seq DESC LIMIT 20) d
+       WHERE d.source->>'repo' = ${apps.source}->>'repo' AND d.commit->'repo' IS NOT NULL ORDER BY d.seq DESC LIMIT 1)`,
+  }).from(apps).innerJoin(gitConnections, and(
     eq(gitConnections.id, sqlExpr`${apps.source}->>'connection_id'`), eq(gitConnections.orgId, apps.orgId),
-  )).where(and(isNull(apps.deletedAt), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
-  return rows.map((r) => r.app).filter((a) => a.source.kind === 'git' && gitHubName(a.source.repo) === fullName.toLowerCase() && appsEnabled(a.orgId));
+  )).where(and(isNull(apps.deletedAt), isNull(apps.previewOf), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
+  return rows.filter(({ app: a, number }) => a.source.kind === 'git' && appsEnabled(a.orgId)
+    && (gitHubName(a.source.repo) === fullName.toLowerCase() || number === String(repositoryId))).map((r) => r.app);
 }
 
 // PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
 // given, so an app connected that way deploys on push with nothing to set up in the repository. Signed with
-// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs.
+// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs. It is also told of
+// pull requests, and of an installation that is no more (apps/previews.ts).
 export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const secret = githubWebhookSecret();
@@ -586,14 +602,17 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature', code: 'bad_signature' }, 401);
   const event = c.req.header('x-github-event') || '';
   if (event === 'ping') return c.json({ ok: true, pong: true });
+  const saysTooLittle = () => read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
+  if (event === 'pull_request' || event === 'installation') {
+    const payload = pushPayload(read, '"repositories":[');
+    return payload ? c.json({ ok: true, ...await previewMessage(event, payload) }) : saysTooLittle();
+  }
   if (event !== 'push') return c.json({ ok: true, ignored: event });
   const payload = pushPayload(read);
   const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
-  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
-    return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
-  }
+  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') return saysTooLittle();
   const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
-  const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
+  const results = await Promise.all((await appsOfPush(installation, repo, from?.repositoryId)).map(async (app) => {
     try {
       const r = await deployPush(c, app, payload, false, from);
       return { app: app.id, status: r.status, ...await r.json() as object };
@@ -606,9 +625,10 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   return c.json({ ok: results.every((r) => r.status < 500), apps: results }, results.some((r) => r.status >= 500) ? 500 : 200);
 }
 
+const BUILT_ELSEWHERE = 'the app is built from something else now';
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
 function pushTo(app: AppRow, payload: any, from: AppSource = app.source): ReturnType<typeof pushTarget> {
-  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: 'the app is built from something else now' };
+  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: BUILT_ELSEWHERE };
   if (!autoDeploys(app)) return { ignored: app.autoDeployHold ? 'auto-deploy is paused since a rollback' : 'auto-deploy is off' };
   if (app.stoppedAt) return { ignored: 'the app is stopped' };
   return pushTarget(payload, app.source.ref);
@@ -812,13 +832,14 @@ const repoRefusal = (source: SourceIn | AppSource | undefined) =>
  * What a handler's work can refuse with, as a response: a source that does not
  * resolve, an app deleted under it, an edit that names a key with no value.
  */
-async function refusals(c: any, work: () => Promise<Response>): Promise<Response> {
+export async function refusals(c: any, work: () => Promise<Response>): Promise<Response> {
   try { return await work(); }
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
     if (e instanceof RestoreRefused) return c.json({ error: e.message, code: 'restore_refused' }, 409);
@@ -854,10 +875,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
     if (no) return c.json(no.body, no.status);
 
-    // Per-org live-app quota.
+    // Per-org live-app quota. A preview is not counted: previews have limits of their own.
     if (auth.role !== 'admin') {
       const [{ count }] = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL`) as any[];
+        SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL AND preview_of IS NULL`) as any[];
       const max = orgMaxApps(auth.orgId);
       if (Number(count) >= max) {
         return c.json({ error: `org app quota reached (${count}/${max}); delete one first`, code: 'org_app_quota_exceeded', quota: max, used: Number(count) }, 429);
@@ -925,7 +946,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt)))
+    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf)))
       .orderBy(desc(apps.createdAt)).limit(200);
     return c.json(await viewsOf(rows));
   })
@@ -968,7 +989,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     // Through the org's apps: releases are indexed by app, not by org.
-    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt))).limit(1000);
+    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt), isNull(apps.previewOf))).limit(1000);
     if (!mine.length) return c.json([]);
     const rows = await db.select().from(appDeployments).where(inArray(appDeployments.appId, mine.map((a) => a.id)))
       .orderBy(desc(appDeployments.createdAt)).limit(100);
@@ -1156,7 +1177,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const pending = await deleteApp(app);
+    const pending = await (app.previewOf ? deletePreview(app.id) : deleteApp(app.id));
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
@@ -1266,10 +1287,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   }))
 
   // ── custom domains (apps/domains.ts) ──────────────────────────────────
-  .post('/:id/domains', async (c) => {
+  .post('/:id/domains', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
+    // Not an act() (deploys.ts), which refuses it by itself.
+    if (app.previewOf) throw new PreviewRefused();
     const body = await c.req.json().catch(() => null) as { hostname?: unknown } | null;
     const n = normalizeCustomDomain(body?.hostname);
     if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
@@ -1310,7 +1333,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.status !== 201) return c.json(out.body, out.status);
     await domainAudit(c, 'app.domain.create', app.id, out.row);
     return c.json(domainView(out.row, app.slug), 201);
-  })
+  }))
 
   .get('/:id/domains', async (c) => {
     const g = gate(c); if (g) return g;
@@ -1403,6 +1426,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
 
   .get('/:id/traces', (c) => tracesList(c))
+  .get('/:id/traces/:trace', (c) => traceRead(c))
 
   // CPU, memory and disk of the app's VMs: the samples their hosts already report.
   .get('/:id/metrics', (c) => appMetrics(c))
@@ -1413,6 +1437,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/requests', (c) => appRequests(c))
+  .get('/:id/telemetry', (c) => appTelemetry(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
