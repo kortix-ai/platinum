@@ -42,6 +42,23 @@ const seeded: Seeded[] = [];
 const hosts: string[] = [];
 const extraTemplates: string[] = [];
 
+/** A sign-in client that is no org's, and somebody of an org that is not here. */
+const OURS = `ocl_ours_${process.pid}`, STRANGER = `usr_stranger_${process.pid}`;
+const SIGN_INS = ['bauth_oauth_consent', 'bauth_oauth_refresh_token', 'bauth_oauth_access_token'];
+/** Somebody signed in through a client, for an org. */
+async function signIn(client: string, user: string, org: string): Promise<void> {
+  const id = `${client}:${user}`;
+  await pg`INSERT INTO bauth_oauth_consent (id, client_id, user_id, reference_id, scopes) VALUES (${id}, ${client}, ${user}, ${org}, '{openid}')`;
+  await pg`INSERT INTO bauth_oauth_refresh_token (id, token, client_id, user_id, reference_id, expires_at, scopes)
+           VALUES (${id}, ${id}, ${client}, ${user}, ${org}, now() + interval '30 days', '{openid}')`;
+  await pg`INSERT INTO bauth_oauth_access_token (id, token, client_id, user_id, reference_id, refresh_id, expires_at, scopes)
+           VALUES (${id}, ${id}, ${client}, ${user}, ${org}, ${id}, now() + interval '15 minutes', '{openid}')`;
+}
+
+/** How many rows, table by table, are for the org or through its client. */
+const signInsOf = (org: string) => Promise.all(SIGN_INS.map(async (t) =>
+  (await pg.unsafe(`SELECT 1 FROM ${t} WHERE reference_id = $1 OR client_id = $2`, [org, 'ocl_' + org])).length));
+
 /** One org with a row or an object in every store the erasure covers, plus the records it keeps. */
 async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = {}): Promise<Seeded> {
   const orgId = await makeOrg(pg, { internal: opts.internal });
@@ -125,6 +142,10 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
            VALUES (${'inv_' + orgId}, ${orgId}, 'friend@example.test', now() + interval '1 day', ${userId})`;
   await pg`INSERT INTO bauth_session (id, user_id, token, expires_at, active_organization_id)
            VALUES (${'ses_' + orgId}, ${userId}, ${'tok_' + orgId}, now() + interval '1 day', ${orgId})`;
+  const client = 'ocl_' + orgId;
+  await pg`INSERT INTO bauth_oauth_client (id, client_id, name, redirect_uris, reference_id) VALUES (${client}, ${client}, 'their tool', '{https://example.test/cb}', ${orgId})`;
+  await signIn(OURS, userId, orgId);
+  await signIn(client, STRANGER, 'org_elsewhere');
   await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method)
            VALUES (${Math.floor(Math.random() * 1e12)}, ${orgId}, 'acme', 'app')`;
   await pg`INSERT INTO orphan_backups (s3_key, sandbox_id, bucket, size_bytes, org_id)
@@ -193,6 +214,8 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await loadConfig();
   __setOrgErasureStoreForTest(store);
+  await pg`INSERT INTO bauth_user (id, email) VALUES (${STRANGER}, ${STRANGER + '@example.test'})`;
+  await pg`INSERT INTO bauth_oauth_client (id, client_id, redirect_uris) VALUES (${OURS}, ${OURS}, '{https://example.test/cb}')`;
   A = await seedOrg({ archivedDaysAgo: 31 });
   B = await seedOrg({});
   C = await seedOrg({ archivedDaysAgo: 10 });
@@ -223,6 +246,7 @@ afterAll(async () => {
       await pg`DELETE FROM volume_mounts WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${s.orgId})`;
       await pg`DELETE FROM volumes WHERE org_id = ${s.orgId}`;
       await pg`DELETE FROM templates WHERE org_id = ${s.orgId}`;
+      await pg`DELETE FROM bauth_oauth_client WHERE reference_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_session WHERE user_id = ${s.userId}`;
       await pg`DELETE FROM bauth_invitation WHERE organization_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_member WHERE organization_id = ${s.orgId}`;
@@ -231,6 +255,8 @@ afterAll(async () => {
       await pg`DELETE FROM regional_create_generations WHERE org_id = ${s.orgId}`;
       await cleanupOrg(pg, s.orgId);
     }
+    await pg`DELETE FROM bauth_oauth_client WHERE client_id = ${OURS}`;
+    await pg`DELETE FROM bauth_user WHERE id = ${STRANGER}`;
     for (const t of extraTemplates) await pg`DELETE FROM templates WHERE id = ${t}`;
     for (const h of hosts) { await pg`DELETE FROM host_commands WHERE host_id = ${h}`; await pg`DELETE FROM hosts WHERE id = ${h}`; }
   }
@@ -244,7 +270,7 @@ describe('org erasure (DPA Section 6)', () => {
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'agent_profiles', 'oidc_trusts',
                        'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
-                       'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
+                       'bauth_oauth_client', ...SIGN_INS, 'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
       expect(objectsOf(s).length).toBe(s.keys.length);
@@ -295,6 +321,9 @@ describe('org erasure (DPA Section 6)', () => {
     expect(env.n).toBe(0);
     const [tpl] = await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${A.orgId}`;
     expect(tpl.n).toBe(0);
+    // Its people signed in through our client, and a stranger through its own. The same two of B stay.
+    expect(await signInsOf(A.orgId)).toEqual([0, 0, 0]);
+    expect(await signInsOf(B.orgId)).toEqual([2, 2, 2]);
     const [org] = await pg`SELECT name, logo, metadata FROM bauth_organization WHERE id = ${A.orgId}`;
     expect(org.name).toBe('test org');       // the billing identity stays
     expect(org.logo).toBeNull();
@@ -345,13 +374,14 @@ describe('org erasure (DPA Section 6)', () => {
     }
   });
 
-  dbTest('a region that is not the home one erases the git connections made in it, and leaves the global rows to the home region', async () => {
+  dbTest('a region that is not the home one erases its own git connections and sign-ins, and leaves the global rows to the home region', async () => {
     __setConfigValueForTest(K.ORG_ERASURE, 'on');
     const G = await seedOrg({ archivedDaysAgo: 33 });
     await eraseToTheEnd(G.orgId, false);
     expect((await pg`SELECT id FROM git_connections WHERE org_id = ${G.orgId}`).length).toBe(0);
     const left = nonZero(await orgErasureInventory(G.orgId, { home: true }));
-    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, agent_profiles: 2, members: 1 });
+    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, agent_profiles: 2, bauth_oauth_client: 1, members: 1 });
+    expect(await signInsOf(G.orgId)).toEqual([0, 0, 0]);
     expect(objectsOf(G)).toEqual([]);
   });
 

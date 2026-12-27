@@ -1,6 +1,7 @@
 // The erasure of an org (orgErasure.ts) forgets no table.
 //
-// Every table with the id of an org or of an app in a column is one of these:
+// Every table with the id of an org or of an app in a column (the sign-in tables
+// call the org's reference_id) is one of these:
 //   counted by the job, in the database that owns the table: an org is marked
 //     erased only when every count is 0;
 //   tied to such a table by a key that every row has, in the same database. Not
@@ -51,7 +52,7 @@ dbTest('every table with the id of an org or an app is erased with the org, or n
   const named = (await pg`
     SELECT DISTINCT c.relname AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
      WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition
-       AND a.attname ~ '(^|_)(org|organization|app)_id$' ORDER BY 1`).map((r) => r.name as string);
+       AND a.attname ~ '(^|_)(org|organization|reference|app)_id$' ORDER BY 1`).map((r) => r.name as string);
   // The keys that hold for every row, and whose row goes with the one it names or has to go before it.
   const keys = await pg`
     SELECT k.conrelid::regclass::text AS child, k.confrelid::regclass::text AS parent FROM pg_constraint k

@@ -64,9 +64,14 @@
 //       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state);
 //       git_connections; orphan_backups of the org (the objects, then
 //       the rows)
+//     what signing in through a client left (bauth_oauth_consent, its refresh
+//       and access tokens): the org's own, and anybody's through a client of
+//       the org. Left over where the home region was first: orphanSignInSweep
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
 //     deliveries, org_secrets and every version, chatgpt_logins, agent_profiles, oidc_trusts, apps,
+//     the sign-in clients of the org (bauth_oauth_client: people of other orgs
+//     cannot sign in through them any more either),
 //     browser_profiles (and their archive objects, through
 //     browsers/profiles.ts deleteProfile; an archive in a bucket this region
 //     holds no credentials for stays, unreadable, its sealed data key deleted
@@ -379,6 +384,11 @@ const APP_TABLES = ['app_vms', 'app_runtime'] as const;
 const appsOf = (org: string) => sql`(SELECT id FROM apps WHERE org_id = ${org} UNION SELECT app_id FROM app_deployments WHERE org_id = ${org})`;
 for (const t of APP_TABLES) REGIONAL_KINDS.push({ kind: t, count: (o) => sql`(SELECT count(*) FROM ${sql.raw(t)} WHERE app_id IN ${appsOf(o)})` });
 
+/** What signing in through a client leaves, in each region's own tables (db/globalWrites.ts): for the org, or for anybody through a client of the org. */
+const SIGN_IN_TABLES = ['bauth_oauth_access_token', 'bauth_oauth_refresh_token', 'bauth_oauth_consent'] as const;
+const signInsOf = (org: string) => sql`(reference_id = ${org} OR client_id IN (SELECT client_id FROM bauth_oauth_client WHERE reference_id = ${org}))`;
+for (const t of SIGN_IN_TABLES) REGIONAL_KINDS.push({ kind: t, count: (o) => sql`(SELECT count(*) FROM ${sql.raw(t)} WHERE ${signInsOf(o)})` });
+
 const tenantMetadataSql = (col: SQL) => sql`(jsonb_typeof(${col}) = 'object' AND EXISTS (
   SELECT 1 FROM jsonb_object_keys(${col}) k(key) WHERE k.key <> ALL(${`{${PLATFORM_METADATA_KEYS.join(',')}}`}::text[])))`;
 
@@ -395,6 +405,7 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'agent_profiles', count: byOrg('agent_profiles') },
   { kind: 'org_secrets', count: byOrg('org_secrets') },
   { kind: 'oidc_trusts', count: byOrg('oidc_trusts') },
+  { kind: 'bauth_oauth_client', count: byOrg('bauth_oauth_client', 'reference_id') },
   { kind: 'apps', count: byOrg('apps') },
   { kind: 'app_pull_requests', count: byOrg('app_pull_requests') },
   { kind: 'browser_profiles', count: byOrg('browser_profiles') },
@@ -1013,7 +1024,19 @@ async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   }
 }
 
-// 8. The global rows (home region only).
+// 8. Signing in: what is left of it, then, in the home region, the clients. That delete takes along what came in between.
+async function eraseSignIns(ctx: Ctx): Promise<void> {
+  await guard(ctx);
+  for (const t of SIGN_IN_TABLES) {
+    const r = await db.execute(sql`DELETE FROM ${sql.raw(t)} WHERE ctid IN (
+      SELECT ctid FROM ${sql.raw(t)} WHERE ${signInsOf(ctx.orgId)} LIMIT ${ROW_BATCH}) RETURNING 1`);
+    bump(ctx.erased, t, r.length);
+    if (r.length >= ROW_BATCH) return;   // more next pass
+  }
+  if (ctx.home) await deleteRows(gdb(), ctx, 'bauth_oauth_client', 'reference_id');
+}
+
+// 9. The global rows (home region only).
 async function eraseGlobal(ctx: Ctx): Promise<void> {
   await guard(ctx);
   const g = gdb();
@@ -1195,6 +1218,7 @@ async function eraseOrgOnce(orgId: string, archivedAt: Date, mode: 'dry_run' | '
     const steps: Array<[string, (c: Ctx) => Promise<void>]> = [
       ['sandboxes', softDeleteSandboxes], ['durable_snapshots', deleteDurableSnapshots], ['sandbox_rows', purgeSandboxRows],
       ['browsers', eraseBrowsers], ['volumes', eraseVolumes], ['templates', eraseTemplateCopies], ['regional_rows', eraseRegionalRows],
+      ['sign_ins', eraseSignIns],
       ...(home ? [['global_rows', eraseGlobal] as [string, (c: Ctx) => Promise<void>]] : []),
     ];
     const failures: string[] = [];
@@ -1501,6 +1525,29 @@ export async function orphanTemplateCopySweep(mode: ErasureMode, limit = 100): P
   return { orphans: orphans.length, done };
 }
 
+/** What signing in left in this region for a client that is gone: of an erased org, or deleted by its owner. The home
+ *  region's delete of a client takes only the home region's own along, so this finds work only in the others. Absence is
+ *  confirmed in the global database, as for templates: while this region's copy is reloaded, every client is missing, and
+ *  everybody would have to sign in again. dry_run counts. */
+export async function orphanSignInSweep(mode: ErasureMode, limit = 100): Promise<{ clients: number; done: number }> {
+  if (mode === 'off') return { clients: 0, done: 0 };
+  const seen = (await db.execute(sql`
+    SELECT DISTINCT s.client_id FROM (${sql.join(SIGN_IN_TABLES.map((t) => sql`SELECT client_id FROM ${sql.raw(t)}`), sql` UNION ALL `)}) s
+     WHERE NOT EXISTS (SELECT 1 FROM bauth_oauth_client c WHERE c.client_id = s.client_id)
+     LIMIT ${limit}`)).map((r) => String(r.client_id));
+  if (!seen.length) return { clients: 0, done: 0 };
+  const live = new Set((await gdb().execute(sql`SELECT client_id FROM bauth_oauth_client WHERE client_id = ANY(${textArray(seen)})`) as any[]).map((r) => String(r.client_id)));
+  const gone = seen.filter((id) => !live.has(id));
+  if (mode !== 'on' || !gone.length) return { clients: gone.length, done: 0 };
+  let done = 0;
+  for (const t of SIGN_IN_TABLES) {
+    done += (await db.execute(sql`DELETE FROM ${sql.raw(t)} WHERE ctid IN (
+      SELECT ctid FROM ${sql.raw(t)} WHERE client_id = ANY(${textArray(gone)}) LIMIT ${ROW_BATCH}) RETURNING 1`)).length;
+  }
+  console.log(`[org-erasure] deleted ${done} consent(s) and token(s) for ${gone.length} sign-in client(s) that are gone`);
+  return { clients: gone.length, done };
+}
+
 // ── the loop ─────────────────────────────────────────────────────────────────
 
 let loopStarted = false;
@@ -1534,6 +1581,7 @@ export function startOrgErasureLoop(isLeader: () => boolean): void {
         }
       }
       if (isLeader()) await orphanTemplateCopySweep(mode).catch((e: any) => console.warn(`[org-erasure] orphan template sweep failed: ${e?.message ?? e}`));
+      if (isLeader()) await orphanSignInSweep(mode).catch((e: any) => console.warn(`[org-erasure] orphan sign-in sweep failed: ${e?.message ?? e}`));
       if (isLeader()) await orphanBackupSweep(mode).catch((e: any) => console.warn(`[org-erasure] orphan-backup sweep failed: ${e?.message ?? e}`));
     } catch (e: any) {
       console.warn(`[org-erasure] pass failed: ${e?.message ?? e}`);
