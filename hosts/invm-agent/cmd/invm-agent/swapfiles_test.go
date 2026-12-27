@@ -258,9 +258,9 @@ func TestSwapFilesWhenChangesAreLost(t *testing.T) {
 	if fmt.Sscan(string(b), &most); most == 0 || most > 100_000 {
 		t.Skipf("the kernel keeps %d", most)
 	}
-	noisy, quiet, fresh := newGapGuest(t), newGapGuest(t), newGapGuest(t)
+	noisy, quiet, fresh, more := newGapGuest(t), newGapGuest(t), newGapGuest(t), newGapGuest(t)
 	root := filepath.Dir(noisy.dir)
-	files := []fileSwap{noisy.change("old", false), quiet.change("old", false), fresh.change("", false)}
+	files := append([]fileSwap{noisy.change("old", false), quiet.change("old", false), fresh.change("", false)}, more.stagedNew(swapGroup)...)
 	at(t, func(step, kept string) {
 		if step != "last" || filepath.Dir(kept) != noisy.dir {
 			return
@@ -280,23 +280,127 @@ func TestSwapFilesWhenChangesAreLost(t *testing.T) {
 		fresh.restored("HEAD")
 	})
 	r := doSwapFiles(req{Root: root, Label: swapLabel, Swaps: files})
-	if !r.OK || !strings.HasPrefix(r.Results[2], "OK 0") {
-		t.Errorf("%+v", r)
+	if !r.OK || !strings.HasPrefix(r.Results[2], "OK 0") || !strings.HasPrefix(r.Results[swapGroup-1], "OK 0") || !strings.HasPrefix(r.Results[swapGroup], "OK 1") {
+		t.Errorf("want every file of the first group touched, and none of the next: %+v", r)
 	}
 	noisy.holds(map[string]string{"f.txt": "head", swapConflict: "xld"})
 	quiet.holds(map[string]string{"f.txt": "head", swapConflict: "new"})
 	fresh.holds(map[string]string{"f.txt": "HEAD"})
 
-	var p [2]int
-	if err := unix.Pipe(p[:]); err != nil {
+	for name, n := range map[string]int{"cannot be read": 1, "holds more than the kernel keeps": eventsMax/unix.SizeofInotifyEvent + 1} {
+		from, to, err := os.Pipe() // stands in for a watch
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer from.Close()
+		defer to.Close()
+		if _, err := unix.FcntlInt(to.Fd(), unix.F_SETPIPE_SZ, 1<<20); err != nil {
+			t.Skip(err)
+		}
+		_, _ = to.Write(make([]byte, n*unix.SizeofInotifyEvent))
+		if n == 1 {
+			from = to // the end that only takes
+		}
+		w := &fileWatch{fd: int(from.Fd()), hit: map[int]bool{}}
+		if w.read(); !w.touched(1) {
+			t.Errorf("a watch that %s says a file was not touched", name)
+		}
+	}
+}
+
+// Programs that do not stop writing do not keep a call: it takes what had
+// happened by then. A group's watches are given back before the next group.
+func TestSwapFilesReadsAndDropsItsWatches(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(p[0])
-	defer unix.Close(p[1])
-	w := &fileWatch{fd: p[1]} // nothing reads this end
-	if w.read(); !w.touched(1) {
-		t.Error("a watch that cannot be read says a file was not touched")
+	defer r.Close()
+	defer w.Close()
+	for i := 0; i < 8; i++ { // they fill it again at once
+		go func() {
+			var err error
+			for b := make([]byte, 64<<10); err == nil; {
+				_, err = w.Write(b)
+			}
+		}()
 	}
+	time.Sleep(50 * time.Millisecond)
+	read := make(chan bool, 1)
+	go func() {
+		w := &fileWatch{fd: int(r.Fd()), hit: map[int]bool{}}
+		w.read()
+		read <- w.touched(1)
+	}()
+	select {
+	case touched := <-read:
+		if touched {
+			t.Error("a file no event names counts as touched")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("still reading")
+	}
+
+	prev, fd := newWatch, -1
+	newWatch = func() int { fd = prev(); return fd }
+	t.Cleanup(func() { newWatch = prev })
+	most := 0
+	at(t, func(step, _ string) {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+		if err != nil {
+			t.Fatal(err)
+		}
+		most = max(most, strings.Count(string(b), "inotify wd:"))
+	})
+	g := newGapGuest(t)
+	files := g.stagedNew(3 * swapGroup)
+	if r := doSwapFiles(req{Root: g.dir, Label: swapLabel, Swaps: files}); !r.OK || !strings.HasPrefix(r.Results[3*swapGroup-1], "OK 1") {
+		t.Errorf("%+v", r)
+	}
+	if most != swapGroup {
+		t.Errorf("%d watches at once, want one group's, %d", most, swapGroup)
+	}
+}
+
+// A program puts a file of its own at a kept name while the staged copy is
+// there, and the exchange then fails: the program's file is not deleted.
+func TestSwapFilesDeletesNoFileOfAProgram(t *testing.T) {
+	g := newGapGuest(t)
+	s := g.change("old", false)
+	at(t, func(step, kept string) {
+		if step == "named" {
+			g.put(g.dir+"/mine", "guest")
+			_ = os.Rename(g.dir+"/mine", g.dir+"/"+filepath.Base(kept))
+			g.remove()
+		}
+	})
+	g.swap(s)
+	g.cleaned()
+	g.holds(map[string]string{swapConflict: "guest"})
+}
+
+// What nobody touched is deleted at once, before a name is looked for that
+// the group's other files need.
+func TestSwapFilesDeletesBeforeItNames(t *testing.T) {
+	a, b := newGapGuest(t), newGapGuest(t)
+	files := []fileSwap{a.change("old", false), b.change("old", false)}
+	named := false
+	at(t, func(step, kept string) {
+		switch {
+		case step == "compared":
+			a.write("first")
+			between = func(step, _ string) {
+				if step == "copy" {
+					named = true
+					b.holds(map[string]string{"f.txt": "head"})
+				}
+			}
+		}
+	})
+	if r := doSwapFiles(req{Root: filepath.Dir(a.dir), Label: swapLabel, Swaps: files}); !r.OK || !named {
+		t.Errorf("%+v", r)
+	}
+	a.holds(map[string]string{"f.txt": "head", swapConflict: "first"})
 }
 
 // Other programs have every watch the kernel gives: no file counts as touched
@@ -415,11 +519,32 @@ func TestSwapFilesAndAnOpenFile(t *testing.T) {
 		g.finish()
 		g.holds(want)
 	}
+
+	// The kernel does not say whether a file is open: it counts as open.
+	setLease = func(uintptr, int, int) (int, error) { return 0, unix.EINVAL }
+	t.Cleanup(func() { setLease = unix.FcntlInt })
+	for _, del := range []bool{false, true} {
+		g := newGapGuest(t)
+		s := g.change("old", del)
+		if said := g.swap(s); said != "BUSY" {
+			t.Errorf("answer %q, want BUSY", said)
+		}
+		g.holds(map[string]string{"f.txt": "old"})
+		s = g.change("old", del)
+		s.Force = true
+		g.swap(s)
+		if del {
+			g.holds(map[string]string{"f.txt": "old"})
+		} else {
+			g.holds(map[string]string{"f.txt": "head", swapConflict: "old"})
+		}
+	}
 }
 
 // Only the staged copy goes in place, and only over the version expected; a
 // symlink is replaced itself, never the file it names; nothing outside Root
-// or under another name than a staged one's is touched.
+// or under another name than a staged one's is touched, nor anything on a
+// filesystem this is not for.
 func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 	g := newGapGuest(t)
 	for name, put := range map[string]func(tmp string) error{
@@ -483,6 +608,9 @@ func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 	if said := g.swap(fileSwap{Path: "/etc/hostname", Del: true, Expect: st}); !strings.HasPrefix(said, "ERR ") {
 		t.Errorf("outside the root: %q", said)
 	}
+	if r := doSwapFiles(req{Root: "/proc", Label: swapLabel, Swaps: []fileSwap{{Path: "/proc/version", Del: true, Expect: st}}}); r.Error != swapUnsupported {
+		t.Errorf("/proc: %+v", r)
+	}
 	g.holds(map[string]string{"f.txt": "renamed", "l": "head"})
 }
 
@@ -491,13 +619,7 @@ func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 // end.
 func TestSwapFilesEndsInTime(t *testing.T) {
 	g := newGapGuest(t)
-	var files []fileSwap
-	for i := 0; i < 2*swapGroup; i++ {
-		s := fileSwap{Path: fmt.Sprintf("%s/%d", g.dir, i), Tmp: fmt.Sprintf("%s/.pt-repl.sync%d.tmp", g.dir, i)}
-		g.put(s.Tmp, "head")
-		s.Staged = stagedStamp(t, s.Tmp)
-		files = append(files, s)
-	}
+	files := g.stagedNew(2 * swapGroup)
 	at(t, func(step, _ string) {
 		if step == "compared" {
 			between = func(string, string) {}
@@ -658,6 +780,17 @@ func (g *gapGuest) change(was string, del bool) fileSwap {
 		s.Staged = stagedStamp(g.t, s.Tmp)
 	}
 	return s
+}
+
+// stagedNew is n new files of another mount, staged.
+func (g *gapGuest) stagedNew(n int) (files []fileSwap) {
+	for i := 0; i < n; i++ {
+		s := fileSwap{Path: fmt.Sprintf("%s/%d", g.dir, i), Tmp: fmt.Sprintf("%s/.pt-repl.sync%d.tmp", g.dir, i)}
+		g.put(s.Tmp, "head")
+		s.Staged = stagedStamp(g.t, s.Tmp)
+		files = append(files, s)
+	}
+	return files
 }
 
 func (g *gapGuest) swap(s fileSwap) string {

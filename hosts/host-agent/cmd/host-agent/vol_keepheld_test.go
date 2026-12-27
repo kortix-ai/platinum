@@ -15,7 +15,8 @@ import (
 )
 
 // A sync's hold is renewed as the sync's own holder: a renewal under any
-// other name is a second hold the sync's release does not end.
+// other name is a second hold the sync's release does not end. What runs
+// under the hold has its time again after one.
 func TestVolKeepHeldRenewsTheSyncsOwnHold(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "v.sock")
 	ln, err := net.Listen("unix", sock)
@@ -40,9 +41,13 @@ func TestVolKeepHeldRenewsTheSyncsOwnHold(t *testing.T) {
 
 	defer func(d time.Duration) { volKeepHeldEvery = d }(volKeepHeldEvery)
 	volKeepHeldEvery = 20 * time.Millisecond
-	stop := volKeepHeld(context.Background(), vold.NewClient(sock), "vm_1", 1, "sync:7")
+	held := new(volHeld)
+	stop := volKeepHeld(context.Background(), vold.NewClient(sock), "vm_1", 1, "sync:7", held)
 	time.Sleep(90 * time.Millisecond)
 	stop()
+	if left := held.left(); left != volSwapTimeout {
+		t.Errorf("a call may take %s after a renewal, want %s", left, volSwapTimeout)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(holders) == 0 {
@@ -125,5 +130,19 @@ func TestVolStepHoldHoldsOnlyItsSteps(t *testing.T) {
 	s.release()
 	if r := got(); !reflect.DeepEqual(r, []string{"release"}) {
 		t.Fatalf("the pass's end sent %v, want the release", r)
+	}
+	for _, unsure := range []bool{true, false} { // the agent may be at work still; the next hold is a new one
+		if err := s.on(); err != nil {
+			t.Fatal(err)
+		}
+		want := "release"
+		if unsure {
+			s.held.unsure.Store(true)
+			want = "hold"
+		}
+		s.release()
+		if r := got(); !reflect.DeepEqual(r, []string{"hold", want}) {
+			t.Fatalf("unsure %v: sent %v, want a hold and a %s", unsure, r, want)
+		}
 	}
 }

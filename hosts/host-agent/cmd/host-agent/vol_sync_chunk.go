@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -47,7 +49,7 @@ var volKeepHeldEvery = vold.MaxHold / 3
 // it. It renews that holder's hold: renewed as another holder, the hold
 // outlived the sync that released its own by up to MaxHold, and the mount
 // committed nothing meanwhile.
-func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string) (stop func()) {
+func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string, held *volHeld) (stop func()) {
 	quit, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
@@ -60,8 +62,11 @@ func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, h
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				at := monoclock.Now()
 				if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
 					log.Printf("[host-agent] sync %s: renew commit hold: %v", mountID, err)
+				} else {
+					held.extend(at, vold.MaxHold)
 				}
 			}
 		}
@@ -898,11 +903,13 @@ func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
 	return ok, ctimes, true
 }
 
-// renameChunk puts a chunk's staged copies in place: swap_files, or for an
-// agent without it volChunkScript, 300 files per exec at most.
+// renameChunk puts a chunk's staged copies in place: swap_files, or where
+// that is not to be had volChunkScript, 300 files per exec at most.
 func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]volSwapAnswer, error) {
 	if g.swap {
-		return g.swapChunk(ctx, ops)
+		if out, err := g.swapChunk(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
 	}
 	out := make([]volSwapAnswer, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {
@@ -939,7 +946,7 @@ func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) erro
 // files it staged and its copies whose rename batch never reported back.
 func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
 	volLoadSyncState(mi.MountID)
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g := volGuestFS{sandboxID: sandboxID, mountID: mi.MountID, root: mi.MountPath}
 	g.dropStaged(ctx, mi.MountID)
 	volSweepTempsDue(ctx, g, mi.MountID, mi.Generation)
 	volReadopt(ctx, c, mi.MountID, mi.Generation)
@@ -982,8 +989,8 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
 		return
 	}
-	if g.swap && len(kept) > 0 {
-		if _, err := g.swapFiles(ctx, kept); err != nil {
+	if len(kept) > 0 && g.mountID != "" { // a view, which names none, has what head has
+		if err := g.settle(ctx, kept); err != nil {
 			log.Printf("[host-agent] %s: %d files an unfinished swap left: %v", mountID, len(kept), err)
 			return
 		}
@@ -1154,6 +1161,7 @@ type volStepHold struct {
 	holder  string
 	stop    func()
 	pinned  bool
+	held    volHeld
 }
 
 func (s *volStepHold) on() error {
@@ -1167,7 +1175,8 @@ func (s *volStepHold) on() error {
 		cancel()
 		return fmt.Errorf("sync: hold commits: %w", err)
 	}
-	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h)
+	s.held.begin(monoclock.Now(), vold.MaxHold)
+	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h, &s.held)
 	return nil
 }
 
@@ -1195,14 +1204,19 @@ func (s *volStepHold) off() {
 	s.release()
 }
 
-// release ends the hold, pinned or not (the pass is over).
+// release ends the hold, pinned or not (the pass is over), or has it end
+// soon, if the guest agent may be at work still (volHeld).
 func (s *volStepHold) release() {
 	if s == nil || s.holder == "" {
 		return
 	}
 	s.stop()
+	var d time.Duration
+	if s.held.unsure.Load() {
+		d = volLogHoldLease
+	}
 	rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, 0)
+	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, d)
 	s.holder, s.stop, s.pinned = "", nil, false
 }

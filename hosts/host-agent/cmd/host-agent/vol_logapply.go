@@ -47,6 +47,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -878,7 +879,7 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		// The run's first round, or the mount moved to a new disk since.
 		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
 			srcs: map[string]*volLogSrc{}, gate: &st.gate, view: view}
-		a.g = volGuestFS{sandboxID: sandboxID, mountID: mountID, root: root, stepHold: a.hold, logApplied: true}
+		a.g = volGuestFS{sandboxID: sandboxID, mountID: mountID, root: root, stepHold: a.hold, held: &a.held, logApplied: true}
 		if view {
 			a.g.stepHold, a.g.record = nil, a.recordView
 		}
@@ -1010,6 +1011,7 @@ type volLogApplier struct {
 	srcs               map[string]*volLogSrc // commitID ->
 	gate               *volLogGate           // nil: each batch takes the gate itself
 	view               bool                  // a read-only view (stepView)
+	held               volHeld               // the batch's hold (hold)
 	// lag: for each entry applied since the last [perf] line, how long
 	// after its append it landed in the guest (ms).
 	lag []int64
@@ -1075,7 +1077,11 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 		}
 		return nil, fmt.Errorf("logapply: hold commits: %w", err)
 	}
+	a.held.begin(monoclock.Now(), volLogHoldLease)
 	return func() {
+		if a.held.unsure.Load() {
+			return // the guest agent may be at work still: the hold lapses
+		}
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)

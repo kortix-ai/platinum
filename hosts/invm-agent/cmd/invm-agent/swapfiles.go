@@ -31,7 +31,9 @@ package main
 //
 // Left: a program that looked the path up before the exchange and is stopped
 // until after the look, openWait later, before it opens the file. It writes
-// to a file that has no name any more.
+// to a file that has no name any more. And one that puts another file at the
+// kept name itself, just before the file there is deleted or renamed: that
+// one goes. The name is hidden and random, so no program does it by chance.
 
 import (
 	"crypto/rand"
@@ -42,6 +44,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +53,13 @@ import (
 )
 
 const swapCap = "vol1.swap"
+
+// swapUnsupported: nothing was changed, for the volume's filesystem is none
+// of swapOn, where the renames, watches and leases below are known to work.
+// The host uses its scripts there.
+const swapUnsupported = "swap_files: unsupported filesystem"
+
+var swapOn = []int64{unix.EXT4_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC}
 
 const swapFilesMax = 1024
 
@@ -137,6 +147,12 @@ func doSwapFiles(r req) resp {
 	if err := swapFilesCheck(r); err != nil {
 		return resp{Error: err.Error()}
 	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(r.Root, &fs); err != nil {
+		return resp{Error: err.Error()}
+	} else if !slices.Contains(swapOn, int64(fs.Type)) {
+		return resp{Error: swapUnsupported}
+	}
 	until := time.Now().Add(swapFor)
 	if !swapLock(swapFor) {
 		return resp{Error: "swap_files: an earlier call still runs"}
@@ -175,14 +191,13 @@ type swap struct {
 	label    string
 	old, new int         // what fileWatch has of it and of the staged copy
 	was      unix.Stat_t // the file compared
-	kept     string      // where the file displaced is
+	kept     string      // where the file displaced is; "" once it is deleted
 	busy     bool        // it is open for writing
 	placed   unix.Stat_t // the file at the path
 }
 
 // swapSome does one group of files.
 func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
-	w.start()
 	defer w.end()
 	var wait []*swap
 	at := map[*swap]int{}
@@ -212,6 +227,11 @@ func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
 	// Read last: what a program did before the looks above is reported by
 	// now. What it does later shows in the ctime, as the clock has ticked.
 	w.read()
+	for _, x := range wait { // at once: the search for a free name takes longer
+		if x.kept != "" && !x.busy && !w.touched(x.old) && x.d.remove(x.kept) == nil {
+			x.kept = ""
+		}
+	}
 	for _, x := range wait {
 		out[at[x]] = x.finish(w)
 		x.d.close()
@@ -273,7 +293,9 @@ func (x *swap) displace(w *fileWatch) (said string, err error) {
 		// The path is named first: a program that watches the directory then
 		// sees the path go and come, in that order.
 		if err = x.d.renameFlags(x.Path, kept, unix.RENAME_EXCHANGE); err != nil {
-			_ = x.d.remove(kept) // the staged copy, still
+			if st, e := x.d.lstat(kept); e == nil && x.Staged.is(st) {
+				_ = x.d.remove(kept) // the staged copy, still
+			}
 		}
 	}
 	if errors.Is(err, unix.ENOENT) {
@@ -286,6 +308,7 @@ func (x *swap) displace(w *fileWatch) (said string, err error) {
 	return "", nil
 }
 
+// finish says what became of the file, once what it displaced has a name.
 func (x *swap) finish(w *fileWatch) string {
 	said := "DEL"
 	if !x.Del {
@@ -294,9 +317,10 @@ func (x *swap) finish(w *fileWatch) string {
 			said = fmt.Sprintf("OK %d", x.placed.Ctim.Nano())
 		}
 	}
-	if x.kept == "" || !x.busy && !w.touched(x.old) && x.d.remove(x.kept) == nil {
+	if x.kept == "" {
 		return said
 	}
+	between("copy", x.kept)
 	if x.Del && x.d.renameFlags(x.kept, x.Path, unix.RENAME_NOREPLACE) == nil {
 		return "KEPT"
 	}
@@ -372,12 +396,12 @@ func (d leafDir) renameFlags(from, to string, flags uint) error {
 }
 
 // openForWriting reports whether a program has the file at path open for
-// writing, or waits to (lease). With leases switched off (fs.leases-enable)
-// it is never known.
+// writing, or waits to (lease), or whether that cannot be told: with leases
+// switched off (fs.leases-enable) every file counts as open.
 func (d leafDir) openForWriting(path string, st unix.Stat_t) bool {
 	f, err := d.lease(path, st)
 	f.Close()
-	return errors.Is(err, unix.EAGAIN)
+	return err != nil
 }
 
 // lease takes a read lease on the file at path, st being its stat, until the
@@ -393,12 +417,14 @@ func (d leafDir) lease(path string, st unix.Stat_t) (*os.File, error) {
 	if err != nil {
 		return nil, unix.EAGAIN
 	}
-	if _, err = unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
+	if _, err = setLease(f.Fd(), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
 }
+
+var setLease = unix.FcntlInt // tests
 
 // fileWatch says which files of a group were touched since they were added:
 // written, closed by a program that could write, or given other metadata.
@@ -410,9 +436,9 @@ func (d leafDir) lease(path string, st unix.Stat_t) (*os.File, error) {
 // them all. Then the file is leased until the group is done: whoever opens
 // it to write waits, and openForWriting says so.
 type fileWatch struct {
-	fd    int // inotify, -1 none to be had
-	hit   map[int]bool
-	lost  bool // some of it is not known: every file counts as touched
+	fd    int          // inotify, -1 none to be had
+	hit   map[int]bool // by watch: touched
+	lost  bool         // some of it is not known: every file counts as touched
 	lease []*os.File
 }
 
@@ -430,16 +456,20 @@ var newWatch = func() int { // tests
 	return fd
 }
 
-func (w *fileWatch) start() {
-	w.read() // of the group before: removing one of a file's links changes the file
-	w.hit, w.lost = map[int]bool{}, false
-}
+// eventsMax is how much read takes, twice what the kernel keeps for a reader
+// (fs.inotify.max_queued_events).
+const eventsMax = 512 << 10
 
+// end gives the group's watches and leases back. What is still to be read is
+// about them, and no watch gets the number of an earlier one.
 func (w *fileWatch) end() {
+	for wd := range w.hit {
+		_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+	}
 	for _, f := range w.lease {
 		f.Close()
 	}
-	w.lease = nil
+	w.hit, w.lost, w.lease = map[int]bool{}, false, nil
 }
 
 // add watches the file at path and returns its stat, taken after.
@@ -456,24 +486,31 @@ func (w *fileWatch) add(d leafDir, path string) (st unix.Stat_t, wd int, err err
 		} else {
 			wd = unknown
 		}
+	} else if !w.hit[wd] {
+		w.hit[wd] = false // for end
 	}
 	return st, wd, unix.Fstat(fd, &st)
 }
 
 func (w *fileWatch) touched(wd int) bool { return w.lost || wd == unknown || w.hit[wd] }
 
+// read takes what had happened when it was called. A program that goes on
+// writing does not keep it.
 func (w *fileWatch) read() {
+	if w.fd < 0 {
+		return
+	}
+	left, err := unix.IoctlGetInt(w.fd, unix.TIOCINQ)
+	w.lost = w.lost || err != nil || left > eventsMax
 	buf := make([]byte, 64<<10)
-	for w.fd >= 0 {
+	for left > 0 && !w.lost {
 		n, err := unix.Read(w.fd, buf)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		if n <= 0 {
-			w.lost = w.lost || !errors.Is(err, unix.EAGAIN)
-			return
-		}
-		for b := buf[:n]; len(b) >= unix.SizeofInotifyEvent; {
+		w.lost = n <= 0
+		left -= n
+		for b := buf[:max(n, 0)]; len(b) >= unix.SizeofInotifyEvent; {
 			if binary.NativeEndian.Uint32(b[4:])&unix.IN_Q_OVERFLOW != 0 {
 				w.lost = true
 			} else {

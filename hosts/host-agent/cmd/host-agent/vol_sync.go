@@ -813,7 +813,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// 3/4. Apply: writes (folders shallowest first, files oldest first),
 	// then deletes deepest first (volSyncLateDels).
 
-	g := volGuestFS{sandboxID: sandboxID, mountID: mountID, root: mi.MountPath, stepHold: sh.step}
+	g := volGuestFS{sandboxID: sandboxID, mountID: mountID, root: mi.MountPath, stepHold: sh.step, held: &sh.held}
 	g.noReplace, g.batchStage, g.swap = volGuestStageCaps(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
@@ -1905,8 +1905,10 @@ type volGuestFS struct {
 	batchStage bool
 	// swap: the guest agent has swap_files (vol_swap.go). mountID: whose
 	// files in use it counts, and whose tree it has searched after a failure.
+	// held: the hold of the commits it runs under.
 	swap    bool
 	mountID string
+	held    *volHeld
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -2078,14 +2080,18 @@ type volGuestFileResp struct {
 
 func (g volGuestFS) abs(p string) string { return path.Join(g.root, p) }
 
-// call sends one request, then body (size bytes) when given.
+// call sends one request, then body (size bytes) when given. No part of it
+// goes on past ctx's deadline.
 func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Writer) error, timeout time.Duration) (volGuestFileResp, error) {
 	var out volGuestFileResp
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < timeout {
-		timeout = time.Until(dl)
+	left := func(d time.Duration) time.Duration {
+		if dl, ok := ctx.Deadline(); ok {
+			d = shorter(d, time.Until(dl))
+		}
+		return d
 	}
-	if timeout <= 0 {
-		return out, context.DeadlineExceeded
+	if left(timeout) <= 0 {
+		return out, fmt.Errorf("%w: %w", errVolNotAsked, context.DeadlineExceeded)
 	}
 	switch r.Op {
 	case "write_file", "replace_file", "stage_files", "swap_files":
@@ -2093,12 +2099,12 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 			r.Root = path.Clean(g.root)
 		}
 	}
-	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, 3*time.Second)
+	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, left(3*time.Second))
 	if err != nil {
-		return out, err
+		return out, fmt.Errorf("%w: %w", errVolNotAsked, err)
 	}
 	defer conn.Close()
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(left(timeout)))
 	if err := writeJSON(conn, r); err != nil {
 		return out, err
 	}
@@ -2111,11 +2117,14 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 			return out, fmt.Errorf("%s %s: sent %d of %d bytes", r.Op, r.Path, cw.n, r.Size)
 		}
 	}
-	if err := readJSON(conn, &out, timeout); err != nil {
+	if err := readJSON(conn, &out, left(timeout)); err != nil {
 		return out, err
 	}
 	return out, nil
 }
+
+// errVolNotAsked is a call that ended before anything was sent.
+var errVolNotAsked = errors.New("the guest agent was not asked")
 
 type countWriter struct {
 	w io.Writer
@@ -2344,7 +2353,9 @@ type volGuardResult struct {
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
 	if g.swap && !slices.ContainsFunc(ops, func(o volGuardOp) bool { return !o.del }) {
-		return g.swapDels(ctx, ops)
+		if out, err := g.swapDels(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
 	}
 	out := make([]volGuardResult, 0, len(ops))
 	const chunk = 150

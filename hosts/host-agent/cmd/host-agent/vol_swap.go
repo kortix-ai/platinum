@@ -2,25 +2,61 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // volGuestSwapCap: the guest agent has swap_files (its swapfiles.go), which
 // compares a path and replaces or removes it with nothing lost in between.
 // An agent without it runs volChunkScript and volGuardScript: a program's
-// write between the script's compare and its mv or rm is lost there.
+// write between the script's compare and its mv or rm is lost there. So does
+// one that answers errVolNoSwap.
 const volGuestSwapCap = "vol1.swap"
 
-// volSwapTimeout is how long one call may take: well inside a change-log
-// batch's hold of the commits (volLogHoldLease). The agent starts no more
-// files after a second. A call is not cut short, for its answer says what the
-// guest has now.
-const volSwapTimeout = 5 * time.Second
+// errVolNoSwap: the guest changed nothing, the volume's filesystem is none
+// that swap_files is for (the agent's swapUnsupported).
+var errVolNoSwap = errors.New("swap_files: unsupported filesystem")
+
+// A call ends volSwapTimeout after it began, and volSwapAfter before the hold
+// of the commits it runs under may lapse, whichever is first. The agent ends
+// what it has begun in that time: it waits a second at most for an earlier
+// call, and starts no more files after another.
+const (
+	volSwapTimeout = 5 * time.Second
+	volSwapAfter   = 5 * time.Second
+)
+
+// volHeld is the commit hold swap_files runs under. unsure: a call did not
+// answer, so the agent may be at work still. Then the hold is left to lapse.
+type volHeld struct {
+	until  atomic.Int64 // monoclock stamp: it lasts that long at least
+	unsure atomic.Bool
+}
+
+// begin notes a hold of d that was granted at at, extend that it was renewed.
+func (h *volHeld) begin(at int64, d time.Duration) {
+	h.unsure.Store(false)
+	h.extend(at, d)
+}
+
+func (h *volHeld) extend(at int64, d time.Duration) { h.until.Store(at + int64(d)) }
+
+// left is how long a call that starts now may take. nil: under no hold.
+func (h *volHeld) left() time.Duration {
+	if h == nil {
+		return volSwapTimeout
+	}
+	return shorter(volSwapTimeout, time.Duration(h.until.Load()-monoclock.Now())-volSwapAfter)
+}
 
 type volSwapStamp struct {
 	Size    int64  `json:"size"`
@@ -114,12 +150,22 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 		}
 		// The label the merge gives a conflict copy (volimg.conflictCopyPath).
 		label := "conflict " + time.Now().UTC().Format("2006-01-02 1504")
-		r, err := g.call(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: label}, nil, volSwapTimeout)
+		cctx, cancel := context.WithTimeout(ctx, g.held.left())
+		r, err := g.call(cctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: label}, nil, volSwapTimeout)
+		cancel()
 		if err != nil {
-			// The agent may have ended half way: the next sync looks for
-			// what it left (volSweepTempsDue).
-			volTempSwept.Delete(g.mountID)
+			if !errors.Is(err, errVolNotAsked) {
+				// The agent may have ended half way: the next sync looks
+				// for what it left (volSweepTempsDue).
+				volTempSwept.Delete(g.mountID)
+				if g.held != nil {
+					g.held.unsure.Store(true)
+				}
+			}
 			return nil, err
+		}
+		if r.Error == errVolNoSwap.Error() {
+			return nil, errVolNoSwap
 		}
 		if !r.OK || len(r.Results) != len(part) {
 			return nil, fmt.Errorf("guest swap: %d answers for %d: %s", len(r.Results), len(part), r.Error)
@@ -162,6 +208,23 @@ func (g volGuestFS) swapAnswer(path, line string) (a volSwapAnswer) {
 		log.Printf("[host-agent] %s: swap %s: %s", g.sandboxID, path, line)
 	}
 	return a
+}
+
+// settle has the agent give the files an unfinished call left their conflict
+// copy names. An older agent does not know them.
+func (g volGuestFS) settle(ctx context.Context, kept []volSwapReq) error {
+	caps, err := (volGuest{}).nativeCaps(ctx, g.sandboxID)
+	if err != nil || !slices.Contains(caps, volGuestSwapCap) {
+		return err
+	}
+	res, err := g.swapFiles(ctx, kept)
+	if errors.Is(err, errVolNoSwap) {
+		return nil
+	}
+	if err == nil && slices.ContainsFunc(res, func(a volSwapAnswer) bool { return a.again }) {
+		err = errors.New("not all of them have their names yet")
+	}
+	return err
 }
 
 // swapChunk is renameChunk through swap_files.
