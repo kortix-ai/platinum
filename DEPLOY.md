@@ -563,14 +563,63 @@ use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
 ```
 PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
-  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict
+  PT_ADMIN_TOKEN=$ADMIN_TOKEN \
+  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict --drill-quarantine
 ```
 
-It needs every GPU idle, and two of them. It runs `nvidia-smi` and a CUDA kernel
-with a known answer on each card and on all at once, stop and start, the memory
-check above, an agent restart under a live GPU sandbox and a `kill -9` of one
-hypervisor. With `--strict` a skipped step fails the run; without it, one GPU is
-enough and a skip is printed.
+It needs every GPU idle, and two of them. Before the run, set the GPU limit of the
+organization you test with to the number of GPUs in the host, here 2. The script
+only reads the limit and never changes it:
+
+```sh
+curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"set": {"maxTotalGpus": 2}}'
+```
+
+The answer's `old.maxTotalGpus` is the value to put back afterwards. If there is
+none, send `{"unset": ["maxTotalGpus"]}`. With a lower limit the run does not start. With a
+higher one it cannot reach the limit with a start, and above 8 not with a create
+either: those checks are skipped. It checks:
+
+- `nvidia-smi` and a CUDA kernel with a known answer on each card and on all at once;
+- stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
+  one hypervisor;
+- the memory check above, and in the agent's journal that its own scrub cleared
+  at least 90% of every card's memory, as `nvidia-smi` shows it (the driver keeps
+  the rest), between the two tenants. With `PT_GPU_SCRUB_CMD`
+  set there is no such record: the check is skipped, and `--strict` fails;
+- `gpu_type` by name and by PCI id, kept over a stop and start, and refused for a
+  model that is not there. A host that mixes models skips this;
+- PyTorch from the `cuda-pytorch` template (`PT_GPU_PYTORCH_TPL` names another):
+  its driver reports `ok` in `/dev/pt-gpu`, it sees every card and multiplies on
+  each as on the CPU;
+- GPU time in usage and, when a price is set, what it costs, on the sandbox and
+  in the organization's usage over the same minutes. No other GPU sandbox of the
+  organization may run meanwhile. If the boards of this type have several prices,
+  the charge must be within them. If one of those is 0 and the sandbox is not
+  charged, that proves nothing: the check is skipped;
+- the organization's GPU limit: a create of one GPU too many, and the start of a
+  stopped sandbox while others hold all that the limit allows, answer 429;
+- only with `--drill-quarantine`, which needs `PT_ADMIN_TOKEN`: the scrub of one
+  card is made to fail, and that card alone leaves service until it is cleared. It restarts the host agent twice. The
+  agent's own scrub is off in between; the second restart clears every idle card.
+
+With `--strict` a skipped step fails the run; without it, one GPU is enough and a
+skip is printed. A feature this version does not have, or a GPU price that is not
+set, is `NOT HERE`: it fails nothing, and the result line names it. Read that line:
+only `RESULT: PASSED` with nothing after it means that all of the above was proven,
+and that needs `--drill-quarantine`. Without the drill the best result is
+`RESULT: PASSED, without the quarantine drill`.
+
+If a run with the drill is killed before its cleanup, run this on the host. Until
+then the next drill refuses to start:
+
+```
+rm -f /run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf \
+  /run/pt-gpu-drill.env /usr/local/sbin/pt-gpu-scrub-drill
+systemctl daemon-reload && systemctl restart platinum-host-agent
+```
 
 ### What a GPU sandbox can do
 

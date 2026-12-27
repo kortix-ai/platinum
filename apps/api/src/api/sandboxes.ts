@@ -142,7 +142,7 @@ import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { allSnapshotLimitRefusal, countAllSnapshots, countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
-import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
+import { APP_LOG, resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
@@ -9965,10 +9965,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
+    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
+    if (resolved.path === APP_LOG) {
+      const { readAppLog, AppLogUnreadable } = await import('../apps/appLog');
+      try {
+        const end = await readAppLog(sbx.id, tail, 15000);
+        return c.json({ ...base, exists: !!end, lines: parseLogTail(end?.text ?? '', tail).lines, truncated: end?.truncated ?? false });
+      } catch (e: any) { return e instanceof AppLogUnreadable ? err(c, 502, 'guest_command_failed', e.message) : guestTransportError(c, e); }
+    }
     let r: Awaited<ReturnType<typeof execInvm>>;
     try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
     catch (e: any) { return guestTransportError(c, e); }
-    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
     if (r.exit_code === LOG_MISSING_EXIT) {
       return c.json({ ...base, exists: false, lines: [], truncated: false });
     }
