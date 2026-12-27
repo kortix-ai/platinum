@@ -107,12 +107,6 @@ func doSwapSQLite(r req) resp {
 	if err := swapSQLiteCheck(r); err != nil {
 		return resp{Error: err.Error()}
 	}
-	var fs unix.Statfs_t
-	if err := unix.Statfs(r.Root, &fs); err != nil {
-		return resp{Error: err.Error()}
-	} else if !slices.Contains(swapOn, int64(fs.Type)) {
-		return resp{Error: "swap_sqlite: unsupported filesystem"}
-	}
 	until := time.Now().Add(swapFor)
 	if !swapLock(swapFor) {
 		return resp{Error: "swap_sqlite: an earlier call still runs"}
@@ -170,6 +164,12 @@ var (
 
 // swap does the acts, and says how many are done and why not the next one.
 func (x *database) swap() (done int, why string) {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(x.d.fd, &fs); err != nil {
+		return 0, saidOf(err)
+	} else if !slices.Contains(swapOn, int64(fs.Type)) {
+		return 0, "ERR unsupported filesystem"
+	}
 	x.since = time.Now()
 	files := slices.Clone(x.Files)
 	for _, a := range x.Acts {
@@ -395,7 +395,7 @@ var lockedOut = struct {
 	files map[*os.File]bool
 }{files: map[*os.File]bool{}}
 
-const lockOutFor = time.Second
+var lockOutFor = time.Second
 
 // lockOut keeps f locked for lockOutFor, and then for as long as a program has
 // it open. It lets go of the lease, so none waits. A file that has another

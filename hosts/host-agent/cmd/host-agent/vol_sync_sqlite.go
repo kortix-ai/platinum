@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -84,10 +85,11 @@ func (f volSQLiteFams) has(p string) bool {
 }
 
 // volSQLiteFamilies finds the databases among changes (M to head): a changed
-// sidecar, or a changed file with a -wal or -journal beside it in M or head.
-// The database file must exist on one side and every member present on
-// either side must be a regular file; anything else syncs per file.
-func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []volimg.Change) (volSQLiteFams, error) {
+// sidecar, or a changed file with a -wal or -journal beside it in M or head,
+// or one of alone (volSQLiteAlone). The database file must exist on one side
+// and every member present on either side must be a regular file; anything
+// else syncs per file.
+func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []volimg.Change, alone map[string]bool) (volSQLiteFams, error) {
 	cand := map[string]bool{}
 	for _, ch := range changes {
 		if db, ok := volimg.SQLiteSidecar(ch.Path); ok {
@@ -99,6 +101,10 @@ func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []
 			e = ch.B
 		}
 		if e == nil || e.Type != volimg.TypeFile || cand[ch.Path] {
+			continue
+		}
+		if alone[ch.Path] {
+			cand[ch.Path] = true
 			continue
 		}
 		for _, s := range []string{"-wal", "-journal"} {
@@ -150,6 +156,55 @@ next:
 		if hasDB {
 			out[k] = f
 		}
+	}
+	return out, nil
+}
+
+// volSQLiteAlone finds the databases among changes by their name or first
+// bytes, whether they have a sidecar or not. Most have none while no
+// transaction runs. As an ordinary file, one that a program keeps open got the
+// new version all the same after volSwapBusyFor, and SQLite then refuses that
+// program every write (its file was moved); and a -wal the guest made since its
+// commit stayed beside a database it does not belong to. m and h are the
+// images of the guest's commit and of head.
+func volSQLiteAlone(ctx context.Context, gw *volgw.Gateway, org string, changes []volimg.Change, m, h func() (*volimg.ImageMap, error)) (map[string]bool, error) {
+	out := map[string]bool{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	sem := make(chan struct{}, 16)
+	for _, ch := range changes {
+		// No program has a file open that the guest does not have.
+		e, image := ch.M, h
+		if e == nil {
+			e, image = ch.B, m
+		}
+		if ch.B == nil || ch.B.Type != volimg.TypeFile || e.Type != volimg.TypeFile || ch.B.Nlink > 1 || e.Nlink > 1 {
+			continue
+		}
+		if volSQLiteName(ch.Path) {
+			mu.Lock()
+			out[ch.Path] = true
+			mu.Unlock()
+			continue
+		}
+		if e.Size == 0 || e.Size%512 != 0 { // whole pages, of 512 bytes at least
+			continue
+		}
+		img, err := image()
+		if err != nil {
+			return nil, err
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			if volLogIsSQLite(ctx, gw, org, img, e) {
+				mu.Lock()
+				out[ch.Path] = true
+				mu.Unlock()
+			}
+		}()
 	}
 	return out, nil
 }

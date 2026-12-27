@@ -989,6 +989,10 @@ func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch,
 	if err != nil {
 		return false, false, false
 	}
+	return volStageCaps(caps)
+}
+
+func volStageCaps(caps []string) (noReplace, batch, swap bool) {
 	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap), slices.Contains(caps, volGuestSwapCap)
 }
 

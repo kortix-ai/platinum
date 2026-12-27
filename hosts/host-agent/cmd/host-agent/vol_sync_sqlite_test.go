@@ -4,16 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -704,4 +709,137 @@ func TestVolSQLiteSetLeavesNoStaleShm(t *testing.T) {
 			t.Fatalf("after: %+v %v %v", set, kept, err)
 		}
 	})
+}
+
+// A whole sync of a database that no transaction runs on: one file, named like
+// any other. The agent does it with swap_sqlite. While a program has it open,
+// and while the agent cannot do it, it is neither forced nor given to the
+// script: the mount is not reported at head, and a sync follows. An agent that
+// does not say what it can do is given nothing.
+func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
+	const sbx, mount = "sbx_syncdb", "vm_syncdb"
+	d := newSwapDrive(t, sbx, mount)
+	old, head := sqliteFixture(t, "wal-more.db"), sqliteFixture(t, "rb.db")
+	d.base = d.commit("vc_base", d.here(d.with("state", 1, old), old), d.here(d.with("gone", 1, old), old), d.here(d.with("page", 1, make([]byte, 512)), make([]byte, 512)))
+	d.head = d.commit("vc_head", d.with("state", 2, head), d.with("page", 2, []byte("text")), d.with("new.db", 2, head))
+	retried := make(chan string, 1)
+	volSyncRetryRun = func(_, m string) { retried <- m }
+
+	caps := []string{vold.GuestCap, volGuestStageCap, volGuestSwapCap, volGuestSQLiteCap}
+	var answer string       // of swap_sqlite: "" does it
+	var dbs, files []string // what it was asked
+	dumb := false           // it does not say its capabilities
+	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+		var op, path string
+		_ = json.Unmarshal(req["op"], &op)
+		_ = json.Unmarshal(req["path"], &path)
+		switch op {
+		case "agent_info":
+			if dumb {
+				_ = writeJSON(c, volGuestResp{Error: "busy"})
+				return
+			}
+			_ = writeJSON(c, volGuestResp{OK: true, Caps: caps})
+		case "exec":
+			for _, s := range []string{volSQLiteScript, volChunkScript, volGuardScript} {
+				if raw, _ := json.Marshal(s); bytes.Contains(req["cmd"], raw) {
+					t.Error("a script was given a change")
+				}
+			}
+			volGuestExec(req, c)
+		case "replace_file", "stage_files":
+			one := []volStageFileReq{{Path: path}}
+			_ = json.Unmarshal(req["size"], &one[0].Size)
+			_ = json.Unmarshal(req["files"], &one)
+			for _, f := range one {
+				b := make([]byte, f.Size)
+				_, _ = io.ReadFull(c, b)
+				_ = os.WriteFile(f.Path, b, 0o644)
+				_ = os.Chtimes(f.Path, time.Unix(0, f.MtimeNs), time.Unix(0, f.MtimeNs))
+			}
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: make([]string, len(one))})
+		case "swap_files":
+			var swaps []volSwapReq
+			_ = json.Unmarshal(req["swaps"], &swaps)
+			for _, f := range swaps {
+				files = append(files, filepath.Base(f.Path))
+				_ = os.Rename(f.Tmp, f.Path)
+			}
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: slices.Repeat([]string{"OK 0"}, len(swaps))})
+		case "swap_sqlite":
+			var sets []volSwapSet
+			_ = json.Unmarshal(req["sets"], &sets)
+			var out []string
+			for _, s := range sets {
+				if len(s.Files) != 4 || len(s.Acts) != 1 || !reflect.DeepEqual(s.Files[0].Was, swapStamp(t, s.Files[0].Path)) || s.Files[1].Was != nil || s.Files[1].Path != s.Files[0].Path+"-wal" {
+					t.Errorf("asked %+v", s)
+				}
+				a, said := s.Acts[0], answer
+				if dbs = append(dbs, filepath.Base(a.Path)); a.Tmp != "" {
+					is := swapStamp(t, a.Tmp)
+					if is.CtimeNs = 0; !reflect.DeepEqual(a.Staged, is) {
+						t.Errorf("staged %+v, it is %+v", a.Staged, is)
+					}
+				}
+				switch {
+				case said != "":
+					_ = os.Remove(a.Tmp)
+				case a.Tmp == "":
+					said = "DEL"
+					_ = os.Remove(a.Path)
+				default:
+					said = "OK"
+					_ = os.Rename(a.Tmp, a.Path)
+				}
+				out = append(out, said)
+			}
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: out})
+		default:
+			t.Errorf("asked %s", op)
+			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + op})
+		}
+	})
+	holds := func(p string, want []byte) {
+		t.Helper()
+		if b, _ := os.ReadFile(filepath.Join(d.root, p)); !bytes.Equal(b, want) {
+			t.Errorf("%s holds %d bytes, not the %d wanted", p, len(b), len(want))
+		}
+	}
+	for _, answer = range []string{"HELD", "ERR no lease: invalid argument"} {
+		r := d.rig.sync(t)
+		if _, at := r["mountedCommitId"]; at || r["behind"] != 2 {
+			t.Fatalf("%s: result %v, want both databases behind", answer, r)
+		}
+		if slices.Sort(dbs); !reflect.DeepEqual(dbs, []string{"gone", "state"}) {
+			t.Errorf("%s: asked for the databases %q", answer, dbs)
+		}
+		holds("state", old)
+		holds("gone", old)
+		holds("page", []byte("text"))
+		holds("new.db", head)
+		if m, _ := filepath.Glob(d.root + "/.pt-repl.*"); len(m) > 0 {
+			t.Errorf("%s: left over %q", answer, m)
+		}
+		dbs = nil
+		select {
+		case <-retried:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no sync follows")
+		}
+	}
+	if slices.Sort(files); !reflect.DeepEqual(files, []string{"new.db", "page"}) {
+		t.Errorf("as ordinary files: %q", files)
+	}
+
+	answer, dumb = "", true
+	if r := d.rig.sync(t); r["deferred"] != "stalled" {
+		t.Errorf("an agent that does not say what it can do: %v", r)
+	}
+	holds("state", old)
+	dumb = false
+	if r := d.rig.sync(t); r["mountedCommitId"] != "vc_head" {
+		t.Fatalf("result %v, want the mount at head", r)
+	}
+	holds("state", head)
+	holds("gone", nil)
 }

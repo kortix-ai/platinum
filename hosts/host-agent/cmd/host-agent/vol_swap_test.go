@@ -445,6 +445,7 @@ type swapDrive struct {
 	rig        *settleRig
 	st         *volimg.MemStore
 	base, head vold.CommitRef // what the mount is at, and the drive
+	block      []byte         // the contents of its files, in every image
 }
 
 func newSwapDrive(t *testing.T, sbx, mount string) *swapDrive {
@@ -473,6 +474,25 @@ func (d *swapDrive) file(p string, vid byte, size uint64) *volimg.Entry {
 	return &volimg.Entry{Path: p, Type: volimg.TypeFile, Mode: 0o100644, Size: size, MtimeNs: 5_000_000_000, Vid: [16]byte{vid}}
 }
 
+// with is an entry whose content is b.
+func (d *swapDrive) with(p string, vid byte, b []byte) *volimg.Entry {
+	e := d.file(p, vid, uint64(len(b)))
+	n := (len(b) + 4095) &^ 4095
+	e.Extents = []volimg.Extent{{ImageOff: uint64(len(d.block)), Len: uint64(n)}}
+	d.block = append(append(d.block, b...), make([]byte, n-len(b))...)
+	return e
+}
+
+// here writes the file of an entry in the guest, as the entry then has it.
+func (d *swapDrive) here(e *volimg.Entry, b []byte) *volimg.Entry {
+	if err := os.WriteFile(filepath.Join(d.root, e.Path), b, 0o644); err != nil {
+		d.t.Fatal(err)
+	}
+	s := swapStamp(d.t, filepath.Join(d.root, e.Path))
+	e.Ino, e.MtimeNs, e.CtimeNs = s.Ino, s.MtimeNs, s.CtimeNs
+	return e
+}
+
 // has makes a file in the guest, and is its entry as committed.
 func (d *swapDrive) has(p string) *volimg.Entry {
 	if err := os.WriteFile(filepath.Join(d.root, p), []byte("old"), 0o644); err != nil {
@@ -498,7 +518,15 @@ func (d *swapDrive) commit(id string, entries ...*volimg.Entry) vold.CommitRef {
 	if err := volimg.SaveIndex(ctx, d.st, dir, x); err != nil {
 		d.t.Fatal(err)
 	}
-	if ref.ImageSha, err = volimg.SaveImage(ctx, d.st, "org_settle", dir, volimg.NewEmptyMap(ref.SizeBytes, volimg.FSInfo{}), nil); err != nil {
+	img := volimg.NewEmptyMap(ref.SizeBytes, volimg.FSInfo{})
+	if len(d.block) > 0 {
+		sha, _, err := d.st.Put(ctx, "org_settle", append(d.block, make([]byte, volimg.BlockSize-len(d.block))...))
+		if err != nil {
+			d.t.Fatal(err)
+		}
+		img, _ = img.With(map[int64]string{0: sha})
+	}
+	if ref.ImageSha, err = volimg.SaveImage(ctx, d.st, "org_settle", dir, img, nil); err != nil {
 		d.t.Fatal(err)
 	}
 	return vold.CommitRef{CommitID: ref.CommitID, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes}
