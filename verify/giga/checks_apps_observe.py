@@ -1,0 +1,250 @@
+"""What an app's saved logs and metrics answer (/v1/apps/:id/logs/search and the routes beside it).
+
+They are kept in a store of their own that an installation may not have. Where there is none, every one of these
+routes says so (404 telemetry_off), /v1/auth/me does not name the feature, and there is nothing more to check: Skip.
+
+What is kept is what an app that runs there did. A target without hosts can give the store's write address instead
+(meta.telemetry_write_url_file): then these checks put the rows in themselves, as the process that ships them does,
+for an app that never ran. That leaves the reading of a VM's log unchecked, and they say so in their result.
+"""
+import base64
+import json
+import os
+import time
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlencode, urlsplit
+
+from checks_apps import IMAGE, _until, apps_on
+from core import Fail, Skip, check
+
+STORED_S = 90  # a line is read from its VM, stored, and found
+ROWS = "this check put the rows into the store itself; what writes them did not run"
+
+
+def _write_url(ctx):
+    p = os.path.expanduser(ctx.t.meta.get("telemetry_write_url_file") or "")
+    return open(p).read().strip() if p and os.path.exists(p) else None
+
+
+def _store(ctx, table, rows):
+    """Insert as the shipping process does: with its login, which may write and not read."""
+    u = urlsplit(_write_url(ctx))
+    q = urlencode({"database": u.path.strip("/"), "date_time_input_format": "best_effort", "query": f"INSERT INTO {table} FORMAT JSONEachRow"})
+    r = urllib.request.Request(f"{u.scheme}://{u.hostname}:{u.port or 443}/?{q}", data="\n".join(json.dumps(x) for x in rows).encode(), method="POST")
+    r.add_header("Authorization", "Basic " + base64.b64encode(f"{unquote(u.username)}:{unquote(u.password)}".encode()).decode())
+    urllib.request.urlopen(r, timeout=30).read()
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _needs_store(ctx, apps, path):
+    """An app with nothing deployed, and Skip where this installation keeps nothing of it."""
+    a = apps.call("POST", "", {"slug": f"giga-obs-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+    apps.made.append(a["id"])
+    code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/{path}", retry_503=False)
+    said = (ctx.req("GET", "/v1/auth/me", retry_503=False)[1].get("features") or {}).get("appsTelemetry") is True
+    if code == 404 and (b or {}).get("code") == "telemetry_off":
+        if said:
+            raise Fail(f"/v1/auth/me says appsTelemetry, and GET {path} answers telemetry_off")
+        raise Skip("this installation has no store for logs and metrics of apps (404 telemetry_off, as it should be)")
+    if code != 200 or not said:
+        raise Fail(f"GET {path} of a new app -> HTTP {code}, appsTelemetry={said}: {str(b)[:200]}")
+    return a, b
+
+
+class Printing:
+    """An app that prints a line of its own for each word it is told. `app` has its id, `vm` the VM it runs in."""
+
+    def __init__(self, ctx, apps, empty):
+        self.ctx, self.apps, self.direct, self.n = ctx, apps, bool(_write_url(ctx)), 0
+        if self.direct:
+            self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
+            self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
+        else:
+            self.app = apps.create({"kind": "image", "image": IMAGE})
+            apps.live(self.app["id"], self.app["deployment"]["id"])
+            self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+
+    def say(self, word):
+        if not self.direct:
+            self.apps.visit(self.app, f"/{word}")  # the image prints each request, and an error for a file it has not got
+            return
+        self.n += 100
+        line = {"org_id": self.org, "app_id": self.app["id"], "ts": _iso(time.time()), "sandbox_id": self.vm, "boot": "b1", "pos": self.n, "release": 1, "line": f"GET /{word} 404"}
+        _store(self.ctx, "app_logs", [line])
+        _store(self.ctx, "app_logs", [line | {"ts": _iso(time.time() + 0.5)}])  # a second reader took the same line
+
+    def redeploy(self):
+        """Release 2 is live and the first VM is gone."""
+        if self.direct:
+            return
+        again = self.apps.call("POST", f"/{self.app['id']}/deploy", {"source": {"kind": "image", "image": "nginx:1.26-alpine"}})
+        self.apps.live(self.app["id"], again["deployment"]["id"])
+        _until("the first VM to be deleted", lambda: self.ctx.req("GET", f"/v1/sandboxes/{self.vm}", retry_503=False)[0] == 404, 180, 3)
+
+    @property
+    def how(self):
+        return ROWS if self.direct else "lines came from the app's own VM"
+
+
+@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_search(ctx):
+    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/search")
+        if b["lines"]:
+            raise Fail("an app that never ran has lines")
+        p = Printing(ctx, apps, empty)
+        word = f"giga-{uuid.uuid4().hex[:12]}"
+
+        def found(query):
+            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
+        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
+        p.redeploy()
+        lines = found(f"q={word}&vm={p.vm}&release=1")
+        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
+            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
+        if p.direct and len(lines) != 1:
+            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
+        if found(f"q={word}-not") or found(f"q={word}&release=2"):
+            raise Fail("lines were found that do not match what was asked")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how
+
+
+@check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_tail(ctx):
+    """A live view gives a line an app prints within seconds, once, and never one from before it began."""
+    with apps_on(ctx) as apps:
+        p = Printing(ctx, apps, _needs_store(ctx, apps, "logs/search")[0])
+        before, word = (f"giga-{uuid.uuid4().hex[:12]}" for _ in range(2))
+        search = f"/{p.app['id']}/logs/search"
+        p.say(before)
+        _until(f"a line with {before}", lambda: apps.call("GET", f"{search}?q={before}")["lines"], STORED_S, 2)
+        tail, got = apps.call("GET", search)["tail"], []
+
+        def news():
+            nonlocal tail
+            r = apps.call("GET", f"{search}?tail={tail}")
+            tail = r["tail"]
+            got.extend(r["lines"])
+            return any(word in l["text"] for l in got)
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"{word} to come in", news, STORED_S, 1)
+        ctx.metric("apps_log_line_live_s", round(time.monotonic() - t0, 1))
+        for _ in range(6):  # what it looks at again must not come again
+            time.sleep(2)
+            news()
+        ids = [l["id"] for l in got]
+        if len(ids) != len(set(ids)):
+            raise Fail(f"{len(ids) - len(set(ids))} of {len(ids)} lines came twice")
+        if any(before in l["text"] for l in got):
+            raise Fail("a line from before the view began came in")
+        return p.how
+
+
+@check("apps.logs_summary", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_summary(ctx):
+    """Lines are counted as often as the search finds them, at their level, with the VM that printed them."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/summary")
+        if b["total"] or b["vms"] or not b["buckets"]:
+            raise Fail(f"an app that never ran has counts: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        words = [f"giga-{uuid.uuid4().hex[:12]}" for _ in range(3)]
+        for w in words:
+            p.say(w)
+
+        def both(query):
+            """What the search finds and what is counted, of a time that is over."""
+            q = f"until={_iso(time.time()).replace('+', '%2B')}&{query}"
+            return apps.call("GET", f"/{p.app['id']}/logs/search?limit=1000&{q}")["lines"], apps.call("GET", f"/{p.app['id']}/logs/summary?{q}")
+        for w in words:
+            _until(f"a line with {w}", lambda: both(f"q={w}")[0], STORED_S, 2)
+        time.sleep(5)  # nothing of them is still on its way
+        for query in ("", f"q={words[0]}", f"vm={p.vm}", "level=error", "release=2"):
+            lines, s = both(query)
+            by_level = {n: sum(b[n] for b in s["buckets"]) for n in ("info", "warn", "error")}
+            want = {n: sum(1 for l in lines if l["level"] == n) for n in by_level}
+            if s["total"] != len(lines) or by_level != want:
+                raise Fail(f"with {query or 'no filter'}: {len(lines)} lines {want}, counted {s['total']} {by_level}")
+        if [v["id"] for v in both("")[1]["vms"]] != [p.vm]:
+            raise Fail(f"the VMs that printed: {both('')[1]['vms']}, want {p.vm}")
+        return p.how
+
+
+@check("apps.requests_metrics", "lifecycle", kind="correctness", cost="light", serial=True)
+def requests_metrics(ctx):
+    """Known visits to an app give known numbers: how many, how many failed, how long they waited, and when it was deployed."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "requests")
+        if b["total"]["requests"] or len(b["points"]) != 60 or b["releases"]:
+            raise Fail(f"an app that never ran has requests: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        if p.direct:
+            row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "writer": uuid.uuid4().hex, "flush": 1, "release": 1, "sandbox_id": p.vm}
+            rows = [row | {"row": 0, "status": 200, "requests": 5, "bytes_out": 500, "bucket": [20], "bucket_count": [5]}, row | {"row": 1, "status": 404, "requests": 3, "bucket": [20], "bucket_count": [3]}]
+            for _ in range(2):  # an insert whose answer was lost is sent again
+                _store(ctx, "app_requests", rows)
+        else:
+            for path, want, n in (("/", 200, 5), ("/not-here", 404, 3)):
+                for _ in range(n):
+                    if apps.visit(p.app, path)[0] != want:
+                        raise Fail(f"GET {path} of the app did not answer {want}")
+
+        def read():
+            r = apps.call("GET", f"/{p.app['id']}/requests?range=1h")
+            return r if r["total"]["requests"] >= 8 else None
+        r = _until("8 visits to be counted", read, STORED_S, 3)
+        got = {k: sum(x[k] for x in r["points"]) for k in ("requests", "s2", "s4", "s5", "no_answer")}
+        if got != {"requests": 8, "s2": 5, "s4": 3, "s5": 0, "no_answer": 0} or r["total"]["errors"]:
+            raise Fail(f"5 visits answered 200 and 3 answered 404 were counted as {got}, {r['total']['errors']} errors")
+        if not r["total"]["p95_ms"] or not sum(x["bytes_out"] for x in r["points"]):
+            raise Fail(f"no latency or no bytes: {r['total']}")
+        if not p.direct and [x["number"] for x in r["releases"]] != [1]:
+            raise Fail(f"release 1 went live, and the answer names {r['releases']}")
+        if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
+            raise Fail("release 2 never ran and has requests")
+        return p.how.replace("lines", "visits")
+
+
+@check("apps.metrics_history", "lifecycle", kind="correctness", cost="light", serial=True)
+def metrics_history(ctx):
+    """What an app's VMs used comes back over 6 hours and a month: CPU on average, memory added up, the fullest disk, and one VM alone."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "requests")
+        b = apps.call("GET", f"/{empty['id']}/metrics?range=6h")
+        if b["points"] or b["step_s"] != 300:
+            raise Fail(f"an app that never ran has measurements: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        if p.direct:
+            row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "release": 1, "disk_total_mb": 1000}
+            rows = [row | {"sandbox_id": p.vm, "cpu_pct": 10, "mem_mb": 100, "mem_limit_mb": 512, "disk_used_mb": 400}, row | {"sandbox_id": p.vm + "2", "cpu_pct": 30, "mem_mb": 200, "mem_limit_mb": 512, "disk_used_mb": 700}]
+            for _ in range(2):  # an insert whose answer was lost is sent again
+                _store(ctx, "app_vm_samples", rows)
+
+        def read(query):
+            return apps.call("GET", f"/{p.app['id']}/metrics?{query}")
+        all_ = _until("a measurement of the app", lambda: (lambda r: r if r["points"] and r["points"][-1]["mem_mb"] else None)(read("range=6h")), 240, 5)["points"][-1]
+        if p.direct:
+            got = {k: all_[k] for k in ("cpu_pct", "mem_mb", "vms", "mem_limit_mb", "disk_used_mb", "disk_limit_mb")}
+            if got != {"cpu_pct": 20, "mem_mb": 300, "vms": 2, "mem_limit_mb": 1024, "disk_used_mb": 700, "disk_limit_mb": 1000}:
+                raise Fail(f"two VMs, at 10 and 30 % CPU with 100 and 200 MB and disks 400 and 700 of 1000 MB full, read as {got}")
+        elif not all_["mem_limit_mb"] or all_["mem_mb"] > all_["mem_limit_mb"]:
+            raise Fail(f"memory in use does not fit its limit: {all_}")
+        one = read(f"range=30d&vm={p.vm}")
+        if not one["points"] or one["points"][-1]["vms"] != 1:
+            raise Fail(f"one VM alone over a month: {str(one)[:300]}")
+        if read("range=30d&vm=sbx_none")["points"]:
+            raise Fail("a VM the app never had has measurements")
+        return p.how.replace("lines", "samples")

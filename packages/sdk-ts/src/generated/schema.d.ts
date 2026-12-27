@@ -512,6 +512,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogsSearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/logs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/metrics": {
         parameters: {
             query?: never;
@@ -520,6 +552,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1AppsIdMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdRequests"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7325,10 +7373,19 @@ export interface operations {
             };
         };
     };
-    getV1AppsIdMetrics: {
+    getV1AppsIdLogsSearch: {
         parameters: {
             query?: {
-                range?: string;
+                since?: string;
+                until?: string;
+                q?: string;
+                level?: string;
+                vm?: string;
+                release?: number;
+                trace?: string;
+                limit?: number;
+                cursor?: string;
+                tail?: string;
             };
             header?: never;
             path: {
@@ -7345,8 +7402,263 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        lines: {
+                            /** @description The same for one line however often it is asked for. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it was read from the VM, usually within seconds of being printed.
+                             */
+                            t: string;
+                            /**
+                             * @description As the line says it; one that says nothing is info.
+                             * @enum {string}
+                             */
+                            level: "info" | "warn" | "error";
+                            /**
+                             * @description `platform`: said about the app, not printed by it.
+                             * @enum {string}
+                             */
+                            source: "app" | "platform";
+                            text: string;
+                            /** @description Null when it is about the app and not one VM. */
+                            vm: string | null;
+                            /** @description The release's number. */
+                            release: number | null;
+                            trace: string | null;
+                            /** @description Bytes left out at the end of a line too long to keep. */
+                            cut: number;
+                        }[];
+                        /** @description Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all. */
+                        older: string | null;
+                        /** Format: date-time */
+                        searched_to: string;
+                        /** @description Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`. */
+                        tail: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Nothing from before this is kept.
+                         */
+                        kept_since: string;
+                        /** @description What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            /** @description Bytes of log text left out. */
+                            bytes: number;
+                        } | null;
+                    } | {
+                        /** @description One can come twice; its `id` is then the same. */
+                        lines: {
+                            /** @description The same for one line however often it is asked for. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it was read from the VM, usually within seconds of being printed.
+                             */
+                            t: string;
+                            /**
+                             * @description As the line says it; one that says nothing is info.
+                             * @enum {string}
+                             */
+                            level: "info" | "warn" | "error";
+                            /**
+                             * @description `platform`: said about the app, not printed by it.
+                             * @enum {string}
+                             */
+                            source: "app" | "platform";
+                            text: string;
+                            /** @description Null when it is about the app and not one VM. */
+                            vm: string | null;
+                            /** @description The release's number. */
+                            release: number | null;
+                            trace: string | null;
+                            /** @description Bytes left out at the end of a line too long to keep. */
+                            cut: number;
+                        }[];
+                        /** @description For the next time. Ask every two seconds or so. */
+                        tail: string;
+                        /** @description There are others already: ask again at once. */
+                        more: boolean;
+                        /** @description It was more than 30 s behind and goes on from now: lines before these were left out. The search has them. */
+                        skipped: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdLogsSummary: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                q?: string;
+                level?: string;
+                vm?: string;
+                release?: number;
+                trace?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Seconds a bucket lasts. */
+                        step_s: number;
+                        /** @description At most 48, the oldest first, empty ones too. */
+                        buckets: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            info: number;
+                            warn: number;
+                            error: number;
+                        }[];
+                        total: number;
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. */
+                        vms: {
+                            id: string;
+                            /** @description The number of the release it ran. */
+                            release: number | null;
+                            /** Format: date-time */
+                            last_at: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdMetrics: {
+        parameters: {
+            query?: {
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The oldest first. A time nothing was measured in, as while the app was asleep, has none. */
                         points: {
-                            /** @description Epoch seconds. */
+                            /** @description Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it. */
                             t: number;
                             /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
                             cpu_pct: number | null;
@@ -7356,12 +7668,27 @@ export interface operations {
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
+                            /** @description Of the VM whose disk was fullest in this step. Null: not known. */
+                            disk_used_mb: number | null;
+                            /** @description The size of that disk. */
+                            disk_limit_mb: number | null;
                         }[];
+                        /** @description Seconds between two points, while the app runs. */
+                        step_s: number;
                         /** @description What the VMs that run now can hold together. */
                         mem_limit_mb: number | null;
                         /** @description How many VMs run now. */
                         vms: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -7370,6 +7697,156 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdRequests: {
+        parameters: {
+            query?: {
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
+                release?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        from: string;
+                        /** Format: date-time */
+                        to: string;
+                        /** @description Seconds a step lasts. */
+                        step_s: number;
+                        /** @description Every step, the oldest first, those without a visit too. The last one is still going on. */
+                        points: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            requests: number;
+                            /** @description Answered 2xx. */
+                            s2: number;
+                            s3: number;
+                            /** @description Answered 4xx, and visitors who left before an answer. */
+                            s4: number;
+                            /** @description Answered 5xx by the app. */
+                            s5: number;
+                            /** @description The app's VM did not answer, and the platform answered 502, 503 or 504 for it. */
+                            no_answer: number;
+                            /** @description Of `requests`, those that found the app asleep. In no latency. */
+                            wakes: number;
+                            /** @description Time to the first byte, within 9.1 %. Null: nothing was measured. */
+                            p50_ms: number | null;
+                            p95_ms: number | null;
+                            p99_ms: number | null;
+                            /** @description Sent by visitors, over WebSockets too. */
+                            bytes_in: number;
+                            /** @description Sent to visitors, over WebSockets too. */
+                            bytes_out: number;
+                        }[];
+                        total: {
+                            requests: number;
+                            /** @description `s5` and `no_answer` together. */
+                            errors: number;
+                            p95_ms: number | null;
+                        };
+                        /** @description Releases that went live in this time, the oldest first. */
+                        releases: {
+                            number: number;
+                            id: string;
+                            /** Format: date-time */
+                            at: string;
+                        }[];
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            requests: number;
+                        } | null;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

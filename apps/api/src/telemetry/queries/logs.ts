@@ -1,0 +1,75 @@
+// What reads app_logs. A line is (sandbox_id, boot, pos, event_key), whoever stored it and however often: a VM read
+// again after a hand-over gives the same line a later `ts` and `ingested_at`. The first copy is the line (logs_first).
+import type { Query } from '../queries';
+
+/** A line's identity as a number, short enough to send back in a cursor. */
+const ID = 'cityHash64(sandbox_id, boot, pos, event_key)';
+const COLUMNS = `toString(${ID}) AS id, toUnixTimestamp64Milli(ts) AS at_ms, toUnixTimestamp64Milli(ingested_at) AS arrived_ms,
+  sandbox_id AS vm, boot AS vm_boot, toString(pos) AS place, event_key AS event, release AS release_seq, toString(source) AS said_by, toString(level) AS tone, trace_id AS trace, line AS body, cut_bytes AS cut`;
+const OF_APP = 'org_id = {org:String} AND app_id = {app:String}';
+/** What a caller asked for; an empty value asks for nothing. */
+const ASKED = `({vm:String} = '' OR sandbox_id = {vm:String})
+  AND ({release:UInt32} = 0 OR release = {release:UInt32})
+  AND ({trace:String} = '' OR trace_id = {trace:String})
+  AND (empty({levels:Array(String)}) OR has({levels:Array(String)}, toString(level)))
+  AND ({q:String} = '' OR positionCaseInsensitiveUTF8(line, {q:String}) > 0 OR trace_id = lower({q:String}) OR sandbox_id = {q:String})`;
+
+export const LOG_QUERIES = {
+  /** The newest lines before a place in the log, and not from before `from`. */
+  logs_before: {
+    sql: `SELECT ${COLUMNS}
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {at:DateTime64(3, 'UTC')}
+  AND (ts, sandbox_id, boot, pos, event_key) < ({at:DateTime64(3, 'UTC')}, {at_vm:String}, {at_boot:String}, {at_pos:UInt64}, {at_event:String})
+  AND ${ASKED}
+ORDER BY ts DESC, sandbox_id DESC, boot DESC, pos DESC, event_key DESC
+LIMIT {limit:UInt32}`,
+  },
+  /** The lines after a place among those that arrived, less those already seen. */
+  logs_after: {
+    sql: `SELECT ${COLUMNS}
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ingested_at >= {after:DateTime64(3, 'UTC')}
+  AND (ingested_at, ts, sandbox_id, boot, pos, event_key) > ({after:DateTime64(3, 'UTC')}, {after_ts:DateTime64(3, 'UTC')}, {after_vm:String}, {after_boot:String}, {after_pos:UInt64}, {after_event:String})
+  AND NOT has(arrayMap(i -> toUInt64(i), {seen:Array(String)}), ${ID}) AND (ingested_at > {older_at:DateTime64(3, 'UTC')} OR ts >= {older_ms:DateTime64(3, 'UTC')})
+  AND ${ASKED}
+ORDER BY ingested_at, ts, sandbox_id, boot, pos, event_key
+LIMIT {limit:UInt32}`,
+  },
+  /** When each of these lines was first read, and first stored. */
+  logs_first: {
+    sql: `SELECT toString(${ID}) AS id, toUnixTimestamp64Milli(min(ts)) AS at_ms, toUnixTimestamp64Milli(min(ingested_at)) AS arrived_ms
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')}
+  AND pos BETWEEN {pos_min:UInt64} AND {pos_max:UInt64} AND has({ids:Array(String)}, toString(${ID}))
+GROUP BY id`,
+  },
+  /**
+   * How many lines, by level, in each step of time, and in one more row (`whole`) all of them. Counted by what a line
+   * is, so that one stored twice counts once, in memory that does not grow with them: exact to about 100,000 lines a
+   * number, and within 1 % beyond.
+   */
+  logs_counted: {
+    sql: `SELECT toUInt32(intDiv(toUnixTimestamp(ts), {step:UInt32}) * {step:UInt32}) AS t_s, toUInt8(grouping(t_s)) AS whole,
+  uniqCombinedIf(${ID}, level NOT IN ('warn', 'error')) AS info, uniqCombinedIf(${ID}, level = 'warn') AS warn, uniqCombinedIf(${ID}, level = 'error') AS error, uniqCombined(${ID}) AS total
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
+GROUP BY GROUPING SETS ((t_s), ())
+ORDER BY whole, t_s`,
+  },
+  /** The VMs that printed them. */
+  logs_vms: {
+    sql: `SELECT sandbox_id AS vm, argMax(release, ts) AS release_seq, toUnixTimestamp64Milli(max(ts)) AS last_ms
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND sandbox_id != '' AND ${ASKED}
+GROUP BY sandbox_id
+ORDER BY last_ms DESC, vm
+LIMIT {limit:UInt32}`,
+  },
+  /** Log text left out because the app, or its organization, had used up its day. */
+  logs_capped: {
+    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, sum(bytes) AS left_out, count() AS seen
+FROM app_usage FINAL
+WHERE ${OF_APP} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'logs' AND reason IN ('app_day', 'org_day')`,
+  },
+} satisfies Record<string, Query>;

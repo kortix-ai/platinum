@@ -11,8 +11,20 @@ const A = 'org_a', B = 'org_b', now = Date.now();
 const minute = new Date(Math.floor(now / 60_000) * 60_000).toISOString();
 const range = { app: 'app_1', since: new Date(now - 3600_000), until: new Date(now + 3600_000) };
 /** Parameters with which each question finds the rows below. A question that is not here fails the first test. */
+const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
+  left_out_by_time: { ...range, signal: 'logs', step: 60 },
+  logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
+  logs_after: {
+    ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ms: new Date(0), limit: 10, ...any,
+  },
+  logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_counted: { ...range, step: 60, ...any },
+  logs_vms: { ...range, limit: 10, ...any },
+  logs_capped: range,
+  requests_by_time: { ...range, step: 60, vm: '', release: 0 },
+  samples_by_time: { ...range, step: 60, vm: '' },
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;
@@ -23,11 +35,13 @@ beforeAll(async () => {
   // Alike in everything but the org and what they hold: the same app, VM, place and writer.
   for (const [org, n] of [[A, 1], [B, 1000]] as const) {
     const of = { org_id: org, app_id: 'app_1' };
-    await store.insert('logs', [{ ...of, ts: new Date(now).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos: 0, line: `line of ${org}` }]);
+    // B has a line more: a question that only counts or names lines tells the two apart as well.
+    await store.insert('logs', [0, 1].slice(0, org === A ? 1 : 2).map((pos) => ({ ...of, ts: new Date(now + pos).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos, release: 1 + pos, line: `line of ${org}` })));
     await store.insert('requests', [{ ...of, minute, release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: n, bytes_in: n, bytes_out: n, writer: 'w', flush: 1, row: 0 }]);
     await store.insert('samples', [{ ...of, minute, sandbox_id: 'sbx_1', release: 1, cpu_pct: n % 7 }]);
-    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
+    await store.insert('usage', (['logs', 'requests'] as const).map((signal, row) => ({ ...of, minute, signal, reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row })));
   }
+  ASK.logs_first!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });
 afterAll(() => store?.stop());
 

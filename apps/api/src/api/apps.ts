@@ -18,7 +18,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -36,7 +36,7 @@ import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, reco
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { GitHubError } from '../github/client';
-import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
+import { carryOut, markLive, markRestarting, markUnknown, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { deleteApp } from '../apps/remove';
@@ -57,7 +57,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, sentByApp, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
-import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
+import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
@@ -72,6 +72,10 @@ import { bucketKey } from '../apps/siteStore';
 import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
+import { logsSearch } from './observe/logs';
+import { logsSummary } from './observe/logSummary';
+import { appMetrics } from './observe/metrics';
+import { appRequests } from './observe/requests';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -482,7 +486,7 @@ const gitPushTooLarge = (c: any) =>
 export async function handleGitPush(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
@@ -597,16 +601,19 @@ function pushTo(app: AppRow, payload: any, from: AppSource = app.source): Return
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
 // the flag is off, re-check per request so a misconfigured mount can't leak.
-function gate(c: any): Response | null {
+export function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
   if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
 }
 
-async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+/** The database refuses a text with a NUL in it, so no row has such an id. */
+const noRowId = (id: string): boolean => id.includes('\0');
+
+export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(
     eq(apps.id, id), orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`,
   )).limit(1);
   return { app, auth, id };
@@ -1372,29 +1379,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/start', (c) => refusals(c, () => startApp(c)))
   .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
 
-  // CPU and memory of the live VM: the samples its host already reports, kept by
-  // the minute for an hour and by the quarter hour for a day (apps/monitor.ts).
-  .get('/:id/metrics', async (c) => {
-    const g = gate(c); if (g) return g;
-    const { app } = await loadApp(c);
-    if (!app) return c.json({ error: 'app not found' }, 404);
-    const range = c.req.query('range') ?? '1h';
-    if (range !== '1h' && range !== '24h') return c.json({ error: 'range must be 1h or 24h', code: 'bad_request' }, 400);
-    const [rt] = await db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
-    const vms = await servingVms(app), up = vms.filter((v) => v.state === 'running');
-    const of = (up.length ? up : vms).map((v) => v.id);
-    const sizes = of.length ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(inArray(sandboxes.id, of)).limit(of.length) : [];
-    return c.json({
-      points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)),
-      // The ceiling mem_mb is measured against, over the VMs that run now, as their hosts report it; a VM's size until its has.
-      mem_limit_mb: sizes.length ? sizes.reduce((sum, vm) => sum + (liveUtil(vm)?.mem_limit_mb ?? vm.ramMb), 0) : null,
-      vms: up.length,
-    });
-  })
+  // CPU, memory and disk of the app's VMs: the samples their hosts already report.
+  .get('/:id/metrics', (c) => appMetrics(c))
 
   // Best-effort log tail from inside the guest: of a healthy VM, or of the one that is named. That is an address of its
   // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
   .get('/:id/logs', (c) => appLogs(c))
+  .get('/:id/logs/search', (c) => logsSearch(c))
+  .get('/:id/logs/summary', (c) => logsSummary(c))
+  .get('/:id/requests', (c) => appRequests(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
@@ -1564,12 +1557,15 @@ const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await re
 /** The caller named a VM that is not one of those that serve the app now. */
 const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });
 
-/** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
+/** The app's secrets, its live release's and its own as they are now, or null when one cannot be read. */
+export function appSecrets(app: AppRow, live: DeploymentRow | null): string[] | null {
+  try { return [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
+  catch { return null; }
+}
+/** What the live VM printed. Nothing keeps that, so its secrets are taken out here. */
 function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {
-  let secrets: string[];
-  try { secrets = [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
-  catch { return NOT_SHOWN; }
-  return redact(text, secrets);
+  const secrets = appSecrets(app, live);
+  return secrets ? redact(text, secrets) : NOT_SHOWN;
 }
 
 /**

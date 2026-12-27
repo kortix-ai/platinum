@@ -1,0 +1,103 @@
+// Counting an app's saved lines, through the real route, a real Postgres and a real store that the test fills itself.
+// Run: PT_INT_TELEMETRY_URL=… bun test src/api/observe/logSummary.int.test.ts
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { encrypt } from '../../secrets';
+import { haveStore } from '../../telemetry/testStore';
+import type { LogRow } from '../../telemetry/rows';
+import { DB_READY, intPg } from '../../test/integration';
+import { Observed } from './fixture';
+import { BUCKETS_MAX, bucketsOf, type LogSummary } from './logSummary';
+
+setDefaultTimeout(60_000);
+const READY = DB_READY && haveStore;
+const storeTest = test.skipIf(!READY);
+const pg = intPg(4);
+const on = new Observed(pg);
+beforeAll(async () => { if (READY) await on.up(); });
+afterAll(async () => { if (READY) await on.down(); await pg.end(); });
+
+const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const VM = ['sbx_01A', 'sbx_01B'];
+const row = (app: string, ms: number, pos: number, x: Partial<LogRow> = {}): LogRow => ({
+  org_id: on.orgs[0]!, app_id: app, ts: new Date(ms).toISOString(), sandbox_id: VM[0], boot: 'b1', pos, release: 1, source: 'app', level: 'info', line: `line ${pos}`, ...x,
+});
+const put = (rows: LogRow[]) => on.store.insert('logs', rows);
+const summary = async (app: string, params: Record<string, string | number> = {}): Promise<LogSummary> => {
+  const r = await on.get(`${app}/logs/summary`, params);
+  if (r.status !== 200) throw new Error(`${r.status} ${JSON.stringify(r.body)}`);
+  return r.body;
+};
+const sums = (s: LogSummary) => (['info', 'warn', 'error'] as const).map((l) => s.buckets.reduce((n, b) => n + b[l], 0));
+
+test('a time has as many buckets as fit, whole ones, from its start to its end', () => {
+  const now = 1_700_000_123_456;
+  for (const span of [MIN, 5 * MIN, HOUR, 6 * HOUR, DAY, 7 * DAY, 31 * DAY]) {
+    const { step, starts } = bucketsOf(now - span, now);
+    expect([span, starts.length <= BUCKETS_MAX, starts.length >= (span === MIN ? 4 : 15)]).toEqual([span, true, true]);
+    expect(starts[0]! * 1000).toBeLessThanOrEqual(now - span);
+    expect((starts.at(-1)! + step) * 1000).toBeGreaterThan(now);
+    expect(starts.every((s) => s % step === 0)).toBe(true);
+  }
+});
+
+storeTest('each line counts once, at its level and in its time, however often it was stored', async () => {
+  const app = await on.app(), at = Date.now() - 40 * MIN, rows = [
+    ...Array.from({ length: 500 }, (_, i) => row(app, at, i, { level: (['unknown', 'debug', 'info', 'warn', 'error'] as const)[i % 5] })),
+    ...Array.from({ length: 30 }, (_, i) => row(app, at + 10 * MIN, 1000 + i, { level: 'error', sandbox_id: VM[1], release: 2 })),
+  ];
+  await put(rows);
+  await put(rows.slice(100));
+  const r = await summary(app);
+  expect([sums(r), r.total]).toEqual([[300, 100, 130], 530]);
+  const full = r.buckets.filter((b) => b.info + b.warn + b.error);
+  expect(full.map((b) => [b.info, b.warn, b.error])).toEqual([[300, 100, 100], [0, 0, 30]]);
+  expect(new Date(full[0]!.t).getTime()).toBe(Math.floor(at / (r.step_s * 1000)) * r.step_s * 1000);
+  expect(r.vms).toEqual([{ id: VM[1]!, release: 2, last_at: new Date(at + 10 * MIN).toISOString() }, { id: VM[0]!, release: 1, last_at: new Date(at).toISOString() }]);
+});
+
+storeTest('a time in which lines were left out is named, so that its empty buckets are not read as quiet', async () => {
+  const app = await on.app(), other = await on.app(), minute = Math.floor((Date.now() - 50 * MIN) / MIN) * MIN, iso = (ms: number) => new Date(ms).toISOString();
+  const lost = (of: string, ms: number, row: number, x: object = {}) => ({ org_id: on.orgs[0]!, app_id: of, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 3, bytes: 90, writer: 'w', flush: 1, row, ...x });
+  expect((await summary(app)).missing).toEqual([]);
+  await on.store.insert('usage', [
+    lost(app, minute, 0), lost(app, minute + MIN, 1, { reason: 'app_day', rows: 0 }), lost(app, minute + 2 * MIN, 2), lost(app, minute + 20 * MIN, 3),
+    // Not these: stored, of requests, of another app, from before.
+    lost(app, minute + 30 * MIN, 4, { reason: 'stored' }), lost(app, minute + 31 * MIN, 5, { signal: 'requests' }), lost(other, minute + 32 * MIN, 6), lost(app, minute - HOUR, 7),
+  ]);
+  const r = await summary(app);
+  expect(r.missing).toEqual([{ since: iso(minute), until: iso(minute + 3 * MIN) }, { since: iso(minute + 20 * MIN), until: iso(minute + 21 * MIN) }]);
+  expect([r.total, sums(r)]).toEqual([0, [0, 0, 0]]);
+  expect((await summary(app, { since: iso(minute + 30_000), until: iso(minute + 90_000) })).missing).toEqual([{ since: iso(minute + 30_000), until: iso(minute + 90_000) }]);
+});
+
+storeTest('it counts what the search finds with the same filters, and names the other VMs too', async () => {
+  const app = await on.app(), t = Date.now() - 5 * MIN;
+  await put(Array.from({ length: 90 }, (_, i) => row(app, t + i, i, { line: i % 3 ? 'plain' : 'Payment failed', level: i % 2 ? 'warn' : 'info', sandbox_id: VM[i % 2], release: 1 + (i % 2) })));
+  for (const f of [{}, { q: 'payment' }, { level: 'warn' }, { level: 'warn,error', q: 'PLAIN' }, { vm: VM[1]! }, { release: 2 }, { q: 'nowhere' }] as Record<string, string | number>[]) {
+    const found = await on.get(`${app}/logs/search`, { ...f, limit: 1000 });
+    expect([f, (await summary(app, f)).total]).toEqual([f, found.body.lines.length]);
+  }
+  expect((await summary(app, { vm: VM[1]! })).vms.map((v) => v.id).sort()).toEqual(VM);
+});
+
+storeTest('nothing of another organization, from before what is kept, or found by a secret; what it cannot read it refuses', async () => {
+  const [, theirs] = on.orgs as [string, string], app = await on.app(undefined, { KEY: { secret: encrypt('hunter2-hunter2') } }), kept = Math.floor(Date.now() / DAY) * DAY - 7 * DAY;
+  await on.store.owner(`SYSTEM STOP TTL MERGES ${on.store.database}.app_logs`);
+  await put([row(app, kept - 1000, 0), row(app, kept + 1000, 1), row(app, Date.now() - MIN, 2, { line: 'hunter2-hunter2' }), { ...row(app, Date.now() - MIN, 3), org_id: theirs }]);
+  const month = { since: new Date(Date.now() - 30 * DAY).toISOString() };
+  expect((await summary(app, month)).total).toBe(2);
+  const secret = await summary(app, { q: 'hunter2-hunter2' });
+  expect([secret.total, secret.vms, sums(secret)]).toEqual([0, [], [0, 0, 0]]);
+  expect((await on.get(`${app}/logs/summary`, {}, theirs)).status).toBe(404);
+  for (const p of [{ limit: 5 }, { levl: 'error' }, { cursor: 'x' }, { since: 'x' }] as Record<string, string | number>[]) expect([p, (await on.get(`${app}/logs/summary`, p)).status]).toEqual([p, 400]);
+});
+
+storeTest('no store and a store that is down', async () => {
+  const app = await on.app(), was = process.env.PT_TELEMETRY_READ_URL;
+  try {
+    process.env.PT_TELEMETRY_READ_URL = 'http://r:r@127.0.0.1:1/telemetry';
+    expect((await on.get(`${app}/logs/summary`)).body.code).toBe('telemetry_unavailable');
+    delete process.env.PT_TELEMETRY_READ_URL;
+    expect((await on.get(`${app}/logs/summary`)).body.code).toBe('telemetry_off');
+  } finally { process.env.PT_TELEMETRY_READ_URL = was; }
+});
