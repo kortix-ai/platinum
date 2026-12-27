@@ -189,7 +189,7 @@ def traces_list(ctx):
         t0 = time.monotonic()
         _until(f"trace {trace}", found, STORED_S, 1)
         ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
-        want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False}
+        want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False, "incomplete": False}
         if not p.direct and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
             raise Fail("the app sent a trace, and its list says that it cannot")
         rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
