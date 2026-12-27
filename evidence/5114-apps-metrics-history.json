@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-metrics-history",
   "pr": 5114,
-  "commit": "24a4979ccb0db81242e130fa3a523ce4c406d3ce",
-  "claim": "The API gives an app's CPU, memory and disk over 6 hours, 7 days and 30 days, and of one VM; before, 24 hours was the most and disk was not told. 30 days of 10 VMs take 62 ms at the median.",
+  "commit": "9fe5f04a43ed11ca83ed1b28cedb447639f755fd",
+  "claim": "The API gives an app's CPU, memory and disk over 6 hours, 7 days and 30 days, and of one VM; before, 24 hours was the most and disk was not told. 30 days of 10 VMs take 66 ms at the median.",
   "metrics": [
     {
       "name": "longest time the API gives of an app's CPU and memory",
@@ -17,18 +17,18 @@
     {
       "name": "metrics of 30 days, app with 10 VMs, 432,000 samples, median",
       "unit": "ms",
-      "after": 62,
+      "after": 66,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 945c0f474, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "metrics of the last hour with the disks beside them, median",
       "unit": "ms",
-      "after": 23,
+      "after": 26,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 945c0f474, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -42,10 +42,10 @@
     {
       "id": "apps/api/src/api/observe/metrics.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/metrics.int.test.ts: 7 pass; with a store that does not answer, the last hour comes without its disks in under 2,000 ms",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/metrics.int.test.ts: 7 pass; with a store that does not answer, the last hour comes without its disks in under 2,000 ms and says so",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the parent commit's route in its place 0 of 7 pass: 400 for every longer range and for one VM, and no disk in the last hour"
+      "without_change": "with the parent commit's route in its place 0 of 7 pass: 400 for every longer range and for one VM, and no disk in the last hour. With metrics.ts of 8a31b1f35 2 of 7 fail: an old disk reading is shown in a later step, and nothing says that disks could not be read"
     },
     {
       "id": "apps/api/src/apps/vmChoice.int.test.ts: the last hour and day without a store, as before but for the new fields",
@@ -67,21 +67,21 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: two VMs at 10 and 30 % CPU, 100 and 200 MB, disks 400 and 700 of 1,000 MB full, each row put in twice, are told as 20 %, 300 MB and 700 MB; one VM alone over 30 days is told alone.",
-      "source": "giga run 20261227T001752-c6267d, --target rig --match apps.metrics_history",
-      "commit": "24a4979ccb0db81242e130fa3a523ce4c406d3ce"
+      "source": "giga run 20261227T005142-e6a7e8, --target rig --match apps.metrics_history",
+      "commit": "9fe5f04a43ed11ca83ed1b28cedb447639f755fd"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every range answered 200 on 432,000 samples: slowest 31 ms for the last hour, 29 ms for 6 hours, 39 ms for 7 days, 74 ms for 30 days.",
+      "detail": "Every range answered 200 on 432,000 samples: slowest 86 ms for the last hour, 35 ms for 6 hours, 41 ms for 7 days, 95 ms for 30 days.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10",
-      "commit": "945c0f47430a4e14bbf858ec86fd1b9a184a2f47"
+      "commit": "18221bf59957918b0ebe14e0c3a2b1d3a220bed1"
     }
   ],
   "not_measured": [
     {
       "what": "samples that the real writers stored",
-      "why": "the process that ships rows is not merged; in the live check and the tests the rows are put into the store directly"
+      "why": "the live check and the tests put the rows into the store directly"
     },
     {
       "what": "the route against a managed store, on the lane or on Dev",
