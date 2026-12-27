@@ -49,7 +49,7 @@ const HERO: Array<[string, string]> = ([
     ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
   ] as Array<[string, any]>)
     .map(([n, p]) => [n, renderAppAlertEmail({
-      ...p, app: 'web', firedAt: new Date('2026-12-26T10:05:00Z'), resolvedAt: new Date('2026-12-26T10:12:00Z'), url: manageUrl, recipientEmail,
+      ...p, app: 'web', serves: true, firedAt: new Date('2026-12-26T10:05:00Z'), resolvedAt: new Date('2026-12-26T10:12:00Z'), url: manageUrl, recipientEmail,
     } as AppAlertEmailProps).html] as [string, string]));
 
 const ALL: Array<[string, string]> = [

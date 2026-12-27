@@ -12,9 +12,9 @@ let notify: typeof import('./alertNotify');
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN;
 const t0 = Date.now(), at = (ms: number) => new Date(t0 + ms);
 
-type Mail = { to: string; subject: string; text?: string; idempotencyKey?: string };
-let mails: Mail[] = [], refuses = new Set<string>(), enabled = true, slow = 0;
-const sender = { enabled: () => enabled, send: async (m: Mail) => { await Bun.sleep(slow); if (refuses.has(m.to)) return { sent: false, status: 500 }; mails.push(m); return { sent: true }; } };
+type Mail = { to: string; subject: string; text?: string; idempotencyKey?: string; provider?: string };
+let mails: Mail[] = [], refuses = new Set<string>(), enabled = true, slow = 0, says: (m: Mail) => unknown = () => null;
+const sender = { enabled: () => enabled, send: async (m: Mail) => { await Bun.sleep(slow); const said = await says(m); if (said) return said; if (refuses.has(m.to)) return { sent: false, status: 500 }; mails.push(m); return { sent: true }; } };
 const got = () => { const m = mails.map((x) => `${x.to.split('-')[0]}: ${x.subject}`).sort(); mails = []; return m; };
 
 let n = 0;
@@ -47,8 +47,10 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   notify.__setMailForTests(sender as any);
-  mails = []; refuses = new Set(); enabled = true; slow = 0;
-  if (DB_READY) await pg`DELETE FROM app_alert_events WHERE org_id = ${rig.org}`;
+  mails = []; refuses = new Set(); enabled = true; slow = 0; says = () => null;
+  if (!DB_READY) return;
+  await pg`DELETE FROM app_alert_events WHERE org_id = ${rig.org}`;
+  await pg`UPDATE apps SET deleted_at = now() WHERE org_id = ${rig.org} AND deleted_at IS NULL`; // an organization has 20 at most here
 });
 afterAll(async () => { notify.__setMailForTests(null); if (DB_READY) { await rig.down(); await pg`DELETE FROM bauth_user WHERE id LIKE ${`usr_%_${process.pid}_${t0}`}`; } await pg.end(); });
 
@@ -94,6 +96,51 @@ dbTest('a mail that is refused is tried again, for that person alone and with th
   await pass(40 * HOUR);
   expect(got()).toEqual(['admin: other is down']);
   expect([await why(late), (await row(late)).notify_at]).toEqual(['late', null]);
+});
+
+const person = (role: string) => `usr_${role}_${process.pid}_${t0}`;
+
+dbTest('who is no admin any more as their mail is due gets none, and neither does anybody once it is switched off', async () => {
+  const a = await app('web'), e = await fire(a, 'app_down', 0);
+  says = async (m) => { if (m.to.startsWith('owner')) await pg`UPDATE bauth_member SET role = 'member' WHERE id = ${person('admin')}`; return null; };
+  try { await pass(0); } finally { await pg`UPDATE bauth_member SET role = 'admin' WHERE id = ${person('admin')}`; }
+  expect(got()).toEqual(['owner: web is down']);
+  expect((await row(e)).notices.email.fired).toMatchObject({ to: [person('owner')], sent: [person('owner')] });
+
+  const b = await app('hushed'), f = await fire(b, 'app_down', 0);
+  says = async () => { await rig.call('PUT', `/${b}/alerts/app_down`, { email: false }); return null; };
+  await pass(MIN); await pass(10 * MIN);
+  expect(got()).toEqual(['owner: hushed is down']);
+  expect((await row(f)).notify_at).toBeNull();
+});
+
+dbTest('a provider that gave no clear answer is asked first the next time, with the same key', async () => {
+  await fire(await app('web'), 'app_down', 0);
+  const asked: (string | undefined)[][] = [];
+  says = (m) => { asked.push([m.to.split('-')[0], m.provider, m.idempotencyKey]); return m.to.startsWith('admin') && !m.provider ? { sent: false, unclear: true, provider: 'second' } : null; };
+  await pass(0); await pass(2 * MIN);
+  const [, first, again] = asked;
+  expect([first, again]).toEqual([['admin', undefined, first![2]], ['admin', 'second', first![2]]]);
+  expect(got()).toEqual(['admin: web is down', 'owner: web is down']);
+});
+
+dbTest('a kind from a newer version is left to it, never told of as another', async () => {
+  const e = await fire(await app('web'), 'too_many_hats', 0);
+  await pass(0);
+  expect([got(), (await row(e)).lease_until, (await row(e)).notices]).toEqual([[], null, {}]);
+  const { renderAppAlertEmail } = await import('../email/templates/appAlert');
+  expect(() => renderAppAlertEmail({ kind: 'too_many_hats' as any, step: 'fired', app: 'web', detail: null, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: '' })).toThrow('too_many_hats');
+});
+
+dbTest('a deploy that failed: what was live still is, unless nothing was', async () => {
+  const [a, b] = [await app('new'), await app('old')];
+  await pg`UPDATE apps SET current_deployment_id = 'dpl_x' WHERE id = ${b}`;
+  for (const x of [a, b]) await fire(x, 'deploy_failed', 0);
+  await pass(0);
+  const text = (name: string) => mails.find((m) => m.subject.includes(name))!.text;
+  expect(text('new')).toContain('The app has no live release yet.');
+  expect(text('new')).not.toContain('still is');
+  expect(text('old')).toContain('What was live before it still is.');
 });
 
 dbTest('one mail in 30 minutes per app and kind: then the newest that is still open, and how many it stands for', async () => {

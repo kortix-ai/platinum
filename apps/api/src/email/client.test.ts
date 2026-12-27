@@ -74,3 +74,22 @@ test('a mail with a key: the provider gets the key, and one it took before count
   expect(keys).toEqual(['app-alert/1']);
   expect(calls).toEqual(['api.resend.com']);
 });
+
+test('a mail with a key: only a clear refusal goes on to the next provider, and a later try starts where it was unclear', async () => {
+  process.env.RESEND_API_KEY = 're_test';
+  process.env.MAILTRAP_API_TOKEN = 'mt_test';
+  const key = { ...args, idempotencyKey: 'app-alert/1' };
+  const ok = () => new Response('{}', { status: 200 });
+  for (const answer of [() => new Response('oops', { status: 502 }), () => new Response('{"name":"concurrent_idempotent_requests"}', { status: 409 }), () => { throw new DOMException('timed out', 'TimeoutError'); }]) {
+    calls = [];
+    stubFetch({ 'api.resend.com': answer, 'send.api.mailtrap.io': ok });
+    expect(await sendEmail(key)).toMatchObject({ sent: false, unclear: true, provider: 'resend' });
+    expect(calls).toEqual(['api.resend.com']);
+  }
+  stubFetch({ 'api.resend.com': () => new Response('no such domain', { status: 403 }), 'send.api.mailtrap.io': () => new Response('', { status: 500 }) });
+  calls = [];
+  expect(await sendEmail(key)).toMatchObject({ sent: false, unclear: true, provider: 'mailtrap' });
+  stubFetch({ 'api.resend.com': ok, 'send.api.mailtrap.io': ok });
+  expect(await sendEmail({ ...key, provider: 'mailtrap' })).toMatchObject({ sent: true, provider: 'mailtrap' });
+  expect(calls).toEqual(['api.resend.com', 'send.api.mailtrap.io', 'send.api.mailtrap.io']);
+});
