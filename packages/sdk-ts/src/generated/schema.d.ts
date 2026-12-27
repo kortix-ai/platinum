@@ -7456,7 +7456,7 @@ export interface operations {
                          * @description Nothing from before this is kept.
                          */
                         kept_since: string;
-                        /** @description What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first. */
+                        /** @description When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first. */
                         capped: {
                             /** Format: date-time */
                             since: string;
@@ -7464,7 +7464,7 @@ export interface operations {
                             until: string;
                             /** @description Bytes of log text left out. */
                             bytes: number;
-                        } | null;
+                        }[];
                     } | {
                         /** @description One can come twice; its `id` is then the same. */
                         lines: {
@@ -7498,7 +7498,7 @@ export interface operations {
                         tail: string;
                         /** @description There are others already: ask again at once. */
                         more: boolean;
-                        /** @description It was more than 30 s behind and goes on from now: lines before these were left out. The search has them. */
+                        /** @description It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them. */
                         skipped: boolean;
                     };
                 };
@@ -7689,13 +7689,15 @@ export interface operations {
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
-                            /** @description Of the VM whose disk was fullest in this step. Null: not known. */
+                            /** @description Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`. */
                             disk_used_mb: number | null;
                             /** @description The size of that disk. */
                             disk_limit_mb: number | null;
                         }[];
                         /** @description Seconds between two points, while the app runs. */
                         step_s: number;
+                        /** @description How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it. */
+                        disk_unavailable: boolean;
                         /** @description What the VMs that run now can hold together. */
                         mem_limit_mb: number | null;
                         /** @description How many VMs run now. */
@@ -7820,14 +7822,14 @@ export interface operations {
                          * @description Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.
                          */
                         uncertain_before: string | null;
-                        /** @description Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on. */
+                        /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on. */
                         capped: {
                             /** Format: date-time */
                             since: string;
                             /** Format: date-time */
                             until: string;
                             requests: number;
-                        } | null;
+                        }[];
                     };
                 };
             };

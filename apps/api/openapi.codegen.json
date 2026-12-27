@@ -11159,30 +11159,30 @@
                           "description": "Nothing from before this is kept."
                         },
                         "capped": {
-                          "type": [
-                            "object",
-                            "null"
-                          ],
-                          "description": "What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.",
-                          "properties": {
-                            "since": {
-                              "type": "string",
-                              "format": "date-time"
+                          "type": "array",
+                          "description": "When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "since": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "until": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "bytes": {
+                                "type": "integer",
+                                "description": "Bytes of log text left out."
+                              }
                             },
-                            "until": {
-                              "type": "string",
-                              "format": "date-time"
-                            },
-                            "bytes": {
-                              "type": "integer",
-                              "description": "Bytes of log text left out."
-                            }
-                          },
-                          "required": [
-                            "since",
-                            "until",
-                            "bytes"
-                          ]
+                            "required": [
+                              "since",
+                              "until",
+                              "bytes"
+                            ]
+                          }
                         }
                       },
                       "required": [
@@ -11281,7 +11281,7 @@
                         },
                         "skipped": {
                           "type": "boolean",
-                          "description": "It was more than 30 s behind and goes on from now: lines before these were left out. The search has them."
+                          "description": "It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them."
                         }
                       },
                       "required": [
@@ -11438,7 +11438,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "How many lines the search finds with the same filters. A line that was stored twice counts once. Exact to about 100,000 lines a number, and within 1 % beyond.",
+                  "description": "How many lines the search finds with the same filters. Each line counts once, when it was first read, however often it was stored.",
                   "properties": {
                     "step_s": {
                       "type": "integer",
@@ -11688,7 +11688,7 @@
                               "integer",
                               "null"
                             ],
-                            "description": "Of the VM whose disk was fullest in this step. Null: not known."
+                            "description": "Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`."
                           },
                           "disk_limit_mb": {
                             "type": [
@@ -11711,6 +11711,10 @@
                       "type": "integer",
                       "description": "Seconds between two points, while the app runs."
                     },
+                    "disk_unavailable": {
+                      "type": "boolean",
+                      "description": "How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it."
+                    },
                     "mem_limit_mb": {
                       "type": [
                         "number",
@@ -11726,6 +11730,7 @@
                   "required": [
                     "points",
                     "step_s",
+                    "disk_unavailable",
                     "mem_limit_mb",
                     "vms"
                   ]
@@ -12005,29 +12010,29 @@
                       "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
                     },
                     "capped": {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on.",
-                      "properties": {
-                        "since": {
-                          "type": "string",
-                          "format": "date-time"
+                      "type": "array",
+                      "description": "Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "requests": {
+                            "type": "integer"
+                          }
                         },
-                        "until": {
-                          "type": "string",
-                          "format": "date-time"
-                        },
-                        "requests": {
-                          "type": "integer"
-                        }
-                      },
-                      "required": [
-                        "since",
-                        "until",
-                        "requests"
-                      ]
+                        "required": [
+                          "since",
+                          "until",
+                          "requests"
+                        ]
+                      }
                     }
                   },
                   "required": [
