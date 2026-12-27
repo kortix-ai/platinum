@@ -144,8 +144,12 @@ export function qualifyImageRef(ref: string): string {
 export const BUILD_HOST_FRESH_S = 60;
 export const BUILD_HOST_TOLERANCE_S = 300;
 
-/** hosts.metadata.railpackV: its agent builds an app without a Dockerfile (host-agent build_railpack.go). */
-const HOST_HAS_RAILPACK_SQL = sqlExpr`(CASE WHEN jsonb_typeof(hosts.metadata->'railpackV') = 'number' THEN (hosts.metadata->>'railpackV')::numeric >= 1 ELSE false END)`;
+/** Whether a host's agent registered with version 1 or more of a capability. */
+const hostHas = (key: string) => sqlExpr.raw(`(CASE WHEN jsonb_typeof(hosts.metadata->'${key}') = 'number' THEN (hosts.metadata->>'${key}')::numeric >= 1 ELSE false END)`);
+/** It builds an app without a Dockerfile (host-agent build_railpack.go). */
+const HOST_HAS_RAILPACK_SQL = hostHas('railpackV');
+/** It can give a git or a context build a store of its own (host-agent build_store.go). */
+const HOST_HAS_OWN_STORE_SQL = hostHas('ownStoreV');
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -160,7 +164,9 @@ export async function pickHealthyBuildHost(
   // that can build one first among the hosts not cordoned; while a fleet is rolled
   // the answer may still be one that cannot. `require` is for a build whose command
   // says Railpack already: it runs on no other host.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require' } = {},
+  // `ownStore`: a build that must have a store of its own. A host without such
+  // stores is never the answer, not at the first pick either.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -239,6 +245,7 @@ export async function pickHealthyBuildHost(
          AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
+         ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
@@ -349,7 +356,7 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
 // Returns either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
-  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean },
+  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean },
   c?: Context,
 ): Promise<{ id: string; region: string | null; railpack: boolean } | Response> {
   if (c) {
@@ -401,12 +408,13 @@ async function pickBuildHost(
   const host = await pickHealthyBuildHost(args.region, null, {
     avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
     railpack: args.railpack ? 'prefer' : undefined,
+    ownStore: args.ownStore,
   });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
     return Response.json(
-      { error: 'no healthy host available for build', region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
+      { error: `no healthy host available for ${args.ownStore ? 'a build with a store of its own' : 'build'}`, region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
       { status: 503, headers: { 'Retry-After': '30' } });
   }
   return host;
@@ -1044,8 +1052,9 @@ export function templateDirName(orgId: string | null, name: string): string {
  * request only: no request body can set it. `env` reaches the build's RUN steps
  * and is never in the image; `envKey` changes whenever it does (host-agent
  * build_env.go) and `secrets` the names marked so. `railpack`: the app names no Dockerfile, so its source may have none.
+ * `ownStore`: a git or a context build runs in a store of its own, deleted with it, or not at all.
  */
-export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean };
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean; ownStore?: boolean };
 const appBuildPayload = (b: AppBuild | undefined) => (b
   ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey, buildSecrets: b.secrets } : {}),
     ...(b.railpack ? { noDockerfile: true } : {}) } : {});
@@ -1055,7 +1064,7 @@ const appBuildPayload = (b: AppBuild | undefined) => (b
  * which its host finds out (host-agent build_railpack.go): it is on every host that
  * can. One that was not rolled yet builds the Dockerfile it finds, or refuses. Said
  * here, and in the command: its retries and moves stay on hosts that can
- * (buildScheduler.ts buildMoveTarget). One that refuses it for want of Railpack is not the last to try (railpackRetry).
+ * (buildScheduler.ts hostNeeds). One that refuses it for want of Railpack is not the last to try (railpackRetry).
  */
 const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): boolean => !!b?.railpack && host.railpack;
 
@@ -1068,9 +1077,20 @@ const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): bo
  */
 export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-every-app-with-railpack`;
 
-/** What changes in an app's build command when a host refused it for want of Railpack (api/hosts.ts). */
-export const railpackRetry = (op: string): Record<string, string> =>
-  ({ builder: 'railpack', ...(op === 'template.build_from_git' ? { dockerfile: RAILPACK_FENCE } : {}) });
+/**
+ * What the Dockerfile path begins with in the command of a build that must have a store
+ * of its own; the path it means follows. A host agent that has such stores takes it off.
+ * An older one skips the `store` it does not know, and would build in the store all builds
+ * share: it refuses this path instead, as it does RAILPACK_FENCE.
+ */
+export const OWN_STORE_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-give-a-build-its-own-store/`;
+/** A git or a context build's command, with a store of its own if its app asks for one. The host takes neither field without the other. */
+const inOwnStore = <P extends { dockerfile: string }>(b: AppBuild | undefined, payload: P) =>
+  (b?.ownStore ? { ...payload, store: 'own', dockerfile: `${OWN_STORE_FENCE}${payload.dockerfile}` } : payload);
+
+/** What changes in an app's build command when a host refused it for want of Railpack (buildScheduler.ts afterRefusal). */
+export const railpackRetry = (op: string, payload: { store?: unknown }): Record<string, string> =>
+  ({ builder: 'railpack', ...(op === 'template.build_from_git' ? { dockerfile: `${payload.store === 'own' ? OWN_STORE_FENCE : ''}${RAILPACK_FENCE}` } : {}) });
 
 /**
  * End every build of a template that is queued or runs, and have its host kill
@@ -1679,7 +1699,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack }, c);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack, ownStore: c.get('appBuild')?.ownStore }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1711,7 +1731,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_context',
-      payload: {
+      payload: inOwnStore(c.get('appBuild'), {
         templateId: tplId, templateName: tplDirName,
         contextS3Key: body.context_s3_key, dockerfile: body.dockerfile, entrypoint: body.entrypoint ?? null,
         // sizeMb 0 → host sizes from the built image. maxSizeMb is the per-org
@@ -1724,7 +1744,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         cacheScope: buildCacheScope(scope.orgId),
         ...appBuildPayload(c.get('appBuild')),
         ...(railpackBuild(c.get('appBuild'), host) ? { builder: 'railpack' } : {}),
-      },
+      }),
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
       metadata: { name: body.name, source: 'context', context_s3_key: body.context_s3_key, dockerfile: body.dockerfile } });
@@ -1769,7 +1789,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack }, c);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack, ownStore: c.get('appBuild')?.ownStore }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1804,7 +1824,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
-      payload: {
+      payload: inOwnStore(c.get('appBuild'), {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
         token: body.token ?? '',
@@ -1816,7 +1836,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         commit: c.get('appBuild')?.commit ?? '',
         ...appBuildPayload(c.get('appBuild')),
         ...(railpackBuild(c.get('appBuild'), host) ? { builder: 'railpack', dockerfile: RAILPACK_FENCE } : {}),
-      },
+      }),
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
       metadata: { name: body.name, source: 'git', repo: shownRepo, ref: body.ref ?? null } });

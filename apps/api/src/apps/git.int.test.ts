@@ -175,7 +175,7 @@ describe('what is built', () => {
 describe('who builds it', () => {
   dbTest('Railpack, with the build variables, unless the app names a Dockerfile or the host was not rolled', async () => {
     const { RAILPACK_FENCE } = await import('../api/templates');
-    const { NO_RAILPACK_HOST } = await import('../buildRetry');
+    const { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } = await import('../buildRetry');
     const rolled = (yes: boolean) => pg`UPDATE hosts SET metadata = (metadata - 'railpackV') || ${pg.json(yes ? { railpackV: 1 } : {})} WHERE id = ${rig.host}`;
     const sent = (d: any) => { const p = rig.built.get(d.template_id); return [p.op, p.builder, p.dockerfile, p.buildEnv]; };
     const build_env = { MODE: { value: 'prod' }, KEY: { value: 'k', secret: true } }, env = { MODE: 'prod', KEY: 'k' };
@@ -199,6 +199,12 @@ describe('who builds it', () => {
       rig.builds.set(`${repo}/repo`, { fail: NO_RAILPACK_HOST });
       const failed = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'x' } } })).body.deployment.id);
       expect(failed.error).toMatchObject({ code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: expect.stringContaining('Add a Dockerfile') });
+      // Nor is it when no host had room for the build, or a store to give it.
+      for (const [fail, message] of [[NO_ROOM_HOST, 'no host has room for this build right now'], [NO_OWN_STORE_HOST, 'no host can take this build right now']] as const) {
+        rig.builds.set(`${repo}/repo`, { fail });
+        const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+        expect(d.error).toMatchObject({ code: 'build_failed', message, hint: expect.stringContaining('Nothing is wrong with the app') });
+      }
       await rig.call('DELETE', `/${a.id}`);
     } finally { rig.builds.delete(`${repo}/repo`); await rolled(false); }
   });

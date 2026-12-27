@@ -55,7 +55,7 @@ import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
@@ -6318,10 +6318,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // scoped h.region to this CP's datacenters).
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
+    const needs = hostNeeds(row.payload);
     const host = budgetLeft && !carriedSecret
       ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
-          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
-          railpack: (row.payload as Record<string, unknown> | null)?.builder === 'railpack' ? 'require' : undefined,
+          ...needs, avoidHostIds: [...needs.avoidHostIds, ...await lineageAvoidHosts(row.org_id, row.template_name)],
         })
       : null;
 
