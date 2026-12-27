@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:t
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DAY, KiB } from './limits';
 import type { FeedVm } from './logReader';
 import { progressOf } from './logStore';
 import { LOG_FEED, type LogFeed, type LogFeedAnswer } from './logs';
@@ -170,6 +171,27 @@ storeTest('a log that was emptied, with an app that writes on at its old place a
   expect(told).toEqual({ boot: `${vm.boot}.1`, to: 0, was: at });
   await two.stop();
   expect(await progressOf(vm.f, vm.boot)).toEqual({ boot: `${vm.boot}.1`, to: vm.file.length, was: 0 });
+  vm.gone();
+});
+
+storeTest('lines that a day has no room for are counted, and the next day\'s are stored and are where the next reader goes on after', async () => {
+  // Another box stored nearly all that this app may have today.
+  await store.owner(`INSERT INTO app_usage (org_id, app_id, minute, writer, rows, bytes) VALUES ('org_i', 'app_i', '${new Date().toISOString().slice(0, 16)}:00', 'another.box', 1, ${DAY.logs.app.bytes - 800 * KiB})`);
+  const p = await new Box().up(), vm = new Vm('sbx_i', 'org_i', 'app_i');
+  // Their rows are longer than the reader reckons, because of the quotes: it hands on all of them, and not all fit.
+  vm.print(...Array.from({ length: 1000 }, (_, i) => `${i} ${'"'.repeat(400)}`));
+  await until('today\'s use', async () => (await p.call<any>('test-status', {})).process.accepting);
+  await p.feed(vm);
+  const out = async () => Number((await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_i' AND reason = 'app_day'`))[0].n);
+  await until('what was left out', async () => await out() > 0);
+  const kept = (await lines('app_i')).length;
+  expect(kept).toBeGreaterThan(300);
+  expect(kept + await out()).toBe(1000);
+  await p.call('test-ahead', 86_400_000);
+  vm.print('the next day');
+  await until('the next day', async () => { await p.feed(vm); return (await lines('app_i')).length === kept + 1; });
+  await p.stop();
+  expect(await progressOf(vm.f, vm.boot, Date.now() + 86_400_000)).toEqual({ boot: vm.boot, to: vm.file.length, was: 0 });
   vm.gone();
 });
 

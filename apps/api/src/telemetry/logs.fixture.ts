@@ -4,6 +4,10 @@ import { startLogs } from './logs';
 import { openTelemetry } from './process';
 
 const [dir, socket] = process.argv.slice(2);
+// So that a test can see the next day begin.
+let ahead = 0;
+const clock = Date.now;
+Date.now = () => clock() + ahead;
 const t = await openTelemetry({ writeUrl: process.env.PT_TELEMETRY_WRITE_URL!, dir: dir!, lingerMs: 100, paceMs: 20, backoffMs: 200, tellMs: 1_000, saveMs: 200 });
 const logs = startLogs(t);
 await t.listen(socket!);
@@ -11,4 +15,5 @@ process.on('SIGTERM', async () => { await logs.stop(); await t.stop(); process.e
 setInterval(() => { peak = Math.max(peak, process.memoryUsage.rss()); }, 50);
 let peak = 0;
 t.route('test-status', 1024, () => ({ logs: logs.status(), process: t.status(), peak }));
+t.route('test-ahead', 1024, ({ bytes }) => { ahead = JSON.parse(new TextDecoder().decode(bytes)); return {}; });
 console.log('ready');

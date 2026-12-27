@@ -47,8 +47,11 @@ export type Note = { sandbox: string; boot: string; range: Range };
 
 export type Deps = {
   piece: typeof readPiece; small: typeof readSmall;
-  /** Resolves once the rows are on this machine's disk, but for those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. `since`: when they were read. */
-  ship(rows: LogRow[], note?: Note, since?: number): Promise<unknown>;
+  /**
+   * Resolves once the rows are on this machine's disk, with how many: the others are over the day's allowance, and counted.
+   * Then the note does not come back. Rejects when it has no room for any: they are read again. `since`: when they were read.
+   */
+  ship(rows: LogRow[], note?: Note, since?: number): Promise<number>;
   /** Counts what is not handed on, and why. */
   leftOut(org: string, app: string, reason: string, rows: number, bytes: number): void;
   /** Room in memory, or null: none now. */
@@ -95,7 +98,7 @@ type Cursor = {
   open: boolean;
   /** `next` is in a line whose beginning was left out, for this reason. */
   seek: string | null;
-  /** From here to `next` lines were left out, and nothing that says so is safe yet: the next batch does. */
+  /** From here to `next` lines were left out, all or some, and it is not known that the store has the others: the note of the next batch says so for them too, since batches go there in turn. */
   gap: number | null;
   /** The log was emptied when it was read up to here, and nobody knows yet where its app writes on (writesOn). Nothing of the new file is read before. Else 0. */
   was: number;
@@ -292,15 +295,18 @@ export class LogReader {
     });
     const { skipped, health, next, open } = t;
     return async () => {
-      if (rows.length) {
-        // Not taken: nothing moved, so they are read again.
-        try { await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return; }
-      } else c.stored = joined(c.stored, [range]);
+      let taken = 0;
+      // Refused: nothing moved, so they are read again.
+      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return; }
+      // Either its note comes back, or nothing of it is on its way to the store, or it waits for the next batch.
+      const all = taken > 0 && taken === rows.length, none = !taken && c.gap === null;
+      if (none) c.stored = joined(c.stored, [range]);
       if (skipped) this.count(f, c.seek ?? 'trimmed', 0, skipped);
       if (health.rows) this.count(f, 'health_check', health.rows, health.bytes);
       c.next = next;
       c.open = open;
-      c.seek = c.gap = null;
+      c.seek = null;
+      c.gap = all || none ? null : range[0];
       c.fresh = false;
       this.dirty = true;
       if (next >= r.size) v.endAt = began;
