@@ -61,12 +61,12 @@
 //       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files), and the
 //       app_sites rows
 //       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state);
-//       orphan_backups of the org (the objects, then
+//       git_connections; orphan_backups of the org (the objects, then
 //       the rows)
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
 //     deliveries, org_secrets and every version, chatgpt_logins, oidc_trusts, apps,
-//     git_connections, browser_profiles (and their archive objects, through
+//     browser_profiles (and their archive objects, through
 //     browsers/profiles.ts deleteProfile; an archive in a bucket this region
 //     holds no credentials for stays, unreadable, its sealed data key deleted
 //     with the row), browser_credentials, app_pull_requests,
@@ -359,6 +359,7 @@ export const REGIONAL_KINDS: Kind[] = [
   { kind: 'app_sites', count: byOrg('app_sites') },
   { kind: 'app_alert_events', count: byOrg('app_alert_events') },
   { kind: 'app_alert_state', count: byOrg('app_alert_state') },
+  { kind: 'git_connections', count: byOrg('git_connections') },
   { kind: 'orphan_backups', count: byOrg('orphan_backups') },
 ];
 
@@ -389,7 +390,6 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'oidc_trusts', count: byOrg('oidc_trusts') },
   { kind: 'apps', count: byOrg('apps') },
   { kind: 'app_pull_requests', count: byOrg('app_pull_requests') },
-  { kind: 'git_connections', count: byOrg('git_connections') },
   { kind: 'browser_profiles', count: byOrg('browser_profiles') },
   { kind: 'browser_credentials', count: byOrg('browser_credentials') },
   { kind: 'browser_signing_keys', count: byOrg('browser_signing_keys') },
@@ -951,7 +951,7 @@ async function eraseTemplateCopies(ctx: Ctx): Promise<void> {
 //    runner VM is a sandbox, and its row is how the controller finds it.
 async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   await guard(ctx);
-  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'app_alert_events', 'app_alert_state', 'volume_cache_entries']) {
+  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'app_alert_events', 'app_alert_state', 'git_connections', 'volume_cache_entries']) {
     await deleteRows(db, ctx, t);
   }
   // Static sites once no release serves one: the objects, then the rows that say there are some.
@@ -1017,7 +1017,6 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
   catch (e: any) { bump(ctx.blocked, 'secrets_bound', 1); console.warn(`[org-erasure] ${ctx.orgId}: secrets still bound: ${e?.message ?? e}`); }
   // apps (their deployments, regional, went in eraseRegionalRows of this same pass).
   try { await deleteRows(g, ctx, 'apps'); } catch (e: any) { bump(ctx.blocked, 'apps_held', 1); console.warn(`[org-erasure] ${ctx.orgId}: apps held: ${e?.message ?? e}`); }
-  await deleteRows(g, ctx, 'git_connections');
 
   // Browser profiles through their own delete: archive objects first, then the row.
   const profiles = await g.execute(sql`SELECT id FROM browser_profiles WHERE org_id = ${ctx.orgId} LIMIT ${SANDBOX_BATCH}`) as any[];

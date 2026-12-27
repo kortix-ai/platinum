@@ -1,0 +1,183 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-monitor-width",
+ "pr": 5148,
+ "commit": "17cbf0d2547a42b8aeb25977aeb3ec8d5858a282",
+ "claim": "One pass of the monitor over 5,000 apps that take 1 s to answer takes 41.4 s, and took 716 s, at 0.22 of a database core and with no more connections.",
+ "metrics": [
+  {
+   "name": "time for one pass over 5,000 apps, 1 s answers",
+   "unit": "s",
+   "before": 715.8,
+   "after": 41.4,
+   "n_before": 400,
+   "n_after": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; before: 400 apps in 57.3 s on b21339bc2b3d, scaled to 5,000"
+  },
+  {
+   "name": "time for one pass over 5,000 apps, 100 ms answers",
+   "unit": "s",
+   "before": 153.5,
+   "after": 40.3,
+   "n_before": 1000,
+   "n_after": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; before: 1,000 apps in 30.7 s, scaled to 5,000"
+  },
+  {
+   "name": "time for one pass over 5,000 apps, 5% of them hanging for 11 s",
+   "unit": "s",
+   "after": 50.5,
+   "n": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; the others answer in 1 s"
+  },
+  {
+   "name": "time for one pass over 5,000 apps, 10% on a host that is gone and gives up after 8 s",
+   "unit": "s",
+   "after": 47.5,
+   "n": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; the others answer in 1 s"
+  },
+  {
+   "name": "statements a second at the database during a pass, 1 s answers",
+   "unit": "statements/s",
+   "before": 174,
+   "after": 1056,
+   "n_before": 400,
+   "n_after": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; pg_stat_database.xact_commit before and after the pass. With instant answers it was 755 before"
+  },
+  {
+   "name": "CPU of the database during a pass, 1 s answers",
+   "unit": "cores",
+   "before": 0.04,
+   "after": 0.22,
+   "n_before": 400,
+   "n_after": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; cpu.stat of its container"
+  },
+  {
+   "name": "wait of another statement on the same pool during a pass, p99, 12 ms of it the added distance",
+   "unit": "ms",
+   "before": 13.7,
+   "after": 15.9,
+   "n_before": 400,
+   "n_after": 5000,
+   "where": "bench",
+   "source": "monitorPass() over rows of 5,000 live apps, one VM each, answers simulated; Postgres 16 behind a proxy that adds 12 ms a round trip, PT_DB_POOL_MAX=4; SELECT 1 every 50 ms"
+  },
+  {
+   "name": "CPU of one host's edge that gets every probe of the pass",
+   "unit": "cores",
+   "before": 0.039,
+   "after": 0.198,
+   "n_before": 64,
+   "n_after": 1500,
+   "where": "bench",
+   "source": "the real host edge (apps/edge) in its own network namespace, over TLS, 500 VMs on it, asked by probeAppVm 125 times a second for 12 s; before: 8 at a time. /proc/PID/stat"
+  },
+  {
+   "name": "a visitor's request through that edge meanwhile, p99",
+   "unit": "ms",
+   "before": 5.2,
+   "after": 5.3,
+   "n_before": 64,
+   "n_after": 1500,
+   "where": "bench",
+   "source": "the real host edge (apps/edge) in its own network namespace, over TLS, 500 VMs on it, asked by probeAppVm 125 times a second for 12 s; before: 8 at a time"
+  },
+  {
+   "name": "probes refused by that edge when every app on it hangs, 256 at once",
+   "unit": "probes",
+   "after": 0,
+   "n": 512,
+   "where": "bench",
+   "source": "the real host edge (apps/edge) in its own network namespace, over TLS, 500 VMs on it, asked by probeAppVm 125 times a second for 12 s; the guest answers after 30 s"
+  },
+  {
+   "name": "time until an app whose VM was deleted answers again",
+   "unit": "s",
+   "before": 9.1,
+   "after": 10.1,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.recovers --cost light,heavy --parallel 1, metric apps_recovery_s; runs 20261227T050227-df7e2d on b21339bc2b3d and 20261227T050405-d2f3a2 on 17cbf0d2547a, single-server install with real VMs, asked at the control plane's own port. One run each; a pass starts every 10 s, so 1 s between them says nothing"
+  },
+  {
+   "name": "time from the page going away to the alert, with a 1 minute rule",
+   "unit": "s",
+   "after": 147.5,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost light,heavy --parallel 1, metric fired_after_s; run 20261227T045414-fd441c. It was 147.6 s in #5088's own run"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/apps/vms.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun --no-env-file test src/apps/vms.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "of 15 VMs 2 were asked at once and not 15, with 2 allowed at the database; and refreshAppStates does not exist"
+  },
+  {
+   "id": "apps/api/src/apps/monitor.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun --no-env-file test src/apps/monitor.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_apps.py::apps.recovers",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.recovers --cost light,heavy --parallel 1",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_app_down",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost light,heavy --parallel 1",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "17cbf0d2547a42b8aeb25977aeb3ec8d5858a282",
+   "result": "pass",
+   "detail": "passes over 5,000 apps with 1 s, 100 ms, hanging and lost-host answers, 40.3 s to 50.5 s",
+   "source": "the runs named in metrics, on a 16 CPU Linux machine"
+  },
+  {
+   "kind": "giga",
+   "commit": "17cbf0d2547a42b8aeb25977aeb3ec8d5858a282",
+   "result": "pass",
+   "detail": "apps.recovers passed in 67.4 s (run 20261227T050405-d2f3a2) and apps.alert_app_down in 408.2 s (run 20261227T045414-fd441c), on a single-server install of this commit with real VMs. A first run of apps.recovers (20261227T045028-a39967) failed: it went through the install's proxy, which has no site for app addresses and answered every visit with a redirect; the monitor had the new VM live 13 s after the deletion. The parent commit passes at the same port too.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.recovers --cost light,heavy --parallel 1"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the width itself on the load lane",
+   "why": "the lane has no 5,000 live apps to look at. apps.recovers and apps.alert_app_down drive the same monitor end to end, with one app"
+  },
+  {
+   "what": "a pre-prod gate run on this commit",
+   "why": "the gate runs on staging's head once this is merged"
+  },
+  {
+   "what": "a real fleet of 5,000 apps",
+   "why": "there is none; answers were simulated for the pass, and the edge was measured on its own"
+  }
+ ],
+ "rollback": "revert the commit; there is no schema change and no setting"
+}
