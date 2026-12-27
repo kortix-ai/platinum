@@ -12,6 +12,7 @@ import { DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { type TestStore, haveStore, testStore } from '../telemetry/testStore';
 import { type Telemetry, openTelemetry } from '../telemetry/process';
+import { keptTo } from '../telemetry/sampling';
 import { takeTraces } from '../telemetry/traces';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
@@ -214,6 +215,26 @@ it('after going back to a release whose VM still runs, its spans are of the rele
   } finally { setSystemTime(); }
   expect((await stored(vm, 3)).map((r) => [r.name, r.release])).toEqual([['GET /1', 7], ['GET /2', 7], ['GET /3', 8]]);
 });
+
+it('a busy app has one trace in so many in its list, which says how many and since when; the sender hears of no error', async () => {
+  const vm = await vmOf(orgs[1]), minute = new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString();
+  // Another control plane's machine took nearly all of its day.
+  await store.insert('usage', [{ org_id: vm.org, app_id: vm.app, minute, signal: 'spans', reason: 'stored', rows: 990_000, bytes: 1, writer: 'other.1', flush: 1, row: 0 }]);
+  await t.stop(); rmSync(join(dir, 'process'), { recursive: true, force: true }); t = await processUp({ tellMs: 100 });
+  const traces = Array.from({ length: 1_000 }, () => span('GET /')), kept = traces.filter((s) => keptTo(s.traceId) === 128).length;
+  expect(kept).toBeGreaterThan(0);
+  const res = await send(vm.token, batch(...traces));
+  expect([res.status, await res.json()]).toEqual([200, {}]);
+  expect((await stored(vm, kept)).every((r) => r.one_of === 128)).toBe(true);
+  const { Hono } = await import('hono'), { appsRoute } = await import('./apps');
+  const api = new Hono<{ Variables: { auth: any } }>();
+  api.use('*', async (c, next) => { c.set('auth', { orgId: vm.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+  api.route('/', appsRoute);
+  let said: any;
+  for (const end = Date.now() + 5_000; Date.now() < end && !said?.sampled?.length; await Bun.sleep(50)) said = await (await api.request(`/${vm.app}/traces?limit=100`)).json();
+  expect(said.sampled).toMatchObject([{ since: minute, one_of: 128 }]);
+  expect([said.traces.length, said.capped, said.traces.some((x: any) => x.incomplete)]).toEqual([kept, [], false]);
+}, 30_000);
 
 it('what an app keeps secret is not in the store, nor any other credential', async () => {
   const { sealEnv } = await import('../apps/env');
