@@ -11,9 +11,6 @@ const realStore = { ...(await import('./store')) };
 mock.module('./store', () => ({ ...realStore, telemetryOn: () => on }));
 mock.module('./client', () => ({ offer: (kind: string, rows: any[]) => { if (kind === 'samples') offered.push(...rows); return rows.length; } }));
 let reads = 0;
-const realSandboxes = { ...(await import('../api/sandboxes')) };
-// The monitor asks this of each VM it read, so with one VM it counts the reads.
-mock.module('../api/sandboxes', () => ({ ...realSandboxes, liveUtil: (s: any) => { reads++; return realSandboxes.liveUtil(s); } }));
 const { storeTest, testStore } = await import('./testStore');
 const { Rig } = await import('../apps/testRig');
 const { offerSamples } = await import('./samples');
@@ -27,6 +24,9 @@ beforeAll(async () => {
   await rig.up();
   Object.assign((await import('../apps/worker')).TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
   ({ monitorPass } = await import('../apps/monitor'));
+  // The monitor asks this of each VM it read, so with one VM it counts the reads.
+  const real = { ...(await import('../api/sandboxes')) };
+  mock.module('../api/sandboxes', () => ({ ...real, liveUtil: (s: any) => { reads++; return real.liveUtil(s); } }));
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 beforeEach(() => { on = true; });
