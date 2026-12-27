@@ -247,13 +247,13 @@ async function flush(): Promise<void> {
   // release says it, for as long as open_at is not older than two flushes. A
   // process that ended without a word is then gone from it. (When a row arrived
   // says nothing: it may have waited on a disk.)
-  const open_at = now.toISOString().slice(0, 19).replace('T', ' ');
+  const open_at = now.toISOString().slice(0, 19).replace('T', ' '), openThen = new Map(sockets);
   let rows: RequestRow[] = [];
   for (const app of was.values()) for (const { bytesIn, bytesOut, latencyMs, buckets, ...c } of app.values()) {
     const bucket: number[] = [], bucket_count: number[] = [];
     if (buckets) for (let i = 0; i < LATENCY_BUCKETS; i++) if (buckets[i]) { bucket.push(i); bucket_count.push(buckets[i]!); }
     const row: RequestRow = { ...c, bytes_in: bytesIn, bytes_out: bytesOut, latency_ms_sum: Math.round(latencyMs), bucket, bucket_count };
-    if (c.kind === 'websocket' && c.status === 101) { row.sockets_open = sockets.get(placeOf(c)) ?? 0; row.open_at = open_at; }
+    if (c.kind === 'websocket' && c.status === 101) { row.sockets_open = openThen.get(placeOf(c)) ?? 0; row.open_at = open_at; }
     const over = charge(row, rowBytes(row));
     if (over) leaveOut(row, row.minute, over, row.requests); else rows.push(row);
     if (++n % TURN === 0) { hand(rows); rows = []; await turn(); }

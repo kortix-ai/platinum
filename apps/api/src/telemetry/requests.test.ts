@@ -120,6 +120,21 @@ test('sockets that open and close while a flush runs are in its count or out of 
   expect((await flush()).rows).toMatchObject([{ sockets_open: 0 }]);
 });
 
+test('all rows of a flush say how many were open at its open_at, whatever opens and closes between its turns', async () => {
+  const open = (sbxId: string) => { const v = new Visit(true); v.to = to({ sbxId }); v.opened(); return v; };
+  const held = [open('sbx_1'), open('sbx_1')], closes = open('sbx_2');
+  for (let status = 200; status < 500; status++) visit(status); // more than a turn between the rows of the two minutes
+  setSystemTime(new Date(day + 60_000));
+  const said = (rows: any[]) => rows.filter((r) => r.kind === 'websocket').map((r) => [r.sandbox_id, r.minute, r.sockets_open, r.open_at]);
+  const running = flush();                                // its first turn is over
+  expect(sent).toHaveLength(1);
+  held.push(open('sbx_1')); closes.sent();
+  expect(said((await running).rows)).toEqual([
+    ['sbx_1', minute(), 2, minute(1)], ['sbx_2', minute(), 1, minute(1)], ['sbx_1', minute(1), 2, minute(1)], ['sbx_2', minute(1), 1, minute(1)]]);
+  expect(said((await flush()).rows)).toEqual([['sbx_1', minute(1), 3, minute(1)], ['sbx_2', minute(1), 0, minute(1)]]);
+  for (const v of held) v.sent();
+});
+
 test('a WebSocket that did not open is one visit, and none is open', async () => {
   const v = new Visit(true);
   v.to = to({ autoResume: true, state: 'stopped' });
