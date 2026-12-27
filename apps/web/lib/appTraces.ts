@@ -27,8 +27,8 @@ export type TracePage = {
   /** Where to go on; null: that is all there is in the range. */
   older: string | null;
   keptSince: number | null;
-  /** Over the daily limit only some are kept, from `since` on. `until` is null while that goes on. */
-  capped: { since: number; until: number | null } | null;
+  /** Over the daily limit only some are kept: one for each such day, the last one last. `until` is null while that goes on. */
+  capped: { since: number; until: number | null }[];
   routes: string[];
   /** What the app runs now was told where to send traces. */
   sends: boolean;
@@ -52,10 +52,9 @@ export function trace(r: any): Trace {
 /** Null: not an answer about traces, so there are none to speak of here. */
 export function tracePage(raw: any): TracePage | null {
   if (!Array.isArray(raw?.traces)) return null;
-  const since = at(raw.capped?.since), until = at(raw.capped?.until);
   return {
     traces: raw.traces.map(trace), older: raw.older || null, keptSince: at(raw.kept_since),
-    capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null },
+    capped: (Array.isArray(raw.capped) ? raw.capped : []).flatMap((c: any) => { const since = at(c?.since), until = at(c?.until); return since == null ? [] : [{ since, until: until != null && until < Date.now() ? until : null }]; }),
     routes: Array.isArray(raw.routes) ? raw.routes.filter((x: unknown) => typeof x === 'string' && x) : [],
     sends: raw.sends === true,
   };
@@ -141,24 +140,27 @@ function childrenOf(spans: SpanStep[]) {
 /** The steps as they are shown: each under the one that began it. One whose parent has not arrived stands on its own. */
 export function stepRows(spans: SpanStep[], open: ReadonlySet<string>): StepRow[] {
   const { under, roots } = childrenOf(spans), rows: StepRow[] = [], seen = new Set<string>();
-  const put = (steps: SpanStep[], depth: number) => {
+  // The last is the next: a function that calls itself would run out of stack in a long chain.
+  const todo: Array<Omit<StepRow, 'key'>> = [];
+  const put = (steps: SpanStep[], depth: number) => { for (const step of [...steps].reverse()) todo.push({ depth, step, again: null }); };
+  const fold = (steps: SpanStep[], depth: number) => {
     const groups = new Map<string, SpanStep[]>();
     for (const s of steps) { const k = sameAs(s); if (groups.has(k)) groups.get(k)!.push(s); else groups.set(k, [s]); }
-    for (const s of steps) {
-      if (seen.has(s.id)) continue;
-      const same = groups.get(sameAs(s))!, folded = same.length >= FOLD, key = `${s.id}×`;
-      if (!folded) one(s, depth);
-      else if (same[0] === s) {
-        rows.push({ key, depth, step: s, again: same });
-        if (open.has(key)) for (const x of same) one(x, depth + 1); else for (const x of same) hide(x);
-      }
+    for (const step of [...steps].reverse()) {
+      const same = groups.get(sameAs(step))!;
+      if (same.length < FOLD) todo.push({ depth, step, again: null }); else if (same[0] === step) todo.push({ depth, step, again: same });
     }
   };
-  const one = (s: SpanStep, depth: number) => { if (seen.has(s.id)) return; seen.add(s.id); rows.push({ key: s.id, depth, step: s, again: null }); put(under.get(s.id) ?? [], depth + 1); };
-  const hide = (s: SpanStep) => { if (seen.has(s.id)) return; seen.add(s.id); for (const c of under.get(s.id) ?? []) hide(c); };
-  put(roots, 0);
-  // Steps that name each other as their parent hang from nothing: shown all the same.
-  for (const s of spans) one(s, 0);
+  put(spans, 0);   // steps that name each other as their parent hang from nothing: shown all the same
+  fold(roots, 0);
+  for (let next; (next = todo.pop());) {
+    const { step: { id }, depth, again } = next, key = again ? `${id}×` : id;
+    if (seen.has(id)) continue;
+    rows.push({ key, ...next });
+    if (!again) { seen.add(id); fold(under.get(id) ?? [], depth + 1); }
+    else if (open.has(key)) put(again, depth + 1);
+    else { const hidden = new Set(again); for (const s of hidden) { seen.add(s.id); for (const c of under.get(s.id) ?? []) hidden.add(c); } }
+  }
   return rows;
 }
 
@@ -207,9 +209,9 @@ export function whereItWent(t: WholeTrace, entry: SpanStep | null): { name: stri
   }
   if (entry.ms <= 0) return null;
   // Its own steps, on its VM: another one's clock can be off. The step that called over there has that time.
-  const its = new Set<SpanStep>();
-  const take = (s: SpanStep) => { for (const c of under.get(s.id) ?? []) if (c !== entry && c.vm === entry.vm && !its.has(c)) { its.add(c); take(c); } };
-  take(entry);
+  const its = new Set([entry]);
+  for (const s of its) for (const c of under.get(s.id) ?? []) if (c.vm === entry.vm) its.add(c);
+  its.delete(entry);
   const steps = [...its], request = fmtTook(entry.ms);
   const many = stepRows(steps, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!, entry) })).sort((a, b) => b.ms - a.ms)[0];
   if (many && many.ms >= entry.ms * 0.3) {

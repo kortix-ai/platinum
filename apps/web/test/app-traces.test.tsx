@@ -19,7 +19,7 @@ const APP: App = {
   currentDeploymentId: 'dpl_2', deployments: [{ id: 'dpl_2', seq: 2, status: 'live' }], vms: [{ id: VM, state: 'running' }],
 };
 const req = (n: number, more: any = {}) => ({ id: `t${n}`, span: `s${n}`, t: iso(NOW - 600_000 - n * 1000), name: `GET /r${n}`, route: `GET /r${n}`, status: 200, ms: 100 * n, error: false, spans: 3, vm: VM, release: 2, partial: false, ...more });
-const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: null, routes: ['GET /r1', 'GET /r2'], sends: true, ...more });
+const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: [], routes: ['GET /r1', 'GET /r2'], sends: true, ...more });
 const refused = (status: number, code = '') => Object.assign(new Error(code), { status, body: { code, error: code } });
 const q = (p: string) => Object.fromEntries(new URL(p, 'http://x').searchParams);
 
@@ -221,9 +221,10 @@ test('no traces: that and no more while the app cannot send any; how to begin on
 });
 
 test('some were left out, or fewer days are kept than asked for: both are said', async () => {
-  await open(() => page([req(1)], { capped: { since: iso(NOW - 60_000), until: null }, kept_since: iso(NOW - 120_000) }), async ({ list }) => {
-    assert.match(list().querySelector('.tr-note').textContent, /Only some requests are kept since .*Kept since /);
-  });
+  const today = { since: iso(NOW - 60_000), until: iso(NOW + 3_600_000) }, before = { since: iso(NOW - 3 * 86_400_000), until: iso(NOW - 2 * 86_400_000) };
+  for (const [capped, says] of [[[today], /^Only some requests are kept since .*Kept since /], [[before], /^Only some requests are kept from .*Kept since /], [[before, today], /^Only some requests are kept on 2 days, the last since .*Kept since /]] as [any, RegExp][])
+    await open(() => page([req(1)], { capped, kept_since: iso(NOW - 120_000) }), async ({ list }) => assert.match(list().querySelector('.tr-note').textContent, says));
+  await open(() => page([req(1)]), async ({ list }) => assert.equal(list().querySelector('.tr-note'), null));
 });
 
 test('no traces to speak of: a control plane without them, one that does not know the route, and an app of files', async () => {
@@ -418,10 +419,12 @@ test('a search for the lines that did not see all of the time says so, with line
 });
 
 test('a chain as deep as an answer is long', async () => {
-  const deep = (last: any = {}) => Array.from({ length: 2000 }, (_, i) => span(`s${i}`, i ? `s${i - 1}` : null, i / 10, 1000 - i / 5, i === 1999 ? last : {}));
+  const deep = (n = 2000) => Array.from({ length: n }, (_, i) => span(`s${i}`, i ? `s${i - 1}` : null, i / 10, n - i / 5));
+  const long = whole(deep(50_000));   // nowhere near where a stack ends
+  assert.equal(stepRows(long.spans, new Set()).length, 50_000); assert.equal(whereItWent(long, entryOf(long, 's0'))!.name, 's49999');
   const t = whole(deep()), rows = stepRows(t.spans, new Set());
   assert.deepEqual([rows.length, rows.at(-1)!.step.id, rows.at(-1)!.depth], [2000, 's1999', 1999]);
-  assert.deepEqual(whereItWent(t, entryOf(t, 's1999')), { name: 's1999', says: 'took 600 ms of 1.00 s.' }, 'found from its deepest step too');
+  assert.deepEqual(whereItWent(t, entryOf(t, 's1999')), { name: 's1999', says: 'took 1.60 s of 2.00 s.' }, 'found from its deepest step too');
   await look(req(1, { span: 's0' }), () => ({ id: 't1', spans: deep() }), async ({ text, press, node }) => {
     const steps = () => node.ownerDocument.querySelectorAll('.td-step').length;
     assert.match(text(), /2,000 steps/); assert.equal(steps(), 300); await press(/^Show 1,700 more steps$/); assert.equal(steps(), 2000);
