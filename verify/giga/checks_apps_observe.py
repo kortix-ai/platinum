@@ -20,7 +20,7 @@ from checks_apps import IMAGE, _until, apps_on
 from core import Fail, Skip, check
 
 STORED_S = 90  # a line is read from its VM, stored, and found
-ROWS = "rows were put into the store by this check; no VM's log was read"
+ROWS = "this check put the rows into the store itself; what writes them did not run"
 
 
 def _write_url(ctx):
@@ -170,6 +170,34 @@ def traces_list(ctx):
         return p.how
 
 
+@check("apps.traces_read", "lifecycle", kind="correctness", cost="light", serial=True)
+def traces_read(ctx):
+    """One trace of an app gives each of its spans once, under the one that called it; an id the app does not have is 404."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "traces")
+        p = Tracing(ctx, apps, empty)
+        trace = p.request()
+        path = f"/v1/apps/{p.app['id']}/traces/"
+
+        def read():
+            code, b, _ = ctx.req("GET", f"{path}{trace}?span={1:016x}", retry_503=False)
+            if code not in (200, 404) or (code == 404 and b.get("code") != "trace_not_found"):
+                raise Fail(f"GET of one trace -> HTTP {code}: {str(b)[:200]}")
+            return b if code == 200 and len(b["spans"]) >= 2 else None
+        b = _until(f"trace {trace}", read, STORED_S, 1)
+        got = [(s["name"], s["kind"], s["parent"], s["entry"], s["vm"]) for s in b["spans"]]
+        want = [("GET /giga/:id", "server", None, True, p.vm), ("SELECT giga", "client", b["spans"][0]["id"], False, p.vm)]
+        if got != want or b["partial"] or b["truncated"] or b["spans"][1]["attributes"].get("db.system") != "giga":
+            raise Fail(f"the trace that was sent: {str(b)[:400]}, not {want}")
+        other = apps.call("POST", "", {"slug": f"giga-obt-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+        apps.made.append(other["id"])
+        for of, ask in ((p.app["id"], uuid.uuid4().hex), (other["id"], trace)):
+            code, b, _ = ctx.req("GET", f"/v1/apps/{of}/traces/{ask}", retry_503=False)
+            if code != 404 or b.get("code") != "trace_not_found":
+                raise Fail(f"a trace the app does not have -> HTTP {code}: {str(b)[:200]}")
+        return p.how
+
+
 @check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
 def logs_search(ctx):
     """A line an app printed is found by its text once its VM is gone, and only by what it says."""
@@ -230,3 +258,68 @@ def logs_tail(ctx):
         if any(before in l["text"] for l in got):
             raise Fail("a line from before the view began came in")
         return p.how
+
+
+@check("apps.logs_summary", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_summary(ctx):
+    """Lines are counted as often as the search finds them, at their level, with the VM that printed them."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/summary")
+        if b["total"] or b["vms"] or not b["buckets"]:
+            raise Fail(f"an app that never ran has counts: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        words = [f"giga-{uuid.uuid4().hex[:12]}" for _ in range(3)]
+        for w in words:
+            p.say(w)
+
+        def both(query):
+            """What the search finds and what is counted, of a time that is over."""
+            q = f"until={_iso(time.time()).replace('+', '%2B')}&{query}"
+            return apps.call("GET", f"/{p.app['id']}/logs/search?limit=1000&{q}")["lines"], apps.call("GET", f"/{p.app['id']}/logs/summary?{q}")
+        for w in words:
+            _until(f"a line with {w}", lambda: both(f"q={w}")[0], STORED_S, 2)
+        time.sleep(5)  # nothing of them is still on its way
+        for query in ("", f"q={words[0]}", f"vm={p.vm}", "level=error", "release=2"):
+            lines, s = both(query)
+            by_level = {n: sum(b[n] for b in s["buckets"]) for n in ("info", "warn", "error")}
+            want = {n: sum(1 for l in lines if l["level"] == n) for n in by_level}
+            if s["total"] != len(lines) or by_level != want:
+                raise Fail(f"with {query or 'no filter'}: {len(lines)} lines {want}, counted {s['total']} {by_level}")
+        if [v["id"] for v in both("")[1]["vms"]] != [p.vm]:
+            raise Fail(f"the VMs that printed: {both('')[1]['vms']}, want {p.vm}")
+        return p.how
+
+
+@check("apps.requests_metrics", "lifecycle", kind="correctness", cost="light", serial=True)
+def requests_metrics(ctx):
+    """Known visits to an app give known numbers: how many, how many failed, how long they waited, and when it was deployed."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "requests")
+        if b["total"]["requests"] or len(b["points"]) != 60 or b["releases"]:
+            raise Fail(f"an app that never ran has requests: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        if p.direct:
+            row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "writer": uuid.uuid4().hex, "flush": 1, "release": 1, "sandbox_id": p.vm}
+            rows = [row | {"row": 0, "status": 200, "requests": 5, "bytes_out": 500, "bucket": [20], "bucket_count": [5]}, row | {"row": 1, "status": 404, "requests": 3, "bucket": [20], "bucket_count": [3]}]
+            for _ in range(2):  # an insert whose answer was lost is sent again
+                _store(ctx, "app_requests", rows)
+        else:
+            for path, want, n in (("/", 200, 5), ("/not-here", 404, 3)):
+                for _ in range(n):
+                    if apps.visit(p.app, path)[0] != want:
+                        raise Fail(f"GET {path} of the app did not answer {want}")
+
+        def read():
+            r = apps.call("GET", f"/{p.app['id']}/requests?range=1h")
+            return r if r["total"]["requests"] >= 8 else None
+        r = _until("8 visits to be counted", read, STORED_S, 3)
+        got = {k: sum(x[k] for x in r["points"]) for k in ("requests", "s2", "s4", "s5", "no_answer")}
+        if got != {"requests": 8, "s2": 5, "s4": 3, "s5": 0, "no_answer": 0} or r["total"]["errors"]:
+            raise Fail(f"5 visits answered 200 and 3 answered 404 were counted as {got}, {r['total']['errors']} errors")
+        if not r["total"]["p95_ms"] or not sum(x["bytes_out"] for x in r["points"]):
+            raise Fail(f"no latency or no bytes: {r['total']}")
+        if not p.direct and [x["number"] for x in r["releases"]] != [1]:
+            raise Fail(f"release 1 went live, and the answer names {r['releases']}")
+        if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
+            raise Fail("release 2 never ran and has requests")
+        return p.how.replace("lines", "visits")

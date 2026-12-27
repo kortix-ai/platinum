@@ -102,15 +102,15 @@ export class Books {
     return { rows: Math.min(app_.rows, org_.rows), bytes: Math.min(app_.bytes, org_.bytes), by: org_.rows < app_.rows || org_.bytes < app_.bytes ? 'org_day' : 'app_day' };
   }
 
-  /** Takes a row out of today's allowance, until written() or giveBack(), or says which one is used up. */
-  take(kind: Kind, org: string, app: string, bytes: number): LeftOut | null {
+  /** Takes `rows` rows out of today's allowance, all of them, until written() or giveBack(); or none, and says which one they are too much for. */
+  take(kind: Kind, org: string, app: string, bytes: number, rows = 1): LeftOut | null {
     this.turn();
     const [appKey, orgKey] = both(kind, org, app) as [string, string];
     const a = this.used(appKey), o = this.used(orgKey), d = DAY[kind];
-    if (a.rows + 1 > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
-    if (o.rows + 1 > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
+    if (a.rows + rows > d.app.rows || a.bytes + bytes > d.app.bytes) return 'app_day';
+    if (o.rows + rows > d.org.rows || o.bytes + bytes > d.org.bytes) return 'org_day';
     if (!this.mine.has(appKey) && !this.open.has(appKey) && this.mine.size + this.open.size >= 2 * APPS_A_DAY) return 'org_day';
-    add(this.open, appKey, 1, bytes); add(this.open, orgKey, 1, bytes);
+    add(this.open, appKey, rows, bytes); add(this.open, orgKey, rows, bytes);
     return null;
   }
 

@@ -114,6 +114,7 @@ import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { otlpRoute } from './api/otlp';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
@@ -123,6 +124,7 @@ import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
 import { startCommitStatuses } from './apps/commitStatus';
+import { startAppsAlerts } from './apps/alerts';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -2126,6 +2128,9 @@ app.route('/', webBotAuthRoute);
 // (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
 // /v1/* authMiddleware, like the Web Bot Auth sign call.
 app.route('/', captchaGuestRoute);
+// Traces of apps — what the OpenTelemetry SDK in an app's VM sends (api/otlp.ts), with the VM's own key,
+// checked in the handler: PUBLIC, before the /v1/* authMiddleware, like the routes above. 404 without a store.
+app.route('/', otlpRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -2760,24 +2765,22 @@ app.get('/v1/regions', async (c) => {
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
-// available before they pick gpus>0. Cheap, single row; requires auth like the rest of /v1.
+// available before they pick gpus>0, and what each model costs. One row per GPU host; requires auth like the rest of /v1.
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const { LISTS_GPUS_SQL } = await import('./scheduler');
-  const r = await db.execute(sqlExpr`
-    SELECT COALESCE(SUM(gpu_total),0)::int       AS gpu_total,
-           COALESCE(SUM(gpu_allocated),0)::int   AS gpu_allocated,
-           COUNT(*) FILTER (WHERE gpu_total > 0)::int AS gpu_hosts
+  const { gpuCapacityModels, gpusFree } = await import('./gpuPricing');
+  const rows = await db.execute(sqlExpr`
+    SELECT gpu_total, gpu_allocated, metadata->'gpus' AS gpus
       FROM hosts
      WHERE state = 'ready' AND ${LISTS_GPUS_SQL} -- the hosts a GPU create can be placed on (scheduler.ts gpuRoom)
   `);
-  const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
-  // GPU *units* free/total is a legit sizing signal; the host COUNT (gpu_hosts)
-  // is fleet topology and is deliberately not returned to clients.
-  return c.json({
-    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
-    gpuFree: Math.max(row.gpu_total - row.gpu_allocated, 0),
-  });
+  const hosts = rows as unknown as Array<{ gpus: unknown; gpu_total: number; gpu_allocated: number }>;
+  const gpuTotal = hosts.reduce((n, h) => n + h.gpu_total, 0);
+  const gpuAllocated = hosts.reduce((n, h) => n + h.gpu_allocated, 0);
+  // GPU *units* free/total is a legit sizing signal; the host COUNT is fleet
+  // topology and is deliberately not returned to clients.
+  return c.json({ gpuTotal, gpuAllocated, gpuFree: gpusFree(hosts), models: gpuCapacityModels(hosts) });
 });
 
 // Fleet-wide capacity for ALL resources, not just GPU. Used by the spawn-modal
@@ -4006,10 +4009,11 @@ startTelemetryClient();
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
 // plane is driven there; what a dead one held is picked up here), the live apps'
-// health, and what GitHub shows of a deploy. Region leader: app_deployments is regional.
+// health, what GitHub shows of a deploy, and the alerts. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
 startCommitStatuses(() => regionLeader.isLeader());
+startAppsAlerts(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
@@ -4362,7 +4366,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -4408,7 +4412,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals

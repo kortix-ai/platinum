@@ -92,7 +92,7 @@ export type AppAlertKind = 'app_down' | 'deploy_failed';
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
  */
-export type AppAlertSetting = { on?: boolean; on_since?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
+export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
 /** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
 export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
@@ -359,13 +359,15 @@ export const appVms = pgTable('app_vms', {
 // each kind. A failed deploy names its release in ref, and has one row ever,
 // open or over. Both are held by an index, so of two control planes one writes it.
 //
-// Bounded: an app's newest 200 rows and 30 days. Deleted with the app.
+// Bounded: an app's newest 200 rows and 30 days, and the deploys that failed within 2 hours. Deleted with the app.
 export const appAlertEvents = pgTable('app_alert_events', {
   id: text('id').primaryKey(),                    // ale_<ulid>
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull(),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   ref: text('ref'),
+  // The number of the release in ref: which one is newer goes by it, also when the release's own row is gone.
+  refSeq: integer('ref_seq'),
   // What was measured, and the limit it went past; null for a kind without a number.
   value: doublePrecision('value'),
   threshold: doublePrecision('threshold'),
@@ -398,7 +400,7 @@ export const appAlertState = pgTable('app_alert_state', {
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   orgId: text('org_id').notNull(),
-  state: text('state').$type<'ok' | 'bad'>().notNull(),
+  state: text('state').$type<'ok' | 'bad' | 'unsure'>().notNull(),
   since: timestamp('since', { withTimezone: true }).notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.appId, t.kind] }),
