@@ -648,15 +648,45 @@ describe('a volume another sandbox holds exclusively', () => {
       await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
     });
   }
-  dbTest('closing for longer than a VM may take to boot: the deploy ends, and says who holds the volume', async () => {
+  for (const cmd of [null, ['migrate']]) {
+    const first = cmd ? ', its release command first' : '', made = async (a: { id: string }) => (await pg`SELECT id FROM sandboxes WHERE metadata->>'app_id' = ${a.id}`).length;
+    const waiting = async (name: string) => {
+      const v = await held(true);
+      const a = cmd ? await rig.createWithCmd(`web:vol-${name}-cmd`, `${name}-cmd`, cmd, reads(v)) : await rig.create(`web:vol-${name}`, name, reads(v));
+      await refusedOnce(a.d);
+      return { ...a, v, free: () => pg`UPDATE volume_mounts SET unmounted_at = now() WHERE sandbox_id = ${v.by}` };
+    };
+    dbTest(`a newer deploy takes the place of one that waits${first}: also when the volume is free by the time that asks again`, async () => {
+      const a = await waiting('newer');
+      const newer = (await rig.call('PATCH', `/${a.id}`, { volumes: {} })).body.deployment.id;
+      expect((await rig.release(newer)).status).toBe('queued');
+      await a.free();
+      await again(a.d);
+      const d = await rig.ended(newer), old = await rig.ended(a.d);
+      expect([old.status, old.error.code, old.error.message]).toEqual(['cancelled', 'cancelled', expect.stringContaining(`a newer deploy took its place while it waited: `)]);
+      expect([d.status, await mountsOf(d.sandbox_id), await made(a)]).toEqual(['live', [], cmd ? 2 : 1]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+    dbTest(`free just after the time to start was over${first}: the deploy fails, names who held the volume, and has made no VM`, async () => {
+      const a = await waiting('late'), was = TUNING.bootMaxMs;
+      try {
+        TUNING.bootMaxMs = 1;
+        await a.free();
+        await again(a.d);
+        const d = await rig.ended(a.d);
+        expect([d.status, d.error.code, d.error.message, d.error.hint]).toEqual(['failed', cmd ? 'release_failed' : 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${a.v.by}`), expect.stringContaining('Deploy again in a few minutes')]);
+        expect(await made(a)).toBe(0);
+        await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+      } finally { TUNING.bootMaxMs = was; }
+    });
+  }
+  dbTest('closing for longer than a VM may take to boot: the deploy ends when that time is over, not when the volume said to ask again', async () => {
     const v = await held(true), was = TUNING.bootMaxMs;
     try {
+      TUNING.bootMaxMs = 3000;
       const a = await rig.create('web:vol-stuck', 'stuck', reads(v));
-      await refusedOnce(a.d);
-      TUNING.bootMaxMs = 1;
-      await again(a.d);
-      const d = await rig.ended(a.d);
-      expect([d.status, d.error.code, d.error.message, d.error.hint]).toEqual(['failed', 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${v.by}`), expect.stringContaining('Deploy again in a few minutes')]);
+      const d = await rig.ended(a.d, 8_000);
+      expect([d.status, d.error.code, d.error.message]).toEqual(['failed', 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${v.by}`)]);
       await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
     } finally { TUNING.bootMaxMs = was; }
   });
