@@ -496,6 +496,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/logs": {
         parameters: {
             query?: never;
@@ -5048,6 +5064,19 @@ export interface components {
             used: number;
             cap: number;
         };
+        /** @description What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute. */
+        AppGithubAccess: {
+            /** @description The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say. */
+            pushes: components["schemas"]["GithubAllowed"];
+            /** @description The GitHub App may set statuses on the repository's commits. */
+            commit_statuses: components["schemas"]["GithubAllowed"];
+            /** @description The GitHub App is set up to send the repository's pull requests here, and may comment on them. */
+            pull_requests: components["schemas"]["GithubAllowed"];
+            /** @description Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting. */
+            approve_url: string | null;
+        };
+        /** @enum {string} */
+        GithubAllowed: "yes" | "no" | "unknown";
         OidcTrust: {
             id: string;
             name?: string | null;
@@ -7287,6 +7316,50 @@ export interface operations {
             };
         };
     };
+    getV1AppsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @description Its name in its URL. */
+                        slug: string;
+                        /** @description Absent for an app that is not built from a repository on GitHub. */
+                        github_access?: components["schemas"]["AppGithubAccess"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1AppsIdLogs: {
         parameters: {
             query?: {
@@ -7308,6 +7381,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;
@@ -7395,6 +7470,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;

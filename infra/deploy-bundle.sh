@@ -600,6 +600,19 @@ echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 # if any index is still invalid. PT_MIGRATE_ALLOW_INVALID_INDEX=1 overrides.
 PT_MIGRATE_ALLOW_INVALID_INDEX="${PT_MIGRATE_ALLOW_INVALID_INDEX:-}" \
   bash /opt/platinum/infra/scripts/apply-hand-migrations.sh /opt/platinum/apps/api/migrations "\${PT_PSQL[@]}"
+
+# The telemetry store's schema (scripts/telemetry-migrate.ts), only where one is configured: its owner
+# login is PT_TELEMETRY_OWNER_URL in /etc/platinum/migrate.env, which no service loads. systemd reads the
+# env files, so no login passes through this shell. Never fatal and bounded (the script gives up at 90 s,
+# this at 120): telemetry is not worth a deploy, and the release uses only what the store has.
+if grep -q '^PT_TELEMETRY_OWNER_URL="\?http' /etc/platinum/migrate.env 2>/dev/null; then
+  echo "▶ applying the telemetry store's schema"
+  timeout 120 systemd-run --wait --pipe --collect --quiet \
+    -p EnvironmentFile=-/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env -p EnvironmentFile=/etc/platinum/migrate.env \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 \
+    /root/.bun/bin/bun scripts/telemetry-migrate.ts \
+    || echo "WARNING: the telemetry store's schema step failed; the deploy goes on, and saved app logs and charts use only what the store has"
+fi
 EOF
 T_MIGRATE=$(since "$t")
 log "$CP_HOST: migrate ${T_MIGRATE}s"
