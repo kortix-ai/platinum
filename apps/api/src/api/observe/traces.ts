@@ -112,7 +112,7 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
     capped: beside.filter((b) => b.what === 'capped').map((b) => ({ since: isoOf(Math.max(b.first_s * 1000, since)), until: isoOf(nextDay(b.first_s * 1000)) })).sort((a, b) => (a.since < b.since ? -1 : 1)),
     // One that is not shown as it is stored cannot be asked for.
     routes: secrets ? routes.filter((r, i) => said[2 * page.length + i] === r) : [],
-    sends: !!live?.config.traces_to,
+    sends: !!live?.config?.traces_to,
   };
 }
 
