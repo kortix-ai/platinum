@@ -5,12 +5,12 @@ import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } f
 import { join } from 'node:path';
 import { readPiece, readSmall } from './guestFile';
 import { FEED_BYTES } from './limits';
-import { type FeedVm, LogReader, type Note, type Secrets } from './logReader';
+import { type FeedVm, LogReader, type Note, type Page, type Secrets } from './logReader';
 import { progressOf, writeProgress } from './logStore';
 import type { Telemetry } from './process';
 
 /** What the control plane sends every few seconds, and what it is answered. A field that is not known is left alone: the two can be of two releases. */
-export type LogFeed = { vms: FeedVm[]; secrets?: Secrets };
+export type LogFeed = { vms: FeedVm[]; secrets?: Secrets; page?: Page };
 export type LogFeedAnswer = { need: string[] };
 export const LOG_FEED = 'log-feed';
 
@@ -32,7 +32,7 @@ export function startLogs(t: Pick<Telemetry, 'ship' | 'onStored' | 'route' | 're
     left: (org, app) => t.dayLeft('logs', org, app),
   }, saved);
   t.onStored('logs', (note) => { if (note) reader.confirmed(note as Note); });
-  t.route(LOG_FEED, FEED_BYTES, ({ bytes }): LogFeedAnswer => { const f = JSON.parse(new TextDecoder().decode(bytes)) as LogFeed; return { need: reader.feed(f.vms, f.secrets) }; });
+  t.route(LOG_FEED, FEED_BYTES, ({ bytes }): LogFeedAnswer => { const f = JSON.parse(new TextDecoder().decode(bytes)) as LogFeed; return { need: reader.feed(f.vms, f.secrets, f.page) }; });
 
   const save = () => {
     const text = reader.state();

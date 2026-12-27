@@ -105,8 +105,8 @@ storeTest('what an app printed is in the store after its VM is gone, masked, und
   expect(rows[2]).toEqual({ org_id: 'org_a', release: 7, sandbox_id: 'sbx_a', boot: a.boot, pos: 6 + 5 + SECRET.length, level: 'error', source: 'app', cut_bytes: 0 });
   await p.stop();
   // How far it is was written down for the next reader, and to no other org.
-  expect(await progressOf(a.f, a.boot)).toBe(a.file.length);
-  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toBe(0);
+  expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length });
+  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0 });
   const [used] = await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_a' AND signal = 'logs' AND reason = 'stored'`);
   expect(Number(used.n)).toBe(3);
 });
@@ -146,6 +146,6 @@ storeTest('a process that is killed, a store that is away and another box in its
 
 storeTest('the write login reads how far logs are, and no line', async () => {
   const { statement } = await import('./http');
-  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toBe(0);
+  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toEqual({ boot: 'b', to: 0 });
   await expect(statement(store.writeUrl, 'SELECT count() FROM app_logs', { timeoutMs: 5_000 })).rejects.toThrow('refused');
 });

@@ -53,6 +53,12 @@ export class LogBudget {
     return h ? h.n * 2 ** ((h.at - now) / 10_000) : 0;
   }
 
+  /** Whether anybody, or this org, may have a read now. What that costs does not depend on how many wait. */
+  room(now: number, org?: string): boolean {
+    if (org === undefined) return this.readingAll < READS_ALL && this.all.now(now) >= READ_MIN;
+    return (this.reading.get(org) ?? 0) < READS_ORG && (this.rates.get(org)?.now(now) ?? READ_MIN) >= READ_MIN;
+  }
+
   /** Room for a read of `want` bytes, or null: not now. In a trickle it is all there is for these ten minutes, of which the VM gets `share`. */
   ask(v: { org: string; app: string }, want: number, now: number, left: Left, share = 1): Grant | null {
     const { org, app } = v, window = Math.floor(now / TRICKLE_MS), day = Math.floor(now / DAY_MS);
