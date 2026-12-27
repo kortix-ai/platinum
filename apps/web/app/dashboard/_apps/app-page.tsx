@@ -22,7 +22,7 @@ import { DeploymentPage } from './deployment-page';
 import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
 import { ObservePage } from './observe-page';
-import { PreviewsPage } from './previews-page';
+import { PreviewsPage, usePreviews } from './previews-page';
 import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
 import { Variables, type EnvDraft } from './variables';
@@ -30,13 +30,13 @@ import { Variables, type EnvDraft } from './variables';
 const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', previews: 'Previews', logs: 'Logs', alerts: 'Alerts', variables: 'Variables', settings: 'Settings' };
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
-  const { api, telemetry = false, previews = false } = useApps();
+  const { api, telemetry = false, previews: hasPreviews = false } = useApps();
   const { data: app, error, reload, change } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
     (a) => (a && (a.state === 'deploying' || a.deployments?.some((d) => isActive(d.status))) ? 2500 : 10_000));
   const actions = useAppActions(app, change);
   // Unsaved edits live here, so looking at the logs half way through does not lose them.
   const env = useDraft<EnvDraft>(change), settings = useDraft<SettingsDraft>(change);
-  const domains = useDomains(route.id);
+  const domains = useDomains(route.id), previews = usePreviews(route.id, hasPreviews && route.page === 'app' && route.tab === 'previews');
 
   if (!app) {
     if (!error) return <PageSkeleton />;
@@ -47,7 +47,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
   const stale = error && <StaleNote error={error} retry={reload} />;
   if (route.page === 'deployment') return <>{stale}<DeploymentPage key={route.deployment} app={app} id={route.deployment} actions={actions} /></>;
 
-  const tabs = appTabs(app, telemetry, previews);
+  const tabs = appTabs(app, telemetry, hasPreviews);
   // Logs and Observability are one address for whoever kept the link: an app has one of the two.
   const tab = tabs.find((t) => t === route.tab) ?? (route.tab === 'logs' || route.tab === 'observability' ? tabs.find((t) => t === 'logs' || t === 'observability') : null) ?? 'overview';
   return (
@@ -57,13 +57,13 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
       <nav className="ap-tabs" aria-label="App pages">
         {tabs.map((t) => (
           <a key={t} href={appsHref({ page: 'app', id: app.id, tab: t })} aria-current={t === tab ? 'page' : undefined}>
-            {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
+            {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft) || (t === 'previews' && previews.form.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
           </a>
         ))}
       </nav>
       {tab === 'overview' ? <Overview app={app} actions={actions} change={change} domains={domains} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
-          : tab === 'previews' ? <PreviewsPage app={app} />
+          : tab === 'previews' ? <PreviewsPage app={app} previews={previews} setup={!!route.setup} domains={domains.data?.length ?? 0} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
           : tab === 'observability' ? <ObservePage app={app} only={route.tab === 'logs'} vmLog={<RuntimeLogs app={app} actions={actions} />} />
           : tab === 'alerts' ? <Alerts key={app.id} app={app} />

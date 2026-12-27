@@ -37,7 +37,8 @@ Only fixed region/resource/cause classes and numeric shape values leave the
 query. Pool names, cordon descriptions, host/org IDs, IPs, resource IDs and
 arbitrary metadata never appear. Unknown regions/resources/reasons are `other`;
 missing diagnosis stays explicit. No synthetic empty buckets are generated.
-`refusals` counts audit rows, not customers, attempts, or excluded hosts. Each
+`refusals` counts audit rows, not customers, attempts, or excluded hosts. A VM of an
+app that waits for room is asked for again and again: it counts once, at its first refusal. Each
 event contributes exactly once even when several hosts share a cause.
 
 ```sql

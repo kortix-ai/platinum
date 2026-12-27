@@ -13,6 +13,8 @@
   `pt app trace ID TRACE` shows one step by step.
 - `pt app alert ls ID` lists an app's alerts, `pt app alert set ID KIND [--on] [--off] [--above N] [--for 5m] [--email on|off]
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
+- `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
+  `pt app preview deploy ID NUMBER` deploys one.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

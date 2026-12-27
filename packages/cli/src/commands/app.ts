@@ -750,6 +750,70 @@ const alert = defineCommand({
   subCommands: { ls: alertList, list: alertList, set: alertSet, reset: alertReset },
 });
 
+/* ── previews of pull requests ──────────────────────────────────────────── */
+
+type PullRequest = {
+  number: number; title?: string | null; sha?: string | null; waits?: { message: string } | null;
+  preview?: { id: string; url: string; state: string; live_sha?: string | null; deployment?: { status: string; error?: { message: string } | null } | null } | null;
+};
+/** How its last deployment stands, and once that is live how the app does. One without a preview waits, or had it deleted. */
+const pullState = ({ preview: p, waits }: PullRequest): string => (!p ? (waits ? 'waiting' : 'deleted') : p.deployment && p.deployment.status !== 'live' ? p.deployment.status : p.state);
+/** Every row of a table is as wide as its longest. */
+const cutTitle = (s?: string | null) => { const all = [...(s ?? '')]; return all.length > 50 ? `${all.slice(0, 49).join('')}…` : s; };
+const PULL_COLS: Column[] = [
+  { key: 'number', header: 'pr', get: (r) => `#${r.number}` },
+  { key: 'state', get: pullState, color: (r) => tone(pullState(r)) },
+  { key: 'sha', header: 'commit', get: (r) => r.sha?.slice(0, 7) },
+  { key: 'serves', get: (r) => r.preview?.live_sha?.slice(0, 7) },
+  { key: 'url', get: (r) => r.preview?.url?.replace(/^https?:\/\//, '').replace(/\/$/, '') },
+  { key: 'id', get: (r) => r.preview?.id },
+  { key: 'title', get: (r) => cutTitle(r.title) },
+];
+/** Why there are none though they were turned on; a reason from a newer server is not known here. */
+const PAUSED: Record<string, string> = {
+  moved: ': the app is built from another repository, or through another connection, than when they were turned on',
+  disconnected: ': the connection that they were turned on for was removed',
+};
+/** An older server and an organization that has no apps give the same answer. */
+const orNoPreviews = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no previews of pull requests yet, or this organization has no apps') : e; };
+
+const previewList = defineCommand({
+  meta: { name: 'ls', description: 'List the pull requests that have a preview, wait for one, or had theirs deleted. A preview is an app: `pt app logs`, `open` and `rm` take its id.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/previews`).catch(orNoPreviews), all: PullRequest[] = r.pull_requests;
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (!r.enabled) note(ctx, paint.yellow('•') + (r.paused_by ? ` previews are paused${PAUSED[r.paused_by] ?? ''}` : ' previews are not turned on for this app'));
+    else if (!all.length) note(ctx, 'no pull request has a preview, or waits for one');
+    if (!all.length) return;
+    render(all, ctx.output, PULL_COLS);
+    if (r.total > all.length) note(ctx, paint.dim(`the first ${all.length} of ${r.total}`));
+    // Many wait for the same: said once.
+    const why = new Map<string, string[]>();
+    for (const p of all) {
+      const said = p.waits?.message ?? p.preview?.deployment?.error?.message;
+      if (said) why.set(said, [...(why.get(said) ?? []), `#${p.number}`]);
+    }
+    for (const [said, of] of why) note(ctx, `${paint.yellow('•')} ${of.join(', ')}: ${termLines(said)}`);
+  }),
+});
+const previewDeploy = defineCommand({
+  meta: { name: 'deploy', description: 'Deploy the newest commit of an open pull request, also when its preview was deleted.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, number: { type: 'positional', required: true, description: 'The number of the pull request, e.g. 7' } },
+  run: handler(async (ctx, args) => {
+    const n = /^#?([1-9]\d{0,8})$/.exec(args.number)?.[1];
+    if (!n) throw new CliError('NUMBER is the number of a pull request, like 7');
+    const r = await ctx.client.post(`/v1/apps/${args.id}/previews/${n}/deploy`, {}).catch(orNoPreviews);
+    note(ctx, paint.green('✓') + ` #${n} is in line to be deployed`);
+    note(ctx, paint.dim(`  how it goes: pt app preview ls ${args.id}`));
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const preview = defineCommand({
+  meta: { name: 'preview', description: 'See the previews of the app\'s pull requests, and deploy one.' },
+  subCommands: { ls: previewList, list: previewList, deploy: previewDeploy },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -767,7 +831,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, rm, delete: rm,
+    domain, traces, trace, alert, preview, rm, delete: rm,
   },
 });
 

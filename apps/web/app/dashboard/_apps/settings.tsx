@@ -170,14 +170,14 @@ export function AccessFields({ value, stored, onChange }: { value: AccessForm; s
   );
 }
 
-/** Stays in view while there is something to save, and says what saving does, or why it was refused. */
-export function SaveBar({ show, busy, deploys, live, err, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; live?: boolean; err?: string; onSave: () => void; onReset: () => void }) {
+/** Stays in view while there is something to save, and says what saving does, or why it was refused. `say` and `label`: in other words than usual. */
+export function SaveBar({ show, busy, deploys, live, say, label, err, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; live?: boolean; say?: string; label?: string; err?: string; onSave: () => void; onReset: () => void }) {
   if (!show) return null;
   return (
     <div className="ap-save">
-      {err ? <p key="err" role="alert" className="ap-danger">{err}</p> : <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : live ? 'Saving applies at once, without a redeploy.' : 'You have unsaved changes.'}</p>}
+      {err ? <p key="err" role="alert" className="ap-danger">{err}</p> : <p>{say ?? (deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : live ? 'Saving applies at once, without a redeploy.' : 'You have unsaved changes.')}</p>}
       <div className="flex gap-2"><Button variant="ghost" disabled={busy} onClick={onReset}>Discard</Button>
-        <Button variant="accent" loading={busy} onClick={onSave}>{deploys && <Rocket aria-hidden />}{deploys ? 'Save and redeploy' : 'Save'}</Button></div>
+        <Button variant="accent" loading={busy} onClick={onSave}>{deploys && <Rocket aria-hidden />}{label ?? (deploys ? 'Save and redeploy' : 'Save')}</Button></div>
     </div>
   );
 }

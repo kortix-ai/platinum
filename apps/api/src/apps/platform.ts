@@ -212,6 +212,8 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       sharedWrites: true,
       // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
       appMarks: chargedTo(app),
+      // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
+      noRoomAuditId: `aud_${vm.key}`,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -224,8 +226,8 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 }
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
-/** autoStopMinutes and autoResume: as they are set on the VM now. */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean };
+/** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean };
 
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
@@ -414,12 +416,25 @@ export const platform = {
   },
 
   async vmState(sandboxId: string): Promise<VmState> {
+    const { onLostHostSql } = await import('../reconciler');
     const [s] = await db.select({
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
       autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
+      hostLost: onLostHostSql(sql`${sandboxId}`),
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume };
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost };
+  },
+  /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
+  async wakesElsewhere(sandboxId: string): Promise<boolean> {
+    const { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } = await import('../migration');
+    const [s] = await db.select({
+      stoppedAt: sandboxes.stoppedAt, snapCaptureToken: sandboxes.snapCaptureToken, snapRefsCaptureToken: sandboxes.snapRefsCaptureToken, snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+      snapRefsGeneration: sandboxes.snapRefsGeneration, snapRefsRootfsKey: sandboxes.snapRefsRootfsKey, snapRefsMemKey: sandboxes.snapRefsMemKey, snapRefsSidecarKey: sandboxes.snapRefsSidecarKey,
+      snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey, snapRefsBucket: sandboxes.snapRefsBucket, snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag, snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
+      snapRefsMemSize: sandboxes.snapRefsMemSize, snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
   },
 
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */

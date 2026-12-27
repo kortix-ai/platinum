@@ -111,8 +111,9 @@ export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record
 
 /**
  * What an owner chose for the previews of an app's pull requests. `on_since`: since when they are made, null = not
- * now; the rest outlives that. `repo`, `address` and `connection_id` are what the app built from at that moment: once
- * it builds from anything else, its previews go. A preview gets these variables and none of the app's own.
+ * now; the rest outlives that. `repo`, `address` and `connection_id` are what the app built from at that moment, empty
+ * if there never was one: once it builds from anything else, its previews go. A preview gets these variables and none
+ * of the app's own.
  */
 export type AppPreviews = {
   on_since: string | null; on_by: string | null;

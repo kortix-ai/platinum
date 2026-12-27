@@ -41,7 +41,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
+import { DRAIN_MS, RestoreRefused, hasVolumes, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -70,6 +70,8 @@ export const TUNING = {
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
   buildMaxMs: 100 * 60_000,
   bootMaxMs: 10 * 60_000,
+  /** What an app is down without (waitsForRoom) is asked for again this often after that, for as long as it takes. */
+  roomMs: 60_000,
   /** The release command's wall time, after its VM is running. */
   releaseCmdMaxMs: 5 * 60_000,
   /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
@@ -611,6 +613,14 @@ type Failure = { code: DeployErrorCode; message: string; hint?: string | null; p
 type Look = { v: VmRow } | { v: VmRow; failed: Failure };
 
 /**
+ * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
+ * down, or has fewer than it should. So it waits for room as long as it takes. A deploy of anything else ends, and says
+ * why, while what was there serves. So does one with a volume, which can be what it waits for.
+ */
+const waitsForRoom = (d: DeploymentRow, app: AppRow): boolean =>
+  (d.status === 'live' || (!!d.restoreOf && !d.rollbackOf && d.restoreOf === app.currentDeploymentId)) && !hasVolumes(d, app);
+
+/**
  * One step of one VM: make it, see that it runs, ask it for its health path.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
@@ -623,11 +633,13 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     if (!v.sandboxId) {
       // No capacity for this long, or a volume that never closed: say so, rather than wait without end.
       const refused = (why: string): Look => ({ v, failed: { code: 'boot_failed', message: why, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } });
-      if (late() && c.d.errorMessage) return refused(c.d.errorMessage);
+      const waits = waitsForRoom(c.d, app);
+      if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
       try { sandboxId = await on.createVm(app, c.d, cfg, v); }
       catch (e) {
+        if (e instanceof NotYet && waits) throw late() ? new NotYet(e.message, Math.max(e.retryMs, TUNING.roomMs)) : e;
         if (e instanceof NotYet && late()) return refused(e.message);
         throw within(e, TUNING.bootMaxMs - spent());
       }

@@ -6,6 +6,8 @@
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.
+- `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
+  number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at

@@ -28,6 +28,7 @@ MARKERS = (
     "No alert has gone off.",
     "No recent data",
     "An open pull request gets one with its next push.",
+    "There is no monthly maximum.",
 )
 
 
