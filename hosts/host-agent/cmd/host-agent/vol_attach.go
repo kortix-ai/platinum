@@ -3024,10 +3024,12 @@ var volReaping sync.Map
 // behind other work) or moved to another host (restore_from_backup): killed
 // bare, its guest's last writes died with it, and its devices stayed open
 // with nothing left to close them. The commit freezes the guest, so it runs
-// off the heartbeat, once per sandbox however often the list repeats it.
-func volReapStaleVM(sandboxID string) {
+// off the heartbeat, once per sandbox however often the list repeats it. A
+// command can start or stop the sandbox under it: what it has then is not what
+// was reported, and is left alone with its volumes open.
+func volReapStaleVM(sandboxID string, reported reportedVM) {
 	if len(volSandboxMounts(sandboxID)) == 0 {
-		reapStaleVM(sandboxID)
+		reapStaleVM(sandboxID, reported)
 		return
 	}
 	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
@@ -3040,8 +3042,13 @@ func volReapStaleVM(sandboxID string) {
 		vmsMu.Unlock()
 		log.Printf("[host-agent] %s: committing its volumes before the stale reap", sandboxID)
 		volFinalCommit(sandboxID, alive)
-		volHoldForTeardown(sandboxID)
-		reapStaleVM(sandboxID)
+		if stillStale(sandboxID, reported) {
+			volHoldForTeardown(sandboxID)
+		}
+		if !stillStale(sandboxID, reported) || !reapStaleVM(sandboxID, reported) {
+			log.Printf("[host-agent] %s: booted or torn down during its stale reap; left as it is", sandboxID)
+			return
+		}
 		// Orphan: the head has moved on without this generation, so what is
 		// left merges like any side commit.
 		volCloseAll(sandboxID, true)

@@ -331,6 +331,10 @@ type vmEntry struct {
 	// vms[id].epoch still matches, otherwise a stale watchdog from the previous
 	// boot could reap the healthy replacement. Assigned from bootEpochCounter.
 	epoch uint64
+	// commands counts the boot and teardown commands that ended while this VM
+	// was up (holdBootAgainstStaleReap): a start can answer with the VM that is
+	// already running, which boots none. Guarded by vmsMu.
+	commands uint64
 	// bootReady flips true the first time the in-VM agent answers a probe for
 	// THIS boot (set by the create gate, the heartbeat, or the watchdog). A box
 	// that ever came up — including one later paused/snapshotted, which then
@@ -2479,7 +2483,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			casWarm.Enqueue(targets)
 		}
-		applyStaleList(resp.Stale)
+		applyStaleList(resp.Stale, sendInMap)
 		reaped := 0
 		for _, sid := range resp.ReapDisk {
 			// NEVER delete a jail dir we are actively working in.
@@ -2539,17 +2543,17 @@ func heartbeatLoop(ctx context.Context) {
 
 // ownedSandboxSnapshot is the set of sandboxes this host owns right now: every
 // VM in the vms map plus every VM held for re-adoption, sorted. inMap holds the
-// same ids for membership checks.
+// same ids, each with the VM it stands for.
 //
 // Held VMs are alive and this host owns them, so they must be advertised too.
 // Without them the control plane flips them to failed-start, releases their
 // capacity, and then hands them back as stale, which reaps the very VMs
 // recovery just spared. Deletion authority is unaffected: a genuinely deleted
 // sandbox is still returned as stale and still reaped.
-func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
+func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 	vmsMu.Lock()
 	owned = make([]string, 0, len(vms))
-	inMap = make(map[string]struct{}, len(vms))
+	inMap = make(map[string]reportedVM, len(vms))
 	for id := range vms {
 		// A warm-capture builder is no sandbox of the control plane's, and the
 		// beat's per-sandbox guest probes must not reach it while it is frozen
@@ -2558,15 +2562,15 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 			continue
 		}
 		owned = append(owned, id)
-		inMap[id] = struct{}{}
+		inMap[id] = reportedVMLocked(id)
 	}
 	vmsMu.Unlock()
-	for _, id := range pendingIDs() {
+	for id, p := range pendingSnapshot() {
 		if _, dup := inMap[id]; dup {
 			continue
 		}
 		owned = append(owned, id)
-		inMap[id] = struct{}{}
+		inMap[id] = reportedVM{pending: p}
 	}
 	sort.Strings(owned)
 	return owned, inMap
@@ -2575,7 +2579,7 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 // jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
 // in-memory vms map. The CP decides which of these are truly safe to delete
 // (vs e.g. stopped sandboxes that need their disk kept around for resume).
-func jailDirsNotInVMs(inMap map[string]struct{}) []string {
+func jailDirsNotInVMs(inMap map[string]reportedVM) []string {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
 		return nil
@@ -2603,12 +2607,17 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // reapStaleVM kills the CH for a sandbox the control plane no longer claims,
 // removes the vmEntry, and best-effort-cleans the on-disk vmdir. Used by the
 // heartbeat reconciliation path to drain orphans left over from races between
-// host-agent restarts and sandbox deletes.
-func reapStaleVM(sandboxID string) {
-	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
-	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
+// host-agent restarts and sandbox deletes. Only the VM the verdict was about
+// goes (reportedVM); false means the sandbox has moved on from it.
+func reapStaleVM(sandboxID string, reported reportedVM) bool {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
+	if reportedVMLocked(sandboxID) != reported {
+		vmsMu.Unlock()
+		return false
+	}
+	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
+	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
 	if ok {
 		untrackVM(sandboxID)
 	}
@@ -2628,7 +2637,7 @@ func reapStaleVM(sandboxID string) {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
 			}
-			return
+			return true
 		}
 		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
 		// missing map entry alone: if a CH still owns its api socket, make the
@@ -2638,15 +2647,15 @@ func reapStaleVM(sandboxID string) {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s live untracked CH not reclaimed: %v", sandboxID, err)
 			}
-			return
+			return true
 		}
-		return
+		return true
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
 	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
 		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry", sandboxID, survivors)
-		return
+		return true
 	}
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
 	// per-TAP egress jump+chain (in the right order — nft won't delete a
@@ -2685,6 +2694,7 @@ func reapStaleVM(sandboxID string) {
 	// deleted sandbox is handed to reapDisk within 30 minutes of its tombstone,
 	// so this leaks a jail dir for at most that long — bounded, and paid in disk
 	// rather than in someone's work.
+	return true
 }
 
 // Long-poll tuning for command pickup.

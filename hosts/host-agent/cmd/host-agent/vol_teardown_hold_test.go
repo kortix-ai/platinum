@@ -91,7 +91,7 @@ func TestStaleReapHoldsCommitsFromTheFinalCommitToTheClose(t *testing.T) {
 	volReportFn = func(context.Context, string, vold.MountReport) error { return nil }
 	t.Cleanup(func() { volReportFn = prevReport })
 
-	volReapStaleVM(sbx)
+	volReapStaleVM(sbx, reportedVM{})
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if _, running := volReaping.Load(sbx); !running && len(calls()) > 0 {
@@ -106,6 +106,40 @@ func TestStaleReapHoldsCommitsFromTheFinalCommitToTheClose(t *testing.T) {
 	commit, hold, closeAt := strings.Index(got, "commit"), strings.Index(got, "hold"), strings.Index(got, "close")
 	if commit < 0 || hold < 0 || closeAt < 0 || !(commit < hold && hold < closeAt) {
 		t.Fatalf("teardown calls %q: want the final commit, then a hold of the mount's commits, then its close", got)
+	}
+}
+
+// The commit takes time, and a start can bring another VM up under it: that one
+// keeps running, with its volumes open.
+func TestStaleReapLeavesAVMBootedDuringItsFinalCommit(t *testing.T) {
+	const sbx, mount = "sbx_teardown_moved", "vm_teardown_moved"
+	calls := recordingVold(t, sbx, mount)
+	volNoteSandbox(sbx)
+	t.Cleanup(func() {
+		if mark, ok := volKnownMark(sbx); ok {
+			volForget(sbx, mark)
+		}
+	})
+	track(t, sbx, &vmEntry{})
+	reported := beat()[sbx]
+	now := &vmEntry{}
+	track(t, sbx, now)
+	volReapStaleVM(sbx, reported)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, running := volReaping.Load(sbx); !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the reap did not finish; calls %v", calls())
+		}
+	}
+	if got := strings.Join(calls(), ","); got != "commit" {
+		t.Fatalf("calls %q; want the commit alone", got)
+	}
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	if vms[sbx] != now {
+		t.Fatal("the newer VM lost its entry")
 	}
 }
 
@@ -137,12 +171,12 @@ func TestStaleListSparesASandboxBeingTornDown(t *testing.T) {
 	reaped := withStaleReapRecorder(t)
 	const deleting = "sbx_stale_deleting"
 	release := holdBootAgainstStaleReap(deleting, time.Now().Add(time.Minute)) // what handle() takes for sandbox.delete
-	applyStaleList([]string{deleting})
+	applyStaleList([]string{deleting}, beat())
 	if len(*reaped) != 0 {
 		t.Fatalf("reaped %v under a delete in flight on this host", *reaped)
 	}
 	release()
-	applyStaleList([]string{deleting})
+	applyStaleList([]string{deleting}, beat())
 	if len(*reaped) != 1 {
 		t.Fatalf("reaped %v once the delete ended; the deferral must not become a cancel", *reaped)
 	}
