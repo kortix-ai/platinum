@@ -15,6 +15,7 @@
 .ob-skipped { color: var(--dx-orange); }
 html.pt-boot-light .ob-skipped { color: #a14e00; }
 
+.ob-uncounted { margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--dx-line); font-size: 12px; line-height: 18px; color: var(--dx-muted); }
 .ob-bars { display: flex; align-items: flex-end; gap: 2px; height: 52px; padding: 6px 12px 0; border-bottom: 1px solid var(--dx-line); transition: opacity 150ms ease; }
 .ob-bars[data-stale] { opacity: .55; }
 .ob-bars button { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; height: 100%; }

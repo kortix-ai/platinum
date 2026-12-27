@@ -15,6 +15,8 @@ export class GitHubError extends Error {
 // Thin fetch wrapper for api.github.com with a 10s timeout, or `signal` when that ends sooner. `token` is a JWT
 // (App auth) or an access token — both go in the Bearer header. `onResponse`
 // sees every answer's headers, 2xx or not (a caller tracking its rate limit).
+// A 2xx answer whose body breaks off, or is no JSON, reads as {}: a caller to
+// which "none" and "not said" differ looks for the fields a whole one has.
 export async function callGitHub(
   path: string, token: string, opts: { method?: string; body?: any; userAgent?: string; onResponse?: (h: Headers) => void; signal?: AbortSignal } = {},
 ): Promise<any> {

@@ -13,39 +13,47 @@ const template = (text: string): TemplateStringsArray => {
 /** state.ts byRows, in the names used here. */
 const BY_ROWS = '(COALESCE(rt.per_vm, false) AND EXISTS (SELECT 1 FROM app_vms w WHERE w.app_id = c.id AND w.deployment_id = c.current_deployment_id))';
 
+const ARCHIVED = 'EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = c.org_id)';
+
 /**
- * The apps that hold the name and have a VM, or a static site, to answer with. Two are enough to
+ * The apps that hold the name, first those with a VM, or a static site, to answer with (`serves`). Two are enough to
  * see that there is more than one, whatever each has: their VMs come after.
  *
  * by_rows: app_vms says what serves, as it does for an app with several VMs, and only for the release that is live.
  * An app with one has it on its own row (apps/vms.ts, WHO DECIDES), and so has one whose
  * live release has no row.
  *
- * Only an app whose VM is there counts: one that lost its VM keeps its row, and
- * must not make another's name ambiguous (sandboxProxy.ts queryAppRoute). A VM
- * stops when its org is archived; files have nothing to stop, so the route does.
+ * One with neither is here while it should have: a release of it is live, and its owner did not stop it. It lost its
+ * VM and is given another (apps/monitor.ts), and until then its addresses say so. It must not make another's name
+ * ambiguous (sandboxProxy.ts queryAppRoute). A VM stops when its org is archived; files have nothing to stop, so the
+ * route does.
+ *
+ * OFFSET 0 has Postgres work `serves` out once, not at each place that names it.
  */
 const claimants = (from: string, named: string): string => `
-  SELECT c.*, ${BY_ROWS} AS by_rows
-    FROM ${from}
-    LEFT JOIN app_runtime rt ON rt.app_id = c.id
-   WHERE ${named} AND c.deleted_at IS NULL
-     AND (EXISTS (SELECT 1 FROM sandboxes x WHERE x.org_id = c.org_id AND x.deleted_at IS NULL
-            AND x.id = ANY(CASE WHEN ${BY_ROWS} THEN ARRAY(SELECT y.sandbox_id FROM app_vms y WHERE y.app_id = c.id AND y.state = 'serving' AND y.deployment_id = c.current_deployment_id) ELSE ARRAY[c.current_sandbox_id] END))
-          OR (c.current_sandbox_id IS NULL AND EXISTS (SELECT 1 FROM app_deployments z WHERE z.id = c.current_deployment_id AND z.site_id IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = c.org_id)))
-   ORDER BY c.id LIMIT 2`;
+  SELECT * FROM (
+    SELECT c.*, ${BY_ROWS} AS by_rows,
+           (EXISTS (SELECT 1 FROM sandboxes x WHERE x.org_id = c.org_id AND x.deleted_at IS NULL
+              AND x.id = ANY(CASE WHEN ${BY_ROWS} THEN ARRAY(SELECT y.sandbox_id FROM app_vms y WHERE y.app_id = c.id AND y.state = 'serving' AND y.deployment_id = c.current_deployment_id) ELSE ARRAY[c.current_sandbox_id] END))
+            OR (c.current_sandbox_id IS NULL AND EXISTS (SELECT 1 FROM app_deployments z WHERE z.id = c.current_deployment_id AND z.site_id IS NOT NULL)
+                AND NOT ${ARCHIVED})) AS serves
+      FROM ${from}
+      LEFT JOIN app_runtime rt ON rt.app_id = c.id
+     WHERE ${named} AND c.deleted_at IS NULL
+    OFFSET 0) c
+   WHERE c.serves OR (c.current_deployment_id IS NOT NULL AND c.stopped_at IS NULL AND NOT ${ARCHIVED})
+   ORDER BY c.serves DESC, c.id LIMIT 2`;
 const BY_SLUG = claimants('apps c', 'lower(c.slug) = lower($name)');
 const BY_HOSTNAME = claimants('app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id', "cd.hostname = $name AND cd.status IN ('verified', 'active')");
 
-/** One row for each VM of them that serves, or for the static site. */
+/** One row for each VM of them that serves, or for the static site; without either, sbx_id and site_id are null. */
 const vmsOf = (apps: string): TemplateStringsArray => template(`
   SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
          s.internal_ip AS internal_ip, a.org_id AS org_id, s.created_by AS user_id,
          (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
          s.deleted_at AS deleted_at,
          -- The port of the release the VM runs: an edited app.port is the next one's.
-         COALESCE((d.config->>'port')::int, a.port) AS app_port,
+         COALESCE((d.config->>'port')::int, a.port) AS app_port, d.seq AS release,
          (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
          a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
          h.metadata->'edgeTls' AS edge_tls,
@@ -58,9 +66,9 @@ const vmsOf = (apps: string): TemplateStringsArray => template(`
     LEFT JOIN app_deployments d ON d.id = COALESCE(v.deployment_id, a.current_deployment_id)
     LEFT JOIN hosts h ON h.id = s.host_id
     LEFT JOIN bauth_organization o ON o.id = a.org_id
-   WHERE s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL)`);
+   WHERE s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL) OR NOT a.serves`);
 
 export const ROUTES_BY_SLUG = vmsOf(BY_SLUG);
 export const ROUTES_BY_HOSTNAME = vmsOf(BY_HOSTNAME);
 /** The org whose app answers on a custom domain: the one a certificate for it would be for. */
-export const ORG_BY_HOSTNAME = template(`SELECT a.org_id FROM (${BY_HOSTNAME}) a LIMIT 1`);
+export const ORG_BY_HOSTNAME = template(`SELECT a.org_id FROM (${BY_HOSTNAME}) a WHERE a.serves LIMIT 1`);
