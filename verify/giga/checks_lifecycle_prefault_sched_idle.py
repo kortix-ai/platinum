@@ -265,7 +265,7 @@ def _burst(ctx, browsers):
     return [(sid, None) for sid in g.parallel(BURST, lambda i: ctx.create(metadata={"giga_prefault_idle": str(i)})[0])]
 
 
-@check("lifecycle.prefault_sched_idle", "lifecycle", kind="correctness", cost="heavy", serial=True)
+@check("lifecycle.prefault_sched_idle", "lifecycle", kind="correctness", cost="light", serial=True)
 def prefault_sched_idle(ctx):
     """BURST restores at once: each one's uffd-prefault threads read SCHED_IDLE where the host's agent runs with
     PT_PREFAULT_SCHED_IDLE=1 and switched them, and never where it does not. Judged on the lane in both states: it does

@@ -34,9 +34,10 @@ globalThis.fetch = Object.assign(async (to: any, init?: any) => {
     return new Response(`${line('# service=git-upload-pack\n')}0000${line(`${sha} HEAD\0symref=HEAD:refs/heads/main\n`)}${line(`${sha} refs/heads/main\n`)}0000`);
   }
   if (host !== 'api.github.com') return real(to, init);
-  if (u.pathname === '/app' && ours(sent)) return Response.json({ events: ['push'] });
+  // It asks to set statuses, which this account has not accepted yet.
+  if (u.pathname === '/app' && ours(sent)) return Response.json({ events: ['push'], permissions: { contents: 'read', statuses: 'write' } });
   if (u.pathname === '/app/hook/config' && ours(sent)) return Response.json({ url: new URL('/v1/apps/github/webhook', process.env.PT_PUBLIC_API_URL ||= 'https://giga.test').href, content_type: 'json' });
-  if (u.pathname === `/repos/${REPO}/installation` && ours(sent)) return Response.json({ id: INSTALL, suspended_at: null });
+  if (u.pathname === `/repos/${REPO}/installation` && ours(sent)) return Response.json({ id: INSTALL, suspended_at: null, permissions: { contents: 'read' }, html_url: `https://github.com/settings/installations/${INSTALL}` });
   if (u.pathname === `/app/installations/${INSTALL}/access_tokens` && ours(sent)) return Response.json({ token: TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   if (u.pathname.startsWith(`/repos/${REPO}/commits/`) && sent === TOKEN) return Response.json({ commit: { message: 'giga' }, author: { login: 'giga' } });
   return Response.json({ message: 'Not Found' }, { status: 404 });
@@ -67,7 +68,8 @@ try:
             if made.get('templateId') or made['status'] in ('failed', 'cancelled'): break
             time.sleep(.5)
         seen['build'] = [bool(made.get('templateId')), made['status'], (made.get('error') or {}).get('code')]
-        seen['by_app'] = call('GET', '/v1/apps/' + app)[1]['git_webhook'].get('via_github_app')
+        said = call('GET', '/v1/apps/' + app)[1]
+        seen['by_app'], seen['access'] = said['git_webhook'].get('via_github_app'), said.get('github_access')
         seen['unsigned'] = deliver(secret='guessed')[0]
         seen['others'] = [deliver(full_name=token + '/other'), deliver(installation=1)]
         code, b = deliver()
@@ -81,7 +83,7 @@ finally:
 
 @check("apps.github_push", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_push(ctx):
-    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The build is started with the App's token, as long as GitHub mints them. The app says that the GitHub App is set up to send its pushes."""
+    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The build is started with the App's token, as long as GitHub mints them. The app says that the GitHub App is set up to send its pushes, and which permission the account has yet to accept, and where."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -91,6 +93,10 @@ def github_push(ctx):
     ctx.metrics["said_by_app"] = int(seen["by_app"] is True)
     if seen["by_app"] is not True:
         raise Fail(f"the GitHub App is set up to send the pushes, and git_webhook.via_github_app is {seen['by_app']}")
+    want = {"pushes": "yes", "commit_statuses": "no", "pull_requests": "no", "approve_url": "https://github.com/settings/installations/2000000000"}
+    ctx.metrics["access_said"] = sum((seen["access"] or {}).get(k) == v for k, v in want.items())
+    if seen["access"] != want:
+        raise Fail(f"github_access is {seen['access']}, want {want}")
     ctx.metrics["build_started"] = int(seen["build"][0])
     if not seen["build"][0]:
         raise Fail(f"the first release started no build with the App's token: status and error code {seen['build'][1:]}")
