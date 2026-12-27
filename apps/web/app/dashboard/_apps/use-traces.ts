@@ -55,6 +55,7 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
   const reads = useRef<AbortController>(null);
   const first = useRef(true);   // the list is that page and no more, so it is what was read last
   const [turn, setTurn] = useState(0);
+  const ask = () => setS((v) => ({ ...v, asking: true, further: false }));
   useEffect(() => {
     if (!q) { setS({ key, ...ASKING }); return; }
     const mine = (reads.current = new AbortController()), { signal } = mine;
@@ -82,7 +83,7 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
         if (!signal.aborted && goesOn()) setS((v) => ({ ...of(v), problem: problemOf(e), waiting: false, asking: false }));
       }
     })();
-    setS((v) => ({ ...v, asking: true, further: false }));
+    ask();
     return () => mine.abort();
   }, [key, turn]);
   const more = async () => {
@@ -100,6 +101,6 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
       ui.toast.error(`Could not show more requests: ${errText(e)}`);
     }
   };
-  return { ...(s.key === key ? s : { key, page: undefined, ...ASKING }), more, refresh: () => setTurn((n) => n + 1) };
+  return { ...(s.key === key ? s : { key, page: undefined, ...ASKING }), more, refresh: () => { ask(); setTurn((n) => n + 1); } };
 }
 export type Traced = ReturnType<typeof useTraces>;

@@ -233,7 +233,8 @@ test('nothing goes on under a list that is being read again by hand, and the new
   const again = held(), down = held();
   let n = 0;
   await open((p) => (p.cursor ? page([req(2)]) : [() => page([req(1)], { older: 'c1' }), () => again.promise, () => down.promise, () => page([req(4)], { older: 'c1' })][n++]()), async ({ list, press, rows, asked, button, polls }) => {
-    await press(/^Refresh the requests$/); assert.equal(button(/^Show more$/).disabled, true);
+    await act(async () => { button(/^Refresh the requests$/).click(); await null; button(/^Show more$/).click(); });   // one right after the other
+    assert.deepEqual([asked.length, button(/^Show more$/).disabled], [2, true]);
     await press(/^Show more$/); assert.equal(asked.length, 2);
     await again.answer(page([req(3)], { older: 'c1' }));
     assert.deepEqual([rows(), list().querySelector('.ap-rows').getAttribute('aria-busy')], [['GET /r3|200|300 ms'], 'false']);
@@ -289,7 +290,7 @@ test('no traces to speak of: a control plane without them, one that does not kno
 });
 
 test('a store that is down is asked again a few times, which is said at once, and then left to whoever wants it', async () => {
-  const down = () => { throw Object.assign(refused(503, 'telemetry_unavailable'), { retryAfter: 0.001 }); };
+  const down = () => { throw Object.assign(refused(503, 'telemetry_unavailable'), { retryAfter: 20 }); };
   let n = 0, ok = false;
   await open(() => { n++; return ok ? page([req(1)]) : down(); }, async ({ settle, list, press, rows, polls }) => {
     assert.match(list().textContent, /Not available right now\. Trying again…/);
