@@ -65,6 +65,7 @@ import { noteCreateRequest } from '../createStorm';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { bucketKey, claimMayFind, claimPooledSandbox, claimSlot, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
+import { APP_VM_KEY } from '../apps/charges';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -142,7 +143,7 @@ import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { allSnapshotLimitRefusal, countAllSnapshots, countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
-import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
+import { APP_LOG, resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
@@ -539,8 +540,10 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, ...s } = row as T & {
+  // gpuModel is what billing prices the GPUs by, a PCI id.
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, gpuModel: _gpuModel, ...s } = row as T & {
     envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
+    gpuModel?: string | null;
   };
   // The hard lifetime (ttl_seconds), when the row was read with it.
   const lifetime = Object.hasOwn(row as object, 'expiresAt') ? { expires_at: expiresAtJson(expiresAt) } : {};
@@ -820,9 +823,10 @@ const GPU_RAM_MAX_MB = 262144;
 // outside its country; residentialExitKey is the session an exit race gave it (and
 // residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
 // browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
-// is handed out (billingHold.ts): a caller's would buy unbilled compute.
+// is handed out (billingHold.ts): a caller's would buy unbilled compute. APP_VM_KEY is the app a
+// sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, ...rest } = m;
   return rest;
 }
 
@@ -2927,6 +2931,8 @@ const UNCARRIED_METADATA = new Set([
   'residentialProvider', 'residentialProviderMovedAt', 'residentialSession', 'residentialExitKey', 'residentialExitRaceUntil',
   // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
   'runner', 'runner_size', 'runner_image',
+  // Nor the app's VM: a copy of one is its caller's own sandbox.
+  APP_VM_KEY,
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -5348,7 +5354,9 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner;
+  /** The app this sandbox is made to be a VM of (apps/platform.ts makeVm; no request can set it). */
+  appId?: string };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -7890,8 +7898,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // ssh_keys are not stored here: the injection after boot takes them from
       // the request, and nothing reads them back from the row. Kept here they
       // also escaped the 16 KiB metadata cap, which ran before this merge.
+      const appId = c.get('appId');
       const sbxMetadata = {
         ...body.metadata,
+        ...(appId ? { [APP_VM_KEY]: appId } : {}),
         // Persisted so the policy can be REPLAYED byte-identically on every
         // later transition that hands the sandbox a fresh TAP (start, resume,
         // unarchive, host migration). Without this a stop→start silently
@@ -9965,10 +9975,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
+    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
+    if (resolved.path === APP_LOG) {
+      const { readAppLog, AppLogUnreadable } = await import('../apps/appLog');
+      try {
+        const end = await readAppLog(sbx.id, tail, 15000);
+        return c.json({ ...base, exists: !!end, lines: parseLogTail(end?.text ?? '', tail).lines, truncated: end?.truncated ?? false });
+      } catch (e: any) { return e instanceof AppLogUnreadable ? err(c, 502, 'guest_command_failed', e.message) : guestTransportError(c, e); }
+    }
     let r: Awaited<ReturnType<typeof execInvm>>;
     try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
     catch (e: any) { return guestTransportError(c, e); }
-    const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
     if (r.exit_code === LOG_MISSING_EXIT) {
       return c.json({ ...base, exists: false, lines: [], truncated: false });
     }

@@ -3206,6 +3206,29 @@
               }
             ],
             "description": "Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox."
+          },
+          "app": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "slug": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "slug"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days."
           }
         },
         "required": [
@@ -7358,6 +7381,45 @@
           "cap"
         ]
       },
+      "AppGithubAccess": {
+        "type": "object",
+        "description": "What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.",
+        "properties": {
+          "pushes": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say."
+          },
+          "commit_statuses": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App may set statuses on the repository's commits."
+          },
+          "pull_requests": {
+            "$ref": "#/components/schemas/GithubAllowed",
+            "description": "The GitHub App is set up to send the repository's pull requests here, and may comment on them."
+          },
+          "approve_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting."
+          }
+        },
+        "required": [
+          "pushes",
+          "commit_statuses",
+          "pull_requests",
+          "approve_url"
+        ]
+      },
+      "GithubAllowed": {
+        "type": "string",
+        "enum": [
+          "yes",
+          "no",
+          "unknown"
+        ]
+      },
       "OidcTrust": {
         "type": "object",
         "properties": {
@@ -10873,6 +10935,69 @@
         }
       }
     },
+    "/v1/apps/{id}": {
+      "get": {
+        "operationId": "getV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string",
+                      "description": "Its name in its URL."
+                    },
+                    "github_access": {
+                      "$ref": "#/components/schemas/AppGithubAccess",
+                      "description": "Absent for an app that is not built from a repository on GitHub."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "slug"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/logs": {
       "get": {
         "operationId": "getV1AppsIdLogs",
@@ -10911,6 +11036,10 @@
                     "logs": {
                       "type": "string"
                     },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "The app printed more than this: earlier lines, or part of the first."
+                    },
                     "exit_code": {
                       "type": "integer"
                     },
@@ -10925,6 +11054,7 @@
                   },
                   "required": [
                     "logs",
+                    "truncated",
                     "vm",
                     "other_vms"
                   ]
@@ -11088,6 +11218,10 @@
                     "logs": {
                       "type": "string"
                     },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "The app printed more than this: earlier lines, or part of the first."
+                    },
                     "exit_code": {
                       "type": "integer"
                     },
@@ -11102,6 +11236,7 @@
                   },
                   "required": [
                     "logs",
+                    "truncated",
                     "vm",
                     "other_vms"
                   ]
@@ -11265,7 +11400,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+              "description": "Comma-separated. `app`: each event names the app its sandbox is a VM of (`app`). `browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
             }
           },
           {

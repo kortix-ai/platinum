@@ -5,11 +5,18 @@ A create gets whole devices on the host under test; two sandboxes get different
 cards; a CUDA kernel computes the right answer on each card and on all at once;
 what cannot work is refused by name; stop/start gives the GPU back and claims
 one again with the disk intact; a CUDA program of the next tenant finds none of
-the last one's memory; an agent restart and a kill -9 of the hypervisor neither
-leak nor double-assign a device; GPU time is in usage.
+the last one's memory, and the host scrubbed every card in between; a gpu_type
+is honoured, kept and refused by name; PyTorch multiplies on every card as on
+the CPU; an agent restart and a kill -9 of the hypervisor neither leak nor
+double-assign a device; GPU time, and its price, are in usage; the
+organization's GPU limit holds.
 
 An HTTP error, an API error, a missing exit code or an empty answer is a
-failure. INCONCLUSIVE and SKIPPED are never a pass.
+failure. INCONCLUSIVE and SKIPPED are never a pass. NOT HERE is a feature this
+control plane or host does not have (or a price nobody set): it fails nothing,
+--strict neither, and the result line names it. Only a bare "RESULT: PASSED"
+means that everything was proven, and it needs --drill-quarantine. A feature that is there and
+answers in a shape this script does not know is a failure, never NOT HERE.
 
 Required:
   PT_API_URL    the control plane
@@ -18,12 +25,24 @@ Required:
 Optional:
   PT_GPU_HOST   a command prefix that runs a shell string as root on the GPU host
                 ("ssh root@gpu-1", or "bash -c" on the host itself). Without it
-                placement, the agent restart and the kill -9 are skipped.
+                placement, the scrub's receipts, the agent restart and the kill
+                -9 are skipped. So are the receipts when the host runs a
+                PT_GPU_SCRUB_CMD: the agent keeps nothing of what it says.
+  PT_ADMIN_TOKEN  the admin token, only for --drill-quarantine: it reads the
+                state of the host's cards.
+  PT_GPU_PYTORCH_TPL   the template of the PyTorch step (cuda-pytorch). Named
+                here it must exist; the default one may be missing.
   PT_GPU_CPU / PT_GPU_RAM_MB / PT_GPU_DISK_GB   sandbox size (4 / 16384 / 40)
 
 Every GPU the control plane has must be idle: the script takes them all.
+The organization's GPU limit (maxTotalGpus) must be at least that many, and
+exactly that many for the limit step to be complete. It is only read: this script
+changes no setting of the control plane.
 --strict, to qualify a host: a skipped step fails the run too. Needs PT_GPU_HOST
 and two GPUs.
+--drill-quarantine: makes the scrub of one card fail, and expects that card out
+of service and the others in it. A run without it says so in the result. Restarts the host agent twice. Needs
+PT_GPU_HOST and PT_ADMIN_TOKEN.
 
 Exit: 0 all passed, 1 something failed or is inconclusive (or skipped, with
 --strict), 2 the run could not start or had to stop early.
@@ -32,12 +51,24 @@ import array, hashlib, json, os, re, secrets, shlex, signal, subprocess, sys, th
 import urllib.error, urllib.request
 
 POLL = 2.0
+SIGNALS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
+MOST_GPUS = 8          # that one create may ask for
 SETTLE = 40.0          # two heartbeats: what the control plane says after a host event
 USAGE_WINDOW = 180.0   # usage is written once a minute
 SANDBOX_ID = re.compile(r"^sbx_[0-9A-Za-z]{20,40}$")
 BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 UUID = re.compile(r"^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 FAILED_STATES = {"failed-start", "deleted", "lost"}
+# Percent of the memory.total that nvidia-smi gives for a card that a scrub must reach. It
+# never is all: the driver and CUDA keep some for themselves. The agent allows 1 GiB of
+# what CUDA counts, checks the scrub image's version and that all it wrote read back, as
+# written and then as zeros, and writes a receipt only when all of that holds.
+SCRUB_COVERAGE = 90
+# journalctl -o short-unix, and in it the line of the host agent (gpu_scrub_vm.go) for one card cleared.
+JOURNAL = re.compile(r"^(\d+\.\d+) \S+ [^\s\[]+\[\d+\]: (?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d+)? )?(.*)$")
+# More may follow the UUID, in its brackets or after them: a later agent can add to the line, never take from it.
+RECEIPT = re.compile(r"^\[gpu\] (\S+) memory cleared: (\d+) of (\d+) MiB written and read back in \d+ ms \((GPU-[0-9a-f-]{36})(?:[ ,;][^()]*)?\)(?:[ ,;].*)?$")
+MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../apps/api/src/gpuModels.ts")
 
 
 class Bad(Exception):
@@ -199,6 +230,30 @@ for _ in range(150):
 else: raise SystemExit("no answer in 75 s: " + out)
 '''
 
+# A program that may outlast one exec (importing torch from a cold disk does):
+# started here, its exit code and output fetched later.
+JOB = r'''
+import os, subprocess, sys
+for f in ("/root/job.rc", "/root/job.out"):
+    if os.path.exists(f): os.remove(f)
+subprocess.Popen(["sh", "-c", 'python3 -c "$0" "$@" >/root/job.out 2>&1; echo $? >/root/job.rc', *sys.argv[1:]],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+'''
+
+# Small whole numbers, whose float32 products and sums are exact: the CPU and
+# every GPU must agree to the bit.
+TORCH = r'''
+import hashlib, json, sys, torch
+g = torch.Generator().manual_seed(int(sys.argv[1]))
+a, b = (torch.randint(-8, 8, (512, 512), generator=g).float() for _ in range(2))
+dig = lambda t: hashlib.sha256(repr(t.cpu().long().flatten().tolist()).encode()).hexdigest()
+out = {"torch": torch.__version__, "cuda": torch.version.cuda, "available": torch.cuda.is_available(), "count": torch.cuda.device_count(), "cpu": dig(a @ b), "cards": []}
+for i in range(out["count"]):
+    p = a.to(f"cuda:{i}") @ b.to(f"cuda:{i}")
+    out["cards"].append({"device": str(p.device), "name": torch.cuda.get_device_name(i), "product": dig(p)})
+print(json.dumps(out))
+'''
+
 # ── what runs on the host, as root ──────────────────────────────────────────
 
 # The hypervisor of ONE sandbox, found by its command line: the exact socket path
@@ -246,6 +301,91 @@ print(json.dumps(v[0]))
 '''
 
 
+# What clears a card's memory here, and the time by the host's clock. The running
+# agent itself is read: its environment, not a file it may not have loaded yet,
+# and whether its program has the scrub VM at all.
+SCRUB = r'''
+import json, os, subprocess, time
+root = os.environ.get("PT_ROOT", "")
+pid = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "platinum-host-agent"], capture_output=True, text=True, check=True).stdout.strip()
+with open(f"{root}/proc/{pid}/environ") as f: env = dict(v.split("=", 1) for v in f.read().split("\0") if "=" in v)
+with open(f"{root}/proc/{pid}/exe", "rb") as f: builtin = b"gpu-scrub" in f.read()
+print(json.dumps({"now": time.time(), "command": env.get("PT_GPU_SCRUB_CMD", ""), "builtin": builtin}))
+'''
+
+# Makes the scrub of one card fail ("break"), and undoes that ("mend", which can
+# run any number of times). An operator's command still clears every other card;
+# the agent's own scrub VM is not a command, so with it they are not cleared until
+# "mend", whose restart clears every idle card again. The setting
+# is a drop-in under /run, so host.env is not touched and a reboot forgets it;
+# the script itself is not there because /run is often mounted noexec. A file that
+# is already there stops "break" before it changes anything. Each new file names
+# the run that made it, and appears whole or not at all; "mend" takes only those.
+# The script is the first to come and the last to go: without it nothing is changed.
+DRILL = r'''
+import os, shlex, subprocess, sys
+root = os.environ.get("PT_ROOT", "")
+cmd, var, unit = "/usr/local/sbin/pt-gpu-scrub-drill", "/run/pt-gpu-drill.env", "/run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf"
+def ctl(*a): return subprocess.run(["systemctl", *a], capture_output=True, text=True, check=True).stdout.strip()
+op, tag = sys.argv[1], sys.argv[2]
+mark = f"# {tag}\n"
+def write(path, text, mode):
+    os.makedirs(os.path.dirname(root + path), exist_ok=True)
+    new = f"{root}{path}.{tag}"
+    with open(new, "w") as f: f.write(text)
+    os.chmod(new, mode)
+    try: os.link(new, root + path)   # unlike a rename, never over another file
+    finally: os.remove(new)
+def ours(path):
+    try:
+        with open(root + path) as f: return mark in f.readlines()
+    except FileNotFoundError: return False
+if op == "break":
+    with open(f"{root}/proc/{ctl('show', '-p', 'MainPID', '--value', 'platinum-host-agent')}/environ") as f:
+        real = dict(v.split("=", 1) for v in f.read().split("\0") if "=" in v).get("PT_GPU_SCRUB_CMD", "")
+    there = [f for f in (cmd, var, unit) if os.path.lexists(root + f)]
+    if real == cmd or there: raise SystemExit(f"an earlier drill was not undone (DEPLOY.md, GPU support): {' '.join(there) or real}")
+    write(cmd, f"#!/bin/sh\n{mark}if [ \"$1\" = {shlex.quote(sys.argv[3])} ]; then echo 'quarantine drill'; exit 1; fi\n" + (f"exec {shlex.quote(real)} \"$@\"\n" if real else "exit 0\n"), 0o755)
+    write(var, f"{mark}PT_GPU_SCRUB_CMD={cmd}\n", 0o600)
+    write(unit, f"{mark}[Service]\nEnvironmentFile={var}\n", 0o644)
+elif not ours(cmd):
+    raise SystemExit(0)
+else:
+    for f in (unit, var):
+        if ours(f): os.remove(root + f)
+ctl("daemon-reload"); ctl("restart", "platinum-host-agent")
+if op == "mend": os.remove(root + cmd)
+'''
+
+
+def gpu_names():
+    """{PCI id: its gpu_type name}, from the control plane's own table."""
+    try:
+        with open(MODELS) as f:
+            rows = re.findall(r"^  \['([a-z0-9-]+)', \[([^\]]*)\]\]", f.read(), re.M)
+    except OSError as e:
+        raise Bad(f"the table of gpu_type names: {e}")
+    names = {i: name for name, ids in rows for i in re.findall(r"[0-9a-f]{4}:[0-9a-f]{4}", ids)}
+    if not names:
+        raise Bad(f"no gpu_type names in {MODELS}")
+    return names
+
+
+def number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def receipts(journal, since, until):
+    """{PCI address: (MiB cleared, MiB of the card, its UUID)} of the scrubs between two moments of the host's clock."""
+    out = {}
+    for line in journal.splitlines():
+        at = JOURNAL.match(line)
+        r = at and since <= float(at[1]) <= until and RECEIPT.match(at[2])
+        if r:
+            out[r[1]] = (int(r[2]), int(r[3]), r[4])
+    return out
+
+
 def lcg_digest(seed, rounds, n=1 << 20):
     """sha256 of what the lcg kernel must write, from its closed form."""
     a, c, m = 1, 0, (1 << 32) - 1
@@ -261,27 +401,46 @@ def lcg_digest(seed, rounds, n=1 << 20):
 
 
 class Run:
-    def __init__(self, env, strict):
+    def __init__(self, env, strict, drill=False):
         self.url, self.key, self.tpl = env["PT_API_URL"].rstrip("/"), env["PT_API_KEY"], env["PT_GPU_TPL"]
         self.host = shlex.split(env.get("PT_GPU_HOST", ""))
         self.shape = {"cpu": int(env.get("PT_GPU_CPU", 4)), "ram_mb": int(env.get("PT_GPU_RAM_MB", 16384)),
                       "disk_gb": int(env.get("PT_GPU_DISK_GB", 40))}
-        self.strict = strict
+        self.admin, self.torch = env.get("PT_ADMIN_TOKEN", ""), env.get("PT_GPU_PYTORCH_TPL", "")
+        self.strict, self.drill = strict, drill
         self.tag = "gpu-e2e-" + secrets.token_hex(6)
         self.names = 0
         self.lost = {}       # idempotency key → body, of each create whose id is not known (yet)
         self.made = []       # the ids its own creates answered with: nothing else is ever stopped, killed or deleted
-        self.ever = set()    # the same, deleted ones too
+        self.known = {}      # idempotency key → id, of each create whose id was ever known, deleted ones too
         self.a = self.nvidia = None
         self.devices, self.cards = set(), set()   # every GPU of the host: PCI addresses, UUIDs
+        self.models = set()  # the PCI ids of all of them
         self.card, self.pid = set(), None
-        self.n = {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0, "SKIPPED": 0}
+        self.undo = {}       # what → how, of each change to the host that must not outlive the run
+        self.began = time.time()
+        self.n = {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0, "SKIPPED": 0, "NOT HERE": 0}
+        self.absent = []
+        self.stopping = False   # an interrupt was raised, or none may be any more
+        self.memory = {}   # card → MiB, by nvidia-smi in a guest
 
     # ── reporting
+    def clean(self, text):
+        """Whatever a server or a program echoed, no token of ours is printed."""
+        for t in (self.key.strip(), self.admin.strip()):
+            text = text.replace(t, "***") if len(t) > 7 else text   # a shorter one is no token, and would garble the words
+        return text
+
     def say(self, kind, what):
         self.n[kind] += 1
+        what = self.clean(what)
         mark = {"PASS": "\033[32m✓\033[0m", "FAIL": "\033[31m✗\033[0m"}.get(kind, f"\033[33m- {kind}:\033[0m")
         print(f"  {mark} {what}", flush=True)
+
+    def not_here(self, feature, why):
+        """A feature that does not exist here, or is switched off. Never for one that exists and could not be tested."""
+        self.absent.append(feature)
+        self.say("NOT HERE", f"{feature}: {why}")
 
     def check(self, what, good, got=""):
         self.say("PASS" if good is True else "FAIL", what + ("" if good is True or got == "" else f" (got {got})"))
@@ -294,6 +453,7 @@ class Run:
             return fn(*a)
         except Bad as e:
             self.say("FAIL", str(e))
+            self.put_back()
             for sid in [s for s in self.made if s != self.a]:   # it would keep its GPUs from the steps that follow
                 try:
                     self.remove(sid)
@@ -305,9 +465,24 @@ class Run:
                 except Bad as e:
                     self.say("FAIL", str(e))
 
+    def put_back(self):
+        """Undo what is still changed. What fails stays in the list, and cleanup() tries it again."""
+        for what, fn in list(self.undo.items()):
+            try:
+                fn()
+                del self.undo[what]
+                print(f"    put back: {what}")
+            except Bad as e:
+                self.say("FAIL", f"could not put back {what}: {e}")
+
     # ── the API
-    def api(self, method, path, body=None, timeout=120, headers={}):
-        """(status, JSON object). Never raises: no answer at all is status 0."""
+    def api(self, *a, **k):
+        """(status, JSON object), as call(). An answer that is no object is none at all."""
+        code, v = self.call(*a, **k)
+        return (code, v) if isinstance(v, dict) else (code if code >= 400 else 0, {"error": f"not a JSON object: {str(v)[:120]}"})
+
+    def call(self, method, path, body=None, timeout=120, headers={}):
+        """(status, JSON of whatever type it is). Never raises: no answer at all is status 0."""
         req = urllib.request.Request(self.url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                      headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
                                               "User-Agent": "platinum-gpu-e2e", **headers})
@@ -317,19 +492,44 @@ class Run:
         except urllib.error.HTTPError as e:
             code, raw = e.code, e.read()
         except Exception as e:
-            return 0, {"error": f"no answer: {e}"}
+            return 0, {"error": self.clean(f"no answer: {e}")}
+        raw = self.clean(raw.decode("utf-8", "replace"))   # here, before a message cuts a token in two
         try:
-            v = json.loads(raw or b"{}")
+            v = json.loads(raw or "{}")
         except ValueError:
-            v = {"error": "not JSON: " + raw[:120].decode("utf-8", "replace")}
+            v = {"error": "not JSON: " + raw[:120]}
             code = code if code >= 400 else 0
-        return code, v if isinstance(v, dict) else {"list": v}
+        return code, v
 
     def good(self, method, path, body=None, want=(200, 201, 202), timeout=120):
         code, b = self.api(method, path, body, timeout)
         if code not in want:
             raise Bad(f"{method} {path.split('?')[0]} → HTTP {code}: {str(b)[:300]}")
         return b
+
+    def rows(self, path, *fields, admin=False):
+        """The objects of an answer that must be a JSON array, each with these fields as strings."""
+        code, rows = self.call("GET", path, headers={"Authorization": f"Bearer {self.admin}"} if admin else {})
+        if code != 200:
+            raise Bad(f"GET {path} → HTTP {code or 'no answer'}" + ("" if admin else f": {str(rows)[:300]}"))
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and all(isinstance(r.get(f), str) for f in fields) for r in rows):
+            raise Bad(f"{path} is not a JSON array of objects with {', '.join(fields)}")
+        return rows
+
+    def limit(self):
+        """The organization's GPUs in use and its limit (None: no limit), or None on a control plane without one."""
+        pool = self.good("GET", "/v1/auth/orgs/quota").get("pool")
+        def entry(k):
+            g = pool.get(k)
+            used, cap = (g.get("used"), g.get("cap", 0)) if isinstance(g, dict) else (None, 0)
+            if type(used) is not int or used < 0 or not (cap is None or type(cap) is int and cap > 0):
+                raise Bad(f"/v1/auth/orgs/quota: pool.{k} is {g!r}")
+            return used, cap
+        if not isinstance(pool, dict):
+            raise Bad(f"/v1/auth/orgs/quota has no pool: {pool!r}")
+        for k in ("cpu", "ramMb", "diskGb"):   # every control plane has these: without them it is no pool, not one without GPUs
+            entry(k)
+        return entry("gpus") if "gpus" in pool else None
 
     def poll(self, what, seconds, fn):
         """fn() until it answers something, or Bad. Three failed calls in a row end it too."""
@@ -383,12 +583,12 @@ class Run:
         self.check(f"{free} of {self.total} GPUs are free", True)
 
     # ── sandboxes
-    def ask(self, gpus, ttl):
+    def ask(self, gpus, ttl, **more):
         """One create: (status, answer, its id or None)."""
         self.names += 1
         key = f"{self.tag}-{self.names}-{secrets.token_hex(8)}"
         # Kept before it is sent, so that an interrupt cannot lose it.
-        self.lost[key] = {"template": self.tpl, "name": f"{self.tag}-{self.names}", "gpus": gpus, "ttl_seconds": ttl, **self.shape}
+        self.lost[key] = {"template": self.tpl, "name": f"{self.tag}-{self.names}", "gpus": gpus, "ttl_seconds": ttl, **self.shape, **more}
         code, b, sid = self.send(key)
         refused = isinstance(b.get("code"), str) and (400 <= code < 500 or (code, b["code"]) == (503, "capacity"))
         if refused:   # the API itself said no: nothing was made
@@ -404,14 +604,23 @@ class Run:
         at, row = self.api("GET", f"/v1/sandboxes/{sid}")
         if at != 200 or row.get("id") != sid or row.get("name") != self.lost[key]["name"]:
             return code, b, None
-        del self.lost[key]
-        self.ever.add(sid)
+        # An interrupt can fall between any two of these lines: the key goes last, when all else knows the sandbox.
+        self.known[key] = sid
         if sid not in self.made:
             self.made.append(sid)
+        del self.lost[key]
         return code, b, sid
 
     def recover(self, key):
-        """Delete what a create made whose answer was lost."""
+        """Delete what a create made whose answer was lost. Its id may be known all the same, and the sandbox deleted
+        already: then nothing is asked for again, which would make another, and a second delete does no harm."""
+        sid = self.known.get(key)
+        if sid:
+            if sid not in self.made:
+                self.made.append(sid)
+            self.remove(sid)
+            del self.lost[key]
+            return
         sid = self.send(key)[2]
         if sid:
             print(f"    {sid} is what a lost create had made, or its repeat: deleting it")
@@ -420,18 +629,18 @@ class Run:
     def copy_of_ours(self, row):
         """Says it is a copy of a sandbox of this run. Only good enough to tell a person."""
         meta = row.get("metadata")
-        return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.ever for k in ("clonedFrom", "forkedFrom"))
+        return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.known.values() for k in ("clonedFrom", "forkedFrom"))
 
-    def create(self, gpus):
-        """A running sandbox whose driver is ready, on the host under test."""
+    def create(self, gpus, marker=False, **more):
+        """A running sandbox whose driver is ready, on the host under test. `marker`: the guest must say so itself."""
         # No server-side wait: it is capped at 60 s, and a proxy may cut it before the id is known.
         t0 = time.time()
-        code, b, sid = self.ask(gpus, 7200)
+        code, b, sid = self.ask(gpus, 7200, **more)
         if not sid:
-            raise Bad(f"create with {gpus} GPU(s) → HTTP {code}, id {b.get('id')!r}: {str(b)[:300]}")
+            raise Bad(f"create with {gpus} GPU(s) {more or ''} → HTTP {code}, id {b.get('id')!r}: {str(b)[:300]}")
         self.wait_state(sid, "running")
         t1 = time.time()
-        self.ready(sid)
+        self.ready(sid, marker)
         self.check(f"{sid} with {gpus} GPU(s): running after {t1 - t0:.0f} s, driver ready {time.time() - t1:.0f} s later", True)
         return sid
 
@@ -471,8 +680,21 @@ class Run:
         except ValueError:
             raise Bad(f"the guest program answered {out[:200]!r}")
 
-    def ready(self, sid):
-        """pt-init says "ok" or what is wrong. A template built before it did says nothing: then nvidia-smi is asked."""
+    def job(self, sid, code, *args, seconds=600):
+        """The last line that a long guest program prints, as JSON."""
+        self.py(sid, JOB, code, *args)
+        rc = self.poll("the guest program's end", seconds, lambda: self.exec(sid, ["sh", "-c", "cat /root/job.rc 2>/dev/null || true"]).strip())
+        out = self.exec(sid, ["cat", "/root/job.out"]).strip()
+        if rc != "0":
+            raise Bad(f"the guest program exited {rc}: {out[-600:]}")
+        try:
+            return json.loads(out.splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Bad(f"the guest program answered {out[-200:]!r}")
+
+    def ready(self, sid, marker=False):
+        """pt-init says "ok" or what is wrong. A template built before it did says nothing: then nvidia-smi is asked,
+        unless the marker is required."""
         t0 = time.time()
         if self.nvidia is None:
             self.nvidia = "10de:" in self.py(sid, SEE)
@@ -485,16 +707,16 @@ class Run:
                 raise Failed(f"{sid}: the guest says its GPU is not usable: {s[:300]}")
             if s == "ok":
                 return True
-            if time.time() - t0 < 90:
+            if marker or time.time() - t0 < 90:
                 return False
             self.smi(sid)   # raises when it does not work
             print("    note: no /dev/pt-gpu in the guest; the template was built by an older host")
             return True
-        self.poll("the guest's NVIDIA driver", 240, look)
+        self.poll("ok in the guest's /dev/pt-gpu", 240, look)
 
     # ── the host
-    def on_host(self, script, *args, timeout=120):
-        cmd = script if not args else "python3 -c " + " ".join(shlex.quote(str(a)) for a in (script, *args))
+    def on_host(self, cmd, timeout=120):
+        """A shell command."""
         try:
             r = subprocess.run([*self.host, cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -505,10 +727,7 @@ class Run:
 
     def vmm(self, sid, op="find", *args):
         self.mine(sid)
-        try:
-            return json.loads(self.on_host(VMM, sid, op, *args))
-        except ValueError as e:
-            raise Bad(f"on the host: {e}")
+        return self.on_host_json(VMM, sid, op, *args)
 
     def placed(self, sid, gpus):
         """Its hypervisor runs on the host under test and names that many devices."""
@@ -516,6 +735,20 @@ class Run:
         good = len(v["gpus"]) == len(set(v["gpus"])) == gpus and all(BDF.match(x) for x in v["gpus"])
         self.check(f"it runs on the host under test, pid {v['pid']}, with {' '.join(v['gpus'])}", good, v)
         return v
+
+    def on_host_py(self, script, *args):
+        """A Python program, with or without arguments."""
+        return self.on_host("python3 -c " + " ".join(shlex.quote(str(a)) for a in (script, *args)))
+
+    def on_host_json(self, script, *args):
+        out = self.on_host_py(script, *args)
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise Bad(f"on the host: answered {out[:200]!r}")
+
+    def agent_up(self):
+        self.poll("the host agent up again", 120, lambda: self.on_host("systemctl is-active platinum-host-agent || true") == "active")
 
     # ── GPU checks in a guest
     def smi(self, sid):
@@ -530,6 +763,7 @@ class Run:
         got = self.smi(sid)
         for u, (name, mib, drv) in got.items():
             print(f"    {u}  {name}  {mib} MiB  driver {drv}")
+            self.memory[u] = mib
         self.check(f"nvidia-smi shows {gpus} GPU(s)", len(got) == gpus, len(got))
         return set(got)
 
@@ -560,9 +794,14 @@ class Run:
         return u
 
     def refused(self, gpus):
+        # The organization's limit is asked first: with as many GPUs as the host has, that is the answer.
+        used, cap = self.limit() or (0, None)
         code, b, extra = self.ask(gpus, 600)
         got = (code, b.get("code"), b.get("resource"))
-        self.check("one more GPU than is free → 503, code capacity, resource gpu", got == (503, "capacity", "gpu") and not b.get("id"), got)
+        if cap is not None and used + gpus > cap:
+            self.check(f"one GPU over the organization's limit of {cap} → 429, code pool_exceeded, resource gpus", got == (429, "pool_exceeded", "gpus") and not b.get("id"), got)
+        else:
+            self.check("one more GPU than is free → 503, code capacity, resource gpu", got == (503, "capacity", "gpu") and not b.get("id"), got)
         if extra:
             self.remove(extra)
 
@@ -575,6 +814,12 @@ class Run:
         print(f"    {free} of {self.total} GPUs free")
         if self.total < 1 or free != self.total:
             raise Abort("every GPU must be idle, and there must be one")
+        try:
+            used, cap = self.limit() or (0, None)
+        except Bad as e:
+            raise Abort(str(e))
+        if cap is not None and cap - used < self.total:
+            raise Abort(f"the organization uses {used} of the {cap} GPUs it may have, and this needs {self.total}: set its maxTotalGpus to {self.total} (DEPLOY.md, GPU support)")
         if self.host:
             try:
                 uid, active = self.on_host("id -u; systemctl is-active platinum-host-agent").split()
@@ -584,6 +829,8 @@ class Run:
                 raise Abort(f"PT_GPU_HOST must be root on a host whose agent runs (uid {uid}, agent {active})")
         elif self.strict:
             raise Abort("--strict needs PT_GPU_HOST")
+        if self.drill and not (self.host and self.admin):
+            raise Abort("--drill-quarantine needs PT_GPU_HOST and PT_ADMIN_TOKEN")
         if self.strict and self.total < 2:
             raise Abort("--strict needs two GPUs")
         self.check("the control plane counts idle GPUs, and the host answers" if self.host else "the control plane counts idle GPUs", True)
@@ -655,6 +902,7 @@ class Run:
             self.devices = self.devices or got
             self.check(f"{when} another sandbox gets every GPU of the host (PCI address)",
                        len(got) == self.total and got == self.devices and got >= set(self.pid["gpus"]), (got, self.devices, self.pid))
+        self.models = self.models or set(self.py(sid, SEE).split())
         u = self.works(sid, self.total)
         if self.nvidia:
             self.cards = self.cards or u
@@ -711,9 +959,11 @@ class Run:
         nonce = secrets.token_hex(16)
         ok = written(self.py_json(t1, HOLD, CUDA, "hold", nonce)) and ok
         self.exec(t1, "kill -0 $(cat /root/hold.pid)")
+        scrub = self.on_host_json(SCRUB) if self.host else None
         self.remove(t1)
         self.wait_free(self.total)
         t2 = self.create(self.total)
+        self.scrubbed(scrub)
         rows = self.py_json(t2, CUDA, "scan", nonce)
         found = sum(r["marked"] for r in rows)
         if found:
@@ -730,6 +980,88 @@ class Run:
         self.remove(t2)
         self.wait_free(self.total)
 
+    def scrubbed(self, scrub):
+        """The host cleared every card after `scrub` was taken (tenant A still had them) and before now (B has them).
+        That B finds nothing does not prove it: the driver may have cleared what B can see."""
+        if not scrub:
+            return self.say("SKIPPED", "the scrub's receipts: PT_GPU_HOST is not set")
+        if scrub["command"]:
+            return self.say("SKIPPED", f"the scrub's receipts: PT_GPU_SCRUB_CMD={scrub['command']} runs in place of the agent's own scrub, and the agent keeps nothing of what it says")
+        if not scrub["builtin"]:
+            return self.not_here("the memory scrub between tenants", "this host agent has none, and PT_GPU_SCRUB_CMD is not set")
+        got = receipts(self.on_host(f"journalctl -u platinum-host-agent -o short-unix --no-pager --since @{int(scrub['now'])}"),
+                       scrub["now"], self.on_host_json(SCRUB)["now"])
+        self.check(f"the agent's journal has a receipt for each of the {self.total} GPUs between tenant A and tenant B",
+                   len(got) == self.total and set(got) == self.devices and {u for _, _, u in got.values()} == self.cards, got or "none")
+        size = {u: self.memory.get(u, 0) for _, _, u in got.values()}   # not the receipt's own total: that would prove itself
+        self.check(f"each says that at least {SCRUB_COVERAGE}% of the memory nvidia-smi shows was cleared",
+                   bool(got) and all(0 < n <= of and SCRUB_COVERAGE * size[u] <= 100 * n <= 100 * size[u] for n, of, u in got.values()), (got, size))
+
+    def gpu_type(self):
+        """The card by name and by PCI id: placed, kept over a stop and a start. What no host has: refused."""
+        if not self.models:
+            raise Bad("the GPUs' PCI ids are not known: no sandbox had every GPU")
+        names = gpu_names()
+        code, b, extra = self.ask(1, 600, gpu_type="no-such-gpu")
+        valid = b.get("valid_gpu_types")
+        self.check("gpu_type no-such-gpu → 400 gpu_type_unavailable, with the types there are",
+                   (code, b.get("code")) == (400, "gpu_type_unavailable") and not extra and isinstance(valid, list), (code, b))
+        if extra:
+            self.remove(extra)
+        if len(self.models) > 1:
+            return self.say("SKIPPED", f"a create with a gpu_type: this host mixes {' '.join(sorted(self.models))}, and such a host takes none")
+        model = next(iter(self.models))
+        name = names.get(model)
+        if not isinstance(valid, list):
+            raise Bad("no list of valid types to go on with")
+        self.check(f"{name or model} is among the valid types", (name or model) in valid, valid)
+        other = next(n for n in names.values() if n != name and n not in valid)
+        code, b, extra = self.ask(1, 600, gpu_type=other)
+        self.check(f"gpu_type {other}, a real model that is not here → 400 gpu_type_unavailable", (code, b.get("code")) == (400, "gpu_type_unavailable") and not extra, (code, b))
+        if extra:
+            self.remove(extra)
+        if not name:
+            print(f"    note: {model} has no name in gpuModels.ts, so it is asked for by its id only")
+        for t in filter(None, (name, model)):
+            sid = self.create(1, gpu_type=t)
+            self.typed(sid, t, model, "created")
+            self.good("POST", f"/v1/sandboxes/{sid}/stop", {})
+            self.wait_state(sid, "stopped", 300)
+            self.gone(sid, "its stop")
+            self.good("POST", f"/v1/sandboxes/{sid}/start", {})
+            self.wait_state(sid, "running")
+            self.ready(sid)
+            self.typed(sid, t, model, "started again")
+            self.remove(sid)
+            self.wait_free(self.total)
+
+    def typed(self, sid, t, model, when):
+        row, seen = self.good("GET", f"/v1/sandboxes/{sid}"), self.py(sid, SEE).split()
+        self.check(f"{when} with gpu_type {t}: the sandbox says so, and has one {model}", row.get("gpuType") == t and seen == [model], (row.get("gpuType"), seen))
+
+    def pytorch(self):
+        name = self.torch or "cuda-pytorch"
+        if self.nvidia is False:
+            return self.not_here("PyTorch", "not an NVIDIA GPU")
+        # The published one is listed under the name of its version, cuda-pytorch-<version>, and a create may leave that out.
+        ours = lambda t: t == name or name == "cuda-pytorch" and t.startswith("cuda-pytorch-")
+        rows = [r for r in self.rows("/v1/templates", "name", "state") if ours(r["name"])]
+        if not rows and not self.torch:
+            return self.not_here("PyTorch", f"there is no template {name}")
+        if not any(r["state"] == "ready" for r in rows):
+            raise Bad(f"template {name} is not ready: {[r['state'] for r in rows] or 'there is none'}")
+        sid = self.create(self.total, marker=True, template=name)
+        self.uuids(sid, self.total)
+        r = self.job(sid, TORCH, secrets.randbits(32))
+        print(f"    torch {r.get('torch')}, CUDA {r.get('cuda')}: {[c.get('name') for c in r.get('cards') or []]}")
+        self.check("torch.cuda.is_available()", r.get("available") is True, r.get("available"))
+        self.check(f"torch.cuda.device_count() is {self.total}", r.get("count") == self.total, r.get("count"))
+        cards = r.get("cards") or []
+        self.check("torch multiplied on every one of them", [c.get("device") for c in cards] == [f"cuda:{i}" for i in range(self.total)], cards)
+        self.check("each product is the CPU's, to the bit", bool(r.get("cpu")) and bool(cards) and all(c.get("product") == r["cpu"] for c in cards), r)
+        self.remove(sid)
+        self.wait_free(self.total)
+
     def agent(self):
         self.a = self.create(1)
         self.pid = self.placed(self.a, 1)
@@ -737,7 +1069,7 @@ class Run:
         show = "systemctl show -p MainPID --value platinum-host-agent"
         before = self.on_host(show)
         self.on_host("systemctl restart platinum-host-agent")
-        self.poll("the host agent up again", 120, lambda: self.on_host("systemctl is-active platinum-host-agent || true") == "active")
+        self.agent_up()
         after = self.on_host(show)
         self.check("the host agent is a new process", before != after and int(after or 0) > 1, (before, after))
         time.sleep(SETTLE)
@@ -757,18 +1089,180 @@ class Run:
         self.wait_free(self.total - 1)
 
     def usage(self):
+        if not self.a:   # no agent step made one
+            self.a = self.create(1)
+
         def read():
             b = self.good("GET", f"/v1/sandboxes/{self.a}/usage")
             v = b.get("gpu_seconds")
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
+            if not number(v):
                 raise Bad(f"usage has no gpu_seconds: {str(b)[:300]}")
-            return time.time(), float(v)
-        t0, u0 = read()
+            return time.time(), float(v), b
+        price = self.price()
+        low, high = price or (0, 0)
+        org0 = self.charged() if high else None
+        t0, u0, b = read()
         time.sleep(USAGE_WINDOW)
-        t1, u1 = read()
+        t1, u1, b = read()
         wall, slack = t1 - t0, USAGE_WINDOW / 2
         self.check(f"{wall:.0f} s with one GPU added {u1 - u0:.0f} GPU-seconds (±{slack:.0f}: written once a minute)",
                    abs((u1 - u0) - wall) <= slack and u1 > u0, (u0, u1))
+        costs, total = b.get("cost_breakdown_usd"), b.get("cost_usd")   # every control plane has both, GPUs priced or not
+        parts = list(costs.values()) if isinstance(costs, dict) else []
+        self.check("the sandbox's cost is the sum of its parts, the GPU's too, and none is below 0",
+                   bool(parts) and all(number(v) and v >= 0 for v in (total, *parts)) and abs(total - sum(parts)) <= 1e-5, (total, costs))
+        cost = costs.get("gpu") if isinstance(costs, dict) else None
+        if price is None and "gpu_hours" not in b:
+            self.check("no charge for a GPU whose price is not published", not cost, cost)
+            return self.not_here("GPU pricing", "/v1/gpu/capacity lists no models with a price")
+        hours = b.get("gpu_hours")
+        self.check("gpu_hours is gpu_seconds in hours", number(hours) and hours > 0 and abs(hours - u1 / 3600) <= 0.001, (hours, u1))
+        if not high:
+            self.check("a GPU without a price costs nothing", number(cost) and cost == 0, cost)
+            return self.not_here("GPU pricing", "no price is set for this model")
+        rate = f"${low}/h" if low == high else f"${low} to ${high}/h, by its board,"
+
+        def fits(usd, secs, low, high):   # GPU-seconds are rounded to a second, dollars to a millionth
+            return number(usd) and low * (secs - 1) / 3600 * 0.999 - 2e-6 <= usd <= high * (secs + 1) / 3600 * 1.001 + 2e-6
+        what = f"{u1:.0f} GPU-seconds at {rate} cost ${low * u1 / 3600:.4f}" + (f" to ${high * u1 / 3600:.4f}" if low != high else "")
+        # What rounding forgives must not hide a charge that is missing, or below nothing.
+        if not self.check(what, fits(cost, u1, low, high) and (cost > 0 or low == 0 == cost), cost):
+            return
+        if low == 0 == cost:   # a board of this type may be free. That this one is, or that nobody charged for it, look the same
+            org = self.charged()
+            self.check("the organization is not charged for it either", org == org0, (org0, org))
+            return self.say("SKIPPED", f"the charge for a GPU: this type costs {rate} and this sandbox nothing. Set one price for the type for this run")
+        # The organization's own count, over the same time. Its other GPU sandboxes have ended: only this one adds to it.
+        seen = []
+
+        def grown():
+            org, (_, u, _) = self.charged(), read()
+            seen[:] = [round(org[0] - org0[0], 1), round(org[1] - org0[1], 1), u - u0]
+            return seen[0] >= u1 - u0 - 1
+        try:
+            self.poll("the organization's GPU-seconds", 180, grown)
+        except Failed:
+            raise
+        except Bad as e:
+            raise Bad(f"{e}: sandbox.uptime/gpu grew by {seen} (GPU-seconds, millionths of a dollar, the sandbox's own GPU-seconds)")
+        units, micros, own = seen
+        self.check(f"meanwhile the organization's sandbox.uptime/gpu grew by {units:.0f} GPU-seconds, as the sandbox's did (±{slack:.0f})", abs(units - own) <= slack, seen)
+        own = [max(low, (cost - 2e-6) * 3600 / (u1 + 1)), min(high, (cost + 2e-6) * 3600 / (u1 - 1))]   # the rate the sandbox was charged
+        self.check(f"and by what they cost at {rate} as the sandbox pays", micros > 0 and fits(micros / 1e6, units, *own), (seen, own))
+
+    def charged(self):
+        """(GPU-seconds, millionths of a dollar) of the organization since this run began."""
+        events = self.good("GET", f"/v1/billing/usage?since_ms={int(self.began * 1000)}").get("by_event")
+        if not isinstance(events, dict):
+            raise Failed(f"/v1/billing/usage has no by_event: {str(events)[:200]}")
+        e = events.get("sandbox.uptime/gpu", {"units": 0, "micros": 0})   # no GPU charged yet: no such event
+        if not isinstance(e, dict) or not number(e.get("units")) or not number(e.get("micros")):
+            raise Failed(f"/v1/billing/usage: sandbox.uptime/gpu is {str(e)[:200]}")
+        return e["units"], e["micros"]
+
+    def price(self):
+        """(lowest, highest) dollars an hour of the sandbox's type; its boards may be priced apart. (0, 0): not charged.
+        None: this control plane publishes no prices."""
+        b = self.good("GET", "/v1/gpu/capacity")
+        if "models" not in b:
+            return None
+        models = b["models"]
+        if not isinstance(models, list) or not all(isinstance(m, dict) and isinstance(m.get("type"), str) for m in models):
+            raise Bad(f"/v1/gpu/capacity: models is {str(models)[:300]}")
+        names, seen = gpu_names(), self.py(self.a, SEE).split()
+        ours = {names.get(seen[0], seen[0]), seen[0]} if len(seen) == 1 else set()
+        rows = [m for m in models if m["type"] in ours]
+        if len(rows) != 1:
+            raise Bad(f"/v1/gpu/capacity: not one price for the sandbox's {seen}: {str(models)[:300]}")
+        one, low, high = (rows[0].get(k, "missing") for k in ("price_usd_hour", "price_usd_hour_min", "price_usd_hour_max"))
+        if not (number(low) and number(high) and 0 <= low <= high < float("inf") and (one is None if low != high else number(one) and one == low)):
+            raise Bad(f"/v1/gpu/capacity: the price of {rows[0]['type']} is {one!r}, from {low!r} to {high!r}")
+        return low, high
+
+    def org_limit(self):
+        """One GPU over the limit: no create, no start. The limit itself is only read. It is judged before the hosts
+        are, so 429 is the answer although no host has such a GPU free either: 503 would mean that nobody looked."""
+        if self.limit() is None:
+            return self.not_here("the organization's GPU limit", "/v1/auth/orgs/quota has no pool.gpus")
+        used, cap = self.limit()
+        self.check("the organization's usage counts the one GPU that runs", used == 1, used)
+        if cap is None:
+            return self.say("SKIPPED", "the organization's GPU limit: it has none")
+
+        def refused(what, code, answer):
+            got = (code, answer.get("code"), answer.get("resource"))
+            self.check(f"{what} over the limit → 429, code pool_exceeded, resource gpus", got == (429, "pool_exceeded", "gpus"), got)
+        over = cap - used + 1
+        if over > MOST_GPUS:
+            self.say("SKIPPED", f"a create over the organization's GPU limit of {cap}: one create takes at most {MOST_GPUS}. Set maxTotalGpus to {self.total} for this run (DEPLOY.md)")
+        else:
+            code, answer, extra = self.ask(over, 600)
+            refused(f"a create of {over} GPU(s), one", code, answer)
+            if extra:
+                self.remove(extra)
+        if cap > self.total:
+            return self.say("SKIPPED", f"a start over the organization's GPU limit: the {self.total} GPU(s) here cannot reach its {cap}. Set maxTotalGpus to {self.total} for this run (DEPLOY.md)")
+        # Stopped, it holds none. Others then take all that the limit allows.
+        self.good("POST", f"/v1/sandboxes/{self.a}/stop", {})
+        self.wait_state(self.a, "stopped", 300)
+        self.gone(self.a, "its stop")
+        self.wait_free(self.total)
+        full = self.create(cap)
+        self.check(f"the organization is at its limit of {cap}", self.limit() == (cap, cap), self.limit())
+        code, answer = self.api("POST", f"/v1/sandboxes/{self.a}/start", {})
+        refused("a start", code, answer)
+        self.check("the sandbox that was not started is still stopped", self.state(self.a) == "stopped")
+        self.remove(full)
+        self.wait_free(self.total)
+        self.good("POST", f"/v1/sandboxes/{self.a}/start", {})
+        self.wait_state(self.a, "running")
+        self.ready(self.a)
+        self.check("with room under the limit it starts", True)
+        self.wait_free(self.total - 1)
+
+    def quarantine(self):
+        """A card whose memory could not be cleared is out of service, alone, until it is cleared."""
+        self.wait_free(self.total)
+        if len(self.devices) != self.total:
+            raise Bad(f"the GPUs' PCI addresses are not known: {self.devices}")
+        bdf = sorted(self.devices)[0]
+
+        def states():
+            rows = self.rows("/internal/admin/hosts.json", "state", admin=True)
+            lists = [{g.get("bdf"): {k: g.get(k) for k in ("state", "why")} for g in (h.get("metadata") or {}).get("gpus") or []} for h in rows if h["state"] == "ready"]
+            ours = [g for g in lists if set(g) == self.devices]
+            if len(ours) != 1:
+                raise Bad(f"{len(ours)} ready hosts list the GPUs {' '.join(sorted(self.devices))}, want 1")
+            return ours[0]
+
+        def mend():
+            self.on_host_py(DRILL, "mend", self.tag)
+            self.agent_up()
+        self.undo[f"the scrub of {bdf} on the host (systemd drop-in zz-gpu-drill.conf)"] = mend
+        self.on_host_py(DRILL, "break", self.tag, bdf)
+        self.agent_up()
+        self.poll(f"{bdf} quarantined", 300, lambda: states()[bdf].get("state") == "quarantined")
+        now = states()
+        self.check(f"{bdf} is quarantined, and the reason is its scrub", "scrub" in str(now[bdf].get("why")), now[bdf])
+        self.poll("the control plane one GPU short", 120, lambda: self.capacity() == (self.total - 1, self.total - 1))
+        self.check(f"the control plane counts {self.total - 1} of {self.total} GPUs", True)
+        self.check("no other card is quarantined", not [g for b, g in now.items() if b != bdf and g.get("state") == "quarantined"], now)
+        if self.total > 1:
+            sid = self.create(1)
+            self.check("a sandbox gets another card", bdf not in self.placed(sid, 1)["gpus"])
+            self.remove(sid)
+        self.put_back()
+        if self.undo:
+            raise Bad("the host is not back as it was")
+        self.wait_free(self.total)
+        sid = self.create(self.total)
+        self.every(sid, "after the drill")
+        self.remove(sid)
+        self.wait_free(self.total)
+
+    def last(self):
+        self.remove(self.a)
+        self.wait_free(self.total)
 
     def kill(self):
         mark = secrets.token_hex(8)
@@ -783,9 +1277,11 @@ class Run:
         self.wait_free(self.total)
 
     def cleanup(self):
-        """Delete the ids this run's own creates answered with, lost answers asked for again by their key.
+        """Put back what is changed. Delete the ids this run's own creates answered with, lost answers asked for again by their key.
         A name or metadata never makes a sandbox deletable: anyone can use the same."""
         for left in (2, 1, 0):
+            if self.undo:   # first: without the host agent nothing is deleted
+                self.put_back()
             for what, fn in [(s, self.remove) for s in self.made] + [(k, self.recover) for k in self.lost]:
                 try:
                     fn(what)
@@ -794,27 +1290,40 @@ class Run:
                 except Bad as e:
                     if not left:
                         self.say("FAIL", f"{what}: {e}")
-            if not self.made and not self.lost:
+            if not self.made and not self.lost and not self.undo:
                 break
             time.sleep(POLL)
+        for what in self.undo:
+            self.say("FAIL", f"STILL CHANGED, put it back by hand: {what}")
         for sid in self.made:
             self.say("FAIL", f"{sid} may still be running: delete it by hand")
         for body in self.lost.values():
             self.say("FAIL", f"a create's answer was lost and a sandbox named {body['name']} may be running: look at it and delete it by hand")
         for page in range(50):   # only to tell a person
-            code, b = self.api("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
-            rows = b.get("list") or next((v for v in b.values() if isinstance(v, list)), [])
-            if code != 200:
-                self.say("FAIL", f"could not look for copies of this run's sandboxes: HTTP {code}")
+            code, rows = self.call("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
+            if code != 200 or not isinstance(rows, list):
+                self.say("FAIL", f"could not look for copies of this run's sandboxes: HTTP {code}, {type(rows).__name__}")
+                break
             for row in rows:
                 if isinstance(row, dict) and self.copy_of_ours(row):
                     self.say("INCONCLUSIVE", f"{row.get('id')} says it is a copy of a sandbox of this run: NOT deleted, look at it and delete it by hand")
-            if code != 200 or len(rows) < 200:
+            if len(rows) < 200:
                 break
 
-    def main(self):
-        stopped = None
-        self.total = 0
+    def interrupted(self, *_):
+        """Only the first signal interrupts. One more must not end the cleanup it began, nor (a handler, unlike "ignore",
+        is not passed on) the ssh that the cleanup runs."""
+        if not self.stopping:
+            self.deaf()
+            raise KeyboardInterrupt
+
+    def deaf(self):
+        self.stopping = True
+        for s in SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+
+    def steps(self):
+        """Every step. Returns why it stopped early, or None."""
         try:
             self.step("1. idle GPUs, and a host that answers", self.start)
             for title, fn in (("2. a sandbox with one GPU", self.first), ("3. a second one gets another GPU", self.second),
@@ -824,48 +1333,67 @@ class Run:
                 self.step(title, fn)
                 if not self.a:
                     raise Abort("no sandbox with a GPU to go on with")
+            self.a = None
+            self.step("7. a GPU model by name, by PCI id, and one that is not here", self.gpu_type)
+            self.step("8. PyTorch on every GPU", self.pytorch)
             if self.host:
-                self.a = None
-                self.step("7. the host agent restarts under a live GPU sandbox", self.agent)
-                if not self.a:
-                    raise Abort("no sandbox with a GPU to go on with")
-                self.step("8. GPU time in usage", self.usage)
-                self.step("9. kill -9 of one hypervisor", self.kill)
+                self.step("9. the host agent restarts under a live GPU sandbox", self.agent)
             else:
-                self.say("SKIPPED", "agent restart, usage and kill -9: PT_GPU_HOST is not set")
+                self.say("SKIPPED", "agent restart and kill -9: PT_GPU_HOST is not set")
+            if self.host and not self.a:
+                raise Abort("no sandbox with a GPU to go on with")
+            self.step("10. GPU time in usage, and its price", self.usage)
+            if not self.a:
+                raise Abort("no sandbox with a GPU to go on with")
+            self.step("11. the organization's GPU limit", self.org_limit)
+            if self.host:
+                self.step("12. kill -9 of one hypervisor", self.kill)
+            else:
+                self.step("12. the last sandbox gives its GPU back", self.last)
+            if self.drill:
+                self.step("13. a card that could not be scrubbed leaves service", self.quarantine)
         except (Abort, Bad) as e:
-            stopped = str(e)
+            return str(e)
+        except Exception as e:   # a hole in this script must not read as a pass
+            return f"{type(e).__name__}: {e}"
+
+    def main(self):
+        stopped = None
+        self.total = 0
+        try:   # an interrupt anywhere in here comes out at its one except, and none comes after it
+            for s in SIGNALS:
+                signal.signal(s, self.interrupted)
+            stopped = self.steps()
+            self.deaf()
         except KeyboardInterrupt:
             stopped = "interrupted"
-        except Exception as e:   # a hole in this script must not read as a pass
-            stopped = f"{type(e).__name__}: {e}"
-        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(s, signal.SIG_IGN)
         print("\n\033[1m── cleanup\033[0m", flush=True)
         try:
             self.cleanup()
         except Exception as e:
             self.say("FAIL", f"cleanup: {type(e).__name__}: {e}; look for sandboxes named {self.tag}-* by hand")
         if stopped:
-            print(f"\nSTOPPED EARLY: {stopped}")
+            print(f"\nSTOPPED EARLY: {self.clean(stopped)}")
         print("\n" + "   ".join(f"{k} {v}" for k, v in self.n.items()))
         if stopped:
             return 2
         bad = self.n["FAIL"] + self.n["INCONCLUSIVE"] + (self.n["SKIPPED"] if self.strict else 0)
-        print("RESULT: " + ("NOT PASSED" if bad or not self.n["PASS"] else "PASSED"))
-        return 1 if bad or not self.n["PASS"] else 0
-
-
-def interrupted(*_):
-    raise KeyboardInterrupt
+        without = []
+        if self.absent:
+            without.append("; ".join(dict.fromkeys(self.absent)) + " (NOT HERE above)")
+        if self.n["SKIPPED"]:
+            without.append("what is SKIPPED above")
+        if not self.drill:
+            without.append("the quarantine drill")
+        passed = self.n["PASS"] and not bad
+        print("RESULT: " + ("PASSED" + "".join(", without " + w for w in without) if passed else "NOT PASSED"))
+        return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--strict"]):
-        print("usage: gpu_sandbox_e2e.py [--strict]"); sys.exit(2)
+    if not set(sys.argv[1:]) <= {"--strict", "--drill-quarantine"}:
+        print("usage: gpu_sandbox_e2e.py [--strict] [--drill-quarantine]"); sys.exit(2)
     missing = [k for k in ("PT_API_URL", "PT_API_KEY", "PT_GPU_TPL") if not os.environ.get(k)]
     if missing:
         print("set " + ", ".join(missing)); sys.exit(2)
-    for s in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, interrupted)
-    sys.exit(Run(os.environ, "--strict" in sys.argv).main())
+    sys.exit(Run(os.environ, "--strict" in sys.argv, "--drill-quarantine" in sys.argv).main())

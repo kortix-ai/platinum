@@ -101,6 +101,9 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
   host seals that chain (a link at the next seq), loads its manifests, lays
   every acknowledged block the head lacks into the new generation's first
   epoch, and runs one durable flush at `peer` before the guest boots.
+- A host whose object store keeps no chains refuses a writable `peer` open
+  with `fsync_unavailable`, and an open mount's flush there fails with EIO: a
+  flush without its link would be acknowledged and never replayed.
 - The old host's next flush cannot create its link, fails with EIO and
   alerts `vold.flush_sealed`.
 - A retired generation's chain is deleted in the background.
