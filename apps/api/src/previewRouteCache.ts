@@ -22,7 +22,7 @@ export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
 
 /** `vms`: an app's route to more than one VM, all of which it is cached for. */
 export type CachedRoute = { sbxId: string; appAccess?: { appId: string }; vms?: { sbxId: string }[] };
-/** The short ids of every VM a route may send to. None for a static site's (sbxId ''): only its app or its key can make it stale. */
+/** The short ids of every VM a route may send to. None for a static site's, or an app's that has no VM (sbxId ''): only its app or its key can make it stale. */
 export const routeShortIds = (row: CachedRoute): string[] => (row.vms ?? [row]).filter((v) => v.sbxId).map((v) => routeShortId(v.sbxId));
 export type RouteCacheEntry<R extends CachedRoute = CachedRoute> = { row: R | null; until: number };
 
