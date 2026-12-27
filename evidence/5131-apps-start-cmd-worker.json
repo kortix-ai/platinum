@@ -75,5 +75,5 @@
       "why": "the release gate runs on staging's head after the merge"
     }
   ],
-  "rollback": "Revert the commit, after the API change and with start_cmd cleared on every app: an older worker starts the image's own command instead. The column of migration 0286 can stay."
+  "rollback": "Revert the commit, after the API change and with start_cmd cleared on every app: an older worker starts the image's own command instead. The column of migration 0288 can stay."
 }

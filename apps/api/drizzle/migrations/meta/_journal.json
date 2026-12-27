@@ -1923,8 +1923,22 @@
     {
       "idx": 286,
       "version": "7",
-      "when": 1798331572992,
-      "tag": "0286_app_start_cmd",
+      "when": 1798326000000,
+      "tag": "0286_sandbox_gpu_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798326001000,
+      "tag": "0287_segment_gpu_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1798342842047,
+      "tag": "0288_app_start_cmd",
       "breakpoints": true
     }
   ]
