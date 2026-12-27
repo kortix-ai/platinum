@@ -25,7 +25,7 @@ import { sql } from 'drizzle-orm';
 export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
-import { gpuHourPrices } from './gpuPricing';
+import { gpuPriceVersions } from './gpuPricing';
 import { gpuTypeOf } from './gpuModels';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
@@ -357,7 +357,7 @@ import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
@@ -632,7 +632,7 @@ export function buildSampleRows(
   /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
   storagePrice: number;
 } {
-  const { sampledAtMs, prices, billStorage } = opts;
+  const { sampledAtMs, billStorage } = opts;
   const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
   const rows: SampleRow[] = [];
   let capped = false;
@@ -656,6 +656,8 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // Compute stops at a GPU price change; the next cycle settles the rest at the new price.
+  const { prices, endMs: computeEndMs } = gpuPriceSpan(c, opts.prices, computeFromMs, sampledAtMs);
   // The arrears bound above already cut the base to within maxArrearsSecs, so
   // this cap lets one settlement retire the whole remaining debt.
   const capSecs = catchUpCapSecs(maxArrearsSecs);
@@ -671,14 +673,14 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
+    const secs = boundedSecs(computeFromMs, computeEndMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
-    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, sampledAtMs, secs);
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, computeEndMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
     // from the sample instant and is exact.
-    computeToMs = computeSettledThroughMs(computeFromMs, secs, sampledAtMs,
+    computeToMs = computeSettledThroughMs(computeFromMs, secs, computeEndMs,
       cb.forgivenSecs > 0 ? 0 : (c.anchorSubMs ?? 0));
     if (secs > 0) {
       const gpu = meterGpu(secs, c, prices);
@@ -820,7 +822,7 @@ export async function sampleUptime(
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
     archivedStorage: Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)),
-    gpuHour: gpuHourPrices(),
+    gpuVersions: gpuPriceVersions(),
   };
   // Read ONCE per cycle, like the prices and for the same reason: a knob that
   // decides whether a customer is charged for an interval must not change
@@ -1997,7 +1999,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       requests: Number(r.requests ?? 0),
       gpu_seconds: Math.round(Number(r.gpu_seconds)),
       gpu_hours: +(Number(r.gpu_seconds) / 3600).toFixed(4),
-      // The model of its last start, by the name a create asks for it with.
+      // The model it was last placed on, by the name a create asks for it with.
+      // One that ran on several has the hours of all of them under this one.
       gpu_model: r.gpu_model ? gpuTypeOf(r.gpu_model) : null,
       gpu_cost_usd: +(Number(r.gpu_micros) / 1_000_000).toFixed(6), // part of cost_usd
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
@@ -2014,8 +2017,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
 // whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
 // date_trunc. Returns one point per non-empty bucket (ascending); the client
 // zero-fills gaps so idle hours/days still render on the chart.
-// Its cost has the GPUs in it; their seconds are not a field, because the
-// hourly rollup does not keep the ones that had no price.
+// gpu_seconds has the GPU time that had no price too. It is null for a bucket
+// with a rollup hour built before the rollup kept it, which is not read raw.
 export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day', ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
   const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
@@ -2039,6 +2042,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+           COALESCE(SUM(gpu_secs), 0) AS gpu_seconds,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(${usageMicros()}), 0) AS micros
       FROM ${usageSeries(fromMs, toMs, b)} usage_events
@@ -2057,6 +2061,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
              COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
                                WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
              COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+             CASE WHEN count(*) = count(gpu_seconds) THEN SUM(gpu_seconds) END AS gpu_seconds,
              COALESCE(SUM(micros), 0) AS micros
         FROM admin_usage_hourly
        WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
@@ -2064,10 +2069,11 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
     // A day bucket can hold raw edge hours and rollup hours: sum them per bucket.
     const merged = new Map<string, any>();
     for (const r of [...(await raw(sinceMs0, lo)), ...rolled, ...(await raw(hi, nowMs))]) {
-      const m = merged.get(r.bucket) ?? merged.set(r.bucket, { bucket: r.bucket, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, micros: 0 }).get(r.bucket);
+      const m = merged.get(r.bucket) ?? merged.set(r.bucket, { bucket: r.bucket, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, gpu_seconds: 0, micros: 0 }).get(r.bucket);
       m.cpu_seconds += Number(r.cpu_seconds ?? 0);
       m.ram_gib_seconds += Number(r.ram_gib_seconds ?? 0);
       m.requests += Number(r.requests ?? 0);
+      m.gpu_seconds = m.gpu_seconds === null || r.gpu_seconds === null ? null : m.gpu_seconds + Number(r.gpu_seconds);
       m.micros += Number(r.micros ?? 0);
     }
     rows = [...merged.values()];
@@ -2083,11 +2089,13 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
       requests: Number(r.requests ?? 0),
+      gpu_seconds: r.gpu_seconds === null ? null : +Number(r.gpu_seconds).toFixed(2),
+      gpu_hours: r.gpu_seconds === null ? null : +(Number(r.gpu_seconds) / 3600).toFixed(4),
       cost_usd: +(micros / 1_000_000).toFixed(6),
     };
   });
   for (const [bucketIso, micros] of vols) {
-    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
+    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, gpu_seconds: 0, gpu_hours: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
   }
   points.sort((x, y) => x.bucket.localeCompare(y.bucket));
   return { since: since.toISOString(), bucket: b, points };

@@ -44,7 +44,7 @@ import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
-import { gpuHourPrices } from './gpuPricing';
+import { gpuHourPrices, gpuPriceVersions } from './gpuPricing';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { BILLABLE_COMPUTE_STATES } from './sandboxState';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -54,7 +54,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -198,6 +198,7 @@ export function livePrices(): SamplePrices {
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
     gpuHour: gpuHourPrices(),
+    gpuVersions: gpuPriceVersions(),
   };
 }
 
@@ -565,7 +566,7 @@ export function prepareDeleteInterval(sandboxId: string, orgId: string | null) {
         throw new Error('delete billing preparation identity or ownership mismatch');
       }
       used = true; decide({ args, alive });
-      return done;
+      return done.catch((e) => { if (e instanceof PriceChangeInside) return finalizeInterval(args); throw e; });
     },
   };
 }
@@ -668,12 +669,37 @@ export async function finalizeInterval(args: {
   return finalizeOwnedInterval(args);
 }
 
-async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
+/** The interval crosses a GPU price change at `at` and nothing was written: it takes two settlements (billingMeter.ts gpuPriceSpan). */
+class PriceChangeInside extends Error {
+  constructor(readonly at: Date) { super('a GPU price changed inside this interval'); }
+}
+
+/** The interval up to a GPU price change, leaving the sandbox as it is, then the rest. */
+async function finalizeAcrossPriceChange(args: IntervalArgs, at: Date): Promise<FinalizeResult> {
+  const before = await finalizeOwnedInterval({ ...args, endAt: at, terminal: false, untilPriceChange: true });
+  if (before.deferred) return before; // still owed, whole
+  const rest = await finalizeOwnedInterval(args);
+  if (!before.billed) return rest;
+  const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
+  return {
+    ...rest,
+    billed: true,
+    micros: before.micros + rest.micros,
+    computeSecs: before.computeSecs + rest.computeSecs,
+    storageSecs: before.storageSecs + rest.storageSecs,
+    debitedMicros: before.debitedMicros + rest.debitedMicros,
+    debited: before.debited || rest.debited,
+    idempotencyKey: rest.idempotencyKey ?? before.idempotencyKey,
+    settlement: keys.length ? { keys, shipped: (before.settlement?.shipped ?? true) && (rest.settlement?.shipped ?? true) } : null,
+  };
+}
+
+async function finalizeOwnedInterval(args: IntervalArgs & { untilPriceChange?: boolean }, owned?: OwnedDelete): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
   const fromArchived = args.fromArchived ?? null;
   const basePrices = args.prices ?? livePrices();
-  const prices: SamplePrices = fromArchived
+  const allPrices: SamplePrices = fromArchived
     ? { ...basePrices, storage: storagePriceFor('archived', {
         ...basePrices, archivedStorage: basePrices.archivedStorage ?? Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)) }) }
     : basePrices;
@@ -902,6 +928,9 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
     // Capping it at MAX_SAMPLE_SECS wrote off the rest of any sandbox the
     // sampler had fallen behind on (prod 2026-10-28: ~54,000 s per archived box).
     const capSecs = catchUpCapSecs(Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS))));
+    const span = computeUntil ? gpuPriceSpan(shape, allPrices, computeBaseMs, endMs) : { prices: allPrices, endMs };
+    if (span.endMs < endMs) throw new PriceChangeInside(new Date(span.endMs));
+    const { prices } = span;
     const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs, capSecs) : 0;
     const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs, capSecs) : 0;
 
@@ -1102,7 +1131,9 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
       //
       // Idempotent by construction: it closes only rows that are still open, so
       // when the planner already closed them this matches nothing.
-      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
+      // Up to a price change only: the sandbox still runs, and the settlement
+      // of the rest closes the segment for the price.
+      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil && !args.untilPriceChange ? ['compute'] : []);
     }
 
     // WHAT THIS FLUSH OWES, handed over rather than written here. The period
@@ -1182,7 +1213,14 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  const result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
+  let result: FinalizeResult;
+  try {
+    result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
+  } catch (e) {
+    // An owner's transaction is theirs to roll back; they retry through finalizeInterval.
+    if (e instanceof PriceChangeInside && !owned) return finalizeAcrossPriceChange(args, e.at);
+    throw e;
+  }
   if (!result.settlement) return result;
   if (args.tx || args.shipLater) {
     // Inside a caller's transaction the outbox row is not visible until that

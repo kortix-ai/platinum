@@ -6,6 +6,7 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
 import { flushAudit } from './audit';
+import { GPU_TYPE_NAMES, gpuModelsOf } from './gpuModels';
 
 const H100 = '10de:2330', L4 = '10de:27b8';
 let pg: ReturnType<typeof postgres>;
@@ -71,12 +72,31 @@ dbTest('no model is claimed without one: a mixed host, a host that lists none, a
   }
 });
 
-dbTest('the API does not return it', async () => {
-  const id = await placed(await host(H100));
-  await start(id);
-  for (const path of [`/v1/sandboxes/${id}`, '/v1/sandboxes']) {
-    const r = await app.request(path);
-    expect(r.status).toBe(200);
-    expect(await r.text()).not.toMatch(/gpuModel|gpu_model/);
+dbTest('a host with several boards of one named type stamps the name: every type of gpuModels.ts that has several', async () => {
+  const types = GPU_TYPE_NAMES.map((type) => [type, gpuModelsOf(type)] as const).filter(([, ids]) => ids.length > 1);
+  expect(types.map(([type]) => type)).toContain('h100');
+  for (const [type, ids] of types) {
+    const id = await placed(await host(...ids, ids[0]!.toUpperCase()));
+    await start(id);
+    expect(await model(id)).toBe(type);
+  }
+  const [{ map }] = await pg`SELECT pg_get_functiondef('sandbox_stamp_gpu_model'::regproc) AS map`;
+  const listed = [...(map as string).matchAll(/\('([^']+)', '([0-9a-f]{4}:[0-9a-f]{4})'\)/g)].map((m) => `${m[1]} ${m[2]}`);
+  expect(listed.sort()).toEqual(types.flatMap(([type, ids]) => ids.map((id) => `${type} ${id}`)).sort());
+});
+
+dbTest('list and detail return the model it was placed on as gpu_model, by name, beside the type it asked for', async () => {
+  const [byName, unnamed, mixed, none] = [await placed(await host(H100)), await placed(await host('10de:ffff')), await placed(await host(H100, L4)), await placed(await host(H100), 0)];
+  const waiting = await placed(await host(H100));
+  for (const id of [byName, unnamed, mixed, none]) await start(id);
+  const want = [[byName, 'h100'], [unnamed, '10de:ffff'], [mixed, null], [none, null], [waiting, null]] as const;
+  const list = await (await app.request('/v1/sandboxes')).json() as any;
+  const rows: any[] = Array.isArray(list) ? list : list.data ?? list.sandboxes;
+  for (const [id, name] of want) {
+    const one = await (await app.request(`/v1/sandboxes/${id}`)).json() as any;
+    for (const row of [one, rows.find((r) => r.id === id)]) {
+      expect([row.gpu_model, row.gpuType]).toEqual([name, null]);
+      expect(row).not.toHaveProperty('gpuModel');
+    }
   }
 });

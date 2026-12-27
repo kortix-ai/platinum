@@ -23,7 +23,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from '../test/factories';
 import { roundTrips } from '../test/roundTrips';
-import { __setConfigValueForTest, K, loadConfig } from '../config';
+import { __resetPolicyForTest, __setConfigValueForTest, __setPolicyForTest, K, loadConfig } from '../config';
 import { waitForCommandRow, waitForSandboxState } from '../sandboxEvents';
 import * as webhookEmitter from '../webhookEmitter';
 import { hostsRoute, stopTwoTripCounts, stopTwoTripEligible, stopTwoTripTestSeams } from './hosts';
@@ -280,6 +280,28 @@ dbTest('a /stop that saved memory: two trips, the same row, capacity, settlement
   expect(r.on.wm).toMatchObject({ billed_after_s: 90, storage_billed_after_s: 90, billed_to_stop: true, storage_billed_to_stop: true });
   expect(r.on.segments.some((s: any) => s.bill_state === 'compute' && s.ended && s.close_reason === 'stop')).toBe(true);
   expect(r.on.outbox.length).toBeGreaterThan(0);
+}, 30_000);
+
+dbTest('GPU time that crosses a price change takes two settlements: handed to the ordinary path, nothing kept', async () => {
+  const segments = (id: string) => pg!`SELECT billed_secs::int AS secs, gpu_price_micros::int AS price, close_reason AS why
+    FROM billing_usage_segments WHERE sandbox_id = ${id} AND bill_state = 'compute' ORDER BY started_at`;
+  const got: unknown[] = [];
+  const r = await twin('gpuprice', async (tag) => {
+    const f = await stop('stopping')(tag);
+    await pg!`UPDATE sandboxes SET gpus = 1 WHERE id = ${f.sbxId}`;
+    return f;
+  }, noted, async (f) => {
+    // 90.1 s are owed; the price changes 50 s after the last settlement.
+    const [{ from }] = await pg!`SELECT billed_through AS from FROM sandbox_billing_watermark WHERE sandbox_id = ${f.sbxId}`;
+    __setPolicyForTest(K.GPU_HOUR_PRICES, [{ from: new Date(0).toISOString(), default: 0 }, { from: new Date(from.getTime() + 50_000).toISOString(), default: 3_600_000 }]);
+    const answers = await once(f);
+    got.push([...await segments(f.sbxId)]);
+    return answers;
+  }).finally(__resetPolicyForTest);
+  expect(r.path).toBe('fell-back');
+  expect(r.on.answers).toEqual([{ status: 200, body: { ok: true } }]);
+  for (const g of got) expect(g).toEqual([{ secs: 50, price: null, why: 'price' }, { secs: 40, price: 3_600_000, why: 'stop' }]);
+  expect(r.on.wm).toMatchObject({ billed_after_s: 90, billed_to_stop: true });
 }, 30_000);
 
 dbTest('a stop that saved only the disk, and one whose host did not say: the same records as the ordinary path', async () => {

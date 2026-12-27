@@ -4084,6 +4084,13 @@
             ],
             "description": "The gpu_type it was created with, kept for every later start; null = any model, or no GPU."
           },
+          "gpu_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models."
+          },
           "runtime": {
             "type": "string",
             "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
@@ -4590,7 +4597,15 @@
                     "number",
                     "null"
                   ],
-                  "description": "USD per GPU-hour, on top of vCPU, RAM and disk. null: not charged."
+                  "description": "USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max."
+                },
+                "price_usd_hour_min": {
+                  "type": "number",
+                  "description": "The lowest price of a board of this type."
+                },
+                "price_usd_hour_max": {
+                  "type": "number",
+                  "description": "The highest price of a board of this type."
                 }
               },
               "required": [
@@ -4598,7 +4613,9 @@
                 "total",
                 "allocated",
                 "free",
-                "price_usd_hour"
+                "price_usd_hour",
+                "price_usd_hour_min",
+                "price_usd_hour_max"
               ]
             }
           }

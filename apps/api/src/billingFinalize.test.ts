@@ -17,7 +17,7 @@ mock.module('./config', () => ({
        COMPACT_READ_FROM: 'compact_read_from' },
   cfgNumber: (k: string) => (k === 'cpu' ? CPU_PRICE : k === 'ram' ? RAM_PRICE : STORAGE_PRICE),
   cfgBool: () => BILL_STORAGE,
-  cfgJson: (k: string) => (k === 'gpu_hour' ? { default: 0 } : null),
+  cfgJson: (k: string) => (k === 'gpu_hour' ? [] : null),
   cfgString: () => WRITE_MODE,
   // Mirrors the real billingSinks. It has to be here for the same reason the
   // comment above gives for cfgJson: a partial mock does not shadow the module,

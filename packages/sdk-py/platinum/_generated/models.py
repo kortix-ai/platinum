@@ -1378,7 +1378,9 @@ class Model1(BaseModel):
     total: int
     allocated: int
     free: int
-    price_usd_hour: float | None = Field(..., description='USD per GPU-hour, on top of vCPU, RAM and disk. null: not charged.')
+    price_usd_hour: float | None = Field(..., description='USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.')
+    price_usd_hour_min: float = Field(..., description='The lowest price of a board of this type.')
+    price_usd_hour_max: float = Field(..., description='The highest price of a board of this type.')
 
 
 class GpuCapacity(BaseModel):
@@ -2588,6 +2590,7 @@ class SandboxState(BaseModel):
     diskGb: int
     gpus: int | None = Field(None, description='GPUs held while it runs.')
     gpuType: str | None = Field(None, description='The gpu_type it was created with, kept for every later start; null = any model, or no GPU.')
+    gpu_model: str | None = Field(None, description='The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.')
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
     pool: str | None = Field(None, description="Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only.")

@@ -122,7 +122,7 @@ dbTest('GET /v1/gpu/capacity counts a host, and its model, only while its agent 
       await pg!`UPDATE hosts SET gpu_total = 2, metadata = metadata || ${pg!.json({ gpus } as any)} WHERE id = ${HOST}`;
       expect([gpus, await total() - none]).toEqual([gpus, counted]);
       const h100 = (await read()).models.filter((m: any) => m.type === 'h100');
-      expect(h100).toEqual(counted ? [{ type: 'h100', total: 2, allocated: 0, free: 2, price_usd_hour: null }] : []);
+      expect(h100).toEqual(counted ? [{ type: 'h100', total: 2, allocated: 0, free: 2, price_usd_hour: 0, price_usd_hour_min: 0, price_usd_hour_max: 0 }] : []);
     }
   } finally {
     await pg!`UPDATE hosts SET gpu_total = 0, metadata = metadata - 'gpus' WHERE id = ${HOST}`;

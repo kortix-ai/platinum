@@ -4080,6 +4080,8 @@ export interface components {
             gpus?: number;
             /** @description The gpu_type it was created with, kept for every later start; null = any model, or no GPU. */
             gpuType?: string | null;
+            /** @description The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models. */
+            gpu_model?: string | null;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
@@ -4228,8 +4230,12 @@ export interface components {
                 total: number;
                 allocated: number;
                 free: number;
-                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. null: not charged. */
+                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max. */
                 price_usd_hour: number | null;
+                /** @description The lowest price of a board of this type. */
+                price_usd_hour_min: number;
+                /** @description The highest price of a board of this type. */
+                price_usd_hour_max: number;
             }[];
         };
         TemplateInfo: {

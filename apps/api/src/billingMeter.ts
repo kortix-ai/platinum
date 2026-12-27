@@ -85,7 +85,11 @@ export type SamplePrices = {
   archivedStorage?: number;
   /** Per GPU-HOUR, by model (gpuPricing.ts). Absent = GPUs are not priced. */
   gpuHour?: GpuHourPrices;
+  /** Every GPU price table and when it took effect, oldest first. Absent = gpuHour holds for any time. */
+  gpuVersions?: readonly GpuPriceVersion[];
 };
+
+export type GpuPriceVersion = { fromMs: number; prices: GpuHourPrices };
 
 /** The price of one GPU for one hour: `default`, and by PCI id for every model priced apart from it. */
 export type GpuHourPrices = { default: number; [pciId: string]: number };
@@ -150,6 +154,23 @@ export function gpuPriceFor(model: string | null | undefined, prices: Pick<Sampl
   const table = prices.gpuHour;
   if (!table) return 0;
   return num(model && Object.hasOwn(table, model) ? table[model] : table.default);
+}
+
+/**
+ * How far one settlement of running time from baseMs may go, and its prices. An
+ * interval that crosses a GPU price change stops there; the caller settles the
+ * rest separately. A second belongs to the price in force when it started, so
+ * the stop is a whole number of seconds from baseMs.
+ */
+export function gpuPriceSpan(shape: Pick<MeterShape, 'gpus'>, prices: SamplePrices, baseMs: number, endMs: number): { prices: SamplePrices; endMs: number } {
+  const all = prices.gpuVersions;
+  if (!all || !(num(shape.gpus) > 0)) return { prices, endMs };
+  const next = all.find((v) => v.fromMs > baseMs);
+  const stop = next ? baseMs + Math.ceil((next.fromMs - baseMs) / 1000) * 1000 : endMs;
+  return {
+    prices: { ...prices, gpuHour: all.findLast((v) => v.fromMs <= baseMs)?.prices },
+    endMs: Math.min(stop, endMs),
+  };
 }
 
 /** The billable shape of a sandbox for one interval. */

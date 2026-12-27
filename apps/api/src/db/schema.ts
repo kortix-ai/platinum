@@ -1468,6 +1468,8 @@ export const adminUsageHourly = pgTable('admin_usage_hourly', {
   micros:    doublePrecision('micros').notNull(),
   /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
   qtyPrice:  doublePrecision('qty_price').notNull(),
+  /** Σ gpu_secs, priced or not (usageSource.ts). NULL: built before the column (0289), so not known. */
+  gpuSeconds: doublePrecision('gpu_seconds'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
 }));

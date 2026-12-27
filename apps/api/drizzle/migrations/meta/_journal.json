@@ -1926,6 +1926,20 @@
       "when": 1798326001000,
       "tag": "0287_segment_gpu_price",
       "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1798326002000,
+      "tag": "0288_gpu_model_of_one_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1798326003000,
+      "tag": "0289_usage_hourly_gpu_seconds",
+      "breakpoints": true
     }
   ]
 }
