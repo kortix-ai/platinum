@@ -57,7 +57,7 @@ test('rows arrive once each, stamped with who, which flush and which place', asy
   expect(rows('samples')[0]).not.toHaveProperty('writer');
 });
 
-test('an answer that was lost: the same rows go again with the same identity', async () => {
+test('a message that was not taken goes again as it was, under the same number', async () => {
   let fails = 2;
   answer = (path) => (path.startsWith('/v1/rows/') && fails-- > 0 ? Response.json({ error: 'memory' }, { status: 503 }) : Response.json({}));
   listen();
@@ -65,7 +65,40 @@ test('an answer that was lost: the same rows go again with the same identity', a
   await until(() => got.filter((g) => g.path === '/v1/rows/requests').length === 3, 15_000);
   const [a, b, c] = got.filter((g) => g.path === '/v1/rows/requests').map((g) => JSON.stringify(g.rows));
   expect([b, c]).toEqual([a, a]);
+  const n = got.filter((g) => g.path === '/v1/rows/requests').map((g) => Number(g.headers.get('x-message')));
+  expect([n[0]! > 0, n[1], n[2]]).toEqual([true, n[0], n[0]]);
+  // The next one has another.
+  offer('requests', [count(7)]); offer('samples', [{ org_id: 'org_1', app_id: 'app_1', minute: '2026-12-27T00:00:00Z', sandbox_id: 's', release: 1 }]);
+  await until(() => rows('samples').length === 1 && rows('requests').length === 7);
+  expect(new Set(got.filter((g) => g.path.startsWith('/v1/rows/')).map((g) => g.headers.get('x-message'))).size).toBe(3);
 }, 20_000);
+
+test('a kind that never runs dry leaves the others their turn', async () => {
+  let more = true;
+  // Another message is there before each answer.
+  answer = (path) => { if (more && path === '/v1/rows/requests') offer('requests', Array.from({ length: 5_000 }, (_, i) => count(i))); return Response.json({}); };
+  listen();
+  offer('requests', [count(1)]);
+  offer('samples', [{ org_id: 'org_1', app_id: 'app_1', minute: '2026-12-27T00:00:00Z', sandbox_id: 's', release: 1 }]);
+  offer('usage', [{ org_id: 'org_1', app_id: 'app_1', minute: '2026-12-27T00:00:00Z', signal: 'requests', reason: 'behind', rows: 1, bytes: 0 }]);
+  await until(() => got.filter((g) => g.path === '/v1/rows/requests').length > 6);
+  more = false;
+  const order = got.filter((g) => g.path.startsWith('/v1/rows/')).map((g) => g.path.slice(9));
+  expect([order.indexOf('samples') <= 2, order.indexOf('usage') <= 2, order.indexOf('samples') >= 0, order.indexOf('usage') >= 0]).toEqual([true, true, true, true]);
+}, 20_000);
+
+test('a row about an earlier minute holds back that minute, from any place in the queue', async () => {
+  answer = () => Response.json({ error: 'memory' }, { status: 503 });
+  listen();
+  const minute = Date.parse('2026-12-27T00:03:00Z'), left = (m: string) => ({ org_id: 'org_1', app_id: 'app_1', minute: m, signal: 'requests' as const, reason: 'behind', rows: 1, bytes: 0 });
+  offer('usage', [left('2026-12-27T00:05:00Z')]);
+  await until(() => got.some((g) => g.path === '/v1/rows/usage'));
+  // The first is on its way, so this one waits behind it.
+  offer('usage', [left('2026-12-27T00:04:00Z'), left('2026-12-27T00:03:00Z'), left('not a time')]);
+  got = [];
+  await until(() => got.some((g) => g.path === '/v1/rows/usage'));
+  expect(got.map((g) => Number(g.headers.get('x-holds-since')))).toEqual(got.map(() => minute));
+});
 
 test('a process that is gone or hangs: offer returns at once, holds its share and no more, and the rest is told as lost', async () => {
   const many = Array.from({ length: 5_000 }, (_, i) => count(i));
@@ -172,6 +205,17 @@ test('a stop while the process takes nothing: over in its time, and said in the 
   expect(performance.now() - t).toBeLessThan(900);
   const bye = got.at(-1)!;
   expect([bye.headers.get('x-leaving'), bye.headers.get('x-lost'), file()]).toEqual(['1', 'requests,usage', 'requests,usage']);
+});
+
+test('a stop that ran out of time does not go on in a client that is started again', async () => {
+  offer('requests', [count(1)]);
+  await stopTelemetryClient(200);
+  startTelemetryClient();
+  answer = async () => { await Bun.sleep(300); return Response.json({}); };
+  listen();
+  offer('requests', [count(2)]);
+  await stopTelemetryClient(3_000);
+  expect([rows('requests').map((r) => r.requests), processStatus()!.waiting_bytes]).toEqual([[2], 0]);
 });
 
 test('a stop while the process is being restarted: it is asked again, and nothing is lost', async () => {

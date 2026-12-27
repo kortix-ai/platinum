@@ -49,7 +49,10 @@ export type Note = { sandbox: string; boot: string; range: Range };
 
 export type Deps = {
   piece: typeof readPiece; small: typeof readSmall;
-  /** Resolves once the rows are on this machine's disk, with how many: not those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. `since`: when they were read. */
+  /**
+   * Resolves once the rows are on this machine's disk, with how many: the others are over the day's allowance, and counted.
+   * Then the note does not come back. Rejects when it has no room for any: they are read again. `since`: when they were read.
+   */
   ship(rows: LogRow[], note?: Note, since?: number): Promise<number>;
   /** Somebody waits for what was shipped: it is written at once, not when its batch is full. */
   hurry(): void;
@@ -59,8 +62,8 @@ export type Deps = {
   reserve(bytes: number): (() => void) | null;
   /** What is left of today's allowance. */
   left(org: string, app: string): Left;
-  /** The newest file of a boot, and up to where it is dealt with, as the store was told. Both throw when it does not answer. */
-  progress(vm: FeedVm, boot: string, signal: AbortSignal): Promise<{ boot: string; to: number }>;
+  /** The newest file of a boot, up to where it is dealt with, and Cursor.was, as the store was told. Both throw when it does not answer. */
+  progress(vm: FeedVm, boot: string, signal: AbortSignal): Promise<{ boot: string; to: number; was: number }>;
   tell(rows: ProgressRow[]): Promise<unknown>;
   now(): number;
   sleep(ms: number): Promise<unknown>;
@@ -115,9 +118,11 @@ type Cursor = {
   open: boolean;
   /** `next` is in a line whose beginning was left out, for this reason. */
   seek: string | null;
+  /** From here to `next` lines were left out, all or some, and it is not known that the store has the others: the note of the next batch says so for them too, since batches go there in turn. */
+  gap: number | null;
   /** From here on lines were left out, and the line that says so and why is not on this machine's disk yet: it goes with the next batch. */
-  gap: { from: number; why: string } | null;
-  /** Up to where the file was read that this one took the place of, until something is in this one; or 0. */
+  missing: { from: number; why: string } | null;
+  /** The log was emptied when it was read up to here, and nobody knows yet where its app writes on (writesOn). Nothing of the new file is read before. Else 0. */
   was: number;
   /** Nobody is known to have read this boot. */
   fresh: boolean;
@@ -133,6 +138,8 @@ type Vm = {
   f: FeedVm; c: Cursor | null;
   /** The look under way, until its lines are on the disk: whether it saw the file's end (Seen.end) and has all before it. */
   busy: Promise<boolean> | null;
+  /** Its lines are on their way to the disk. */
+  handing: boolean;
   /** Ends what that look asks for. What it has read is still handed on. */
   stop: AbortController | null;
   since: number; nextAt: number; every: number; fails: number; bootAt: number;
@@ -154,7 +161,7 @@ type Seen = {
   end: boolean;
 };
 const NOTHING: Seen = { hand: null, end: false };
-type State = { v: 3; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: Cursor['gap'], was: number, unread: number | null][]; unsaid: LogRow[] };
+type State = { v: 3; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: number | null, was: number, unread: number | null, missing: Cursor['missing']][]; unsaid: LogRow[] };
 
 export class LogReader {
   private vms = new Map<string, Vm>();
@@ -215,7 +222,7 @@ export class LogReader {
   }
 
   private met(f: FeedVm, now: number): Vm {
-    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, waiting: 0, endAt: 0, last: null };
+    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, handing: false, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, waiting: 0, endAt: 0, last: null };
   }
 
   /**
@@ -236,13 +243,12 @@ export class LogReader {
     this.secrets.set(f.deployment, secrets);
     const read = await (v.last ??= this.toTheEnd(v).finally(() => { v.last = null; }));
     if (!read) {
-      const since = v.endAt ? `up to ${Math.max(1, Math.round((this.d.now() - v.endAt) / 1000))} s of lines are missing` : 'they are missing';
-      this.gone(v, v.c, unreadOf(v) ?? 0, `this VM ended before its last lines were read; ${since}`);
+      this.gone(v, v.c, unreadOf(v) ?? 0, `this VM ended before its last lines were read; ${v.endAt ? `up to ${this.sinceEnd(v)} of lines are` : 'they are'} missing`);
     }
     return read;
   }
   private gone(v: Vm, c: Cursor | null, unread: number, text: string): void {
-    if (c) this.sayGap(v.f, c);
+    if (c) this.sayMissing(v.f, c);
     this.count(v.f, 'missed', 0, unread);
     if (c) c.unread = 0;
     this.say(v, c, `ended:${v.f.sandbox}:${c?.boot ?? ''}`, text);
@@ -252,7 +258,7 @@ export class LogReader {
     /** Waits for the look under way, while there is time. True: it saw the end. */
     const over = async (): Promise<boolean> => {
       while (v.busy && left() > 0) {
-        this.d.hurry();
+        if (v.handing) this.d.hurry();
         const end = await Promise.race([v.busy, this.d.sleep(Math.min(AGAIN_MS, left())).then(() => null)]);
         if (end !== null) return end;
       }
@@ -314,8 +320,10 @@ export class LogReader {
       v.nextAt = Math.max(v.nextAt, at + (at - now) * 4);
       // The lines have their own room from here on, and nobody waits for the disk but this VM.
       const handed = seen.hand?.();
+      v.handing = !!handed;
       free();
       const end = await handed !== false && seen.end;
+      v.handing = false;
       if (end) v.endAt = now;
       const unread = unreadOf(v);
       if (v.c && unread !== null && unread !== v.c.unread) { v.c.unread = unread; this.dirty = true; }
@@ -332,7 +340,14 @@ export class LogReader {
     const c = v.c!;
     c.usedAt = began;
     await this.askStore(f, c, signal, last);
-    if (c.was) await this.writesOn(f, c, signal);
+    /** `ends`: the file is said to be no longer than what was read of it. */
+    const nothingNew = async (ends: boolean): Promise<Seen> => {
+      v.waiting = 0; v.want = READ_MIN;
+      this.later(v, grant, began, false);
+      // Another boot's file can be as long by chance. That is not asked for every time.
+      return { hand: null, end: ends && (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
+    };
+    if (c.was && !await this.writesOn(f, c, signal)) { v.size = 0; return nothingNew(true); }
 
     if (!secrets || grant.over || v.want >= READ_MAX) {
       // Only how long the file is: a place past its end answers with nothing else. So nothing is read to be passed over.
@@ -366,12 +381,7 @@ export class LogReader {
       return NOTHING;
     }
     v.size = r.size;
-    if (got <= 0) {
-      v.waiting = 0; v.want = READ_MIN;
-      this.later(v, grant, began, false);
-      // Another boot's file can be as long by chance. That is not asked for every time.
-      return { hand: null, end: (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
-    }
+    if (got <= 0) return nothingNew(r.size === from);
     // These are this boot's bytes only if the VM is still in it now that they are here.
     if (!await this.sameBoot(v, signal)) return NOTHING;
 
@@ -396,28 +406,33 @@ export class LogReader {
     if (!moved) return NOTHING;
 
     did.cost = t.cost;
-    const ts = new Date(began).toISOString(), range: Range = [c.gap?.from ?? from, t.next];
+    const ts = new Date(began).toISOString(), range: Range = [c.gap ?? from, t.next];
     const rows = t.lines.map((l): LogRow => {
       const { level, trace } = readLine(l.text);
       return { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: l.pos, release: f.release, source: 'app', level, trace_id: trace, line: l.text, cut_bytes: l.cut };
     });
     const { skipped, health, next, open } = t;
     // First in the batch, so it is there if anything of it is.
-    const gap = this.gapLine(f, c, from + t.skipped, ts);
-    if (gap) rows.unshift(gap);
+    const why = this.whyMissing(f, c, from + t.skipped, ts);
+    if (why) rows.unshift(why);
     return { end: next >= r.size, hand: async () => {
       let taken = 0;
-      if (rows.length) {
-        // Not taken: nothing moved, so they are read again.
-        try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return false; }
-      } else c.stored = joined(c.stored, [range]);
+      // Refused: nothing moved, so they are read again.
+      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return false; }
+      // Either its note comes back, or nothing of it is on its way to the store, or it waits for the next batch.
+      const all = taken > 0 && taken === rows.length, none = !taken && c.gap === null;
+      if (none) c.stored = joined(c.stored, [range]);
       if (skipped) this.count(f, c.seek ?? 'trimmed', 0, skipped);
       if (health.rows) this.count(f, 'health_check', health.rows, health.bytes);
       c.next = next;
       c.open = open;
       c.seek = null;
+      c.gap = all || none ? null : range[0];
+      // It may be among those that were not taken. Said twice it is one line.
+      if (why && !all) this.put(why);
       // Another box used up the day meanwhile: from the first that was not taken on they are missing.
-      c.gap = taken < rows.length ? { from: rows[taken]!.pos!, why: this.d.left(f.org, f.app).by } : null;
+      const first = all ? undefined : rows[taken || (why ? 1 : 0)];
+      c.missing = first ? { from: first.pos!, why: this.d.left(f.org, f.app).by } : null;
       c.fresh = false;
       return this.dirty = true;
     } };
@@ -435,7 +450,8 @@ export class LogReader {
   private leaveOut(v: Vm, c: Cursor, to: number, why: string): void {
     if (to <= c.next) return;
     this.count(v.f, why, 0, to - c.next);
-    c.gap = { from: c.gap?.from ?? c.next, why };
+    c.gap ??= c.next;
+    c.missing = { from: c.missing?.from ?? c.next, why };
     c.next = to;
     c.open = true;
     c.seek = why;
@@ -454,8 +470,8 @@ export class LogReader {
 
   /** A cursor at the first byte of a file. */
   private begin(v: Vm, boot: string, was = 0): Cursor {
-    if (v.c) this.sayGap(v.f, v.c);
-    v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: null, was, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: this.d.now(), said: '', unread: null };
+    if (v.c) this.sayMissing(v.f, v.c);
+    v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: this.d.now(), said: '', unread: null };
     this.kept.set(v.f.sandbox, v.c);
     this.dirty = true;
     return v.c;
@@ -473,17 +489,19 @@ export class LogReader {
     v.size = null;
     v.waiting = 0;
     v.want = READ_MIN;
-    this.say(v, c, `emptied:${v.f.sandbox}:${c.boot}`, `this app's log was emptied or replaced in its VM; up to ${QUIET_MS / 1000} s of lines before that may be missing`);
+    this.say(v, c, `emptied:${v.f.sandbox}:${c.boot}`, `this app's log was emptied or replaced in its VM; ${this.before(v)}`);
   }
 
-  /** Whether the app of an emptied log writes on at the place where it was, as one does that opened it without O_APPEND: before that nothing was written, so that is where to go on. */
-  private async writesOn(f: FeedVm, c: Cursor, signal: AbortSignal): Promise<void> {
+  /**
+   * Where the app of an emptied log writes on. One that opened it without O_APPEND does so at the place where it was:
+   * before that nothing is written, so that is where to go on. False: it has not printed since, so nobody can tell.
+   */
+  private async writesOn(f: FeedVm, c: Cursor, signal: AbortSignal): Promise<boolean> {
     const n = Math.min(c.was, HOLE), r = await this.d.piece(f, LOG_FILE, c.was - n, n + 1, signal);
-    // Not known before it prints again.
-    if (!r.size) return;
+    if (!r.size) return false;
     if (r.bytes.length > n && r.bytes.subarray(0, n).every((b) => b === 0)) { c.next = c.was; c.stored = [[0, c.was]]; }
     c.was = 0;
-    this.dirty = true;
+    return this.dirty = true;
   }
 
   /** Asks which boot the VM is in. False: another one than was read, whose file begins at its first byte. */
@@ -497,11 +515,17 @@ export class LogReader {
     v.nextAt = v.bootAt;
     if (old) {
       this.count(v.f, 'missed', 0, unread);
-      this.say(v, v.c!, `restarted:${v.f.sandbox}:${boot}`, `this VM restarted; up to ${QUIET_MS / 1000} s of lines before it may be missing`);
+      this.say(v, v.c!, `restarted:${v.f.sandbox}:${boot}`, `this VM restarted; ${this.before(v)}`);
     }
     v.size = null;
     v.waiting = v.endAt = 0;
     return false;
+  }
+  /** What may be missing before something nobody saw happen: what was printed since the end was last seen. That can be long ago (LogBudget.again, FAILED_MS). */
+  private before(v: Vm): string { return v.endAt ? `up to ${this.sinceEnd(v)} of lines before that may be missing` : 'earlier lines may be missing'; }
+  private sinceEnd(v: Vm): string {
+    const s = Math.max(1, Math.ceil((this.d.now() - v.endAt) / 1000));
+    return s <= 120 ? `${s} s` : `${Math.ceil(s / 60)} min`;
   }
 
   /** Once for each boot, and again after another reader had its turn: go on from where the store has everything. */
@@ -509,28 +533,29 @@ export class LogReader {
     if (c.asked || this.d.now() < this.storeAt) return;
     const late = new AbortController();
     void this.d.sleep(last ? ASK_LAST_MS : ASK_MS).then(() => late.abort());
-    let to: number, boot: string;
-    try { ({ to, boot } = await this.d.progress(f, c.boot.slice(0, BOOT_CHARS), AbortSignal.any([signal, late.signal]))); }
+    let to: number, boot: string, was: number;
+    try { ({ to, boot, was } = await this.d.progress(f, c.boot.slice(0, BOOT_CHARS), AbortSignal.any([signal, late.signal]))); }
     catch { if (!signal.aborted) this.storeAt = this.d.now() + STORE_MS; return; }
     c.asked = true;
     const nth = (name: string) => Number(name.slice(BOOT_CHARS + 1));
     // Begun anew since, as the other reader saw. Or as this one did, and the store was told of the file before.
-    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, was: 0, fresh: false });
+    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: false });
     if (!to || nth(boot) < nth(c.boot)) return;
     c.stored = joined(c.stored, [[0, to]]);
     c.fresh = false;
-    if (to > c.next) { c.next = to; c.open = true; c.seek = c.gap = null; }
+    c.was = 0;
+    if (to > c.next) { c.next = to; c.open = true; c.seek = c.gap = c.missing = null; }
   }
 
   /** Says where lines are missing, how much up to `to`, and why. It has the place of the first of them. */
-  private gapLine(f: FeedVm, c: Cursor, to: number, ts: string): LogRow | null {
-    const why = c.gap && LEFT_OUT[c.gap.why];
-    return why ? { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: c.gap!.from, event_key: `left_out:${c.gap!.why}`, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${mib(to - c.gap!.from)} of lines are left out here: ${why}` } : null;
+  private whyMissing(f: FeedVm, c: Cursor, to: number, ts: string): LogRow | null {
+    const m = c.missing, why = m && LEFT_OUT[m.why];
+    return why ? { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: m.from, event_key: `left_out:${m.why}`, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${mib(to - m.from)} of lines are left out here: ${why}` } : null;
   }
-  /** Of a file that is read no more: no batch comes after the gap. */
-  private sayGap(f: FeedVm, c: Cursor): void {
-    const row = this.gapLine(f, c, c.next, new Date(this.d.now()).toISOString());
-    c.gap = null;
+  /** Of a file that is read no more: no batch comes after them. */
+  private sayMissing(f: FeedVm, c: Cursor): void {
+    const row = this.whyMissing(f, c, c.next, new Date(this.d.now()).toISOString());
+    c.missing = null;
     if (row) this.put(row);
   }
 
@@ -549,13 +574,14 @@ export class LogReader {
     this.dirty = true;
     void this.putAll([key]);
   }
-  /** One that is not taken waits for the next settle. */
+  /** One that is not taken waits for the next settle, and one that the day has no room for until there is some. Each goes by itself, so it is known which were taken. */
   private async putAll(keys: Iterable<string>): Promise<void> {
-    const mine = [...keys].filter((key) => !this.saying.has(key)).map((key) => [key, this.unsaid.get(key)!] as const);
-    await Promise.all([...Map.groupBy(mine, ([, row]) => row.org_id).values()].map(async (some) => {
-      for (const [key] of some) this.saying.add(key);
-      try { await this.d.ship(some.map(([, row]) => row)); this.dirty = true; for (const [key] of some) this.unsaid.delete(key); } catch {}
-      for (const [key] of some) this.saying.delete(key);
+    await Promise.all([...keys].map(async (key) => {
+      const row = this.unsaid.get(key);
+      if (!row || this.saying.has(key) || this.d.left(row.org_id, row.app_id).bytes <= Buffer.byteLength(JSON.stringify(row))) return;
+      this.saying.add(key);
+      try { if (await this.d.ship([row])) { this.unsaid.delete(key); this.dirty = true; } } catch {}
+      this.saying.delete(key);
     }));
   }
   /** Once a day for each app, as its allowance is used up. */
@@ -579,8 +605,8 @@ export class LogReader {
     const rows: ProgressRow[] = [], told: [Cursor, number][] = [];
     for (const [sandbox, { c, f }] of this.vms) {
       const to = c ? doneTo(c.stored) : 0;
-      if (!c || (to === c.told && (!to || now - c.toldAt < TELL_AGAIN_MS))) continue;
-      rows.push({ org_id: f.org, app_id: f.app, sandbox_id: sandbox, boot: c.boot, done_to: to, ts: new Date(now).toISOString() });
+      if (!c || (to === c.told && (!(to || c.was) || now - c.toldAt < TELL_AGAIN_MS))) continue;
+      rows.push({ org_id: f.org, app_id: f.app, sandbox_id: sandbox, boot: c.boot, done_to: to, emptied_from: c.was, ts: new Date(now).toISOString() });
       told.push([c, to]);
     }
     if (rows.length) await this.d.tell(rows).then(() => { this.toldAt = now; for (const [c, to] of told) { c.told = to; c.toldAt = now; } }, () => {});
@@ -593,14 +619,14 @@ export class LogReader {
     const now = this.d.now();
     const asleep = [...this.kept].filter(([id]) => !this.vms.has(id)).sort((a, b) => a[1].usedAt - b[1].usedAt);
     for (const [id, c] of asleep) if (this.kept.size > REMEMBERED || now - c.usedAt > REMEMBER_MS) this.kept.delete(id);
-    return JSON.stringify({ v: 3, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread]), unsaid: [...this.unsaid.values()] } satisfies State);
+    return JSON.stringify({ v: 3, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread, c.missing]), unsaid: [...this.unsaid.values()] } satisfies State);
   }
   private restore(saved: string): void {
     let s: State;
     try { s = JSON.parse(saved); } catch { return; }
     // Of an earlier release: the store says where to go on.
     if (s?.v !== 3) return;
-    for (const [id, boot, next, stored, usedAt, seek, gap, was, unread] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek, gap, was, fresh: next === 0 && !boot.includes('.'), asked: false, told: 0, toldAt: 0, usedAt, said: '', unread });
+    for (const [id, boot, next, stored, usedAt, seek, gap, was, unread, missing] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek, gap, missing, was, fresh: next === 0 && !boot.includes('.'), asked: false, told: 0, toldAt: 0, usedAt, said: '', unread });
     for (const row of s.unsaid) this.put(row);
   }
 
