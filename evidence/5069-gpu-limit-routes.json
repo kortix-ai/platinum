@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-limit-routes",
   "pr": 5069,
-  "commit": "002981a405c10484223e4e69c8e71d1207afb817",
+  "commit": "21427e727b39b1b897eef88532cdb58ffa4a5e60",
   "claim": "Of six creates at once for an organization's last GPU, one is admitted and five answer 429; before, all six were admitted. A create without GPUs sends the same 18 SQL statements.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 6,
       "where": "local",
-      "source": "6 POST /v1/sandboxes {cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 1} in parallel through the real routes on Postgres 17, one GPU of the limit of 2 in use, 8 GPUs on the host; the same with the spawn lock on and off. Base 9aaaf7738 against this commit"
+      "source": "6 POST /v1/sandboxes {cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 1} in parallel through the real routes on Postgres 17, one GPU of the limit of 2 in use, 8 GPUs on the host; the same with the spawn lock on and off. Base d2e666319 against this commit"
     },
     {
       "name": "SQL statements of one create without GPUs",
@@ -21,17 +21,17 @@
       "after": 18,
       "n": 1,
       "where": "local",
-      "source": "Postgres 17 with log_statement = all, statements between two marks around one POST /v1/sandboxes with gpus: 0; none names the GPU lock. Base 9aaaf7738 against this commit"
+      "source": "Postgres 17 with log_statement = all, statements between two marks around one POST /v1/sandboxes with gpus: 0; none names the GPU lock. Base d2e666319 against this commit"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_gpu_limits.py::gpu.org_limit_enforced",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced (a local API server, no host agent; run 20261227T004927-65e114)",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced (a local API server, no host agent; run 20261227T014127-114e54)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Same check against the server at 9aaaf7738: 3 GPUs with a limit of 2 answer HTTP 503 no capacity, want 429 pool_exceeded for gpus (run 20261227T004926-d3224f)."
+      "without_change": "Same check against the server at d2e666319: 3 GPUs with a limit of 2 answer HTTP 503 no capacity, want 429 pool_exceeded for gpus (run 20261227T014126-a6d355)."
     },
     {
       "id": "apps/api/src/api/sandboxes.gpuLimit.int.test.ts",
@@ -39,13 +39,21 @@
       "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 17) bun test src/api/sandboxes.gpuLimit.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the routes, hosts and reconciler as at the base, 28 of 32 fail. With the version before the last fix, 4 of 32 fail: a host that is back is not told to kill the VM of a boot given up on, and its open boot is ended although it came back."
+      "without_change": "With the routes, hosts and reconciler as at the base, 35 of 40 fail. With the version before the last fix, 5 fail: a week-old given-up boot's VM is not killed, a stopped GPU sandbox's VM is spared, and a sandbox that moved off its lost host or was started again is taken by the pass all the same."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/stale_reap_boot_test.go::TestStaleListIsAboutTheVMTheBeatReported",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -run 'StaleList|StaleReapLeaves|ReapStaleVMTakes'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the checks against the reported VM taken out, a late heartbeat answer reaps the VM booted since, the one a start was answered with, and the one booted during the final volume commit (4 tests fail). With only the count of ended commands taken out, the case of a start answered with the VM already up fails."
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "002981a405c10484223e4e69c8e71d1207afb817",
+      "commit": "21427e727b39b1b897eef88532cdb58ffa4a5e60",
       "result": "pass",
       "detail": "gpu.org_limit_enforced passed on a local API server of this commit and failed on its base's. The organization had GPU access, so the check saw the 429 itself.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced"
