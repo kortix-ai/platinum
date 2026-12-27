@@ -17,8 +17,8 @@ const APP: App = {
   id: 'app_1', slug: 'shop', state: 'running', health: 'healthy', port: 80, source: { kind: 'image', image: 'nginx:1.27' }, createdAt: iso(NOW - 40 * 86_400_000),
   currentDeploymentId: 'dpl_2', deployments: [{ id: 'dpl_2', seq: 2, status: 'live' }], vms: [{ id: VM, state: 'running' }],
 };
-const req = (n: number, more: any = {}) => ({ id: `t${n}`, t: iso(NOW - 600_000 - n * 1000), name: `GET /r${n}`, route: `GET /r${n}`, status: 200, ms: 100 * n, error: false, spans: 3, vm: VM, release: 2, partial: false, ...more });
-const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: null, routes: ['GET /r1', 'GET /r2'], ...more });
+const req = (n: number, more: any = {}) => ({ id: `t${n}`, span: `s${n}`, t: iso(NOW - 600_000 - n * 1000), name: `GET /r${n}`, route: `GET /r${n}`, status: 200, ms: 100 * n, error: false, spans: 3, vm: VM, release: 2, partial: false, ...more });
+const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: null, routes: ['GET /r1', 'GET /r2'], sends: true, ...more });
 const refused = (status: number, code = '') => Object.assign(new Error(code), { status, body: { code, error: code } });
 const q = (p: string) => Object.fromEntries(new URL(p, 'http://x').searchParams);
 
@@ -45,9 +45,9 @@ async function open(traces: (q: Record<string, string>, signal?: AbortSignal) =>
 }
 
 test('a list says the time, the least duration, errors, the route and the order; a cursor holds the time itself', () => {
-  assert.deepEqual(q(tracesPath('app_1', ANY_TRACE, { span: null, range: '6h', now: NOW })), { since: iso(NOW - 21_600_000), sort: 'slow', limit: '10' });
-  assert.deepEqual(q(tracesPath('app_1', { show: 'errors', route: '/a b', sort: 'new', vm: VM }, { span: [NOW - 5, NOW], range: '1h', now: NOW })), { since: iso(NOW - 5), until: iso(NOW), errors: 'true', route: '/a b', vm: VM, sort: 'new', limit: '10' });
-  assert.deepEqual(q(tracesPath('app_1', { ...ANY_TRACE, show: 'slow' }, { cursor: 'c/1' })), { cursor: 'c/1', min_ms: '1000', sort: 'slow', limit: '25' });
+  assert.deepEqual(q(tracesPath('app_1', ANY_TRACE, { span: null, range: '6h', now: NOW })), { since: iso(NOW - 21_600_000), sort: 'slow', limit: '50' });
+  assert.deepEqual(q(tracesPath('app_1', { show: 'errors', route: '/a b', sort: 'new', vm: VM }, { span: [NOW - 5, NOW], range: '1h', now: NOW })), { since: iso(NOW - 5), until: iso(NOW), errors: 'true', route: '/a b', vm: VM, sort: 'new', limit: '50' });
+  assert.deepEqual(q(tracesPath('app_1', { ...ANY_TRACE, show: 'slow' }, { cursor: 'c/1' })), { cursor: 'c/1', min_ms: '1000', sort: 'slow', limit: '50' });
 });
 
 test('what a request is called and how long it took', () => {
@@ -55,8 +55,8 @@ test('what a request is called and how long it took', () => {
   assert.deepEqual([0, 0.42, 9.96, 38.4, 999.6, 2314, 12_340, 60_000, 185_000].map(fmtTook), ['0 ms', '0.4 ms', '10 ms', '38 ms', '1.00 s', '2.31 s', '12.3 s', '1 min', '3 min 5 s']);
 });
 
-test('two requests in one trace are two rows, and an answer that is not about traces is none', () => {
-  const p = tracePage(page([req(1, { t: '2026-12-27T08:05:00.123456Z' }), req(1, { t: '2026-12-27T08:05:00.123457Z' }), req(2, { status: null, route: null })], { older: 'c' }))!;
+test('two requests in one trace are two rows, though they began in the same microsecond, and an answer that is not about traces is none', () => {
+  const p = tracePage(page([req(1), req(1, { span: 's9' }), req(2, { status: null, route: null })], { older: 'c' }))!;
   assert.equal(new Set(p.traces.map((t) => t.key)).size, 3); assert.equal(p.traces[2].status, null);
   const both = withMoreTraces(p, tracePage(page([req(2), req(3)])));
   assert.deepEqual([both.traces.map((t) => t.id), both.older], [['t1', 't1', 't2', 't3'], null]);
@@ -113,6 +113,14 @@ test('the slowest are without the partial ones, so where there are only those th
   await open((p) => page(p.sort === 'new' ? [half] : []), async ({ rows }) => assert.deepEqual(rows(), ['Unknown request|Partial|']));
 });
 
+test('the first few are shown; Show more brings what is here before it asks for more', async () => {
+  await open((p) => page(Array.from({ length: p.cursor ? 5 : 50 }, (_, i) => req((p.cursor ? 100 : 1) + i)), { older: p.cursor ? null : 'c1' }), async ({ rows, press, asked, node }) => {
+    assert.equal(rows().length, 10);
+    await press(/^Show more$/); assert.deepEqual([rows().length, asked.length], [35, 1]);
+    await press(/^Show more$/); assert.deepEqual([rows().length, asked.length], [55, 2]); assert.equal(node.querySelector('.tr-more'), null);
+  });
+});
+
 test('more go on under the rest, and a failure keeps them', async () => {
   let fails = true;
   await open((p) => { if (!p.cursor) return page([req(3)], { older: 'c1' }); if (fails) throw refused(500, 'broken'); return page([req(3), req(2)]); }, async ({ rows, press, toasts, node }) => {
@@ -122,11 +130,15 @@ test('more go on under the rest, and a failure keeps them', async () => {
   });
 });
 
-test('an app that never sent a trace is told how to; one that did is told where they are', async () => {
-  await open(() => page([], { routes: [] }), async ({ list, asked }) => {
-    assert.match(list().textContent, /Add OpenTelemetry and deploy to see each request, step by step\./); assert.deepEqual(asked.map((a) => [a.sort, a.limit]), [['slow', '10'], ['new', '10'], ['new', '1']]);
-  });
-  await open((p) => page(p.limit === '1' || Date.parse(p.since) < NOW - 86_400_000 ? [req(1)] : []), async ({ list, press, rows }) => {
+test('no traces: that and no more while the app cannot send any; how to begin once it can and never did', async () => {
+  const none = (more: any) => () => page([], { routes: [], ...more }), young = { ...APP, createdAt: iso(NOW - 600_000) };
+  for (const app of [APP, young]) await open(none({ sends: false }), async ({ list, asked }) => {
+    assert.match(list().textContent, /No traces received\./); assert.doesNotMatch(list().textContent, /OpenTelemetry|deploy/); assert.equal(list().querySelector('.tr-none button'), null);
+    assert.deepEqual(asked.map((a) => a.sort), ['slow', 'new']);
+  }, app);
+  await open(none({ sends: undefined }), async ({ list }) => assert.match(list().textContent, /No traces received\./), young);
+  await open(none({}), async ({ list }) => assert.match(list().textContent, /Add OpenTelemetry and deploy to see each request, step by step\./), young);
+  await open((p) => page(Date.parse(p.since) < NOW - 86_400_000 ? [req(1)] : []), async ({ list, press, rows }) => {
     assert.match(list().textContent, /No requests in this time/); assert.doesNotMatch(list().textContent, /OpenTelemetry/);
     await press(/^Show everything kept$/); assert.equal(rows().length, 1);
   });
@@ -144,11 +156,25 @@ test('no traces to speak of: a control plane without them, one that does not kno
   await open(() => page([req(1)]), async ({ list, asked }) => { assert.equal(list(), null); assert.equal(asked.length, 0); }, { ...APP, vms: [], source: { kind: 'static' } } as any);
 });
 
-test('too many searches at once is waited out, and said only when it goes on', async () => {
+test('too many searches at once is waited out a few times, said when it goes on, and then left to whoever wants it', async () => {
   const full = () => { throw Object.assign(refused(429, 'rate_limited'), { retryAfter: 0.001 }); };
   let n = 0;
   await open(() => (++n < 3 ? full() : page([req(1)])), async ({ settle, rows }) => { await settle(); await settle(); assert.equal(n, 3); assert.equal(rows().length, 1); });
-  await open(() => { if (++n > 6) return new Promise(() => {}); return full(); }, async ({ settle, list }) => { await settle(); await settle(); assert.match(list().textContent, /Too many searches at once/); });
+  n = 0; let ok = false;
+  await open(() => { n++; return ok ? page([req(1)]) : full(); }, async ({ settle, list, press, rows }) => {
+    for (let i = 0; i < 20; i++) await settle();
+    assert.equal(n, 5); assert.match(list().textContent, /could not be loaded: Too many searches at once\. Try again/); assert.doesNotMatch(list().textContent, /Trying again/);
+    ok = true; await press(/^Try again$/); assert.deepEqual([n, rows().length], [6, 1]);
+  });
+});
+
+test('new partial traces do not keep the page asking for ever; Refresh does it', async () => {
+  let n = 0;
+  await open(() => page([req(++n, { t: iso(NOW), partial: true, name: null, route: null, status: null, ms: null })]), async ({ polls, settle, press }) => {
+    for (let i = 0; i < 10; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
+    assert.equal(n, 4);
+    await press(/^Refresh the requests$/); assert.equal(n, 5);
+  });
 });
 
 test('a failure says so and can be tried again, and never hides the logs', async () => {
