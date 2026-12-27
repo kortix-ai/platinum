@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-previews-setup",
   "pr": 5206,
-  "commit": "7a472fa3e87acd559ad463699d91a973277921ed",
+  "commit": "9fd707cc44a439227f5a63c88419523bf02ba349",
   "claim": "Before previews are turned on, their page shows 10 of 10 prices and limits that the API gives for them. The page before this said only that they are off.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "7a472fa3e87acd559ad463699d91a973277921ed",
+      "commit": "9fd707cc44a439227f5a63c88419523bf02ba349",
       "result": "pass",
-      "detail": "web.apps_pages passed in 47.5 s (run 20261227T162207-faee07) on a production build of this commit's pages.",
+      "detail": "web.apps_pages passed in 153.0 s (run 20261227T171133-be5407) on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
