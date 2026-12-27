@@ -59,8 +59,8 @@ export type Deps = {
   reserve(bytes: number): (() => void) | null;
   /** What is left of today's allowance. */
   left(org: string, app: string): Left;
-  /** The newest file of a boot, and up to where it is dealt with, as the store was told. Both throw when it does not answer. */
-  progress(vm: FeedVm, boot: string, signal: AbortSignal): Promise<{ boot: string; to: number }>;
+  /** The newest file of a boot, up to where it is dealt with, and Cursor.was, as the store was told. Both throw when it does not answer. */
+  progress(vm: FeedVm, boot: string, signal: AbortSignal): Promise<{ boot: string; to: number; was: number }>;
   tell(rows: ProgressRow[]): Promise<unknown>;
   now(): number;
   sleep(ms: number): Promise<unknown>;
@@ -108,7 +108,7 @@ type Cursor = {
   seek: string | null;
   /** From here to `next` lines were left out, and nothing that says so is safe yet: the next batch does. */
   gap: number | null;
-  /** Up to where the file was read that this one took the place of, until something is in this one; or 0. */
+  /** The log was emptied when it was read up to here, and nobody knows yet where its app writes on (writesOn). Nothing of the new file is read before. Else 0. */
   was: number;
   /** Nobody is known to have read this boot. */
   fresh: boolean;
@@ -222,8 +222,7 @@ export class LogReader {
     this.secrets.set(f.deployment, secrets);
     const read = await (v.last ??= this.toTheEnd(v).finally(() => { v.last = null; }));
     if (!read) {
-      const since = v.endAt ? `up to ${Math.max(1, Math.round((this.d.now() - v.endAt) / 1000))} s of lines are missing` : 'they are missing';
-      this.gone(v, v.c, unreadOf(v) ?? 0, `this VM ended before its last lines were read; ${since}`);
+      this.gone(v, v.c, unreadOf(v) ?? 0, `this VM ended before its last lines were read; ${v.endAt ? `up to ${this.sinceEnd(v)} of lines are` : 'they are'} missing`);
     }
     return read;
   }
@@ -317,7 +316,13 @@ export class LogReader {
     const c = v.c!;
     c.usedAt = began;
     await this.askStore(f, c, signal, last);
-    if (c.was) await this.writesOn(f, c, signal);
+    const nothingNew = async (): Promise<Seen> => {
+      v.waiting = 0; v.want = READ_MIN;
+      this.later(v, grant, began, false);
+      // Another boot's file can be as long by chance. That is not asked for every time.
+      return { hand: null, end: (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
+    };
+    if (c.was && !await this.writesOn(f, c, signal)) { v.size = 0; return nothingNew(); }
 
     if (!secrets || grant.over || v.want >= READ_MAX) {
       // Only how long the file is: a place past its end answers with nothing else. So nothing is read to be passed over.
@@ -349,12 +354,7 @@ export class LogReader {
       return NOTHING;
     }
     v.size = r.size;
-    if (got <= 0) {
-      v.waiting = 0; v.want = READ_MIN;
-      this.later(v, grant, began, false);
-      // Another boot's file can be as long by chance. That is not asked for every time.
-      return { hand: null, end: (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
-    }
+    if (got <= 0) return nothingNew();
     // These are this boot's bytes only if the VM is still in it now that they are here.
     if (!await this.sameBoot(v, signal)) return NOTHING;
 
@@ -449,17 +449,19 @@ export class LogReader {
     v.size = null;
     v.waiting = 0;
     v.want = READ_MIN;
-    this.say(v, c, `emptied:${v.f.sandbox}:${c.boot}`, `this app's log was emptied or replaced in its VM; up to ${QUIET_MS / 1000} s of lines before that may be missing`);
+    this.say(v, c, `emptied:${v.f.sandbox}:${c.boot}`, `this app's log was emptied or replaced in its VM; ${this.before(v)}`);
   }
 
-  /** Whether the app of an emptied log writes on at the place where it was, as one does that opened it without O_APPEND: before that nothing was written, so that is where to go on. */
-  private async writesOn(f: FeedVm, c: Cursor, signal: AbortSignal): Promise<void> {
+  /**
+   * Where the app of an emptied log writes on. One that opened it without O_APPEND does so at the place where it was:
+   * before that nothing is written, so that is where to go on. False: it has not printed since, so nobody can tell.
+   */
+  private async writesOn(f: FeedVm, c: Cursor, signal: AbortSignal): Promise<boolean> {
     const n = Math.min(c.was, HOLE), r = await this.d.piece(f, LOG_FILE, c.was - n, n + 1, signal);
-    // Not known before it prints again.
-    if (!r.size) return;
+    if (!r.size) return false;
     if (r.bytes.length > n && r.bytes.subarray(0, n).every((b) => b === 0)) { c.next = c.was; c.stored = [[0, c.was]]; }
     c.was = 0;
-    this.dirty = true;
+    return this.dirty = true;
   }
 
   /** Asks which boot the VM is in. False: another one than was read, whose file begins at its first byte. */
@@ -473,11 +475,17 @@ export class LogReader {
     v.nextAt = v.bootAt;
     if (old) {
       this.count(v.f, 'missed', 0, unread);
-      this.say(v, v.c!, `restarted:${v.f.sandbox}:${boot}`, `this VM restarted; up to ${QUIET_MS / 1000} s of lines before it may be missing`);
+      this.say(v, v.c!, `restarted:${v.f.sandbox}:${boot}`, `this VM restarted; ${this.before(v)}`);
     }
     v.size = null;
     v.waiting = v.endAt = 0;
     return false;
+  }
+  /** What may be missing before something nobody saw happen: what was printed since the end was last seen. That can be long ago (LogBudget.again, FAILED_MS). */
+  private before(v: Vm): string { return v.endAt ? `up to ${this.sinceEnd(v)} of lines before that may be missing` : 'earlier lines may be missing'; }
+  private sinceEnd(v: Vm): string {
+    const s = Math.max(1, Math.ceil((this.d.now() - v.endAt) / 1000));
+    return s <= 120 ? `${s} s` : `${Math.ceil(s / 60)} min`;
   }
 
   /** Once for each boot, and again after another reader had its turn: go on from where the store has everything. */
@@ -485,16 +493,17 @@ export class LogReader {
     if (c.asked || this.d.now() < this.storeAt) return;
     const late = new AbortController();
     void this.d.sleep(last ? ASK_LAST_MS : ASK_MS).then(() => late.abort());
-    let to: number, boot: string;
-    try { ({ to, boot } = await this.d.progress(f, c.boot.slice(0, BOOT_CHARS), AbortSignal.any([signal, late.signal]))); }
+    let to: number, boot: string, was: number;
+    try { ({ to, boot, was } = await this.d.progress(f, c.boot.slice(0, BOOT_CHARS), AbortSignal.any([signal, late.signal]))); }
     catch { if (!signal.aborted) this.storeAt = this.d.now() + STORE_MS; return; }
     c.asked = true;
     const nth = (name: string) => Number(name.slice(BOOT_CHARS + 1));
     // Begun anew since, as the other reader saw. Or as this one did, and the store was told of the file before.
-    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, was: 0, fresh: false });
+    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, was, fresh: false });
     if (!to || nth(boot) < nth(c.boot)) return;
     c.stored = joined(c.stored, [[0, to]]);
     c.fresh = false;
+    c.was = 0;
     if (to > c.next) { c.next = to; c.open = true; c.seek = c.gap = null; }
   }
 
@@ -526,8 +535,8 @@ export class LogReader {
     const rows: ProgressRow[] = [], told: [Cursor, number][] = [];
     for (const [sandbox, { c, f }] of this.vms) {
       const to = c ? doneTo(c.stored) : 0;
-      if (!c || (to === c.told && (!to || now - c.toldAt < TELL_AGAIN_MS))) continue;
-      rows.push({ org_id: f.org, app_id: f.app, sandbox_id: sandbox, boot: c.boot, done_to: to, ts: new Date(now).toISOString() });
+      if (!c || (to === c.told && (!(to || c.was) || now - c.toldAt < TELL_AGAIN_MS))) continue;
+      rows.push({ org_id: f.org, app_id: f.app, sandbox_id: sandbox, boot: c.boot, done_to: to, emptied_from: c.was, ts: new Date(now).toISOString() });
       told.push([c, to]);
     }
     if (rows.length) await this.d.tell(rows).then(() => { this.toldAt = now; for (const [c, to] of told) { c.told = to; c.toldAt = now; } }, () => {});

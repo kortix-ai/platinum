@@ -110,8 +110,8 @@ storeTest('what an app printed is in the store after its VM is gone, masked, und
   expect(rows[2]).toEqual({ org_id: 'org_a', release: 7, sandbox_id: 'sbx_a', boot: a.boot, pos: 6 + 5 + SECRET.length, level: 'error', source: 'app', cut_bytes: 0 });
   await p.stop();
   // How far it is was written down for the next reader, and to no other org.
-  expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length });
-  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0 });
+  expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length, was: 0 });
+  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0, was: 0 });
   const [used] = await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_a' AND signal = 'logs' AND reason = 'stored'`);
   expect(Number(used.n)).toBe(3);
   const [not] = await store.rows(`SELECT sum(bytes) AS n FROM app_usage FINAL WHERE org_id = 'org_b' AND app_id = 'app_b' AND signal = 'logs' AND reason = 'trimmed'`);
@@ -180,6 +180,30 @@ storeTest('the last lines of a VM are on this machine\'s disk within three secon
   await until('the last lines', async () => (await lines('app_d')).length === 3 && (await lines('app_e')).length === 1);
 });
 
+storeTest('a log that was emptied, with an app that writes on at its old place after another box took over: each line is there', async () => {
+  const vm = new Vm('sbx_h', 'org_h', 'app_h'), one = await new Box().up(), old = Array.from({ length: 1000 }, (_, i) => `line ${i}`);
+  vm.print(...old);
+  await one.feed(vm);
+  await until('the first lines', async () => (await lines('app_h')).length === 1000);
+  const at = vm.file.length;
+  vm.file = Buffer.alloc(0);
+  await until('the new file', async () => { await one.feed(vm); return (await progressOf(vm.f, vm.boot)).boot === `${vm.boot}.1`; });
+  const told = await progressOf(vm.f, vm.boot);
+  await one.kill();
+  const two = await new Box().up();
+  await two.feed(vm);
+  await Bun.sleep(1_500);
+  // Its length is back, and before the new line is nothing.
+  vm.file = Buffer.alloc(at);
+  vm.print('after one', 'after two');
+  await until('the lines after', async () => { await two.feed(vm); return (await lines('app_h')).length === 1002; });
+  expect((await lines('app_h')).slice(-2)).toEqual(['after one', 'after two']);
+  expect(told).toEqual({ boot: `${vm.boot}.1`, to: 0, was: at });
+  await two.stop();
+  expect(await progressOf(vm.f, vm.boot)).toEqual({ boot: `${vm.boot}.1`, to: vm.file.length, was: 0 });
+  vm.gone();
+});
+
 storeTest('a store that does not answer does not hold up a stop, and the next process goes on where this one was', async () => {
   const vm = new Vm('sbx_f', 'org_f', 'app_f'), one = await new Box().up();
   vm.print('one', 'two');
@@ -202,6 +226,6 @@ storeTest('a store that does not answer does not hold up a stop, and the next pr
 
 storeTest('the write login reads how far logs are, and no line', async () => {
   const { statement } = await import('./http');
-  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toEqual({ boot: 'b', to: 0 });
+  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toEqual({ boot: 'b', to: 0, was: 0 });
   await expect(statement(store.writeUrl, 'SELECT count() FROM app_logs', { timeoutMs: 5_000 })).rejects.toThrow('refused');
 });
