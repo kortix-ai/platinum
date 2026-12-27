@@ -1,5 +1,6 @@
 // What reads app_usage: what was stored, and what was left out and why (0001_apps.sql). Its rows add up.
 import type { Query } from '../queries';
+import { NOT_MISSING } from '../rows';
 
 export const USAGE_QUERIES = {
   /** What was stored of an app's telemetry and what was left out, by signal and reason, beside what its whole organization stored. */
@@ -12,7 +13,7 @@ GROUP BY signal, reason
 ORDER BY signal, reason`,
   },
   /**
-   * When some of an app's logs or requests were not stored, whatever the reason: from the first to the last of minutes that
+   * When some of an app's logs or requests are missing, whatever the reason: from the first to the last of minutes that
    * follow each other, however long a step of a chart is. At most `most` times: past that those with the shortest gaps
    * between them are one. Bytes alone, of requests that were counted, are none.
    */
@@ -28,7 +29,7 @@ FROM (
         SELECT toInt64(toUnixTimestamp(minute)) AS m, if(max(endsWith(reason, '_day')), m, 0) AS day_m, sum(rows) AS n
         FROM app_usage FINAL
         WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')}
-          AND toString(signal) = {signal:String} AND reason != 'stored' AND (rows > 0 OR bytes > 0 AND {signal:String} != 'requests')
+          AND toString(signal) = {signal:String} AND reason NOT IN (${NOT_MISSING.map((r) => `'${r}'`).join(', ')}) AND (rows > 0 OR bytes > 0 AND {signal:String} != 'requests')
         GROUP BY minute
       )
     )

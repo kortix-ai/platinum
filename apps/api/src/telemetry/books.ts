@@ -12,7 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { APPS_A_DAY, DAY } from './limits';
 import { statement } from './http';
-import type { Kind, UsageRow } from './rows';
+import { type Kind, NOT_MISSING, type UsageRow } from './rows';
 import { type Answer, type Count, type Head, type Segment, writeWhole } from './spool';
 
 export type LeftOut = 'app_day' | 'org_day';
@@ -43,7 +43,7 @@ export class Books {
   /** Taken, and not on the disk yet: not saved, as a crash loses it. */
   private open: Sums = new Map();
   private others: Sums = new Map();
-  /** By signal, org, app, reason and the minute it was left out in; what was stored has no minute until it is told. */
+  /** By signal, org, app, reason and the minute it was left out in; where nothing is missing there is no minute until it is told. */
   private untold: Sums = new Map();
   /** On its way to the usage table, unchanged from the first save to the last try. */
   private telling: Told[] = [];
@@ -144,19 +144,19 @@ export class Books {
    *  kept. False: there is no room to say it. */
   tell(kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number, at: number): boolean {
     if (kind === 'usage' || (!rows && !bytes)) return true;
-    const key = `${kind}\t${org}\t${app}\t${reason}\t${reason === 'stored' ? '' : minuteOf(Math.min(at || Infinity, this.now()))}`;
+    const key = `${kind}\t${org}\t${app}\t${reason}\t${NOT_MISSING.includes(reason) ? '' : minuteOf(Math.min(at || Infinity, this.now()))}`;
     if (this.untold.size + this.telling.length >= UNTOLD_MAX && !this.untold.has(key)) return false;
     add(this.untold, key, rows, bytes);
     return this.dirty = true;
   }
 
-  /** Makes rows of what was not told yet, of what was stored only when `all`, and returns every row on its way. Save the
+  /** Makes rows of what was not told yet, of what has no minute only when `all`, and returns every row on its way. Save the
    *  books before a row leaves, and say told() once it is safe: a crash in between sends it again as it was. */
   seal(all: boolean, writer: string, flush: number): readonly Told[] {
     let row = 0;
     for (const [k, s] of this.untold) {
       const [signal, org_id, app_id, reason, minute] = k.split('\t') as [UsageRow['signal'], string, string, string, string];
-      if (!all && reason === 'stored') continue;
+      if (!all && !minute) continue;
       this.telling.push({ org_id, app_id, minute: minute || minuteOf(this.now()), signal, reason, ...s, writer, flush, row: row++ });
       this.untold.delete(k); this.dirty = true;
     }
@@ -169,7 +169,7 @@ export class Books {
   oldest(): number {
     let first = '~';
     for (const k of this.untold.keys()) { const m = k.slice(k.lastIndexOf('\t') + 1); if (m && m < first) first = m; }
-    for (const r of this.telling) if (r.reason !== 'stored' && r.minute < first) first = r.minute;
+    for (const r of this.telling) if (!NOT_MISSING.includes(r.reason) && r.minute < first) first = r.minute;
     return first === '~' ? Infinity : Date.parse(first);
   }
 

@@ -27,6 +27,14 @@ const ask = async (app: string, params: Record<string, string> = {}) => Promise.
   return r.body as { missing: { since: string; until: string }[]; uncertain_before: string | null };
 }));
 
+storeTest('the lines of our own health check are missing from no log', async () => {
+  const app = await on.app(), row = { org_id: on.orgs[0]!, app_id: app, signal: 'logs' as const, reason: 'health_check', rows: 12, bytes: 900, writer: 'w', flush: 1 };
+  await on.store.insert('usage', [5, 4, 3].map((ago, i) => ({ ...row, minute: iso(Math.floor(Date.now() / MIN - ago) * MIN), row: i })));
+  for (const r of await ask(app)) expect(r.missing).toEqual([]);
+  // The count itself is still told, by its name.
+  expect((await on.get(`${app}/telemetry`, {})).body.signals[0]).toMatchObject({ signal: 'logs', left_out: [{ reason: 'health_check', rows: 36 }] });
+});
+
 storeTest('what is not stored yet is missing, what was lost makes older counts uncertain, and a store that is up to date has neither', async () => {
   const app = await on.app(), t0 = Date.now();
   // Nobody says how far it is: every count is uncertain, and none is known to lack anything.

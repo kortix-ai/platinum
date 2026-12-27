@@ -832,6 +832,25 @@ test('what was left out holds back the mark of its minute until the store has it
   }
 }, 20_000);
 
+test('the lines of our own health check hold back no mark: not in the books, not in a batch or on the disk, and not after a restart', async () => {
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), o = { writeUrl: store.url, dir, lingerMs: 100, tellMs: 60, markMs: 5 };
+  store.say = (table) => (table === 'app_usage' ? 'down' : 'yes');
+  const at = Date.now() - 120_000, marks = () => store.rows('stored_until').filter((r) => r.signal === 'usage').map((r) => Date.parse(r.until));
+  const beats = setInterval(() => void fetch('http://t/v1/status', { unix: socket, headers: { 'x-client': 'blue' } } as RequestInit).catch(() => {}), 10);
+  stopLater.push(() => clearInterval(beats));
+  let t = await start(o); await accepting(t); await t.listen(socket);
+  t.leftOut('logs', 'org_1', 'app_1', 'health_check', 3, 90, at);
+  await until(() => files(dir, 'metrics').some((f) => f.endsWith('.seg')) && marks().length > 5, 'the batch that tells it');
+  await t.stop();
+  t = await start(o); await accepting(t); await t.listen(socket);
+  const from = marks().length;
+  await until(() => marks().length > from + 5);
+  expect(marks().filter((x) => x < at + 60_000)).toEqual([]);
+  store.say = () => 'yes';
+  await until(() => store.rows('app_usage').length > 0, 'the count');
+  expect(sums(store.rows('app_usage'))).toEqual({ 'logs org_1 app_1 health_check': 3 });
+});
+
 test('a row holds back the mark while its batch is still open', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 400, markMs: 5 });
   await accepting(t); await t.listen(join(dir, 's'));

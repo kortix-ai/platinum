@@ -18,7 +18,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
 import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
-import { type Kind, type RowOf, TABLES } from './rows';
+import { type Kind, NOT_MISSING, type RowOf, TABLES } from './rows';
 import { STORED_TABLE, STORE_ORG } from './selfTest';
 import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
 
@@ -214,7 +214,7 @@ export async function openTelemetry(o: Options) {
     const lane = LANE[kind], org = rows[0]?.org_id ?? '';
     if (lane !== 'metrics' && !message && rows.some((r) => r.org_id !== org)) throw new TypeError(`ship: ${kind} of one org at a time`);
     // Until these are stored nobody knows that rows of their minutes were left out.
-    if (kind === 'usage') for (const r of rows as readonly RowOf['usage'][]) if (r.reason !== 'stored') since = Math.min(since, Date.parse(r.minute) || since);
+    if (kind === 'usage') for (const r of rows as readonly RowOf['usage'][]) if (!NOT_MISSING.includes(r.reason)) since = Math.min(since, Date.parse(r.minute) || since);
 
     const call = { since }, memory = room(), counts = new Map<string, Count>();
     const done = () => { memory(0); under.delete(call); };

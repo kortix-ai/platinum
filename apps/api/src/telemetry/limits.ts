@@ -60,8 +60,9 @@ export const APPS_A_DAY = 20_000;
 /** What one control-plane process holds before the telemetry process has it: 8 MiB of JSON as it is sent. */
 export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, samples: 1 * MiB, logs: 1 * MiB, usage: 1 * MiB };
 
-/** How often the process tells the usage table what was left out, and in every fifth round what was stored: one row an
- *  app, signal and reason each time. So an app has at most 288 rows a day, box and signal for what was stored. */
+/** How often the process tells the usage table what was left out, and in every fifth round the rest (rows.ts
+ *  NOT_MISSING): one row an app, signal and reason each time. So an app has at most 288 rows a day, box and signal for
+ *  what was stored. */
 export const TELL_MS = 60_000, TELL_STORED_EVERY = 5;
 /** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
 export const STOP_MS = 8_000;

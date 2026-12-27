@@ -29,6 +29,8 @@ export type SampleRow = Of & {
   disk_used_mb?: number | null; disk_total_mb?: number | null; net_in_bytes?: number | null; net_out_bytes?: number | null;
   egress_hour?: string | null; egress_hour_bytes?: number | null;
 };
+/** Reasons in the usage table for which nothing is missing: what was stored, and the lines of our own health check, which no log shows and which are only counted. */
+export const NOT_MISSING: readonly string[] = ['stored', 'health_check'];
 export type UsageRow = Of & { minute: string; signal: 'logs' | 'requests' | 'samples' | 'spans'; reason: string; rows: number; bytes: number };
 export type SpanRow = Of & {
   /** By our clock, and by the app's (with microseconds). */
