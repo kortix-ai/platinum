@@ -10,7 +10,7 @@ import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 import { cappedAt, fmtAt, rangeBackTo, RANGES, vmName, type Range, type Span } from '@/lib/appObserve';
-import { ANY_TRACE, fmtTook, sampledAt, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
+import { ANY_TRACE, fmtTook, INCOMPLETE, sampledAt, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
 import type { App } from '@/lib/apps';
 import { gaveUp, useTraces } from './use-traces';
 import './traces.css';
@@ -68,9 +68,6 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
     </section>
   );
 }
-
-/** Of a trace, in the list and when it is open. */
-export const INCOMPLETE = 'Some of its steps may be missing';
 
 function Row({ t, now, longest }: { t: Trace; now: number; longest: number }) {
   return (

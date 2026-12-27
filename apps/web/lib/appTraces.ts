@@ -14,6 +14,8 @@ export type Trace = {
   /** Some of the app's steps were left out while it came in, and some of them can have been its own. */
   incomplete: boolean;
 };
+/** What is said of an incomplete one, in the list and when it is open. */
+export const INCOMPLETE = 'Some of its steps may be missing';
 export type TraceFilter = { show: 'all' | 'slow' | 'errors'; route: string; sort: 'slow' | 'new'; /** Picked for the whole page, not here. */ vm: string };
 export const ANY_TRACE: TraceFilter = { show: 'all', route: '', sort: 'slow', vm: '' };
 export const tracesFiltered = (f: TraceFilter): boolean => f.show !== 'all' || !!f.route;
