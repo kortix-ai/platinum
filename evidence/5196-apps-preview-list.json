@@ -15,7 +15,7 @@
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on what main has of #5191 and on this commit (metric steps_listed)"
     },
     {
-      "name": "one answer with the most pull requests there can be: 20,000, of which 1,000 of the organization that asks, 200 listed, median",
+      "name": "one answer with 20,000 pull requests, of which 1,000 of the organization that asks, 200 listed, median",
       "unit": "ms",
       "after": 13.3,
       "n": 31,
