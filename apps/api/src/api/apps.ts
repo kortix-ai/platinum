@@ -40,6 +40,7 @@ import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace,
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
+import { deletePreview } from '../apps/previews';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -1155,7 +1156,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const pending = await deleteApp(app);
+    const pending = await (app.previewOf ? deletePreview(app.id) : deleteApp(app.id));
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
