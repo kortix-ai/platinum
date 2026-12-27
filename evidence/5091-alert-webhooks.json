@@ -2,16 +2,16 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "alert-webhooks",
  "pr": 5091,
- "commit": "5213b56f6b459235385b7135a502adb4e1c967ea",
- "claim": "A failed deploy reached the webhook 17.0 s after it failed, and the good one after it sent the second and last call. An alert that its owner turned off ended with a call that says so.",
+ "commit": "686afc87d13340cf8d5e8c28541463f8df7ef87a",
+ "claim": "A failed deploy reached the webhook 15.0 s after it failed, and the good one after it sent the second and last call. An alert that its owner turned off ended with a call that says so.",
  "metrics": [
   {
    "name": "time from a deploy failing to the signed call at the webhook",
    "unit": "s",
-   "after": 17.0,
+   "after": 15.0,
    "n": 1,
    "where": "local",
-   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy, metric called_after_s; run 20261227T010256-7fa3ac on a single-server install with real VMs. No before: there was no call"
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy, metric called_after_s; run 20261227T024719-fd2a4e on a single-server install with real VMs. No before: there was no call"
   },
   {
    "name": "calls for one failed deploy and the good one after it, 35 s later",
@@ -38,15 +38,15 @@
    "command": "cd apps/api && bun test src/apps/alertNotify.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "on this branch's source as it was before the review fixes 3 of its 12 tests fail: \"a webhook gets both ends of every alert\", \"the webhooks are chosen before the first is called\" and \"a webhook that heard of an alert hears of its end, however it ends, and why\""
+   "without_change": "on this branch's source as it was pushed before the second review its new test fails after waiting 45 s for a call that never comes: \"an app deleted between choosing whom to tell of the end and telling them: they are told\""
   }
  ],
  "eval": [
   {
    "kind": "giga",
-   "commit": "5213b56f6b459235385b7135a502adb4e1c967ea",
+   "commit": "686afc87d13340cf8d5e8c28541463f8df7ef87a",
    "result": "pass",
-   "detail": "apps.alert_webhook passed in 203.5 s against a single-server install of this commit with real VMs (run 20261227T010256-7fa3ac): the two calls above, then a second failed deploy whose alert was turned off, which sent a call for each end, the last with resolution off.",
+   "detail": "apps.alert_webhook passed in 175.1 s against a single-server install of this commit with real VMs (run 20261227T024719-fd2a4e): the two calls above, then a second failed deploy whose alert was turned off, which sent a call for each end, the last with resolution off.",
    "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_webhook --cost heavy"
   }
  ],
@@ -56,8 +56,12 @@
    "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
   },
   {
-   "what": "a control plane that dies between writing down the webhooks and handing over, on a live install",
-   "why": "the moment cannot be hit from outside; alertNotify.int.test.ts stops there, makes another webhook and goes on, and finds one delivery to the first alone"
+   "what": "a control plane that dies between writing down the webhooks and handing over, and an app deleted in that moment, on a live install",
+   "why": "the moment cannot be hit from outside; alertNotify.int.test.ts stops there and goes on, and finds one delivery for each end"
+  },
+  {
+   "what": "the sender of the commit before this one, which only mails, next to this one",
+   "why": "there is no code for it: both commits go out in the same release"
   }
  ],
  "rollback": "Revert the commit. Deliveries already written are still retried, and new alerts send no webhook."
