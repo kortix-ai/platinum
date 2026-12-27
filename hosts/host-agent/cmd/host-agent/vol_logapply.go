@@ -878,7 +878,7 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		// The run's first round, or the mount moved to a new disk since.
 		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
 			srcs: map[string]*volLogSrc{}, gate: &st.gate, view: view}
-		a.g = volGuestFS{sandboxID: sandboxID, root: root, stepHold: a.hold, logApplied: true}
+		a.g = volGuestFS{sandboxID: sandboxID, mountID: mountID, root: root, stepHold: a.hold, logApplied: true}
 		if view {
 			a.g.stepHold, a.g.record = nil, a.recordView
 		}
@@ -1372,7 +1372,9 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		volFromHead(ctx, c, mi, p.src.img, e)
 		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
 	}, done)
-	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept
+	// A file to be tried again counts as kept: the sync that a run with one
+	// owes the mount (volLogRunOwesSettle) goes on until it is in place.
+	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept+cn.again
 	if err != nil {
 		return err
 	}

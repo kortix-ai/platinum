@@ -8,21 +8,28 @@ package main
 // that made it was told it is there.
 //
 // Here such a write is kept. A path expected free is taken by a rename that
-// refuses to replace. A file is exchanged with its copy, looked at, and put
-// back if a program changed it. It is held under a read lease meanwhile: a
-// program that opens it to write waits until the lease is let go, and the look
-// shows that one is waiting.
+// refuses to replace. Any other file goes, by a rename or an exchange, to a
+// name of its own first (keptPrefix) and is looked at there, twice. It is
+// deleted only when it is still the version compared and no program has it
+// open for writing. Otherwise it goes back, or stays beside the path as a
+// conflict copy. No cleanup deletes a kept name and the next commit saves it,
+// so an agent that ends at any point leaves the program's file in the volume;
+// the host's next search for temp files gives it its conflict copy name.
 //
-// Left as it was with the script: a program that has the file open for
-// writing for longer than swapWait, or that looked the path up before the
-// exchange and opens the file only after the look, writes to a file that has
-// no name any more.
+// A file a program has open for writing is not touched: the answer is BUSY,
+// and the host asks again. When it has asked for long enough it sets Force:
+// the copy goes in place, and the open file stays as a conflict copy, so what
+// the program still writes is kept too.
+//
+// Left: a program that looked the path up before the exchange and is stopped
+// until after the last look, openWait later, before it opens the file. It
+// writes to a file that has no name any more.
 
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,8 +38,15 @@ import (
 
 const swapCap = "vol1.swap"
 
+// keptPrefix and the name of a conflict copy: the name a file of the guest's
+// has while it is looked at. The host knows it too (volKeptScript).
+const keptPrefix = ".pt-keep."
+
+// swapUnsupported is the error of a call that changed nothing because a
+// filesystem lacks what it needs (canSwap): the host uses its script there.
+const swapUnsupported = "swap_files: unsupported filesystem"
+
 // fileStamp is a version of a file as the host saw it. CtimeNs 0: not known.
-// A nil stamp is any version.
 type fileStamp struct {
 	Size    int64  `json:"size"`
 	Ino     uint64 `json:"ino"`
@@ -41,36 +55,46 @@ type fileStamp struct {
 }
 
 func (w *fileStamp) is(st unix.Stat_t) bool {
-	return w == nil || st.Size == w.Size && st.Ino == w.Ino && st.Mtim.Nano() == w.MtimeNs &&
+	return st.Size == w.Size && st.Ino == w.Ino && st.Mtim.Nano() == w.MtimeNs &&
 		(w.CtimeNs == 0 || st.Ctim.Nano() == w.CtimeNs) && st.Mode&unix.S_IFMT != unix.S_IFDIR
 }
 
-// fileSwap is one path. Tmp is the staged copy beside it, or for a removal
-// (Del) a free name of the same kind. Expect nil: no file is there.
+// fileSwap is one path. Tmp is the staged copy beside it and Staged what the
+// host staged there, without its ctime, which the renames here move; a
+// removal (Del) has neither. Expect nil: no file is at Path.
 type fileSwap struct {
 	Path   string     `json:"path"`
-	Tmp    string     `json:"tmp"`
+	Tmp    string     `json:"tmp,omitempty"`
+	Staged *fileStamp `json:"staged,omitempty"`
 	Del    bool       `json:"del,omitempty"`
 	Expect *fileStamp `json:"expect,omitempty"`
+	Force  bool       `json:"force,omitempty"`
 }
 
 const swapFilesMax = 1024
 
-// swapWait is how long one call waits, for all its files together, for
+// swapWait is how long one call waits, once every other file is done, for
 // programs that have a file open for writing to be done with it.
 const swapWait = 50 * time.Millisecond
+
+// openWait is how long before its last look at the files it displaced a call
+// gives a program that had looked a path up just before to open the file. A
+// single look, right after the exchange, missed 1 write in 10,000 made
+// within 60 microseconds of it.
+const openWait = 5 * time.Millisecond
 
 func swapFilesCheck(r req) error {
 	if len(r.Swaps) == 0 || len(r.Swaps) > swapFilesMax {
 		return fmt.Errorf("1 to %d files", swapFilesMax)
 	}
-	if r.Root == "" || r.Label == "" || strings.ContainsAny(r.Label, "/()\x00") {
+	if r.Root == "" || r.Label == "" || len(r.Label) > 64 || strings.ContainsAny(r.Label, "/()\x00") {
 		return errors.New("root and label are required")
 	}
 	for _, s := range r.Swaps {
 		base := filepath.Base(s.Tmp)
-		if filepath.Clean(s.Path) != s.Path || filepathDir(s.Path) != filepathDir(s.Tmp) || s.Path == s.Tmp ||
-			!strings.HasPrefix(base, ".pt-repl.") || !strings.HasSuffix(base, ".tmp") || (s.Del && s.Expect == nil) {
+		staged := s.Staged != nil && filepathDir(s.Path) == filepathDir(s.Tmp) && s.Path != s.Tmp &&
+			strings.HasPrefix(base, ".pt-repl.") && strings.HasSuffix(base, ".tmp")
+		if filepath.Clean(s.Path) != s.Path || s.Del && s.Expect == nil || !s.Del && !staged {
 			return fmt.Errorf("bad swap of %q and %q", s.Path, s.Tmp)
 		}
 	}
@@ -78,148 +102,251 @@ func swapFilesCheck(r req) error {
 }
 
 // doSwapFiles answers one line per file, in order: "OK <ctime>" (in place),
-// "DEL", "KEPT" (the guest's version stays), "COPY <path>" (it stays, and an
-// earlier one of the guest's is kept there) or "ERR <why>".
+// "DEL", "KEPT" (the guest changed it: its version stays), "BUSY" (a program
+// has it open for writing; not touched) or "ERR <why>". " COPY <path>" after
+// one names a conflict copy it left. No staged copy outlives the call.
 func doSwapFiles(r req) resp {
 	if err := swapFilesCheck(r); err != nil {
 		return resp{Error: err.Error()}
 	}
-	out := make([]string, len(r.Swaps))
-	until := time.Now().Add(swapWait)
+	todo := make([]int, len(r.Swaps))
 	for i, s := range r.Swaps {
-		d, err := beneathDir(r.Root, s.Path, false)
-		if err != nil {
-			out[i] = "ERR " + err.Error()
+		todo[i] = i
+		if d, err := beneathDir(r.Root, s.Path, false); err == nil {
+			ok := d.canSwap()
+			d.close()
+			if !ok {
+				return resp{Error: swapUnsupported}
+			}
+		}
+	}
+	out := make([]string, len(r.Swaps))
+	under := map[int]*swap{} // those with a file at its kept name
+	var until time.Time
+	for ; ; time.Sleep(time.Millisecond) {
+		var busy []int
+		for _, i := range todo {
+			x := startSwap(r, r.Swaps[i])
+			if out[i] = x.said; x.kept != "" {
+				under[i] = x
+			} else if x.said == "BUSY" {
+				busy = append(busy, i)
+			}
+		}
+		if until.IsZero() {
+			until = time.Now().Add(swapWait)
+		}
+		if todo = busy; len(todo) == 0 || !time.Now().Before(until) {
+			break
+		}
+	}
+	for len(under) > 0 { // twice at most: a file goes back once
+		time.Sleep(openWait)
+		for i, x := range under {
+			between("last", x.kept)
+			if x.look(true) {
+				out[i] = x.said
+				delete(under, i)
+			}
+		}
+	}
+	for i, s := range r.Swaps {
+		if s.Del || strings.HasPrefix(out[i], "OK ") {
 			continue
 		}
-		if s.Del {
-			out[i] = d.takeOut(s, r.Label, until)
-		} else {
-			out[i] = d.swapIn(s, r.Label, until)
+		if d, err := beneathDir(r.Root, s.Path, false); err == nil {
+			_ = d.remove(s.Tmp)
+			d.close()
 		}
-		d.close()
 	}
 	return resp{OK: true, Results: out}
 }
 
-// between runs at the points where a program's write would fall (tests).
-var between = func(step string) {}
+// between runs at the points where a program, or the end of this process,
+// could come in (tests). kept is where the file the guest had is then.
+var between = func(step, kept string) {}
 
-func (d leafDir) swapIn(s fileSwap, label string, until time.Time) string {
-	if s.Expect == nil {
-		between("compared")
-		if err := d.renameFlags(s.Tmp, s.Path, unix.RENAME_NOREPLACE); err != nil {
-			return d.leave(s, err)
+// swap is one file of a call. said is its answer. kept, once a file is there,
+// is its kept name, and v what is there until look settles it: old, the
+// version the guest had, or head, the staged copy.
+type swap struct {
+	fileSwap
+	d            leafDir
+	label        string
+	said, kept   string
+	v, old, head unix.Stat_t
+}
+
+// startSwap does everything but the last look. The caller has that to do,
+// after openWait, for a swap with a kept name.
+func startSwap(r req, s fileSwap) *swap {
+	x := &swap{fileSwap: s, label: r.Label}
+	var err error
+	if x.d, err = beneathDir(r.Root, s.Path, false); err != nil {
+		x.said = "ERR " + err.Error()
+		return x
+	}
+	if s.Del {
+		x.said, err = x.takeOut()
+	} else {
+		x.said, err = x.swapIn()
+	}
+	if err != nil {
+		x.said = "ERR " + err.Error()
+	}
+	if x.kept == "" {
+		x.d.close()
+		return x
+	}
+	between("exchanged", x.kept)
+	if x.look(false) {
+		x.kept = ""
+	}
+	return x
+}
+
+// swapIn puts the staged copy in place.
+func (x *swap) swapIn() (string, error) {
+	var err error
+	if x.head, err = x.d.lstat(x.Tmp); err != nil {
+		return "", fmt.Errorf("staged copy: %w", err)
+	}
+	if x.head.Mode&unix.S_IFMT != unix.S_IFREG || !x.Staged.is(x.head) {
+		return "", errors.New("staged copy: another file is there")
+	}
+	if x.Expect == nil {
+		between("compared", "")
+		if err = x.d.renameFlags(x.Tmp, x.Path, unix.RENAME_NOREPLACE); errors.Is(err, unix.EEXIST) {
+			return "KEPT", nil
+		} else if err != nil {
+			return "", err
 		}
-		return d.placed(s.Path)
+		return x.placed(), nil
 	}
-	old, ok := d.hold(s.Path, s.Expect, until)
-	if !ok {
-		return d.drop(s.Tmp, "KEPT")
+	if said, err := x.compare(); said != "" || err != nil {
+		return said, err
 	}
-	defer old.release()
-	staged, ok := d.hold(s.Tmp, nil, time.Time{})
-	if !ok {
-		return "KEPT" // no staged copy
+	if x.kept, err = x.d.moveToFree(x.Tmp, x.Path, x.label, keptPrefix); err != nil {
+		return "", err
 	}
-	defer staged.release()
-	between("compared")
-	if err := d.exchange(s); err != nil {
-		return d.leave(s, err)
-	}
-	between("exchanged")
-	if old.untouched(d, s.Tmp) {
-		return d.drop(s.Tmp, d.placed(s.Path))
-	}
-	if err := d.exchange(s); errors.Is(err, unix.ENOENT) {
-		return d.drop(s.Tmp, "KEPT") // removed since: that is its last word
+	x.v = x.head
+	between("compared", x.kept)
+	// The path is named first: a program that watches the directory then
+	// sees the path go and come, in that order.
+	if err = x.d.renameFlags(x.Path, x.kept, unix.RENAME_EXCHANGE); errors.Is(err, unix.ENOENT) {
+		return "KEPT", nil // the guest removed the file
 	} else if err != nil {
-		return d.setAside(s, label)
+		return "", err
 	}
-	if staged.untouched(d, s.Tmp) {
-		return d.drop(s.Tmp, "KEPT")
-	}
-	// A program came to the copy while it was in place. What it writes is
-	// the newest: that file is the path's, and the one before is kept too.
-	_ = d.exchange(s)
-	return d.setAside(s, label)
+	x.v = x.old
+	return x.placed(), nil
 }
 
-func (d leafDir) takeOut(s fileSwap, label string, until time.Time) string {
-	old, ok := d.hold(s.Path, s.Expect, until)
-	if !ok {
-		return "KEPT"
+// takeOut removes the file from its path.
+func (x *swap) takeOut() (string, error) {
+	if said, err := x.compare(); said != "" || err != nil {
+		return said, err
 	}
-	defer old.release()
-	between("compared")
-	if err := d.renameFlags(s.Path, s.Tmp, unix.RENAME_NOREPLACE); errors.Is(err, unix.ENOENT) {
-		return "KEPT"
-	} else if err != nil {
-		return "ERR " + err.Error()
+	between("compared", "")
+	var err error
+	if x.kept, err = x.d.moveToFree(x.Path, x.Path, x.label, keptPrefix); errors.Is(err, unix.ENOENT) {
+		return "KEPT", nil
 	}
-	between("exchanged")
-	if old.untouched(d, s.Tmp) {
-		return d.drop(s.Tmp, "DEL")
-	}
-	if d.renameFlags(s.Tmp, s.Path, unix.RENAME_NOREPLACE) != nil {
-		return d.setAside(s, label) // a newer file is there already
-	}
-	return "KEPT"
+	x.v = x.old
+	return "DEL", err
 }
 
-// exchange swaps the two names. The path is named first: a program that
-// watches the directory then sees the path go and come, in that order.
-func (d leafDir) exchange(s fileSwap) error {
-	return d.renameFlags(s.Path, s.Tmp, unix.RENAME_EXCHANGE)
+// compare is "" while the path holds the version expected and no program has
+// it open for writing (or Force).
+func (x *swap) compare() (string, error) {
+	var err error
+	if x.old, err = x.d.lstat(x.Path); errors.Is(err, unix.ENOENT) || err == nil && !x.Expect.is(x.old) {
+		return "KEPT", nil
+	} else if err != nil || x.Force {
+		return "", err
+	}
+	busy, err := x.d.openForWriting(x.Path, x.old)
+	if busy {
+		return "BUSY", nil
+	}
+	return "", err
 }
 
-// leave drops the staged copy that could not be put in place: the guest
-// made or removed the file meanwhile, or err.
-func (d leafDir) leave(s fileSwap, err error) string {
-	if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOENT) {
-		return d.drop(s.Tmp, "KEPT")
+// look reports whether the file at the kept name is settled. One that is as
+// expected is deleted by the last look. The guest's, when a program has come
+// to it, goes back to the path, unless one came to the copy in place as well,
+// or made a file where one was removed: then both stay. So does a file that
+// goes on being written to (Force). The staged copy that comes back for it is
+// looked at in turn. What stays gets the name of a conflict copy, or without
+// a free one keeps the name it has.
+func (x *swap) look(last bool) bool {
+	ok := x.d.unchanged(x.kept, x.v)
+	if ok && !last {
+		return false
 	}
-	return d.drop(s.Tmp, "ERR "+err.Error())
+	if !ok && x.v == x.old && !x.Force {
+		if x.Del {
+			if x.d.renameFlags(x.kept, x.Path, unix.RENAME_NOREPLACE) == nil {
+				x.said = "KEPT"
+				x.d.close()
+				return true
+			}
+		} else if st, err := x.d.lstat(x.Path); err == nil && x.Staged.is(st) && x.d.renameFlags(x.Path, x.kept, unix.RENAME_EXCHANGE) == nil {
+			x.said, x.v = "KEPT", x.head
+			between("back", x.kept)
+			return false
+		}
+	}
+	if !ok || x.d.remove(x.kept) != nil {
+		if to, err := x.d.moveToFree(x.kept, x.Path, x.label, ""); err != nil {
+			x.said += " COPY " + x.kept + ": " + err.Error()
+		} else {
+			x.said += " COPY " + to
+		}
+	}
+	x.d.close()
+	return true
 }
 
-// setAside gives a version of the guest's that has no path left the name the
-// merge gives a conflict copy: "notes (conflict 2026-09-27 1412).md".
-func (d leafDir) setAside(s fileSwap, label string) string {
-	name := filepath.Base(s.Path)
-	stem, ext := name, ""
-	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
-		stem, ext = name[:i], name[i:]
+// placed answers for the copy just put at the path, with the ctime it is
+// known by from now on. 0: the guest has replaced or removed it already.
+func (x *swap) placed() string {
+	st, err := x.d.lstat(x.Path)
+	if err != nil || !x.Staged.is(st) {
+		return "OK 0"
 	}
+	return fmt.Sprintf("OK %d", st.Ctim.Nano())
+}
+
+var conflictLabels = regexp.MustCompile(`( \(conflict [^()]*\))+$`)
+
+// moveToFree renames from to prefix and the first free name the merge would
+// give a conflict copy of path: "notes (conflict 2026-09-27 1412).md", then
+// "… 1412 2).md". A copy of a copy is not named after both.
+func (d leafDir) moveToFree(from, path, label, prefix string) (string, error) {
+	stem, ext := filepath.Base(path), ""
+	if i := strings.LastIndexByte(stem, '.'); i > 0 && len(stem)-i <= 10 {
+		stem, ext = stem[:i], stem[i:]
+	}
+	stem = conflictLabels.ReplaceAllString(stem, "")
 	for n := 1; n <= 1000; n++ {
 		suffix := " (" + label
 		if n > 1 {
 			suffix += fmt.Sprintf(" %d", n)
 		}
 		suffix += ")" + ext
-		to := filepath.Join(filepathDir(s.Path), stem[:min(len(stem), 255-len(suffix))]+suffix)
-		if err := d.renameFlags(s.Tmp, to, unix.RENAME_NOREPLACE); err == nil {
-			return "COPY " + to
+		name := stem[:min(len(stem), 255-len(keptPrefix)-len(suffix))] + suffix
+		if _, err := d.lstat(name); err == nil {
+			continue
+		}
+		err := d.renameFlags(from, prefix+name, unix.RENAME_NOREPLACE)
+		if err == nil {
+			return filepath.Join(filepathDir(path), prefix+name), nil
 		} else if !errors.Is(err, unix.EEXIST) {
-			return "ERR " + err.Error()
+			return "", err
 		}
 	}
-	return "ERR no free name for a conflict copy"
-}
-
-// drop removes a temp name and answers said.
-func (d leafDir) drop(tmp, said string) string {
-	if err := d.remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "ERR " + err.Error()
-	}
-	return said
-}
-
-func (d leafDir) placed(path string) string {
-	st, err := d.lstat(path)
-	if err != nil {
-		return "OK 0" // the guest has removed it already
-	}
-	return fmt.Sprintf("OK %d", st.Ctim.Nano())
+	return "", errors.New("no free name for a conflict copy")
 }
 
 func (d leafDir) lstat(path string) (st unix.Stat_t, err error) {
@@ -230,59 +357,48 @@ func (d leafDir) renameFlags(from, to string, flags uint) error {
 	return unix.Renameat2(d.fd, filepath.Base(from), d.fd, filepath.Base(to), flags)
 }
 
-// heldFile is a version of a file, under a read lease when leased.
-type heldFile struct {
-	f      *os.File
-	st     unix.Stat_t
-	leased bool
-}
-
-// hold takes the lease on path while it holds want; false: it holds another
-// version. A file open for writing gets no lease: its program is given until
-// then to finish, after which only stats tell a change.
-func (d leafDir) hold(path string, want *fileStamp, until time.Time) (*heldFile, bool) {
-	h := &heldFile{}
-	var err error
-	if h.st, err = d.lstat(path); err != nil || !want.is(h.st) {
-		return nil, false
-	}
-	if h.st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return h, true
-	}
-	if h.f, err = d.open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOATIME, 0); err != nil {
-		h.f = nil
-		return h, true
-	}
-	for {
-		_, err = unix.FcntlInt(h.f.Fd(), unix.F_SETLEASE, unix.F_RDLCK)
-		if unix.Fstat(int(h.f.Fd()), &h.st) != nil || !want.is(h.st) {
-			h.release()
-			return nil, false
-		}
-		if h.leased = err == nil; h.leased || !errors.Is(err, unix.EAGAIN) || !time.Now().Before(until) {
-			return h, true
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-// untouched reports whether the file now at path is the held one, no program
-// waits to write to it, and its owner and mode are as they were.
-func (h *heldFile) untouched(d leafDir, path string) bool {
-	st, err := d.lstat(path)
-	if err != nil || st.Ino != h.st.Ino || st.Size != h.st.Size || st.Mtim != h.st.Mtim ||
-		st.Mode != h.st.Mode || st.Uid != h.st.Uid || st.Gid != h.st.Gid {
+// canSwap: d is on a filesystem whose renames take both flags. A volume is
+// ext4; the others are where this has been run as well.
+func (d leafDir) canSwap() bool {
+	var st unix.Statfs_t
+	if unix.Fstatfs(d.fd, &st) != nil {
 		return false
 	}
-	if !h.leased {
+	switch int64(st.Type) {
+	case unix.EXT4_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC:
 		return true
 	}
-	l, err := unix.FcntlInt(h.f.Fd(), unix.F_GETLEASE, 0)
-	return err == nil && l == unix.F_RDLCK
+	return false
 }
 
-func (h *heldFile) release() {
-	if h.f != nil {
-		h.f.Close()
+// openForWriting reports whether a program has the file at name open for
+// writing, st being its stat: the kernel then refuses a read lease. One it
+// grants is given back at once; a program that opens the file in that
+// microsecond waits it out, or with O_NONBLOCK gets EWOULDBLOCK. With leases
+// switched off (fs.leases-enable) it is never known, and only a change shows,
+// as with the script.
+func (d leafDir) openForWriting(name string, st unix.Stat_t) (bool, error) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return false, nil
 	}
+	f, err := d.open(name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOATIME, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if _, err = unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_RDLCK); err == nil {
+		_, _ = unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_UNLCK)
+	}
+	return errors.Is(err, unix.EAGAIN), nil
+}
+
+// unchanged reports whether the file at name is v, as it was, and no program
+// has it open for writing. Not its ctime: the renames move it.
+func (d leafDir) unchanged(name string, v unix.Stat_t) bool {
+	if busy, err := d.openForWriting(name, v); busy || err != nil {
+		return false
+	}
+	st, err := d.lstat(name)
+	return err == nil && st.Ino == v.Ino && st.Size == v.Size && st.Mtim == v.Mtim &&
+		st.Mode == v.Mode && st.Uid == v.Uid && st.Gid == v.Gid
 }

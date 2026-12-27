@@ -84,6 +84,9 @@ var volSynced sync.Map // mountID -> map[string]volSyncedFile
 // mount a host ever had held one entry per path a sync wrote into it.
 func volSyncedForget(mountID string) {
 	volSynced.Delete(mountID)
+	volSwapBusyMu.Lock()
+	delete(volSwapBusySince, mountID)
+	volSwapBusyMu.Unlock()
 }
 
 // volOwnCopy reports whether the guest holds exactly the copy an earlier sync
@@ -810,7 +813,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// 3/4. Apply: writes (folders shallowest first, files oldest first),
 	// then deletes deepest first (volSyncLateDels).
 
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
+	g := volGuestFS{sandboxID: sandboxID, mountID: mountID, root: mi.MountPath, stepHold: sh.step}
 	g.noReplace, g.batchStage, g.swap = volGuestStageCaps(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
@@ -950,10 +953,10 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				return c.Adopt(ctx, mountID, mi.Generation, gone)
 			}
 		}
-		if a, k, err := volSyncRemoveFiles(ctx, dels, fileDels, record, g.guarded); err != nil {
+		if a, k, ag, err := volSyncRemoveFiles(ctx, dels, fileDels, record, g.guarded); err != nil {
 			return err
 		} else {
-			applied, kept = applied+a, kept+k
+			applied, kept, behind = applied+a, kept+k, behind+ag
 		}
 		var rest []volimg.Change // folders and links: one at a time
 		for _, ch := range dels {
@@ -1237,7 +1240,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			volFromHead(ctx, c, mi, x, e)
 			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 		}, done)
-		applied, kept = applied+n.applied, kept+n.kept
+		applied, kept, behind = applied+n.applied, kept+n.kept, behind+n.again
 		if err != nil {
 			return nil, err
 		}
@@ -1900,8 +1903,10 @@ type volGuestFS struct {
 	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
 	// of small files stages in one call (vol_logapply.go).
 	batchStage bool
-	// swap: the guest agent has swap_files (vol_swap.go).
-	swap bool
+	// swap: the guest agent has swap_files (vol_swap.go). mountID: whose
+	// files in use it counts, and whose tree it has searched after a failure.
+	swap    bool
+	mountID string
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -2332,13 +2337,16 @@ type volGuardOp struct {
 type volGuardResult struct {
 	tag           string // the script's answer: OK, DEL, KEPT, HELD, ERR
 	done          bool
+	again         bool // not done, and the guest did not change the file either
 	size, mtimeMs int64
 	raw           string // the stat line of the file as written (the batched stat's format)
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
 	if g.swap && !slices.ContainsFunc(ops, func(o volGuardOp) bool { return !o.del }) {
-		return g.swapDels(ctx, ops)
+		if out, err := g.swapDels(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
 	}
 	out := make([]volGuardResult, 0, len(ops))
 	const chunk = 150
@@ -2492,9 +2500,9 @@ func volDropDirTimes(changes []volimg.Change, remade map[string]bool) []volimg.C
 // a record the guest's own change of the path settles.
 func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []volGuardOp,
 	record func(context.Context, []vold.AdoptEntry) error,
-	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept int, err error) {
+	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept, again int, err error) {
 	if len(fileDels) == 0 {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if record != nil {
 		delVid := map[string]string{}
@@ -2510,21 +2518,24 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 			}
 		}
 		if err := record(ctx, gone); err != nil {
-			return 0, 0, fmt.Errorf("sync: adopt: %w", err)
+			return 0, 0, 0, fmt.Errorf("sync: adopt: %w", err)
 		}
 	}
 	res, err := guarded(ctx, fileDels)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, r := range res {
-		if r.done {
+		switch {
+		case r.done:
 			applied++
-		} else {
+		case r.again:
+			again++
+		default:
 			kept++
 		}
 	}
-	return applied, kept, nil
+	return applied, kept, again, nil
 }
 
 // volSyncRemoveDirs removes the folders (and links) head deleted, a chunk

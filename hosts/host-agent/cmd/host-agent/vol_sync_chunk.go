@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -441,7 +442,9 @@ type volStageItem struct {
 	expect string // the guarded batch's expect (volGuardOp)
 }
 
-type volChunkCounts struct{ applied, kept int }
+// volChunkCounts are the files of a chunk: applied, kept (the guest's own
+// version stays) and to be tried again (volSwapAnswer.again).
+type volChunkCounts struct{ applied, kept, again int }
 
 // volStagedTmps are, per mount, the temp files a sync staged and has not
 // yet renamed or removed (guest-absolute). A sync that died with some (the
@@ -761,7 +764,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		volNoteAdopting(mi.MountID, adopt, true)
 	}
-	res, ctimes, err := g.renameChunk(ctx, ops)
+	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
@@ -778,15 +781,19 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 	}
 	volNoteStaged(mi.MountID, batch, false)
 	var placed []vold.AdoptEntry
-	for k, ok := range res {
-		if !ok {
-			n.kept++ // the guest changed the path meanwhile: its version stays
+	for k, r := range res {
+		if !r.done {
+			if r.again {
+				n.again++
+			} else {
+				n.kept++ // the guest changed the path meanwhile: its version stays
+			}
 			continue
 		}
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
 		pl := adopt[k]
-		pl.CtimeNs = ctimes[k]
+		pl.CtimeNs = r.ctimeNs
 		placed = append(placed, pl)
 	}
 	if g.record == nil {
@@ -892,12 +899,13 @@ func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
 
 // renameChunk puts a chunk's staged copies in place: swap_files, or for an
 // agent without it volChunkScript, 300 files per exec at most.
-func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, []int64, error) {
+func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]volSwapAnswer, error) {
 	if g.swap {
-		return g.swapChunk(ctx, ops)
+		if out, err := g.swapChunk(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
 	}
-	out := make([]bool, 0, len(ops))
-	ctimes := make([]int64, 0, len(ops))
+	out := make([]volSwapAnswer, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {
 		part := ops[i:min(i+volSyncChunkFiles, len(ops))]
 		args := []string{"sh", "-c", volChunkScript, "sh"}
@@ -906,16 +914,17 @@ func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, 
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		ok, cts, parsed := volChunkAnswers(r.Stdout, part)
 		if r.ExitCode != 0 || !parsed {
-			return nil, nil, fmt.Errorf("guest sync batch: exit %d, %d answers for %d: %s", r.ExitCode, strings.Count(r.Stdout, "\n"), len(part), strings.TrimSpace(r.Stderr))
+			return nil, fmt.Errorf("guest sync batch: exit %d, %d answers for %d: %s", r.ExitCode, strings.Count(r.Stdout, "\n"), len(part), strings.TrimSpace(r.Stderr))
 		}
-		out = append(out, ok...)
-		ctimes = append(ctimes, cts...)
+		for k := range part {
+			out = append(out, volSwapAnswer{done: ok[k], ctimeNs: cts[k]})
+		}
 	}
-	return out, ctimes, nil
+	return out, nil
 }
 
 // setMeta gives a file written in place head's owner and mtime.
@@ -943,6 +952,15 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 // own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
 // matched: one of those may be a replace in flight.
 const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + 2>/dev/null; exit 0`
+
+// volKeptScript gives each file swap_files was looking at when its agent
+// ended (".pt-keep.notes (conflict 2026-12-27 1816).md", the agent's
+// keptPrefix) the name after the prefix, and prints it. It is a program's
+// file, or head's copy of it: never removed.
+const volKeptScript = `find "$1" -xdev -name '.pt-keep.* (conflict *' -exec sh -c 'for f; do
+  n=${f##*/}; to=${f%/*}/${n#.pt-keep.}
+  [ -e "$to" ] || [ -L "$to" ] || { mv -n -- "$f" "$to" && echo "$to"; }
+done' sh {} + 2>/dev/null; exit 0`
 
 // volTempSweepEvery: how often a mount's tree is searched for orphaned temp
 // files, besides the first sync of each mount generation in a host agent's
@@ -973,6 +991,14 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
 		return
 	}
+	kept, err := g.nameKept(ctx)
+	if err != nil {
+		log.Printf("[host-agent] %s: search for files an unfinished swap kept: %v", mountID, err)
+		return
+	}
+	for _, p := range kept {
+		log.Printf("[host-agent] %s: an unfinished swap kept %s", mountID, p)
+	}
 	volTempSwept.Store(mountID, volSweepMark{gen: gen, at: time.Now()})
 	if n > 0 {
 		log.Printf("[host-agent] %s: removed %d orphaned sync temp files", mountID, n)
@@ -982,20 +1008,25 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 // sweepTemps removes the orphaned sync temp files under g's root and
 // reports how many there were.
 func (g volGuestFS) sweepTemps(ctx context.Context) (int, error) {
-	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", volTempSweepScript, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
+	gone, err := g.search(ctx, volTempSweepScript)
+	return len(gone), err
+}
+
+// nameKept runs volKeptScript under g's root and returns the new names.
+func (g volGuestFS) nameKept(ctx context.Context) ([]string, error) {
+	return g.search(ctx, volKeptScript)
+}
+
+// search runs a script on g's root and returns the lines it prints.
+func (g volGuestFS) search(ctx context.Context, script string) ([]string, error) {
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", script, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if r.ExitCode != 0 {
-		return 0, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+		return nil, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	n := 0
-	for _, l := range strings.Split(r.Stdout, "\n") {
-		if l != "" {
-			n++
-		}
-	}
-	return n, nil
+	return strings.FieldsFunc(r.Stdout, func(c rune) bool { return c == '\n' }), nil
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.
