@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -166,11 +168,14 @@ func TestVolSwapFilesOnAnotherFilesystem(t *testing.T) {
 
 // A file a program holds open is put off, and past volSwapBusyFor the agent
 // is told to go on without it. One that fails is tried volSwapTries times;
-// then it counts as kept, whenever it is tried. Another answer in between
-// starts the count again, and it is each mount's own.
+// then it counts as kept, whenever it is tried, and is not logged again.
+// Another answer in between starts the count again, and it is each mount's own.
 func TestVolSwapFilesNotInPlaceForLong(t *testing.T) {
 	prev := volSwapBusyFor
 	t.Cleanup(func() { volSwapBusyFor = prev })
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	var answer string
 	var forced bool
 	swapGuest(t, "sbx_busy", func(files []volSwapReq) []string { forced = files[0].Force; return []string{answer} })
@@ -199,6 +204,9 @@ func TestVolSwapFilesNotInPlaceForLong(t *testing.T) {
 		ask("vm_b", "ERR no", false, true)
 		ask("vm_b", "KEPT", false, false)
 		ask("vm_a", "DEL", false, false)
+	}
+	if n := strings.Count(logged.String(), "swap /data/f: ERR no\n"); n != 2*(volSwapTries+1) {
+		t.Errorf("%d failures logged, want %d each time in the first mount and one in the other: %s", n, volSwapTries, logged.String())
 	}
 	if volSwapMu.Lock(); len(volSwapStates) != 0 {
 		t.Errorf("still known: %v", volSwapStates)
