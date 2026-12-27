@@ -13,8 +13,9 @@ import { StoreError, statement } from './http';
 
 export const TEST_ORGS = ['platinum-selftest-a', 'platinum-selftest-b'] as const;
 export const TEST_DAY = '2100-01-01';
-/** Not a tenant's: which files were applied, and the region the store belongs to. */
-export const VERSION_TABLE = 'schema_version';
+/** The store's own books, no tenant's: which files were applied and the region the store belongs to; and up to when each
+ *  box has stored each signal (process.ts writes it, store.ts storedUntil reads it). */
+export const VERSION_TABLE = 'schema_version', STORED_TABLE = 'stored_until';
 /** What a row policy says, without the brackets and spaces a server may write it with. */
 export const plainFilter = (s: string) => s.replace(/[\s()]/g, '');
 export const ONE_ORG = plainFilter(`org_id = getSetting('SQL_org_id')`);
@@ -40,7 +41,7 @@ export async function selfTest(readUrl: string, signal?: AbortSignal): Promise<S
     settings: { ...(org === null ? {} : { SQL_org_id: org }), readonly: 1, max_execution_time: 5 }, signal, timeoutMs: TIMEOUT_MS,
   });
   const lines = (text: string) => text.split('\n').filter(Boolean);
-  const tables = lines(await ask(`SELECT name FROM system.tables WHERE database = currentDatabase() AND name != '${VERSION_TABLE}' ORDER BY name FORMAT TSVRaw`, TEST_ORGS[0]));
+  const tables = lines(await ask(`SELECT name FROM system.tables WHERE database = currentDatabase() AND name NOT IN ('${VERSION_TABLE}', '${STORED_TABLE}') ORDER BY name FORMAT TSVRaw`, TEST_ORGS[0]));
   const bad = (reason: string, missing: string[] = []): SelfTest => ({ ok: false, reason, missing, tables });
   if (!tables.length) return bad('the read login sees no table');
   if (tables.some((t) => !/^[a-z][a-z0-9_]*$/.test(t))) return bad('the read login sees a table that is not ours');

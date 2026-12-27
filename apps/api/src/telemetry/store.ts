@@ -12,9 +12,11 @@
 // Off unless PT_TELEMETRY_READ_URL is set: then nothing here runs, logs or connects.
 import { capabilityLost } from '../capabilityLoss';
 import { PT_REGION } from '../cpRegion';
+import { type ClientStatus, processStatus } from './client';
 import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
 import { QUERIES, type Query, type QueryName } from './queries';
-import { MY_POLICIES, ONE_ORG, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
+import type { Kind } from './rows';
+import { MY_POLICIES, ONE_ORG, STORED_TABLE, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
 
 /** No answer to be had now: no store, a store that is down or slow, or one that failed its self-test. */
 export class TelemetryUnavailable extends Error {
@@ -115,11 +117,12 @@ export function startTelemetrySelfTest(): void {
 }
 
 /** For the operator's page. Asks nothing. */
-export function telemetryStatus(): { on: boolean; ready?: boolean; schema?: number; region?: string; tested_at?: string | null; reason?: string | null } {
+export function telemetryStatus(): { on: boolean; ready?: boolean; schema?: number; region?: string; tested_at?: string | null; reason?: string | null; process?: ClientStatus | null } {
   if (!telemetryOn()) return { on: false };
   return {
     on: true, ready: !!proof?.ok && Date.now() - proof.at < PROOF_VALID_MS, schema: proof?.schema ?? 0, region: proof?.region ?? '',
     tested_at: proof ? new Date(proof.at).toISOString() : null, reason: proof ? proof.reason : 'not tested yet',
+    process: processStatus(),
   };
 }
 
@@ -191,4 +194,48 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
     const left = running.get(orgId)! - 1;
     if (left) running.set(orgId, left); else running.delete(orgId);
   }
+}
+
+/** A box says every 15 s how far it is. One that was not heard holds the region back this long, and is then gone. */
+const BOX_GONE_MS = 60 * 60_000;
+let marks: { at: number; url: string; by: Promise<Map<string, StoredUntil>> } | null = null;
+
+export type StoredUntil = {
+  /** Every row of the signal that was handed over anywhere in the region before this is in the store. */
+  until: Date;
+  /** Rows of the signal from before this can be missing, without a word in app_usage of which: a count of a time that
+   *  begins before it can be too low. null: none were lost. */
+  lost_at: Date | null;
+};
+
+/**
+ * Up to when a signal of the whole region is stored: the box furthest behind decides. An hour without rows before `until`,
+ * that began after `lost_at`, had no traffic; of any other, nobody knows. What was left out over a limit is in app_usage by
+ * app and minute, so that must be stored and whole too: it is counted in here. null: not known at all, because there is no
+ * store, it does not answer, or no box said how far it is. Counters are handed over every 15 s, so give the newest minute
+ * that long. Never throws.
+ */
+export async function storedUntil(kind: Kind): Promise<StoredUntil | null> {
+  if (!telemetryOn()) return null;
+  const url = process.env.PT_TELEMETRY_READ_URL!;
+  if (!marks || marks.url !== url || Date.now() - marks.at > 5_000) marks = { at: Date.now(), url, by: askMarks(url) };
+  try {
+    const all = await marks.by, of = all.get(kind), usage = all.get('usage');
+    if (!of || !usage) return null;
+    const lost = Math.max(of.lost_at?.getTime() ?? 0, usage.lost_at?.getTime() ?? 0);
+    return { until: new Date(Math.min(of.until.getTime(), usage.until.getTime())), lost_at: lost ? new Date(lost) : null };
+  } catch { return null; }
+}
+
+async function askMarks(url: string): Promise<Map<string, StoredUntil>> {
+  const ms = (c: string) => `toUnixTimestamp64Milli(${c})`;
+  const text = await statement(url, `SELECT signal, ${ms('until')}, ${ms('lost_at')}, ${ms('at')}, ${ms('now64(3)')} FROM ${STORED_TABLE} FINAL FORMAT TSVRaw`, { settings: { readonly: 1, max_execution_time: STORE_SECONDS }, timeoutMs: WAIT_MS });
+  const all = new Map<string, { until: number; lost: number }>();
+  for (const l of text.split('\n').filter(Boolean)) {
+    const [signal, ...rest] = l.split('\t'), [until, lost, at, now] = rest.map(Number) as [number, number, number, number];
+    const gone = now - at > BOX_GONE_MS, was = all.get(signal!) ?? { until: Infinity, lost: 0 };
+    // What a box held that nobody hears any more was not stored.
+    all.set(signal!, { until: gone ? was.until : Math.min(was.until, until), lost: Math.max(was.lost, lost, gone ? at + BOX_GONE_MS : 0) });
+  }
+  return new Map([...all].filter(([, s]) => s.until !== Infinity).map(([k, s]) => [k, { until: new Date(s.until), lost_at: s.lost ? new Date(s.lost) : null }]));
 }
