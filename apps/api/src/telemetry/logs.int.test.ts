@@ -109,6 +109,8 @@ storeTest('what an app printed is in the store after its VM is gone, masked, und
   const rows = await store.rows(`SELECT org_id, release, sandbox_id, boot, toUInt32(pos) AS pos, level, source, cut_bytes FROM app_logs WHERE app_id = 'app_a' ORDER BY pos`);
   expect(rows).toHaveLength(3);
   expect(rows[2]).toEqual({ org_id: 'org_a', release: 7, sandbox_id: 'sbx_a', boot: a.boot, pos: 6 + 5 + SECRET.length, level: 'error', source: 'app', cut_bytes: 0 });
+  // That they are stored is told once their file is gone, by the next process if this one ends before that.
+  await until('an empty disk', async () => !p.waiting());
   await p.stop();
   // How far it is was written down for the next reader, and to no other org.
   expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length, was: 0 });
