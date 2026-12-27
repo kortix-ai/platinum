@@ -2139,6 +2139,19 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
     required: ['used', 'cap'],
   },
+  // apps/github.ts repoAccess.
+  AppGithubAccess: {
+    type: 'object',
+    description: 'What the app\'s connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.',
+    properties: {
+      pushes: { ...ref('GithubAllowed'), description: 'The GitHub App is set up to send the repository\'s pushes here. Whether its webhook is active, GitHub does not say.' },
+      commit_statuses: { ...ref('GithubAllowed'), description: 'The GitHub App may set statuses on the repository\'s commits.' },
+      pull_requests: { ...ref('GithubAllowed'), description: 'The GitHub App is set up to send the repository\'s pull requests here, and may comment on them.' },
+      approve_url: { type: ['string', 'null'], description: 'Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.' },
+    },
+    required: ['pushes', 'commit_statuses', 'pull_requests', 'approve_url'],
+  },
+  GithubAllowed: { type: 'string', enum: ['yes', 'no', 'unknown'] },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -3586,6 +3599,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
+    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+    github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
+  }, required: ['id', 'slug'] }, '404': ref('ApiError') },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },

@@ -144,6 +144,21 @@ def deploys(ctx):
         _until("the live app to answer", lambda: apps.visit(a)[0] == 200, 30)
 
 
+@check("apps.preview_names", "lifecycle", kind="correctness", cost="light", serial=True)
+def preview_names(ctx):
+    """A name that the preview of a pull request would have is refused, says why and makes no app; one like it is taken."""
+    with apps_on(ctx) as apps:
+        stem = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}"
+        code, b, _ = ctx.req("POST", "/v1/apps", {"slug": f"{stem}-pr-12-1a2b3c4d", "port": 80}, retry_503=False)
+        if isinstance(b, dict) and b.get("id"):
+            apps.made.append(b["id"])
+        if code != 400 or "preview of a pull request" not in str(b):
+            raise Fail(f"an app named {stem}-pr-12-1a2b3c4d -> HTTP {code}, want 400 and why: {str(b)[:300]}")
+        if any(a["slug"].startswith(stem) for a in apps.call("GET", "")):
+            raise Fail("the refused name made an app")
+        apps.made.append(apps.call("POST", "", {"slug": f"{stem}-pr-12", "port": 80})["id"])
+
+
 @check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
 def newest_deploy_wins(ctx):
     """Three deploys asked for at once: the newest goes live, the ones it overtook say so, and the URL never stops."""
