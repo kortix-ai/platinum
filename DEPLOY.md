@@ -500,6 +500,14 @@ pt template build cuda --repo https://github.com/kortix-ai/platinum \
   --subdir infra/templates/cuda --cpu 4 --ram 16384 --disk 40 --size-mb 12288 --wait
 ```
 
+`infra/templates/cuda-pytorch` is the same with PyTorch for CUDA installed, every
+package pinned. `import torch` works in `python3`, and `pip install` adds to it:
+
+```
+pt template build cuda-pytorch --repo https://github.com/kortix-ai/platinum \
+  --subdir infra/templates/cuda-pytorch --cpu 4 --ram 16384 --disk 40 --size-mb 20480 --wait
+```
+
 A sandbox is `running` a little before its driver is loaded. `/dev/pt-gpu` in the
 guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
@@ -532,8 +540,13 @@ any sandbox's; one whose root disk is a volume keeps the limit of root volumes.
 curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"set": {"maxCpu": 16, "maxRamMb": 65536, "maxDiskGb": 100,
-               "maxTotalCpu": 128, "maxTotalRamMb": 524288, "maxTotalDiskGb": 2000}}'
+               "maxTotalCpu": 128, "maxTotalRamMb": 524288, "maxTotalDiskGb": 2000,
+               "maxTotalGpus": 4}}'
 ```
+
+`maxTotalGpus` is the most GPUs the organization may hold at once. Without an override
+its plan decides (2 on the lowest). As the other `maxTotal` limits, it is per region: an
+organization that uses two regions may hold that many in each.
 
 A host pins all of a GPU sandbox's RAM before it boots, so a big one starts later.
 
