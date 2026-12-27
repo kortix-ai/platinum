@@ -76,7 +76,7 @@ func TestDemoteSurvivesRestart(t *testing.T) {
 	a, b, c := sum([]byte{1}), sum([]byte{2}), sum([]byte{3})
 	t0 := time.Now().Add(-time.Hour)
 	for i, s := range []Sha{a, b, c} {
-		if err := l.Insert("org", s.String(), []byte{byte(i)}); err != nil {
+		if err := l.Insert("org", s.String(), make([]byte, BlockSize)); err != nil {
 			t.Fatal(err)
 		}
 		at := t0.Add(time.Duration(i) * time.Minute)

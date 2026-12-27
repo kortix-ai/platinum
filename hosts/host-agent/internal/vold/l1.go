@@ -243,7 +243,7 @@ func (l *L1) scan() {
 		}
 		org := filepath.Base(filepath.Dir(filepath.Dir(p)))
 		info, err := d.Info()
-		if err != nil {
+		if err != nil || !wholeBlock(info) {
 			return nil
 		}
 		all = append(all, found{l1Key(org, name), info.Size(), info.ModTime()})
@@ -279,11 +279,16 @@ func (l *L1) lookup(key string) *l1Entry {
 		return nil
 	}
 	info, err := os.Stat(l.path(key))
-	if err != nil {
+	if err != nil || !wholeBlock(info) {
 		return nil
 	}
 	return l.adopt(key, info.Size())
 }
+
+// wholeBlock reports whether a file found in the cache has a block's size. One
+// written just before its host lost power can have its name but not its bytes
+// (insert does not sync). It counts as absent, and the next insert replaces it.
+func wholeBlock(info fs.FileInfo) bool { return info.Size() == BlockSize }
 
 func (l *L1) adopt(key string, size int64) *l1Entry {
 	l.mu.Lock()
