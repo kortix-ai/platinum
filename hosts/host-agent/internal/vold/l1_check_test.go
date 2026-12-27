@@ -109,6 +109,7 @@ func TestL1ChecksATornBlockBesideReadersAndAFastAck(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(l.awaitScan)
 		var fetches atomic.Int32
 		var wg sync.WaitGroup
 		for i := range 16 {

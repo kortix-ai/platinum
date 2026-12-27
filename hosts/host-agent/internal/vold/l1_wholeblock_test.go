@@ -12,16 +12,28 @@ import (
 	"time"
 )
 
-func openScanned(t *testing.T, dir string) *L1 {
+// openL1 is NewL1 once its scan is over. NewL1 leaves the scan running, and
+// the last thing it does is to write l1BootFile into dir. A short test had
+// ended by then, and its temp dir could not be removed: "directory not empty".
+func openL1(t testing.TB, dir string, maxBytes int64, pins ...[2]string) *L1 {
 	t.Helper()
-	l, err := NewL1(dir, 0)
+	l, err := newL1(dir, maxBytes, pins)
 	if err != nil {
 		t.Fatal(err)
 	}
+	l.awaitScan()
+	return l
+}
+
+func openScanned(t testing.TB, dir string) *L1 {
+	t.Helper()
+	return openL1(t, dir, 0)
+}
+
+func (l *L1) awaitScan() {
 	for !l.scanned.Load() {
 		time.Sleep(time.Millisecond)
 	}
-	return l
 }
 
 // cutShort is a cache as a power loss leaves it: a block stored just before
@@ -122,10 +134,7 @@ func TestL1KeepsEveryBlockOfACommitOverARestart(t *testing.T) {
 }
 
 func BenchmarkL1ReadHit(b *testing.B) {
-	l, err := NewL1(b.TempDir(), 0)
-	if err != nil {
-		b.Fatal(err)
-	}
+	l := openScanned(b, b.TempDir())
 	raw := bytes.Repeat([]byte{7}, BlockSize)
 	sha := sum(raw).String()
 	if err := l.Insert("org", sha, raw); err != nil {
