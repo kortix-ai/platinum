@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-by-hand",
+  "pr": 5197,
+  "commit": "345bcbab8702ec1973dbfb1ca168cfc2144bc603",
+  "claim": "A preview that was deleted comes back when a person has the pull request deployed by hand, and so does the newest commit after each of 10 things that can have become of it before; main has no such route.",
+  "metrics": [
+    {
+      "name": "previews there are after the preview was deleted and its pull request deployed by hand",
+      "unit": "previews",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on what main has of #5196 and on this commit (metric deployed_by_hand)"
+    },
+    {
+      "name": "things that can have become of a pull request before, after which it is deployed by hand, once",
+      "unit": "cases",
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/previewPass.int.test.ts: never heard of, there before previews were turned on, deleted by a person, gone for its age, about to go for it, failed to build, live, pushed to without a message, the App installed again, and installed again under another number"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of what main has of #5196: POST /v1/apps/:id/previews/7/deploy answers 404, and no preview comes back within 25 s"
+    },
+    {
+      "id": "apps/api/src/apps/previewPass.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewPass.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the code of main its 7 new tests fail and the other 27 pass; with one rule of the change broken at a time, 49 runs, 1 or more tests fail in each"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "345bcbab8702ec1973dbfb1ca168cfc2144bc603",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 54.8 s against a local control plane on Postgres with no real host, with GitHub stood in for, on a database that had seen the check before: the preview was deleted and the app listed its pull request as held; the deploy by hand was answered 202, a new preview of the same commit was there, and the app listed that.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, run 20261227T143334-59ef5c"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a deploy by hand of a pull request on github.com itself",
+      "why": "nobody has installed the App yet; that comes before the switch"
+    },
+    {
+      "what": "a preview that a real host runs",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
