@@ -48,6 +48,8 @@ dbTest('a failed release\'s VM waits for its last lines: 3 s when nobody answers
     await deletedAfter(d);
     // The delete that had to be done again did not wait a second time.
     expect(waits).toEqual([true, false]);
+    // It asked all the same, and nothing waited for that: it may come after the delete.
+    await rig.until('the question', async () => asked.some((x) => x.vm.sandbox === d.sandbox_id));
   } finally { __setAppsPlatformForTests(null); }
 
   asked = []; held = [];
