@@ -3656,9 +3656,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
     releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
     missing: TELEMETRY_MISSING,
-    capped: { type: ['object', 'null'], description: 'Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on.', properties: {
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
-    }, required: ['since', 'until', 'requests'] },
+    }, required: ['since', 'until', 'requests'] } },
   }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },

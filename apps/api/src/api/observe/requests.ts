@@ -7,8 +7,8 @@ import type { AppRow } from '../../apps/state';
 import { servedOnce } from '../../apps/worker';
 import { bucketMs } from '../../telemetry/requests';
 import { query } from '../../telemetry/store';
-import { type Missing, leftOut, missingOf } from './missing';
-import { ReleaseZ, VmZ, isoOf, keptSince, nextDay } from './params';
+import { type Missing, cappedOf, leftOut, missingOf } from './missing';
+import { ReleaseZ, VmZ, isoOf, keptSince } from './params';
 import { inTime, observe } from './read';
 
 const MIN = 60;
@@ -36,8 +36,8 @@ export type AppRequests = {
   releases: Array<{ number: number; id: string; at: string }>;
   /** When some requests were not counted, the oldest first: a step there has too few, and one of zeros says nothing. Outside of these a zero is a zero. */
   missing: Missing[];
-  /** Requests of the app that were served and not counted. `until` is ahead of now while that goes on. */
-  capped: { since: string; until: string; requests: number } | null;
+  /** Requests of the app that were served and not counted, each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on. */
+  capped: Array<{ since: string; until: string; requests: number }>;
 };
 type Step = { t_s: number; n: number; s2: number; s3: number; s4: number; s5: number; no_answer: number; wakes: number; received: number; sent: number; latency: [buckets: number[], counts: number[]] };
 
@@ -54,7 +54,7 @@ export function percentile(counts: Map<number, number>, part: number): number | 
   const sorted = [...counts].sort((a, b) => a[0] - b[0]), all = sorted.reduce((n, [, c]) => n + c, 0);
   if (!all) return null;
   let seen = 0;
-  for (const [bucket, count] of sorted) if ((seen += count) >= all * part) { const ms = bucketMs(bucket); return ms < 10 ? Math.round(ms * 10) / 10 : Math.round(ms); }
+  for (const [bucket, count] of sorted) if ((seen += count) >= all * part) return bucketMs(bucket);
   return null;
 }
 
@@ -77,14 +77,13 @@ async function requests(app: AppRow, p: z.infer<typeof Asked>, signal: AbortSign
       p50_ms: percentile(waited, 0.5), p95_ms: percentile(waited, 0.95), p99_ms: percentile(waited, 0.99), bytes_in: r.received, bytes_out: r.sent,
     };
   });
-  const lastDay = Math.max(0, ...left.map((x) => x.last_day_s)), sum = (of: (x: RequestPoint) => number) => points.reduce((n, x) => n + of(x), 0);
+  const sum = (of: (x: RequestPoint) => number) => points.reduce((n, x) => n + of(x), 0);
   return {
     from: isoOf(from * 1000), to: isoOf(now), step_s: step, points,
     total: { requests: sum((x) => x.requests), errors: sum((x) => x.s5 + x.no_answer), p95_ms: percentile(all, 0.95) },
     releases,
     missing: missingOf(left, { since: range.since, until: new Date(now) }),
-    // What is over a day's limit is left out until the day ends.
-    capped: left.length ? { since: isoOf(Math.max(left[0]!.first_s * 1000, since)), until: isoOf(Math.max((left.at(-1)!.last_s + MIN) * 1000, lastDay ? nextDay(lastDay * 1000) : 0)), requests: left.reduce((n, x) => n + x.left_out, 0) } : null,
+    capped: cappedOf(left, since).map(({ left_out, ...time }) => ({ ...time, requests: left_out })),
   };
 }
 
