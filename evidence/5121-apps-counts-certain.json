@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-counts-certain",
   "pr": 5121,
-  "commit": "5b3ff2533081f4913bf19b60ba8235834686155a",
+  "commit": "820c5e6f4edd133f2cc7e22c573fa4983573ebb6",
   "claim": "Of 2 routes that count, 2 now say when rows of the region were lost or are not stored yet; before, 0 did.",
   "metrics": [
     {
@@ -34,7 +34,7 @@
     {
       "id": "apps/api/src/api/observe/requests.int.test.ts and logSummary.int.test.ts: what was left out by app and minute, as before",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test on both files: 7 and 7 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test on both files: 8 and 10 pass",
       "result": "pass",
       "fails_without_change": false
     }
@@ -44,8 +44,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, without the process that ships rows: 8 visits are counted, and the answer says that nobody vouches for older counts.",
-      "source": "giga run 20261227T022245-38136b, --target rig --match apps.requests_metrics",
-      "commit": "5b3ff2533081f4913bf19b60ba8235834686155a"
+      "source": "giga run 20261227T031136-240288, --target rig --match apps.requests_metrics",
+      "commit": "820c5e6f4edd133f2cc7e22c573fa4983573ebb6"
     }
   ],
   "not_measured": [
