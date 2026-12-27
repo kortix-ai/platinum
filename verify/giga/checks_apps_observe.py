@@ -248,3 +248,36 @@ def metrics_history(ctx):
         if read("range=30d&vm=sbx_none")["points"]:
             raise Fail("a VM the app never had has measurements")
         return p.how.replace("lines", "samples")
+
+
+@check("apps.telemetry_usage", "lifecycle", kind="correctness", cost="light", serial=True)
+def telemetry_usage(ctx):
+    """An app's page can say how long its logs and metrics are kept, what it stored today of how much, and what was left out and until when."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "requests")
+
+        def read(app):
+            b = apps.call("GET", f"/{app['id']}/telemetry")
+            return b["day"], {s["signal"]: s for s in b["signals"]}
+        day, of = read(empty)
+        if set(of) != {"logs", "requests", "samples"} or any(s["stored"]["app"]["rows"] or s["left_out"] or s["resumes_at"] for s in of.values()):
+            raise Fail(f"an app that never ran has used some of its day: {str(of)[:300]}")
+        if (of["logs"]["kept_days"], of["requests"]["kept_days"]) != (7, 31) or any(s["limit"]["app"]["bytes"] <= 0 or s["limit"]["org"]["bytes"] < s["limit"]["app"]["bytes"] for s in of.values()):
+            raise Fail(f"how long it is kept, or how much of it: {str(of)[:300]}")
+        p = Printing(ctx, apps, empty)
+        if not p.direct:
+            apps.visit(p.app, "/")
+            _until("what the app stored today", lambda: read(p.app)[1]["requests"]["stored"]["app"]["rows"], 480, 10)  # it is told every 5 minutes
+            return p.how.replace("lines", "rows")
+        row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "signal": "logs", "writer": uuid.uuid4().hex, "flush": 1}
+        rows = [row | {"row": 0, "reason": "stored", "rows": 10, "bytes": 1000}, row | {"row": 1, "reason": "app_day", "rows": 4, "bytes": 400}]
+        for _ in range(2):  # an insert whose answer was lost is sent again
+            _store(ctx, "app_usage", rows)
+        logs = _until("what was stored to be told", lambda: (lambda s: s if s["stored"]["app"]["rows"] else None)(read(p.app)[1]["logs"]), STORED_S, 2)
+        left = [(x["reason"], x["rows"], x["bytes"]) for x in logs["left_out"]]
+        if logs["stored"]["app"] != {"rows": 10, "bytes": 1000} or left != [("app_day", 4, 400)] or logs["resumes_at"] != day["until"]:
+            raise Fail(f"10 lines stored and 4 left out over the day's limit read as {str(logs)[:400]}")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/telemetry?range=1h", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how.replace("lines", "rows")
