@@ -78,9 +78,11 @@ describe('lines', () => {
   test('after a jump the line it lands in is passed over; so is one whose beginning was freed', () => {
     const file = bytes('first line\nsecond\nthird\n');
     expect(takeLines(file.subarray(3), 3, 3, [], { seek: true })).toMatchObject({ lines: [{ pos: 11, text: 'second' }, { pos: 18, text: 'third' }], skipped: 8 });
-    const freed = new Uint8Array(20_000 + 9);
-    freed.set(bytes('rest\nok\n'), 20_000);
-    expect(takeLines(freed.subarray(0, 20_008), 0, 0, [])).toMatchObject({ lines: [{ pos: 20_005, text: 'ok' }], skipped: 20_005, next: 20_008 });
+    const freed = new Uint8Array(20_480 + 9);
+    freed.set(bytes('rest\nok\n'), 20_480);
+    expect(takeLines(freed.subarray(0, 20_488), 0, 0, [])).toMatchObject({ lines: [{ pos: 20_485, text: 'ok' }], skipped: 20_485, next: 20_488 });
+    // Only whole blocks are freed. After another number of empty bytes an app wrote on in an emptied log, at a line's beginning.
+    for (const seek of [false, true]) expect(takeLines(freed.subarray(1, 20_489), 0, 0, [], { seek })).toMatchObject({ lines: [{ pos: 20_479, text: 'rest' }, { pos: 20_484, text: 'ok' }], skipped: 20_479, next: 20_487 });
     // All of it freed: nothing to say, and it goes on after it.
     expect(takeLines(freed.subarray(0, 20_000), 0, 0, [])).toMatchObject({ lines: [], next: 20_000, skipped: 20_000 });
     // An app may print one.

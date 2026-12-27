@@ -1,9 +1,10 @@
 // The telemetry process as a program of its own, a real store, and real reads over VMs' sockets: what an app printed is
 // found in the store after its VM is gone, once, also when the process was killed or the store away in between.
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DAY, KiB, SPOOL } from './limits';
 import type { FeedVm } from './logReader';
 import { progressOf } from './logStore';
 import { LAST_LINES, LOG_FEED, type LastLines, type LogFeed, type LogFeedAnswer } from './logs';
@@ -110,8 +111,8 @@ storeTest('what an app printed is in the store after its VM is gone, masked, und
   expect(rows[2]).toEqual({ org_id: 'org_a', release: 7, sandbox_id: 'sbx_a', boot: a.boot, pos: 6 + 5 + SECRET.length, level: 'error', source: 'app', cut_bytes: 0 });
   await p.stop();
   // How far it is was written down for the next reader, and to no other org.
-  expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length });
-  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0 });
+  expect(await progressOf(a.f, a.boot)).toEqual({ boot: a.boot, to: a.file.length, was: 0 });
+  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toEqual({ boot: a.boot, to: 0, was: 0 });
   const [used] = await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_a' AND signal = 'logs' AND reason = 'stored'`);
   expect(Number(used.n)).toBe(3);
   const [not] = await store.rows(`SELECT sum(bytes) AS n FROM app_usage FINAL WHERE org_id = 'org_b' AND app_id = 'app_b' AND signal = 'logs' AND reason = 'trimmed'`);
@@ -151,33 +152,94 @@ storeTest('a process that is killed, a store that is away and another box in its
   vm.gone();
 });
 
-storeTest('the last lines of a VM are on this machine\'s disk within three seconds, with the waits of production and a store that is away', async () => {
-  const p = await new Box().up(true), known = new Vm('sbx_d', 'org_d', 'app_d'), fresh = new Vm('sbx_e', 'org_d', 'app_e');
+// Also when it has been away for so long that a spool of its real size is more than half full of files.
+for (const before of [0, SPOOL.logs.files / 2]) storeTest(`the last lines of a VM are on this machine's disk within three seconds, with the waits of production, a store that is away and ${before} files that wait for it`, async () => {
+  let p = await new Box().up(true);
+  const n = before ? 'l' : 'd', known = new Vm(`sbx_${n}`, `org_${n}`, `app_${n}`), fresh = new Vm(`sbx_${n}2`, `org_${n}`, `app_${n}2`), old: string[] = [];
   const { feed_age_ms: _, ...none } = (await p.call<any>('test-status', {})).logs;
   expect(none.vms).toBe(0);
   known.print('before');
   await until('the process to know what was used today', async () => (await p.call<any>('test-status', {})).process.accepting);
   await p.feed(known);
-  await until('the first line', async () => (await lines('app_d')).length === 1);
+  await until('the first line', async () => (await lines(known.f.app)).length === 1);
   away = true;
   known.print('while it is away');
   await until('a batch that was refused', async () => (await p.call<any>('test-status', {})).process.lanes.logs.failing_since);
+  if (before) {
+    await p.stop();
+    const dir = join(p.dir, 'spool', 'logs'), one = join(dir, readdirSync(dir)[0]!);
+    for (let i = 0; i < before; i++) linkSync(one, old[i] = join(dir, `${String(1_000 + i).padStart(14, '0')}-old.seg`));
+    p = await new Box(p.dir).up(true);
+    await until('the process to know what was used today', async () => (await p.call<any>('test-status', {})).process.accepting);
+    await until('a batch that was refused again', async () => (await p.call<any>('test-status', {})).process.lanes.logs.failing_since);
+    await p.feed(known);
+  }
+  expect((await p.call<any>('test-status', {})).process.lanes.logs.files).toBeGreaterThan(before);
+  // Its last read has to wait for a batch that lingers.
+  known.print('waits in a batch');
+  await until('a line that is read and not on the disk', async () => (await p.call<any>('test-status', {})).logs.unread_bytes > 0);
   known.print('Error: the last of it'); fresh.print('Error: it never came up');
   const took = await Promise.all([known, fresh].map(async (v) => {
     const at = Date.now(), { read } = await p.call<{ read: boolean }>(LAST_LINES, { vm: v.f, secrets: [SECRET], runs: true } satisfies LastLines);
     v.gone();
     return { read, ms: Date.now() - at };
   }));
-  console.log(`last lines while the store is away: ${took.map((x) => `${x.ms} ms`).join(', ')}`);
+  console.log(`last lines while the store is away and ${before} files wait: ${took.map((x) => `${x.ms} ms`).join(', ')}`);
   expect(took.map((x) => x.read)).toEqual([true, true]);
   expect(Math.max(...took.map((x) => x.ms))).toBeLessThan(3_000);
   // It is killed at once, and the store is back.
   await p.kill();
+  for (const f of old) rmSync(f);
   const files = everyFile(p.dir);
   expect([files.includes('Error: the last of it'), files.includes('Error: it never came up')]).toEqual([true, true]);
   away = false;
   await new Box(p.dir).up();
-  await until('the last lines', async () => (await lines('app_d')).length === 3 && (await lines('app_e')).length === 1);
+  await until('the last lines', async () => (await lines(known.f.app)).length === 4 && (await lines(fresh.f.app)).length === 1);
+});
+
+storeTest('a log that was emptied, with an app that writes on at its old place after another box took over: each line is there', async () => {
+  const vm = new Vm('sbx_h', 'org_h', 'app_h'), one = await new Box().up(), old = Array.from({ length: 1000 }, (_, i) => `line ${i}`);
+  vm.print(...old);
+  await one.feed(vm);
+  await until('the first lines', async () => (await lines('app_h')).length === 1000);
+  const at = vm.file.length;
+  vm.file = Buffer.alloc(0);
+  await until('the new file', async () => { await one.feed(vm); return (await progressOf(vm.f, vm.boot)).boot === `${vm.boot}.1`; });
+  const told = await progressOf(vm.f, vm.boot);
+  await one.kill();
+  const two = await new Box().up();
+  await two.feed(vm);
+  await Bun.sleep(1_500);
+  // Its length is back, and before the new line is nothing.
+  vm.file = Buffer.alloc(at);
+  vm.print('after one', 'after two');
+  await until('the lines after', async () => { await two.feed(vm); return (await lines('app_h')).length === 1002; });
+  expect((await lines('app_h')).slice(-2)).toEqual(['after one', 'after two']);
+  expect(told).toEqual({ boot: `${vm.boot}.1`, to: 0, was: at });
+  await two.stop();
+  expect(await progressOf(vm.f, vm.boot)).toEqual({ boot: `${vm.boot}.1`, to: vm.file.length, was: 0 });
+  vm.gone();
+});
+
+storeTest('lines that a day has no room for are counted, and the next day\'s are stored and are where the next reader goes on after', async () => {
+  // Another box stored nearly all that this app may have today.
+  await store.owner(`INSERT INTO app_usage (org_id, app_id, minute, writer, rows, bytes) VALUES ('org_i', 'app_i', '${new Date().toISOString().slice(0, 16)}:00', 'another.box', 1, ${DAY.logs.app.bytes - 800 * KiB})`);
+  const p = await new Box().up(), vm = new Vm('sbx_i', 'org_i', 'app_i');
+  // Their rows are longer than the reader reckons, because of the quotes: it hands on all of them, and not all fit.
+  vm.print(...Array.from({ length: 1000 }, (_, i) => `${i} ${'"'.repeat(400)}`));
+  await until('today\'s use', async () => (await p.call<any>('test-status', {})).process.accepting);
+  await p.feed(vm);
+  const out = async () => Number((await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_i' AND reason = 'app_day'`))[0].n);
+  await until('what was left out', async () => await out() > 0);
+  const kept = (await lines('app_i')).length;
+  expect(kept).toBeGreaterThan(300);
+  expect(kept + await out()).toBe(1000);
+  await p.call('test-ahead', 86_400_000);
+  vm.print('the next day');
+  await until('the next day', async () => { await p.feed(vm); return (await lines('app_i')).length === kept + 1; });
+  await p.stop();
+  expect(await progressOf(vm.f, vm.boot, undefined, Date.now() + 86_400_000)).toEqual({ boot: vm.boot, to: vm.file.length, was: 0 });
+  vm.gone();
 });
 
 storeTest('a store that does not answer does not hold up a stop, and the next process goes on where this one was', async () => {
@@ -202,6 +264,6 @@ storeTest('a store that does not answer does not hold up a stop, and the next pr
 
 storeTest('the write login reads how far logs are, and no line', async () => {
   const { statement } = await import('./http');
-  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toEqual({ boot: 'b', to: 0 });
+  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toEqual({ boot: 'b', to: 0, was: 0 });
   await expect(statement(store.writeUrl, 'SELECT count() FROM app_logs', { timeoutMs: 5_000 })).rejects.toThrow('refused');
 });

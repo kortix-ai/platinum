@@ -15,7 +15,7 @@ import { LINE_COST, LINE_MAX, READ_MAX } from './limits';
 export const CONTEXT = 8 * 1024;
 /** Our own health check's name for itself (sandboxProxy.ts askEdge), which web servers put in their access log. */
 const HEALTH_CHECK = 'platinum-health-check';
-/** More empty bytes than this in one place are a part of the file that was freed (apps/logCap.ts), not something an app wrote. */
+/** More empty bytes than this in one place are not something an app wrote. They were freed (apps/logTrim.ts), in whole blocks of this, or the log was emptied and its app writes on after them. */
 const HOLE_MIN = 4096;
 /** Stands before a text that begins a line: no secret has this in it, so none is taken to have begun before it. */
 const START = '\0\n';
@@ -71,7 +71,8 @@ export function takeLines(chunk: Uint8Array, at: number, from: number, secrets: 
   let i = start;
   while (chunk[i] === 0) i++;
   if (i - start < HOLE_MIN && i < chunk.length) i = start;
-  if (o.seek || i > start) i = chunk.indexOf(10, i) + 1 || i;
+  // What was freed ends somewhere in a line, and always with a block. Where an app writes on, a line begins.
+  if (i > start ? (at + i) % HOLE_MIN === 0 : o.seek) i = chunk.indexOf(10, i) + 1 || i;
   const none = { lines: [], cost: 0, next: at + i, skipped: i - start, health, open: i > 0 };
 
   // Where each line ends in the bytes. The text has as many ends as they do: no other byte is read as one, and `plain` leaves them.
