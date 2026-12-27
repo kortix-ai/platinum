@@ -14,6 +14,7 @@ export const BUCKETS_MAX = 48;
 const VMS_MAX = 50;
 /** For everything one answer asks the store. */
 const COUNT_MS = 6_000;
+const HOUR_S = 3_600;
 /** Seconds a bucket can last: whole parts of a day, so that it begins at a round time. */
 const STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 14_400, 21_600, 43_200, 86_400];
 
@@ -46,9 +47,9 @@ async function summary(app: AppRow, p: z.infer<typeof Summary>, signal: AbortSig
   const range = { app: app.id, since: new Date(since), until: new Date(until) };
   const none = asksForSecret(filters.q, appSecrets(app, await liveRelease(app)));
   // One after the other: an organization has two at a time, and the search is the other one.
-  const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, from: new Date(Math.max(keptSince('logs', now), againFrom(since))), step, ...filters }, { signal: by }));
+  const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, from: new Date(Math.max(keptSince('logs', now), againFrom(since))), step, piece: Math.min(step, HOUR_S), ...filters }, { signal: by }));
   const vms = none ? [] : await inTime(time, signal, () => query<{ vm: string; release_seq: number; last_ms: number }>(app.orgId, 'logs_vms', { ...range, ...filters, vm: '', limit: VMS_MAX }, { signal: by }));
-  const missing = missingOf(await inTime(time, signal, () => leftOut(app, 'logs', range, step, by)), range);
+  const missing = missingOf(await inTime(time, signal, () => leftOut(app, 'logs', range, by)), range);
   const at = new Map(counted.map((r) => [r.t_s, r]));
   return {
     step_s: step,

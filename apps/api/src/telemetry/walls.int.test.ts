@@ -14,13 +14,13 @@ const range = { app: 'app_1', since: new Date(now - 3600_000), until: new Date(n
 const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
-  left_out_by_time: { ...range, signal: 'logs', step: 60 },
+  left_out_by_time: { ...range, signal: 'logs', most: 9 },
   logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
   logs_after: {
     ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ts: new Date(0), older_vm: '', older_boot: '', older_pos: '0', older_event: '', limit: 10, ...any,
   },
   logs_copies: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
-  logs_counted: { ...range, from: range.since, step: 60, ...any },
+  logs_counted: { ...range, from: range.since, step: 60, piece: 60, ...any },
   logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
 };
