@@ -642,6 +642,11 @@ const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NU
   .refine((cmd) => Buffer.byteLength(cmd.join('')) <= RELEASE_CMD_MAX_BYTES, `at most ${RELEASE_CMD_MAX_BYTES} bytes in all; put a longer one in a script in the image`);
 /** A deploy runs the command the app has. One given here was ignored, and the old one ran. */
 const NotOnDeployZ = z.never({ message: 'a deploy runs the release command the app has; change that with PATCH /v1/apps/:id' }).optional();
+/**
+ * A release can be started with a command of its own (apps/startCmd.ts), but not every control plane does it yet, and
+ * one that does not would start the image's own and say nothing. Null asks for that one, so it is taken.
+ */
+const NoStartCmdYetZ = z.null({ message: 'not available yet; the app starts with the command its image names' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -664,6 +669,7 @@ const CreateBody = z.object({
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
+  start_cmd: NoStartCmdYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -694,6 +700,7 @@ const PatchBody = z.object({
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
+  start_cmd: NoStartCmdYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -1137,7 +1144,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ, start_cmd: NoStartCmdYetZ }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
