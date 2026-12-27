@@ -3015,44 +3015,76 @@ func volFinalCommitAndClose(sandboxID string, guestAlive, orphan bool) {
 	volCloseAll(sandboxID, orphan)
 }
 
-// volReaping holds the sandboxes whose stale reap is committing their volumes.
+// volReaping holds the sandboxes whose stale reap is running.
 var volReaping sync.Map
 
-// volReapStaleVM is reapStaleVM for the heartbeat's stale list, with the
-// final commit every other path that stops a guest runs first. A sandbox the
-// control plane no longer places here was deleted (and its delete deferred
-// behind other work) or moved to another host (restore_from_backup): killed
-// bare, its guest's last writes died with it, and its devices stayed open
-// with nothing left to close them. The commit freezes the guest, so it runs
-// off the heartbeat, once per sandbox however often the list repeats it. A
-// command can start or stop the sandbox under it: what it has then is not what
-// was reported, and is left alone with its volumes open.
+// volReapStaleVM is reapStaleVM for the heartbeat's stale list, with what every
+// other path that stops a guest runs first: the final commit of its volumes,
+// and for a guest with GPUs the sync of a normal stop. A sandbox the control
+// plane no longer places here was deleted (and its delete deferred behind other
+// work) or moved to another host (restore_from_backup), and one with GPUs may
+// only be stopped, its disk kept for the next start: killed bare, its guest's
+// last writes died with it, and its devices stayed open with nothing left to
+// close them. Both wait on the guest, so they run off the heartbeat, once per
+// sandbox however often the list repeats it.
 func volReapStaleVM(sandboxID string, reported reportedVM) {
-	if len(volSandboxMounts(sandboxID)) == 0 {
-		reapStaleVM(sandboxID, reported)
-		return
-	}
 	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
 		return
 	}
-	go func() {
+	mounts := len(volSandboxMounts(sandboxID)) > 0
+	// A VM held for re-adoption does not say whether it has GPUs.
+	syncGuest := reported.pending != nil || reported.vm != nil && reported.vm.gpus > 0
+	reap := func() {
 		defer volReaping.Delete(sandboxID)
-		vmsMu.Lock()
-		_, alive := vms[sandboxID]
-		vmsMu.Unlock()
+		volReapFenced(sandboxID, reported, mounts, syncGuest)
+	}
+	if mounts || syncGuest {
+		go reap()
+		return
+	}
+	reap()
+}
+
+// volReapFenced does the reap under the sandbox's lifecycle fence, to the last
+// volume closed. A command that came before the kill has the sandbox: its VM
+// is left alone with its volumes open. One that comes later waits for the fence
+// and finds no VM.
+func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool) {
+	unlock, ok := staleReapFence(sandboxID)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !stillStale(sandboxID, reported) {
+		log.Printf("[host-agent] %s: booted or torn down before its stale reap; left as it is", sandboxID)
+		return
+	}
+	alive := reported.vm != nil
+	if syncGuest {
+		// A hung guest cannot sync or freeze: what reached its disk is kept.
+		if guestHung(sandboxID) || !guestPingQuick(sandboxID) && !guestPingQuick(sandboxID) {
+			log.Printf("[host-agent] %s: its guest does not answer; stale reap without a sync", sandboxID)
+			alive = false
+		} else if _, err := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second); err != nil {
+			log.Printf("[host-agent] %s: sync before the stale reap: %v", sandboxID, err)
+		}
+	}
+	if mounts {
 		log.Printf("[host-agent] %s: committing its volumes before the stale reap", sandboxID)
 		volFinalCommit(sandboxID, alive)
 		if stillStale(sandboxID, reported) {
 			volHoldForTeardown(sandboxID)
 		}
-		if !stillStale(sandboxID, reported) || !reapStaleVM(sandboxID, reported) {
-			log.Printf("[host-agent] %s: booted or torn down during its stale reap; left as it is", sandboxID)
-			return
-		}
+	}
+	if !reapStaleVM(sandboxID, reported) {
+		log.Printf("[host-agent] %s: booted or torn down during its stale reap; left as it is", sandboxID)
+		return
+	}
+	if mounts {
 		// Orphan: the head has moved on without this generation, so what is
 		// left merges like any side commit.
 		volCloseAll(sandboxID, true)
-	}()
+	}
 }
 
 // volResumeDaemonWait bounds how long a memory resume waits for a volume

@@ -27,8 +27,9 @@ import (
 )
 
 // recordingVold answers the calls a teardown makes for one read/write mount
-// and records them in order: "commit", "hold", "close".
-func recordingVold(t *testing.T, sandboxID, mountID string) func() []string {
+// and records them in order: "commit" (or "commit without a freeze"), "hold",
+// "close". onCommit, if any, runs while the commit is on its way.
+func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) func() []string {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
@@ -54,7 +55,17 @@ func recordingVold(t *testing.T, sandboxID, mountID string) func() []string {
 			_ = json.NewEncoder(w).Encode(out)
 		case strings.HasPrefix(p, "mounts/"+mountID+"/"):
 			action := strings.TrimPrefix(p, "mounts/"+mountID+"/")
-			calls = append(calls, action)
+			call := action
+			if action == "commit" {
+				var req struct{ Opts vold.CommitOpts }
+				if json.NewDecoder(r.Body).Decode(&req) == nil && req.Opts.NoFreeze {
+					call += " without a freeze"
+				}
+				for _, f := range onCommit {
+					f()
+				}
+			}
+			calls = append(calls, call)
 			switch action {
 			case "commit":
 				_ = json.NewEncoder(w).Encode(vold.CommitResult{Outcome: "noop"})
@@ -109,22 +120,22 @@ func TestStaleReapHoldsCommitsFromTheFinalCommitToTheClose(t *testing.T) {
 	}
 }
 
-// The commit takes time, and a start can bring another VM up under it: that one
-// keeps running, with its volumes open.
-func TestStaleReapLeavesAVMBootedDuringItsFinalCommit(t *testing.T) {
+// The commit takes time, and a start can come during it: it is answered with the
+// VM, which keeps running with its volumes open.
+func TestStaleReapLeavesAVMToAStartDuringItsFinalCommit(t *testing.T) {
 	const sbx, mount = "sbx_teardown_moved", "vm_teardown_moved"
-	calls := recordingVold(t, sbx, mount)
+	release := func() {}
+	calls := recordingVold(t, sbx, mount, func() { release = holdBootAgainstStaleReap(sbx, time.Now().Add(time.Minute)) })
+	defer func() { release() }()
 	volNoteSandbox(sbx)
 	t.Cleanup(func() {
 		if mark, ok := volKnownMark(sbx); ok {
 			volForget(sbx, mark)
 		}
 	})
-	track(t, sbx, &vmEntry{})
-	reported := beat()[sbx]
 	now := &vmEntry{}
 	track(t, sbx, now)
-	volReapStaleVM(sbx, reported)
+	volReapStaleVM(sbx, beat()[sbx])
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if _, running := volReaping.Load(sbx); !running {
 			break
@@ -139,7 +150,7 @@ func TestStaleReapLeavesAVMBootedDuringItsFinalCommit(t *testing.T) {
 	vmsMu.Lock()
 	defer vmsMu.Unlock()
 	if vms[sbx] != now {
-		t.Fatal("the newer VM lost its entry")
+		t.Fatal("the VM lost its entry")
 	}
 }
 

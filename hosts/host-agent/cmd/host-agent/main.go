@@ -2056,6 +2056,7 @@ func heartbeatLoop(ctx context.Context) {
 		// hosts whose fingerprint matches the volume's storage.
 		volBeatFields(body)
 		body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
+		body["staleReapV"] = staleReapWireVersion   // recovery_pending.go
 		// Which executors this host can run, for the CP's placement gate.
 		// Unconditional, same discipline as secretsV and casTrashV above: a
 		// field that is sometimes present would make "absent" ambiguous
@@ -2608,11 +2609,12 @@ func jailDirsNotInVMs(inMap map[string]reportedVM) []string {
 // removes the vmEntry, and best-effort-cleans the on-disk vmdir. Used by the
 // heartbeat reconciliation path to drain orphans left over from races between
 // host-agent restarts and sandbox deletes. Only the VM the verdict was about
-// goes (reportedVM); false means the sandbox has moved on from it.
+// goes (reportedVM), and not under a boot or teardown; false means the sandbox
+// has moved on from it. The caller holds the sandbox's staleReapFence.
 func reapStaleVM(sandboxID string, reported reportedVM) bool {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
-	if reportedVMLocked(sandboxID) != reported {
+	if !stillStaleLocked(sandboxID, reported) {
 		vmsMu.Unlock()
 		return false
 	}

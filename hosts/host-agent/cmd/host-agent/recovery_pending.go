@@ -762,13 +762,44 @@ func reportedVMLocked(id string) reportedVM {
 	return reportedVM{pending: pendingVMs[id]}
 }
 
+// staleReapWireVersion (heartbeat staleReapV) tells the control plane that this
+// agent reaps the VM the heartbeat reported and no later one, and syncs a GPU
+// guest first. Only then does it name a stopped sandbox with GPUs as stale
+// (api/hosts.ts staleAmong): an older agent goes by the sandbox id alone.
+const staleReapWireVersion = 1
+
 // stillStale reports whether a stale verdict on what the heartbeat reported
 // still holds: the sandbox has the same VM, and no boot or teardown is on it.
 func stillStale(id string, reported reportedVM) bool {
 	vmsMu.Lock()
-	now := reportedVMLocked(id)
-	vmsMu.Unlock()
-	return now == reported && !sandboxBooting(id)
+	defer vmsMu.Unlock()
+	return stillStaleLocked(id, reported)
+}
+
+// stillStaleLocked is stillStale with vmsMu held. A start holds the sandbox
+// before it looks for a VM to answer with, and that look needs vmsMu: one that
+// is not seen here finds no VM once the caller has untracked it. The hold is
+// read first, because its release counts the command before it lets go.
+func stillStaleLocked(id string, reported reportedVM) bool {
+	return !sandboxBooting(id) && reportedVMLocked(id) == reported
+}
+
+// staleReapFence takes the sandbox's lifecycle fence (lockSnapLifecycle) for a
+// reap, so a start that comes meanwhile waits until the VM's TAP, address and
+// volumes are done with. It never waits for the fence itself: whoever has it
+// is working on the sandbox, and the next beat asks again. Except a command
+// past its deadline: it may be wedged with the fence in hand, and killing its
+// VM is what frees it (bootHoldUntil).
+func staleReapFence(id string) (unlock func(), ok bool) {
+	mu := getSnapStagingLock(id)
+	if mu.TryLock() {
+		return mu.Unlock, true
+	}
+	if _, expired := bootHold(id, time.Now()); expired {
+		return func() {}, true
+	}
+	log.Printf("[host-agent] %s: NOT reaping, its lifecycle fence is taken (re-checked next beat)", id)
+	return nil, false
 }
 
 // staleReap is volReapStaleVM; a variable so the stale-list guard can be tested
