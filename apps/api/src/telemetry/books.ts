@@ -35,8 +35,9 @@ export class Books {
   known = false;
   /** Whether the process before this one left its books in order. */
   whole = false;
-  /** The last batch that is in them. */
-  upto = '';
+  /** The last batch that is in them, and in them as they are on the disk: what the files up to that one say of their
+   *  messages is not lost with the files. None once this ends: what would be told of a file that goes then is not kept. */
+  upto = ''; saved = '';
   private today: string;
   private mine: Sums = new Map();
   /** Taken, and not on the disk yet: not saved, as a crash loses it. */
@@ -49,6 +50,8 @@ export class Books {
   /** The last message of each control plane and kind. It sends the next only once it has the answer, so no other can come again. */
   private answers = new Map<string, Answer>();
   private dirty = false;
+  /** The last batch that was in them when they were read. */
+  private read = '';
 
   constructor(private path: string, private box: string, private now: () => number = Date.now) {
     this.today = day(now());
@@ -57,7 +60,7 @@ export class Books {
       if (s.v !== 1) return;
       const mine = new Map(s.mine), others = new Map(s.others);
       this.untold = new Map(s.untold); this.telling = [...s.telling]; this.answers = new Map(s.answers.map((a) => [a.key, a]));
-      this.upto = s.upto; this.whole = s.ended; this.known = this.dirty = true;
+      this.upto = this.saved = this.read = s.upto; this.whole = s.ended; this.known = this.dirty = true;
       // Of a later day than today only when the clock went back.
       if (s.day >= this.today) { this.today = s.day; this.mine = mine; this.others = others; }
     } catch { /* no file, or one that cannot be read: the store is asked */ }
@@ -65,8 +68,10 @@ export class Books {
 
   /** A batch that waits from before the start: one that was written after the last save is not in the books yet. */
   found(s: Segment, head: Head): void {
-    if (s.id <= this.upto) return;
+    if (s.id <= this.read) return;
     for (const a of head.answers) this.answers.set(a.key, a);
+    if (s.id > this.upto) this.upto = s.id;
+    this.dirty = true;
     if (day(s.at) === this.today) for (const c of head.counts) this.charge(head.kind, c.org, c.app, c.rows, c.bytes);
   }
 
@@ -196,7 +201,8 @@ GROUP BY signal, org_id, app_id, own FORMAT TSVRaw`, {
   private async write(ended: boolean): Promise<void> {
     if (!this.known || !(this.dirty || ended)) return;
     this.dirty = false;
+    if (ended) this.saved = '';
     const s: Saved = { v: 1, ended, day: this.today, upto: this.upto, mine: [...this.mine], others: [...this.others], untold: [...this.untold], telling: this.telling, answers: [...this.answers.values()] };
-    try { await writeWhole(this.path, [Buffer.from(JSON.stringify(s))]); } catch (e) { this.dirty = true; throw e; }
+    try { await writeWhole(this.path, [Buffer.from(JSON.stringify(s))]); if (!ended) this.saved = s.upto; } catch (e) { this.dirty = true; throw e; }
   }
 }

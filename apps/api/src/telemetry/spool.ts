@@ -47,7 +47,7 @@ export type Segment = {
   bytes: number; from: number;
   /** Tries the store answered with a refusal of this batch, and whether the next one ends it (process.ts). */
   refused: number; last: boolean;
-  /** On its way to the store, or being deleted: not the one to make room, and not one to send. */
+  /** On its way to the store, or done with and about to be deleted: not the one to make room, and not one to send. */
   sending: boolean;
 };
 
@@ -60,6 +60,8 @@ export type SpoolOptions = {
   limits?: typeof SPOOL;
   /** Free bytes on the disk. */
   free?: () => Promise<number>;
+  /** Whether a segment may be deleted: what only its file says is written down elsewhere too. */
+  spare?: (s: Segment) => boolean;
   /** Told of each segment an earlier process left, oldest first, one at a time: all their heads at once may not fit. */
   found?: (s: Segment, head: Head) => void;
   /** A segment made room for a newer one, or is not as it was written; then its head may be unreadable too. */
@@ -156,7 +158,7 @@ export class Spool {
     const s = segment(id, lane, head, FRONT + text.length);
     const cap = await this.capacity(lane, s.bytes), list = this.lanes.get(lane)!;
     while (this.bytes.get(lane)! + s.bytes > cap || list.length >= limit.files) {
-      const oldest = list.find((x) => !x.sending);
+      const oldest = list.find((x) => !x.sending && (this.o.spare?.(x) ?? true));
       if (limit.full === 'refuse' || !oldest) throw new Refused('spool_full');
       const was = this.head(oldest);
       // Nobody sends it meanwhile.
