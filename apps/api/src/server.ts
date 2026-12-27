@@ -120,6 +120,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
+import { startCommitStatuses } from './apps/commitStatus';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
@@ -3998,10 +3999,11 @@ startTelemetryClient();
 // flags.archive_drop_memory OFF by default and dry run by default under it.
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
-// plane is driven there; what a dead one held is picked up here) and the live
-// apps' health. Region leader: app_deployments is regional.
+// plane is driven there; what a dead one held is picked up here), the live apps'
+// health, and what GitHub shows of a deploy. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
+startCommitStatuses(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
 // Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).
