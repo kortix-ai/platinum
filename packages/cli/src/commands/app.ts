@@ -564,16 +564,18 @@ const domain = defineCommand({
 /* ── alerts ─────────────────────────────────────────────────────────────── */
 
 type Alert = { kind: string; on: boolean; threshold?: number | null; unit?: string | null; for_minutes?: number | null; email?: boolean; webhook?: boolean; state?: string };
-const UNIT: Record<string, string> = { percent: '%', ms: ' ms', per_second: '/s' };
-/** What sets an alert off: `above 5%, 5m`. Nothing for one that goes off at once. */
-const alertRule = (a: Alert): string => [a.threshold != null && `above ${a.threshold}${UNIT[a.unit ?? ''] ?? (a.unit ? ` ${a.unit}` : '')}`, a.for_minutes != null && `${a.for_minutes}m`].filter(Boolean).join(', ');
+/** What sets an alert off: `above 90%, 10m`. Nothing for one that goes off at once. */
+const alertRule = (a: Alert): string => [a.threshold != null && `above ${a.threshold}${a.unit === '%' ? '%' : a.unit ? ` ${a.unit}` : ''}`, a.for_minutes != null && `${a.for_minutes}m`].filter(Boolean).join(', ');
 const alertTold = (a: Alert): string => [a.email && 'email', a.webhook && 'webhook'].filter(Boolean).join(', ');
+/** Why the last one is over, in words; a reason from a newer server as it is. */
+const ALERT_ENDED: Record<string, string> = { recovered: 'recovered', asleep: 'app fell asleep', stopped: 'app stopped', off: 'alert turned off', deleted: 'app deleted' };
 const ALERT_COLS: Column[] = [
   { key: 'kind' },
-  { key: 'state', color: (a) => (a.state === 'firing' ? paint.red : a.state === 'ok' ? paint.green : paint.dim) },
+  { key: 'state', get: (a) => (a.state === 'no_data' ? 'no recent data' : a.state), color: (a) => (a.state === 'firing' ? paint.red : a.state === 'ok' ? paint.green : paint.dim) },
   { key: 'when', get: (a) => alertRule(a) || '-' },
-  { key: 'tells', get: (a) => alertTold(a) || '-' },
-  { key: 'last', header: 'last fired', get: (a) => (a.last ? String(a.last).slice(0, 19).replace('T', ' ') : '-') },
+  { key: 'tells', get: (a) => alertTold(a) || 'nobody' },
+  { key: 'last', header: 'last fired', get: (a) => (a.last ? String(a.last.fired_at).slice(0, 19).replace('T', ' ') : '-') },
+  { key: 'ended', get: (a) => (a.last?.resolved_at ? ALERT_ENDED[a.last.resolution] ?? a.last.resolution ?? 'yes' : '-') },
 ];
 const ALERT_KIND = { kind: { type: 'positional', required: true, description: 'Which one, from `pt app alert ls`, e.g. app_down' } } as const;
 const alertPath = (args: { id?: string; kind?: string }): string => `/v1/apps/${args.id}/alerts/${resourceIdSegment(String(args.kind).replaceAll('-', '_'), 'alert kind')}`;
@@ -585,12 +587,13 @@ const onOff = (flag: string, v: unknown): boolean | undefined => {
 };
 
 const alertList = defineCommand({
-  meta: { name: 'ls', description: 'List the app\'s alerts: which are on, what sets them off and when they last did.' },
+  meta: { name: 'ls', description: 'List the app\'s alerts: how each one stands, what sets it off, when it last did and how that ended.' },
   args: { ...GLOBAL_ARGS, ...APP_ID },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.get(`/v1/apps/${args.id}/alerts`).catch(orNoAlerts);
     if (ctx.output !== 'table') return render(r, ctx.output);
-    render(r.alerts.map((a: Alert) => ({ ...a, last: r.events.find((e: any) => e.kind === a.kind)?.fired_at })), ctx.output, ALERT_COLS);
+    // Mail that is not set up tells nobody, and neither does a webhook that is not there.
+    render(r.alerts.map((a: Alert) => ({ ...a, email: a.email && r.channels.email, webhook: a.webhook && r.channels.webhook, last: r.events.find((e: any) => e.kind === a.kind) })), ctx.output, ALERT_COLS);
   }),
 });
 const alertSet = defineCommand({
@@ -598,7 +601,7 @@ const alertSet = defineCommand({
   args: {
     ...GLOBAL_ARGS, ...APP_ID, ...ALERT_KIND,
     on: { type: 'boolean', description: 'Turn it on' }, off: { type: 'boolean', description: 'Turn it off' },
-    above: { type: 'string', description: 'Go off above this number (percent, ms or requests a second)' },
+    above: { type: 'string', description: 'Go off above this many percent' },
     for: { type: 'string', description: 'Only when it lasts this long: 1m, 2m, 5m, 10m, 15m or 30m' },
     email: { type: 'string', description: 'on or off: email the organization\'s owners and admins' },
     webhook: { type: 'string', description: 'on or off: send it to the organization\'s webhooks' },

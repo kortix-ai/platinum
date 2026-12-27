@@ -6,7 +6,7 @@ from core import Fail, check
 
 @check("apps.cli_alert", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_alert(ctx):
-    """pt app alert: app_down and deploy_failed are on from the start, set changes only what is given, a kind that is none is refused by name, reset puts the default back."""
+    """pt app alert: app_down and deploy_failed are on from the start, CPU and disk are off with their limit in percent, set changes only what is given, a kind that is none is refused by name, reset puts the default back."""
     with _cli() as cli, apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         # The settings alone: how each stands moves by itself while the app deploys.
@@ -17,7 +17,7 @@ def cli_alert(ctx):
             if code != want or any(w not in said for w in says):
                 raise Fail(f"pt app alert {' '.join(args)} exited {code}, wanted {want} and {says}, and said {said[-300:]!r}")
 
-        pt("ls", a["id"], says=["app_down", "deploy_failed"])
+        pt("ls", a["id"], says=["app_down", "deploy_failed", "above 90%, 10m", "above 80%, 10m"])
         was = is_now()
         if not (was["app_down"]["on"] and was["deploy_failed"]["on"]) or any(r["on"] for k, r in was.items() if k not in ("app_down", "deploy_failed")):
             raise Fail(f"a new app has these alerts on: {[k for k, r in was.items() if r['on']]}")
