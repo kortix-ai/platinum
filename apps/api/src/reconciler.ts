@@ -931,12 +931,19 @@ const sameFailure = (row: FailedRow) => and(
   sql`${sandboxes.errorMessage} IS NOT DISTINCT FROM ${row.error_message}`,
   sql`${sandboxes.metadata}->>'gpuLimitEndedFor' IS DISTINCT FROM ${row.failure}`,
 );
-/** Its backup is still the one the pass is about to restore, and still fresh enough to. A one-shot backup has no age limit. */
-const sameBackup = (row: { backup_s3_key: string }, staleMultiplier: number) => and(
-  eq(sandboxes.backupS3Key, row.backup_s3_key),
-  sql`(COALESCE(${sandboxes.backupIntervalMin}, 0) <= 0
-       OR ${sandboxes.lastBackupAt} >= NOW() - ${sandboxes.backupIntervalMin} * ${staleMultiplier}::float8 * INTERVAL '1 minute')`,
-);
+/**
+ * Its backup is still the one the pass is about to restore, and still fresh enough to. Asked with the row locked, by the
+ * clock and not NOW(): the backup can go stale while the pass places the sandbox or waits for a lock, and NOW() is the
+ * time the transaction began. `oneShot`: does the pass restore a backup taken once, which has no age limit?
+ */
+async function backupStillGood(tx: any, row: { id: string; backup_s3_key: string }, staleMultiplier: number, oneShot: boolean): Promise<boolean> {
+  await tx.select({ id: sandboxes.id }).from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
+  const good = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+    eq(sandboxes.id, row.id), eq(sandboxes.backupS3Key, row.backup_s3_key),
+    sql`CASE WHEN COALESCE(${sandboxes.backupIntervalMin}, 0) <= 0 THEN ${oneShot}::boolean
+             ELSE ${sandboxes.lastBackupAt} >= clock_timestamp() - ${sandboxes.backupIntervalMin} * ${staleMultiplier}::float8 * INTERVAL '1 minute' END`));
+  return good.length > 0;
+}
 /** End a failed-start sandbox's recovery at the limit. False when that failure is no longer the sandbox's (sameFailure). */
 async function endAtGpuLimit(ex: any, row: FailedRow, errorMessage: string | SQL): Promise<boolean> {
   const ended = await ex.update(sandboxes).set({
@@ -4622,12 +4629,13 @@ export async function restorePhantomReaped(): Promise<void> {
       await db.transaction(async (tx) => {
         atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
         if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return;
         // Nothing to release: what made it 'failed-start' gave its room back.
         const moved = await tx.update(sandboxes).set({
           state: 'restoring', prevHostId: row.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
           lifecycleClaimedAt: sql`NOW()`, metadata: sql`(${freshRestoreMetadata()}) || jsonb_build_object('autoRestoredAt', NOW())`,
-        }).where(and(sameFailure(row), sameBackup(row, BACKUP_STALE_MULTIPLIER))).returning({ id: sandboxes.id });
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
         if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
@@ -5984,7 +5992,9 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // it; or a pending cmd on a host the row no longer references).
     try {
       await db.transaction(async (tx) => {
-        const [locked] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(sameRestore).for('update');
+        // Of the backup it was read with: a newer one is restored by the next pass, which reads it.
+        const [locked] = await tx.select({ id: sandboxes.id }).from(sandboxes)
+          .where(and(sameRestore, sql`${sandboxes.backupS3Key} IS NOT DISTINCT FROM ${row.backup_s3_key}`)).for('update');
         if (!locked) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
@@ -7035,11 +7045,12 @@ export async function restoreLostStopSnap(): Promise<void> {
       await db.transaction(async (tx) => {
         atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
         if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, STALE_MULTIPLIER, false)) return;
         // Nothing to release: what made it 'failed-start' gave its room back.
         const moved = await tx.update(sandboxes).set({
           state: 'restoring', errorMessage: null, prevHostId: row.host_id, metadata: freshRestoreMetadata(),
           hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null, lifecycleClaimedAt: sql`NOW()`,
-        }).where(and(sameFailure(row), sameBackup(row, STALE_MULTIPLIER))).returning({ id: sandboxes.id });
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
         if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
@@ -7287,9 +7298,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       let claimed = false;
       try {
         claimed = (await takeOffLostHost(row, async (tx) => {
-          const [locked] = await tx.select({ state: sandboxes.state }).from(sandboxes)
-            .where(and(asSelected, eq(sandboxes.backupS3Key, row.backup_s3_key))).limit(1).for('update');
-          if (!locked) return [];
+          const [locked] = await tx.select({ state: sandboxes.state }).from(sandboxes).where(asSelected).limit(1).for('update');
+          if (!locked || !await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return [];
           await tx.update(sandboxes).set({
             prevHostId: row.host_id,
             hostId: sched.hostId,

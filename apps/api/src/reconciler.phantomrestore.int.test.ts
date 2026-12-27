@@ -216,7 +216,8 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   // The claim must re-check the failure it selected on, or two CPs restore the
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
-  const claim = fn.slice(fn.indexOf('const moved ='), fn.indexOf("op: 'sandbox.restore_from_backup'"));
-  expect(claim).toContain('.where(and(sameFailure(row), sameBackup(row, BACKUP_STALE_MULTIPLIER)))');
+  const claim = fn.slice(fn.indexOf('backupStillGood('), fn.indexOf("op: 'sandbox.restore_from_backup'"));
+  expect(claim).toContain('backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return;');
+  expect(claim).toContain('.where(sameFailure(row))');
   expect(claim).toContain('if (!moved.length) return;');
 });

@@ -82,6 +82,22 @@ async function heldAtTheLock(pass: () => Promise<unknown>, meanwhile: () => Prom
   await running;
 }
 
+/** The same with the sandbox's row held, for a pass that asks for no org lock: it has placed the sandbox by then. */
+async function heldAtTheRow(id: string, pass: () => Promise<unknown>, meanwhile: (tx: any) => Promise<unknown>) {
+  let running: Promise<unknown> = Promise.resolve();
+  await pg.begin(async (tx) => {
+    const [me] = await tx`SELECT pg_backend_pid() AS pid FROM sandboxes WHERE id = ${id} FOR UPDATE`;
+    running = pass();
+    for (let i = 0; !(await pg`SELECT 1 FROM pg_stat_activity WHERE ${me!.pid} = ANY(pg_blocking_pids(pid))`).length; i++) {
+      if (i > 200) throw new Error('the pass never waited for the row');
+      await Bun.sleep(10);
+    }
+    expect(await booked(NEW)).toBe(1);
+    await meanwhile(tx);
+  });
+  await running;
+}
+
 async function clear() {
   await pg`DELETE FROM host_commands WHERE host_id IN (${OLD}, ${NEW})`;
   await pg`DELETE FROM host_events WHERE host_id IN (${OLD}, ${NEW})`;
@@ -241,6 +257,38 @@ for (const { what, pass, make, back } of passes.slice(0, 3)) {
     expect((await rowOf(id)).state).toBe(back);
   });
 }
+
+for (const [i, waits] of [[0, 'lock'], [1, 'lock'], [4, 'row']] as const) {
+  const { what, pass, make } = passes[i]!;
+  dbTest(`${what}: its backup goes stale while the pass waits, and is not restored`, async () => {
+    const id = await make();
+    await pg`UPDATE sandboxes SET last_backup_at = ${new Date(Date.now() - 90 * 60_000 + 1500)} WHERE id = ${id}`;
+    await (waits === 'lock' ? heldAtTheLock(pass, () => Bun.sleep(1700)) : heldAtTheRow(id, pass, () => Bun.sleep(1700)));
+    expect([(await rowOf(id)).state, await booked(NEW)]).toEqual([i === 4 ? 'running' : 'failed-start', 0]);
+    expect((await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${id}`).length).toBe(0);
+  });
+}
+
+for (const [i, waits, restored] of [[0, 'lock', true], [1, 'lock', false], [4, 'row', true]] as const) {
+  const { what, pass, make } = passes[i]!;
+  dbTest(`${what}: its backup becomes a one-shot while the pass waits, and is ${restored ? 'restored at any age' : 'left to its owner'}`, async () => {
+    const id = await make();
+    const oneShot = (ex: any) => ex`UPDATE sandboxes SET backup_interval_min = 0, last_backup_at = ${ago(500)} WHERE id = ${id}`;
+    await (waits === 'lock' ? heldAtTheLock(pass, () => oneShot(pg)) : heldAtTheRow(id, pass, oneShot));
+    expect([(await rowOf(id)).state, await booked(NEW)]).toEqual(restored ? ['restoring', 1] : ['failed-start', 0]);
+  });
+}
+
+dbTest('a restore its host failed: another backup lands while the retry is placed, and the next pass restores that one', async () => {
+  const { pass, make } = passes[3]!;
+  const id = await make();
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ restoreFailedSince: Date.now() })} WHERE id = ${id}`;
+  await heldAtTheRow(id, pass, (tx) => tx`UPDATE sandboxes SET backup_s3_key = 'b/new' WHERE id = ${id}`);
+  const restores = () => pg`SELECT payload->>'s3Key' AS key FROM host_commands WHERE sandbox_id = ${id} AND status = 'pending'`;
+  expect([[...await restores()], await booked(NEW)]).toEqual([[], 0]);
+  await pass();
+  expect([[...await restores()], await booked(NEW)]).toEqual([[{ key: 'b/new' }], 1]);
+});
 
 for (const { what, pass, make } of passes.slice(0, 2)) {
   dbTest(`${what}: its backup replaced, or too old by now, before it is restored: not that one`, async () => {
