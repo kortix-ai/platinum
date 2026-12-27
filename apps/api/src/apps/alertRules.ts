@@ -41,8 +41,8 @@ export async function changeRule(app: { id: string; orgId: string }, kind: AppAl
   const next = change ? sql`(${was} || ${JSON.stringify(change)}::text::jsonb)` : sql`'{}'::jsonb`;
   const isOn = (entry: typeof was) => sql`coalesce((${entry} ->> 'on')::boolean, ${DEFAULTS[kind].on}::boolean)`;
   const [row] = await dbGlobal.update(apps).set({
-    alerts: sql`${apps.alerts} || jsonb_build_object(${kind}::text, ${next}
-      || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END)`,
+    alerts: sql`${apps.alerts} || jsonb_build_object(${kind}::text, (${next}
+      || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END))`,
   }).where(and(eq(apps.id, app.id), eq(apps.orgId, app.orgId), isNull(apps.deletedAt))).returning({ alerts: apps.alerts });
   return row?.alerts ?? null;
 }
