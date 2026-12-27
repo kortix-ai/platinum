@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,14 +19,20 @@ import (
 const (
 	swapLabel    = "conflict 2026-12-27 1816"
 	swapConflict = "f (" + swapLabel + ").txt"
+	swapID       = ".pt-keep.0123456789abcdef."
 )
 
 // What a program does at each point of a swap, on real files. want is every
-// file left, by name: what the program wrote is there in every case.
+// file left, by name: what the program wrote is there in every case. "OK 0"
+// tells the host that the file in place is the program's by now.
 func TestSwapFilesKeepsAWriteMadeInTheGap(t *testing.T) {
 	type step = map[string]func(g *gapGuest)
 	first := func(g *gapGuest) { g.write("first") }
 	second := func(g *gapGuest) { g.write("second") }
+	open, nonblock := (*gapGuest).open, (*gapGuest).writeNonblock
+	replace, remove := (*gapGuest).replace, (*gapGuest).remove
+	// restored leaves the size and the mtime as they were.
+	restored := func(s string) func(g *gapGuest) { return func(g *gapGuest) { g.restored(s) } }
 	// A program that had looked the path up before the exchange opens the
 	// file only now, under whatever name it has.
 	late := func(f func(g *gapGuest)) func(g *gapGuest) {
@@ -45,58 +52,56 @@ func TestSwapFilesKeepsAWriteMadeInTheGap(t *testing.T) {
 		want  map[string]string
 	}{
 		{"untouched", "old", false, nil, "OK", map[string]string{"f.txt": "head"}},
-		{"untouched, removed", "old", true, nil, "DEL", nil},
+		{"write in place", "old", false, step{"compared": first}, "OK", map[string]string{"f.txt": "head", swapConflict: "first"}},
+		{"write that does not wait", "old", false, step{"compared": nonblock}, "OK", map[string]string{"f.txt": "head", swapConflict: "nonblock"}},
+		{"write, mtime restored", "old", false, step{"compared": restored("new")}, "OK", map[string]string{"f.txt": "head", swapConflict: "new"}},
+		{"write by rename", "old", false, step{"compared": replace}, "OK", map[string]string{"f.txt": "head", swapConflict: "renamed"}},
+		{"removed", "old", false, step{"compared": remove}, "KEPT", nil},
+		{"opened, written after the call", "old", false, step{"compared": open}, "OK", map[string]string{"f.txt": "head", swapConflict: "old+more"}},
+		{"late write", "old", false, step{"last": late(first)}, "OK", map[string]string{"f.txt": "head", swapConflict: "first"}},
+		{"late write, mtime restored", "old", false, step{"displaced": late(restored("new"))}, "OK", map[string]string{"f.txt": "head", swapConflict: "new"}},
+		{"late write through a mapping", "old", false, step{"displaced": late((*gapGuest).mapped)}, "OK", map[string]string{"f.txt": "head", swapConflict: "map"}},
+		{"late open, written after the call", "old", false, step{"last": late(open)}, "OK", map[string]string{"f.txt": "head", swapConflict: "old+more"}},
+
+		{"write to the copy in place", "old", false, step{"displaced": second}, "OK 0", map[string]string{"f.txt": "second"}},
+		{"the same, does not wait", "old", false, step{"displaced": nonblock}, "OK 0", map[string]string{"f.txt": "nonblock"}},
+		{"the same, mtime restored", "old", false, step{"displaced": restored("HEAD")}, "OK 0", map[string]string{"f.txt": "HEAD"}},
+		{"rename over the copy in place", "old", false, step{"displaced": replace}, "OK 0", map[string]string{"f.txt": "renamed"}},
+		{"copy in place removed", "old", false, step{"displaced": remove}, "OK 0", nil},
+		{"write to both", "old", false, step{"compared": first, "displaced": second}, "OK 0", map[string]string{"f.txt": "second", swapConflict: "first"}},
+		{"write to both, mtimes restored", "old", false, step{"compared": restored("new"), "displaced": restored("HEAD")}, "OK 0", map[string]string{"f.txt": "HEAD", swapConflict: "new"}},
+		{"write, and removed", "old", false, step{"compared": first, "displaced": remove}, "OK 0", map[string]string{swapConflict: "first"}},
+
 		{"free path", "", false, nil, "OK", map[string]string{"f.txt": "head"}},
+		{"free path taken", "", false, step{"compared": first}, "KEPT", map[string]string{"f.txt": "first"}},
+		{"free path, written to, mtime restored", "", false, step{"last": restored("HEAD")}, "OK 0", map[string]string{"f.txt": "HEAD"}},
 
-		{"new file", "", false, step{"compared": first}, "KEPT", map[string]string{"f.txt": "first"}},
-		{"write in place", "old", false, step{"compared": first}, "KEPT", map[string]string{"f.txt": "first"}},
-		{"write that does not wait", "old", false, step{"compared": (*gapGuest).writeNonblock}, "KEPT", map[string]string{"f.txt": "nonblock"}},
-		{"write by rename", "old", false, step{"compared": (*gapGuest).replace}, "KEPT", map[string]string{"f.txt": "renamed"}},
-		{"removed", "old", false, step{"compared": (*gapGuest).remove}, "KEPT", nil},
-		{"opened, written after the call", "old", false, step{"compared": (*gapGuest).open}, "KEPT", map[string]string{"f.txt": "old+more"}},
-
-		{"write to the copy in place", "old", false, step{"exchanged": second}, "OK", map[string]string{"f.txt": "second"}},
-		{"the same, does not wait", "old", false, step{"exchanged": (*gapGuest).writeNonblock}, "OK", map[string]string{"f.txt": "nonblock"}},
-		{"rename over the copy in place", "old", false, step{"exchanged": (*gapGuest).replace}, "OK", map[string]string{"f.txt": "renamed"}},
-		{"copy in place removed", "old", false, step{"exchanged": (*gapGuest).remove}, "OK", nil},
-
-		{"write to both", "old", false, step{"compared": first, "exchanged": second}, "OK", map[string]string{"f.txt": "second", swapConflict: "first"}},
-		{"write, and removed", "old", false, step{"compared": first, "exchanged": (*gapGuest).remove}, "OK", map[string]string{swapConflict: "first"}},
-		{"write, and the copy written after the call", "old", false, step{"compared": first, "exchanged": (*gapGuest).open},
-			"KEPT", map[string]string{"f.txt": "first", swapConflict: "head+more"}},
-		{"write, and the copy written late, once it is back", "old", false, step{"compared": first, "last": late(second)},
-			"KEPT", map[string]string{"f.txt": "first", swapConflict: "second"}},
-		{"write, and a rename as it goes back", "old", false, step{"compared": first, "back": (*gapGuest).replace}, "KEPT", map[string]string{"f.txt": "renamed"}},
-
-		{"late write", "old", false, step{"last": late(first)}, "KEPT", map[string]string{"f.txt": "first"}},
-		{"late open, written after the call", "old", false, step{"last": late((*gapGuest).open)}, "KEPT", map[string]string{"f.txt": "old+more"}},
-		{"late write, and one to the copy in place", "old", false, step{"exchanged": second, "last": late(first)},
-			"OK", map[string]string{"f.txt": "second", swapConflict: "first"}},
-
+		{"removal", "old", true, nil, "DEL", nil},
 		{"removal, late write", "old", true, step{"last": late(first)}, "KEPT", map[string]string{"f.txt": "first"}},
 		{"removal, write in place", "old", true, step{"compared": first}, "KEPT", map[string]string{"f.txt": "first"}},
-		{"removal, write by rename", "old", true, step{"compared": (*gapGuest).replace}, "KEPT", map[string]string{"f.txt": "renamed"}},
-		{"removal, removed", "old", true, step{"compared": (*gapGuest).remove}, "KEPT", nil},
-		{"removal, opened, written after the call", "old", true, step{"compared": (*gapGuest).open}, "KEPT", map[string]string{"f.txt": "old+more"}},
-		{"removal, made again", "old", true, step{"exchanged": second}, "DEL", map[string]string{"f.txt": "second"}},
-		{"removal, write and made again", "old", true, step{"compared": first, "exchanged": second}, "DEL", map[string]string{"f.txt": "second", swapConflict: "first"}},
+		{"removal, write, mtime restored", "old", true, step{"compared": restored("new")}, "KEPT", map[string]string{"f.txt": "new"}},
+		{"removal, write by rename", "old", true, step{"compared": replace}, "KEPT", map[string]string{"f.txt": "renamed"}},
+		{"removal, removed", "old", true, step{"compared": remove}, "KEPT", nil},
+		{"removal, opened, written after the call", "old", true, step{"compared": open}, "KEPT", map[string]string{"f.txt": "old+more"}},
+		{"removal, made again", "old", true, step{"displaced": second}, "DEL", map[string]string{"f.txt": "second"}},
+		{"removal, write and made again", "old", true, step{"compared": first, "displaced": second}, "DEL", map[string]string{"f.txt": "second", swapConflict: "first"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newGapGuest(t)
 			s := g.change(tc.was, tc.del)
 			at(t, func(step, kept string) {
-				g.kept = kept
+				g.kept = filepath.Join(g.dir, filepath.Base(kept))
 				if f := tc.steps[step]; f != nil {
-					delete(tc.steps, step) // a program does it once
 					f(g)
 				}
 			})
 			said := g.swap(s)
 			g.finish()
-			if tag, _, _ := strings.Cut(said, " "); tag != tc.said {
+			tag, copied, _ := strings.Cut(said, " COPY ")
+			if tag != tc.said && !(tc.said == "OK" && strings.HasPrefix(tag, "OK 1")) {
 				t.Errorf("answer %q, want %s", said, tc.said)
 			}
-			if _, copied := tc.want[swapConflict]; copied != strings.HasSuffix(said, "COPY "+filepath.Join(g.dir, swapConflict)) {
+			if _, want := tc.want[swapConflict]; want != (copied == filepath.Join(g.dir, swapConflict)) {
 				t.Errorf("answer %q names no conflict copy, or one that is not there", said)
 			}
 			g.holds(tc.want)
@@ -104,24 +109,25 @@ func TestSwapFilesKeepsAWriteMadeInTheGap(t *testing.T) {
 	}
 }
 
-// The agent ends, or its caller gives up on it, at each point of a swap a
-// program writes into. What the host then does is run: it removes the staged
-// names and searches the mount (vol_sync_chunk.go's own scripts). The
-// program's file is still there, under a name it is found by.
+// A swap that stops at each of its steps. The agent is killed there; or the
+// host gives up on it and cleans up while it goes on; or the disk is copied
+// there, twice, and each copy is used on its own. Then the host does what it
+// does at the next sync, and what a program wrote is there in every copy.
 func TestSwapFilesThatEndsHalfWay(t *testing.T) {
 	const child = "PT_SWAP_CHILD"
 	if c := os.Getenv(child); c != "" {
 		var s struct {
-			Swap fileSwap
-			Dir  string
-			At   string
+			Swap  fileSwap
+			Dir   string
+			At    string
+			Write bool
 		}
 		if err := json.Unmarshal([]byte(c), &s); err != nil {
 			t.Fatal(err)
 		}
 		g := &gapGuest{t: t, dir: s.Dir, f: s.Dir + "/f.txt"}
 		between = func(step, kept string) {
-			g.comes(step, s.At, kept)
+			g.comes(step, s.At, kept, s.Write)
 			if step == s.At {
 				_ = unix.Kill(os.Getpid(), unix.SIGKILL)
 				select {}
@@ -130,181 +136,290 @@ func TestSwapFilesThatEndsHalfWay(t *testing.T) {
 		g.swap(s.Swap)
 		t.Fatal("the call ended before " + s.At)
 	}
-	host := func(t *testing.T, g *gapGuest, tmp string) {
-		t.Helper()
-		if tmp != "" {
-			_ = os.Remove(tmp)
-		}
-		for _, name := range []string{"volTempSweepScript", "volKeptScript"} {
-			if out, err := exec.Command("sh", "-c", hostScript(t, name), "sh", g.dir).CombinedOutput(); err != nil {
-				t.Fatalf("%s: %v %s", name, err, out)
-			}
-		}
-	}
+	old, head, none := map[string]string{"f.txt": "old"}, map[string]string{"f.txt": "head"}, map[string]string{}
 	for _, tc := range []struct {
-		at   string
-		del  bool
-		want map[string]string
+		at         string
+		del, write bool
+		killed     map[string]string // also what each copy of the disk holds
+		alive      map[string]string
 	}{
-		{"compared", false, map[string]string{"f.txt": "guest", swapConflict: "head"}},
-		{"exchanged", false, map[string]string{"f.txt": "head", swapConflict: "guest"}},
-		{"back", false, map[string]string{"f.txt": "guest", swapConflict: "head"}},
-		{"last", false, map[string]string{"f.txt": "head", swapConflict: "guest"}},
-		{"exchanged", true, map[string]string{swapConflict: "guest"}},
-		{"last", true, map[string]string{swapConflict: "guest"}},
+		{"compared", false, false, old, old}, // the host has removed the staged copy
+		{"named", false, false, map[string]string{"f.txt": "old", swapConflict: "head"}, head},
+		{"named", false, true, map[string]string{"f.txt": "guest", swapConflict: "head"}, map[string]string{"f.txt": "head", swapConflict: "guest"}},
+		{"displaced", false, false, map[string]string{"f.txt": "head", swapConflict: "old"}, head},
+		{"displaced", false, true, map[string]string{"f.txt": "head", swapConflict: "guest"}, map[string]string{"f.txt": "head", swapConflict: "guest"}},
+		{"last", false, true, map[string]string{"f.txt": "head", swapConflict: "guest"}, map[string]string{"f.txt": "head", swapConflict: "guest"}},
+		{"compared", true, false, old, none},
+		{"displaced", true, false, map[string]string{swapConflict: "old"}, none},
+		{"displaced", true, true, map[string]string{swapConflict: "guest"}, map[string]string{"f.txt": "guest"}},
+		{"last", true, true, map[string]string{swapConflict: "guest"}, map[string]string{"f.txt": "guest"}},
 	} {
-		name := tc.at
-		if tc.del {
-			name += ", removal"
-		}
+		name := fmt.Sprintf("%s, removal %v, written to %v", tc.at, tc.del, tc.write)
 		t.Run("killed/"+name, func(t *testing.T) {
 			g := newGapGuest(t)
 			s := g.change("old", tc.del)
-			b, _ := json.Marshal(map[string]any{"Swap": s, "Dir": g.dir, "At": tc.at})
+			b, _ := json.Marshal(map[string]any{"Swap": s, "Dir": g.dir, "At": tc.at, "Write": tc.write})
 			c := exec.Command(os.Args[0], "-test.run=^TestSwapFilesThatEndsHalfWay$")
 			c.Env = append(os.Environ(), child+"="+string(b))
 			if out, err := c.CombinedOutput(); err == nil || !strings.Contains(err.Error(), "killed") {
 				t.Fatalf("the agent was not killed: %v %s", err, out)
 			}
-			host(t, g, s.Tmp)
-			g.holds(tc.want)
+			g.cleaned()
+			g.holds(tc.killed)
 		})
-		t.Run("given up on/"+name, func(t *testing.T) {
+		t.Run("goes on/"+name, func(t *testing.T) {
 			g := newGapGuest(t)
 			s := g.change("old", tc.del)
+			var copies []*gapGuest
+			settled := make(chan struct{})
 			at(t, func(step, kept string) {
-				g.comes(step, tc.at, kept)
-				if step == tc.at {
-					host(t, g, s.Tmp)
+				g.comes(step, tc.at, kept, tc.write)
+				if step != tc.at {
+					return
 				}
+				for i := 0; i < 2; i++ {
+					c := newGapGuest(t)
+					if out, err := exec.Command("cp", "-a", g.dir+"/.", c.dir).CombinedOutput(); err != nil {
+						t.Errorf("%v %s", err, out)
+					}
+					copies = append(copies, c)
+				}
+				files := g.sweep()
+				go func() { // waits for this call
+					g.settle(files)
+					close(settled)
+				}()
 			})
 			g.swap(s)
-			g.holds(tc.want)
+			<-settled
+			g.holds(tc.alive)
+			for _, c := range copies {
+				c.cleaned()
+				c.holds(tc.killed)
+			}
 		})
 	}
-	t.Run("search again", func(t *testing.T) { // the name is taken: nothing is written over
-		g := newGapGuest(t)
-		g.put(g.dir+"/"+keptPrefix+swapConflict, "guest")
-		g.put(g.dir+"/"+swapConflict, "other")
-		g.put(g.dir+"/.pt-keep.notes", "a program's own")
-		host(t, g, "")
-		g.holds(map[string]string{keptPrefix + swapConflict: "guest", swapConflict: "other", ".pt-keep.notes": "a program's own"})
-	})
+}
+
+// Only a file at a name a swap gave it gets another, a free one; nothing the
+// guest named itself does, nor anything that would then be cleaned up.
+func TestSwapFilesSettlesOnlyItsOwn(t *testing.T) {
+	g := newGapGuest(t)
+	g.put(g.dir+"/"+swapID+swapConflict, "guest")
+	g.put(g.dir+"/"+swapConflict, "other")
+	want := map[string]string{swapConflict: "other", "f (" + swapLabel + " 2).txt": "guest"}
+	for _, n := range []string{".pt-keep.notes", ".pt-keep.f (conflict mine).txt", ".pt-keep..pt-repl.syncX (conflict mine).tmp", swapID + ".pt-repl.syncX (conflict mine).tmp"} {
+		g.put(g.dir+"/"+n, "a program's own")
+		want[n] = "a program's own"
+	}
+	for i := 0; i < 2; i++ {
+		g.cleaned()
+		g.holds(want)
+	}
+	dir := g.dir + "/" + swapID + "d (conflict mine)"
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g.settle([]string{dir, g.dir + "/" + swapID + "gone (conflict mine)"})
+	if _, err := os.Stat(dir); err != nil {
+		t.Error("a folder was renamed")
+	}
 }
 
 // Every name for a conflict copy is taken when one is needed: the program's
 // file stays under the name nothing deletes, and the answer says so.
 func TestSwapFilesWithNoNameLeft(t *testing.T) {
-	for _, del := range []bool{false, true} {
-		g := newGapGuest(t)
-		s := g.change("old", del)
-		var taken []string
-		at(t, func(step, _ string) {
-			switch step {
-			case "compared":
-				g.write("first")
-			case "exchanged":
-				g.write("second")
-				for n := 1; n <= 1000; n++ {
-					p := g.dir + "/" + swapConflict
-					if n > 1 {
-						p = fmt.Sprintf("%s/f (%s %d).txt", g.dir, swapLabel, n)
-					}
-					g.put(p, "taken")
-					taken = append(taken, p)
-				}
-			}
-		})
-		if said := g.swap(s); !strings.Contains(said, "COPY "+g.dir+"/"+keptPrefix+swapConflict+": no free name") {
-			t.Errorf("answer %q", said)
+	g := newGapGuest(t)
+	s := g.change("old", false)
+	for n := 1; n <= 1000; n++ {
+		g.put(g.dir+"/"+conflictName(g.f, swapLabel, n), "taken")
+	}
+	at(t, func(step, kept string) {
+		if step == "compared" {
+			g.write("first")
 		}
-		for _, p := range taken {
-			if b, _ := os.ReadFile(p); string(b) != "taken" {
-				t.Fatalf("%s was written over: %q", p, b)
-			}
-			_ = os.Remove(p)
+		g.kept = kept
+	})
+	if said := g.swap(s); !strings.Contains(said, "COPY "+g.kept+": no free name") {
+		t.Errorf("answer %q", said)
+	}
+	want := map[string]string{"f.txt": "head", filepath.Base(g.kept): "first"}
+	for n := 1; n <= 1000; n++ {
+		want[conflictName(g.f, swapLabel, n)] = "taken"
+	}
+	g.holds(want)
+}
+
+// More changes than the kernel keeps for a reader: what is lost could be of
+// any file, so none is deleted. An unreadable watch is the same.
+func TestSwapFilesWhenChangesAreLost(t *testing.T) {
+	b, _ := os.ReadFile("/proc/sys/fs/inotify/max_queued_events")
+	var most int
+	if fmt.Sscan(string(b), &most); most == 0 || most > 100_000 {
+		t.Skipf("the kernel keeps %d", most)
+	}
+	noisy, quiet, fresh := newGapGuest(t), newGapGuest(t), newGapGuest(t)
+	root := filepath.Dir(noisy.dir)
+	files := []fileSwap{noisy.change("old", false), quiet.change("old", false), fresh.change("", false)}
+	at(t, func(step, kept string) {
+		if step != "last" || filepath.Dir(kept) != noisy.dir {
+			return
 		}
-		g.holds(map[string]string{"f.txt": "second", keptPrefix + swapConflict: "first"})
+		f, err := os.OpenFile(kept, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < most/2+1; i++ { // two alike in a row count once
+			_, _ = f.WriteAt([]byte("x"), 0)
+			_ = f.Chmod(0o644)
+		}
+		f.Close()
+		m, _ := filepath.Glob(quiet.dir + "/.pt-keep.*")
+		quiet.f = m[0]
+		quiet.restored("new")
+		fresh.restored("HEAD")
+	})
+	r := doSwapFiles(req{Root: root, Label: swapLabel, Swaps: files})
+	if !r.OK || !strings.HasPrefix(r.Results[2], "OK 0") {
+		t.Errorf("%+v", r)
+	}
+	noisy.holds(map[string]string{"f.txt": "head", swapConflict: "xld"})
+	quiet.holds(map[string]string{"f.txt": "head", swapConflict: "new"})
+	fresh.holds(map[string]string{"f.txt": "HEAD"})
+
+	var p [2]int
+	if err := unix.Pipe(p[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	w := &fileWatch{fd: p[1]} // nothing reads this end
+	if w.read(); !w.touched(1) {
+		t.Error("a watch that cannot be read says a file was not touched")
 	}
 }
 
-// A file a program has open for writing is not touched, and the other files
-// of the call do not wait for it: the program that closes it while they are
-// done has its answer in the same call. Forced, the copy goes in place and
-// what the program writes from then on is kept beside it.
+// Other programs have every watch the kernel gives: no file counts as touched
+// that was not, and one that a program opens to write meanwhile, which then
+// waits, does.
+func TestSwapFilesWithNoWatchLeft(t *testing.T) {
+	prev := newWatch
+	newWatch = func() int { return -1 }
+	t.Cleanup(func() { newWatch = prev })
+	for _, tc := range []struct {
+		name, was string
+		del       bool
+		step      string // when the program opens the file; at its kept name for "late"
+		late      bool
+		said      string
+		want      map[string]string
+	}{
+		{"untouched", "old", false, "", false, "OK 1", map[string]string{"f.txt": "head"}},
+		{"new", "", false, "", false, "OK 1", map[string]string{"f.txt": "head"}},
+		{"removal", "old", true, "", false, "DEL", nil},
+		{"write in place", "old", false, "compared", false, "OK 1", map[string]string{"f.txt": "head", swapConflict: "guest"}},
+		{"late write", "old", false, "displaced", true, "OK 1", map[string]string{"f.txt": "head", swapConflict: "guest"}},
+		{"write to the copy in place", "old", false, "displaced", false, "OK 0", map[string]string{"f.txt": "guest"}},
+		{"removal, write in place", "old", true, "compared", false, "KEPT", map[string]string{"f.txt": "guest"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGapGuest(t)
+			s := g.change(tc.was, tc.del)
+			wrote := make(chan struct{})
+			if tc.step == "" {
+				close(wrote)
+			}
+			at(t, func(step, kept string) {
+				if step != tc.step {
+					return
+				}
+				path := g.f
+				if tc.late {
+					path = kept
+				}
+				go func() {
+					g.put(path, "guest")
+					close(wrote)
+				}()
+				d, err := beneathDir(g.dir, path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.close()
+				st, _ := d.lstat(path)
+				for end := time.Now().Add(10 * time.Second); !d.openForWriting(path, st); time.Sleep(time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatal("the program does not wait")
+					}
+				}
+			})
+			if said := g.swap(s); !strings.HasPrefix(said, tc.said) {
+				t.Errorf("answer %q, want %s", said, tc.said)
+			}
+			select {
+			case <-wrote:
+			case <-time.After(time.Second):
+				t.Fatal("the program still waits")
+			}
+			g.holds(tc.want)
+		})
+	}
+
+	g := newGapGuest(t)
+	s := g.change("", false)
+	if err := os.Symlink("x", g.f); err != nil {
+		t.Fatal(err)
+	}
+	s.Expect = stampOf(t, g.f)
+	g.swap(s)
+	g.holds(map[string]string{"f.txt": "head"})
+	s = g.change("old", false)
+	at(t, func(step, _ string) {
+		if step == "compared" {
+			g.replace()
+		}
+	})
+	g.swap(s)
+	g.holds(map[string]string{"f.txt": "head", swapConflict: "renamed"})
+}
+
+// A file a program has open for writing is not touched, and the others go
+// on. Forced, the copy goes in place and what the program writes from then
+// on is kept beside it, or at the path of a removal.
 func TestSwapFilesAndAnOpenFile(t *testing.T) {
 	for _, del := range []bool{false, true} {
 		g := newGapGuest(t)
 		s := g.change("old", del)
 		other := fileSwap{Path: g.dir + "/new", Tmp: g.dir + "/.pt-repl.sync2.tmp"}
-		stage := func(s *fileSwap) {
-			if !s.Del {
-				g.put(s.Tmp, "head")
-				s.Staged = stagedStamp(t, s.Tmp)
-			}
-		}
-		stage(&other)
-		run := func(ss ...fileSwap) []string {
-			r := doSwapFiles(req{Root: g.dir, Label: swapLabel, Swaps: ss})
-			if !r.OK || len(r.Results) != len(ss) {
-				t.Fatalf("%+v", r)
-			}
-			return r.Results
-		}
-
+		g.put(other.Tmp, "head")
+		other.Staged = stagedStamp(t, other.Tmp)
 		g.open()
-		was := stampOf(t, g.f)
-		var order []string
-		at(t, func(step, _ string) { order = append(order, step) })
-		if r := run(s, other); r[0] != "BUSY" || !strings.HasPrefix(r[1], "OK ") {
-			t.Errorf("open: %q", r)
+		was := *stampOf(t, g.f)
+		r := doSwapFiles(req{Root: g.dir, Label: swapLabel, Swaps: []fileSwap{s, other}})
+		if !r.OK || r.Results[0] != "BUSY" || !strings.HasPrefix(r.Results[1], "OK 1") {
+			t.Errorf("open: %+v", r)
 		}
-		if now := stampOf(t, g.f); *now != *was || len(order) != 1 {
-			t.Errorf("the open file was touched: %+v, was %+v, steps %q", now, was, order)
+		if now := *stampOf(t, g.f); now != was {
+			t.Errorf("the open file was touched: %+v, was %+v", now, was)
 		}
 		g.holds(map[string]string{"f.txt": "old", "new": "head"})
 
-		// Done with it, unwritten, while the next file is put in place.
-		_ = os.Remove(other.Path)
-		stage(&s)
-		stage(&other)
-		at(t, func(step, _ string) {
-			if g.held != nil {
-				g.held.Close()
-				g.held = nil
-			}
-		})
-		said, want := "OK ", map[string]string{"f.txt": "head", "new": "head"}
-		if del {
-			said, want = "DEL", map[string]string{"new": "head"}
-		}
-		if r := run(s, other); !strings.HasPrefix(r[0], said) {
-			t.Errorf("closed: %q", r)
-		}
-		g.holds(want)
-		_ = os.Remove(other.Path)
-		_ = os.Remove(g.f)
-
-		s = g.change("old", del)
 		s.Force = true
-		g.open()
-		at(t, func(string, string) {})
-		if r := run(s); !strings.HasPrefix(r[0], said) || !strings.HasSuffix(r[0], "COPY "+g.dir+"/"+swapConflict) {
-			t.Errorf("forced: %q", r)
+		want := map[string]string{"f.txt": "old+more", "new": "head"}
+		if !del {
+			g.put(s.Tmp, "head")
+			s.Staged = stagedStamp(t, s.Tmp)
+			want["f.txt"], want[swapConflict] = "head", "old+more"
 		}
+		g.swap(s)
 		g.finish()
-		want = map[string]string{"f.txt": "head", swapConflict: "old+more"}
-		if del {
-			delete(want, "f.txt")
-		}
 		g.holds(want)
 	}
 }
 
 // Only the staged copy goes in place, and only over the version expected; a
-// symlink is replaced itself, never the file it names; nothing outside Root,
-// under another name than a staged one's or on a filesystem that cannot do
-// it is touched.
+// symlink is replaced itself, never the file it names; nothing outside Root
+// or under another name than a staged one's is touched.
 func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 	g := newGapGuest(t)
 	for name, put := range map[string]func(tmp string) error{
@@ -347,7 +462,7 @@ func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.put(s.Tmp, "head")
-	if said := g.swap(fileSwap{Path: link, Tmp: s.Tmp, Staged: stagedStamp(t, s.Tmp), Expect: stampOf(t, link)}); !strings.HasPrefix(said, "OK ") {
+	if said := g.swap(fileSwap{Path: link, Tmp: s.Tmp, Staged: stagedStamp(t, s.Tmp), Expect: stampOf(t, link)}); !strings.HasPrefix(said, "OK 1") {
 		t.Errorf("symlink: %q", said)
 	}
 	g.holds(map[string]string{"f.txt": "renamed", "l": "head"})
@@ -357,6 +472,7 @@ func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 		{Path: g.f, Tmp: g.dir + "/other", Staged: st},
 		{Path: g.f, Tmp: g.dir + "/sub/.pt-repl.a.tmp", Staged: st},
 		{Path: g.dir + "/../f.txt", Tmp: g.dir + "/../.pt-repl.a.tmp", Staged: st},
+		{Path: g.dir + "/.pt-repl.b.tmp", Tmp: g.dir + "/.pt-repl.a.tmp", Staged: st},
 		{Path: g.f, Tmp: s.Tmp},
 		{Path: g.f, Del: true},
 	} {
@@ -367,141 +483,49 @@ func TestSwapFilesOnlyWhatWasAsked(t *testing.T) {
 	if said := g.swap(fileSwap{Path: "/etc/hostname", Del: true, Expect: st}); !strings.HasPrefix(said, "ERR ") {
 		t.Errorf("outside the root: %q", said)
 	}
-	if r := doSwapFiles(req{Root: "/proc", Label: swapLabel, Swaps: []fileSwap{{Path: "/proc/version", Del: true, Expect: stampOf(t, "/proc/version")}}}); r.Error != swapUnsupported {
-		t.Errorf("a filesystem without the renames: %+v", r)
-	}
 	g.holds(map[string]string{"f.txt": "renamed", "l": "head"})
 }
 
-// Two mounts whose programs each hold the same file open for ever, with a
-// merge that keeps the newer version at the path and the other beside it,
-// under the names it gives conflict copies. The first writes; the second
-// gets those versions in the end, and its program a copy of its own that
-// nobody else writes to. From then on both write all the time and no more
-// copies come: both mounts hold the same files, and every line written is in
-// one of them.
-func TestSwapFilesOfTwoMountsSettle(t *testing.T) {
-	type version struct {
-		id   int
-		data string
+// A call starts no group of files after swapFor, and the next one waits for
+// it; so does an agent that is to replace itself, which stays if it does not
+// end.
+func TestSwapFilesEndsInTime(t *testing.T) {
+	g := newGapGuest(t)
+	var files []fileSwap
+	for i := 0; i < 2*swapGroup; i++ {
+		s := fileSwap{Path: fmt.Sprintf("%s/%d", g.dir, i), Tmp: fmt.Sprintf("%s/.pt-repl.sync%d.tmp", g.dir, i)}
+		g.put(s.Tmp, "head")
+		s.Staged = stagedStamp(t, s.Tmp)
+		files = append(files, s)
 	}
-	type mount struct {
-		*gapGuest
-		has map[string]version   // what the mount holds of head
-		is  map[string]fileStamp // as the guest has it
-		no  int                  // times f.txt was refused
-	}
-	head, ids := map[string]version{}, 0
-	next := func(data string) version { ids++; return version{ids, data} }
-	names := func(m *mount) (out []string) {
-		ents, err := os.ReadDir(m.dir)
-		if err != nil {
-			t.Fatal(err)
+	at(t, func(step, _ string) {
+		if step == "compared" {
+			between = func(string, string) {}
+			time.Sleep(swapFor)
 		}
-		for _, e := range ents {
-			out = append(out, e.Name())
-		}
-		return out
-	}
-	commit := func(m *mount) {
-		for _, n := range names(m) {
-			now := *stampOf(t, m.dir+"/"+n)
-			if was, ok := m.is[n]; ok && was == now {
-				continue
-			}
-			b, _ := os.ReadFile(m.dir + "/" + n)
-			if h, ok := head[n]; ok && h.id != m.has[n].id && h.data != string(b) {
-				stem := conflictLabels.ReplaceAllString(strings.TrimSuffix(n, ".txt"), "")
-				for i := 1; ; i++ {
-					c := fmt.Sprintf("%s (%s %d).txt", stem, swapLabel, i)
-					if i == 1 {
-						c = fmt.Sprintf("%s (%s).txt", stem, swapLabel)
-					}
-					if _, taken := head[c]; !taken && c != n {
-						head[c] = h
-						break
-					}
-				}
-			}
-			m.has[n], m.is[n] = next(string(b)), now
-			head[n] = m.has[n]
-		}
-	}
-	sync := func(m *mount) {
-		for n, h := range head {
-			p := m.dir + "/" + n
-			s := fileSwap{Path: p, Tmp: m.dir + "/.pt-repl.sync1.tmp", Force: m.no >= 3}
-			if m.has[n].id == h.id {
-				continue
-			}
-			if was, ok := m.is[n]; ok {
-				s.Expect = &was
-			}
-			m.put(s.Tmp, h.data)
-			s.Staged = stagedStamp(t, s.Tmp)
-			switch said := m.swap(s); {
-			case strings.HasPrefix(said, "OK "):
-				m.has[n], m.is[n] = h, *stampOf(t, p)
-			case said == "BUSY" && n == "f.txt":
-				m.no++
-			case said != "KEPT":
-				t.Fatalf("%s: %s", n, said)
-			}
-		}
-	}
-
-	head["f.txt"] = next("")
-	var ms []*mount
-	for i := 0; i < 2; i++ {
-		m := &mount{gapGuest: newGapGuest(t), has: map[string]version{}, is: map[string]fileStamp{}}
-		sync(m)
-		m.open()
-		ms = append(ms, m)
-	}
-	var lines []string
-	files := 0
-	for round := 0; round < 30; round++ {
-		for i, m := range ms {
-			if round < 25 && (i == 0 || round >= 5) {
-				line := fmt.Sprintf("<%d.%d>", i, round)
-				lines = append(lines, line)
-				if _, err := m.held.WriteString(line); err != nil {
-					t.Fatal(err)
-				}
-			}
-			commit(m)
-			sync(m)
-		}
-		if round == 5 {
-			files = len(head)
-		}
-	}
-	if len(head) != 2 || files != 2 {
-		t.Errorf("%d files once the second program had its own, %d in the end, want 2", files, len(head))
-	}
-	all := ""
-	for n, h := range head {
-		all += h.data
-		if strings.Count(n, "(conflict") > 1 {
-			t.Errorf("a copy named after a copy: %s", n)
-		}
-	}
-	for _, l := range lines {
-		if !strings.Contains(all, l) {
-			t.Errorf("%s is in no file", l)
-		}
-	}
+	})
+	r := doSwapFiles(req{Root: g.dir, Label: swapLabel, Swaps: files})
 	want := map[string]string{}
-	for n, h := range head {
-		want[n] = h.data
+	for i := 0; i < swapGroup; i++ {
+		want[fmt.Sprint(i)] = "head"
 	}
-	if ms[0].no != 0 || ms[1].no != 3 {
-		t.Errorf("the open files were refused %d and %d times, want 0 and 3", ms[0].no, ms[1].no)
+	if !r.OK || !strings.HasPrefix(r.Results[swapGroup-1], "OK 1") || r.Results[swapGroup] != "AGAIN" {
+		t.Errorf("%+v", r)
 	}
-	for _, m := range ms {
-		m.held.Close()
-		m.holds(want)
+	g.holds(want)
+
+	defer useInstallPath(t, filepath.Join(t.TempDir(), "invm-agent"))()
+	staged := stageFile(t, "/bin/ls") // this test becomes it, and fails, if it goes ahead
+	out, commit, _ := prepareAgentUpgrade(req{Path: staged, SHA256: sha256Of(t, staged)})
+	if !out.OK {
+		t.Fatal(out.Error)
 	}
+	swapMu.Lock()
+	commit()
+	if swapMu.Unlock(); !swapLock(0) {
+		t.Fatal("still locked")
+	}
+	swapMu.Unlock()
 }
 
 // A copy's own conflict copy is named after the file, and a long name is cut
@@ -511,23 +535,19 @@ func TestSwapFilesNames(t *testing.T) {
 	for name, want := range map[string]string{
 		"f (conflict 2026-12-01 0900).txt":                         swapConflict,
 		"f (conflict 2026-12-01 0900) (conflict 2026-12-02 1).txt": swapConflict,
-		strings.Repeat("a", 255):                                   strings.Repeat("a", 255-len(keptPrefix)-len(" ("+swapLabel+")")) + " (" + swapLabel + ")",
+		strings.Repeat("a", 255):                                   strings.Repeat("a", 255-keptPrefix-len(" ("+swapLabel+")")) + " (" + swapLabel + ")",
 	} {
 		g.f = g.dir + "/" + name
 		s := g.change("old", false)
 		at(t, func(step, kept string) {
-			switch step {
-			case "compared":
+			if step == "compared" {
 				g.write("first")
-			case "exchanged":
-				g.write("second")
-				if n := len(filepath.Base(kept)); n > 255 {
-					t.Errorf("a name of %d bytes", n)
-				}
+			} else if m := keptName.FindString(filepath.Base(kept)); m == "" || len(m) > 255 {
+				t.Errorf("a kept name of %d bytes: %s", len(filepath.Base(kept)), kept)
 			}
 		})
 		g.swap(s)
-		g.holds(map[string]string{name: "second", want: "first"})
+		g.holds(map[string]string{name: "head", want: "first"})
 		_ = os.Remove(g.f)
 		_ = os.Remove(g.dir + "/" + want)
 	}
@@ -575,16 +595,48 @@ type gapGuest struct {
 	held   *os.File
 }
 
-// comes writes the file as it is taken out of its path, or, for a swap that
-// is to end at its last look, as a program that comes late does.
-func (g *gapGuest) comes(step, end, kept string) {
+// comes writes the file just before it is taken from its path, or, for a
+// swap that is to end at its last look, as a program that comes late does.
+func (g *gapGuest) comes(step, end, kept string, write bool) {
 	switch {
+	case !write:
 	case end != "last" && step == "compared":
 		g.write("guest")
 	case end == "last" && step == "last":
-		g.put(kept, "guest")
+		g.put(filepath.Join(g.dir, filepath.Base(kept)), "guest")
 	}
 }
+
+// sweep is the host's search of the mount, with its own script: it removes
+// the staged copies and returns the names it asks the agent to settle.
+func (g *gapGuest) sweep() (kept []string) {
+	g.t.Helper()
+	out, err := exec.Command("sh", "-c", hostScript(g.t, "volTempSweepScript"), "sh", g.dir).Output()
+	if err != nil {
+		g.t.Error(err)
+	}
+	for _, l := range strings.Fields(strings.ReplaceAll(string(out), " ", "\x00")) {
+		if l = strings.ReplaceAll(l, "\x00", " "); strings.HasPrefix(filepath.Base(l), ".pt-keep.") {
+			kept = append(kept, l)
+		}
+	}
+	return kept
+}
+
+func (g *gapGuest) settle(kept []string) {
+	r := req{Root: g.dir, Label: swapLabel}
+	for _, p := range kept {
+		r.Swaps = append(r.Swaps, fileSwap{Path: p, Kept: true})
+	}
+	if len(kept) == 0 {
+		return
+	}
+	if out := doSwapFiles(r); !out.OK || strings.Contains(strings.Join(out.Results, " "), "ERR") {
+		g.t.Errorf("settle %q: %+v", kept, out)
+	}
+}
+
+func (g *gapGuest) cleaned() { g.settle(g.sweep()) }
 
 func newGapGuest(t *testing.T) *gapGuest {
 	dir := t.TempDir()
@@ -634,6 +686,41 @@ func (g *gapGuest) writeNonblock() {
 	}
 	_, _ = unix.Write(fd, []byte("nonblock"))
 	unix.Close(fd)
+}
+
+// restored writes over the file and gives it back its mtime (cp -p, rsync -t).
+func (g *gapGuest) restored(s string) {
+	was := stampOf(g.t, g.f)
+	f, err := os.OpenFile(g.f, os.O_WRONLY, 0)
+	if err != nil {
+		g.t.Error(err)
+		return
+	}
+	_, _ = f.WriteString(s)
+	f.Close()
+	if err := os.Chtimes(g.f, time.Time{}, time.Unix(0, was.MtimeNs)); err != nil {
+		g.t.Error(err)
+	}
+	if now := stampOf(g.t, g.f); now.Size != was.Size || now.MtimeNs != was.MtimeNs || now.Ino != was.Ino {
+		g.t.Errorf("not restored: %+v, was %+v", now, was)
+	}
+}
+
+// mapped writes through a mapping, which no write call shows.
+func (g *gapGuest) mapped() {
+	f, err := os.OpenFile(g.f, os.O_RDWR, 0)
+	if err != nil {
+		g.t.Error(err)
+		return
+	}
+	defer f.Close()
+	b, err := unix.Mmap(int(f.Fd()), 0, 3, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		g.t.Error(err)
+		return
+	}
+	copy(b, "map")
+	_ = unix.Munmap(b)
 }
 
 // open opens the file to add to it; finish does, and closes it.

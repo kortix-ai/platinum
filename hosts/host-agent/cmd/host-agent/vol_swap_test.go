@@ -20,8 +20,8 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// swapGuest answers swap_files with answer, one line per file, or an error
-// ("!…"), and everything else as a guest with files under root does.
+// swapGuest answers swap_files with answer, one line per file, and stages
+// files as a guest does.
 func swapGuest(t *testing.T, sandboxID string, answer func(files []volSwapReq) []string) {
 	volExecGuest(t, sandboxID, func(op string, req map[string]json.RawMessage, c net.Conn) {
 		switch op {
@@ -44,12 +44,7 @@ func swapGuest(t *testing.T, sandboxID string, answer func(files []volSwapReq) [
 			if _ = json.Unmarshal(req["label"], &label); !strings.HasPrefix(label, "conflict 20") {
 				t.Errorf("label %q", label)
 			}
-			res := answer(files)
-			if len(res) == 1 && strings.HasPrefix(res[0], "!") {
-				_ = writeJSON(c, volGuestFileResp{Error: res[0][1:]})
-				return
-			}
-			_ = writeJSON(c, volGuestFileResp{OK: true, Results: res})
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: answer(files)})
 		default:
 			t.Errorf("asked %s", op)
 			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + op})
@@ -96,7 +91,7 @@ func TestVolSwapFilesReplacesTheScripts(t *testing.T) {
 	}
 	answers = []string{"OK 1798395824626000000 COPY " + root + "/in place (conflict)", "OK 0", "KEPT", "KEPT", "BUSY", "ERR no space"}
 	res, err := g.renameChunk(context.Background(), ops)
-	if err != nil || !reflect.DeepEqual(res, []volSwapAnswer{{done: true, ctimeNs: 1798395824626000000}, {done: true}, {}, {}, {again: true}, {again: true}}) {
+	if err != nil || !reflect.DeepEqual(res, []volSwapAnswer{{done: true, ctimeNs: 1798395824626000000}, {done: true, ctimeNs: volSwapTouched}, {}, {}, {again: true}, {again: true}}) {
 		t.Errorf("chunk: %+v %v", res, err)
 	}
 	want := []volSwapReq{
@@ -128,85 +123,149 @@ func TestVolSwapFilesReplacesTheScripts(t *testing.T) {
 	if _, err := g.renameChunk(context.Background(), ops); err == nil {
 		t.Error("one answer for six files was taken")
 	}
-
-	// A filesystem that cannot do it: the scripts, as with an older agent.
-	answers = []string{"!" + errVolNoSwap.Error()}
-	if err := os.WriteFile(ops[0].tmp, []byte("head"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if res, err = g.renameChunk(context.Background(), ops[:1]); err != nil || !res[0].done {
-		t.Errorf("chunk by script: %+v %v", res, err)
-	}
-	if b, _ := os.ReadFile(root + "/in place"); string(b) != "head" {
-		t.Errorf("in place holds %q", b)
-	}
-	if dels, err = g.guarded(context.Background(), []volGuardOp{{del: true, path: "in place", expect: expect("in place")}}); err != nil || !dels[0].done {
-		t.Errorf("removal by script: %+v %v", dels, err)
-	}
 }
 
 // A file a program holds open is put off, and past volSwapBusyFor the agent
-// is told to go on without it; another answer in between starts the count
-// again, and it is each mount's own.
-func TestVolSwapFilesBusyForLong(t *testing.T) {
+// is told to go on without it. One that fails is tried volSwapTries times;
+// then it counts as kept, whenever it is tried. Another answer in between
+// starts the count again, and it is each mount's own.
+func TestVolSwapFilesNotInPlaceForLong(t *testing.T) {
 	prev := volSwapBusyFor
-	t.Cleanup(func() { volSwapBusyFor = prev; volSyncedForget("vm_a") })
-	var forced []bool
-	answer := "BUSY"
-	swapGuest(t, "sbx_busy", func(files []volSwapReq) []string {
-		forced = append(forced, files[0].Force)
-		return []string{answer}
-	})
-	ask := func(mount string) {
+	t.Cleanup(func() { volSwapBusyFor = prev })
+	var answer string
+	var forced bool
+	swapGuest(t, "sbx_busy", func(files []volSwapReq) []string { forced = files[0].Force; return []string{answer} })
+	ask := func(mount, says string, wantForced, wantAgain bool) {
 		t.Helper()
+		answer = says
 		g := volGuestFS{sandboxID: "sbx_busy", mountID: mount, root: "/data", swap: true}
-		if _, err := g.swapFiles(context.Background(), []volSwapReq{{Path: "/data/f", Del: true, Expect: &volSwapStamp{}}}); err != nil {
-			t.Fatal(err)
+		r, err := g.swapFiles(context.Background(), []volSwapReq{{Path: "/data/f", Del: true, Expect: &volSwapStamp{}}})
+		if err != nil || forced != wantForced || r[0].again != wantAgain {
+			t.Errorf("%s: %+v %v, forced %v; want again %v, forced %v", says, r, err, forced, wantAgain, wantForced)
 		}
 	}
 	volSwapBusyFor = time.Hour
-	ask("vm_a") // refused for the first time
-	ask("vm_a")
+	ask("vm_a", "BUSY", false, true) // refused for the first time
+	ask("vm_a", "BUSY", false, true)
 	volSwapBusyFor = 0
-	ask("vm_b")
-	ask("vm_a")
-	answer = "DEL"
-	ask("vm_a")
-	ask("vm_b")
-	ask("vm_a")
-	if want := []bool{false, false, false, true, true, true, false}; !reflect.DeepEqual(forced, want) {
-		t.Errorf("forced %v, want %v", forced, want)
+	ask("vm_b", "BUSY", false, true)
+	ask("vm_a", "AGAIN", true, true)
+	ask("vm_a", "DEL", true, false)
+	ask("vm_b", "DEL", true, false)
+	for i := 0; i < 2; i++ {
+		ask("vm_a", "ERR no", false, true)
+		ask("vm_a", "ERR no", false, true)
+		ask("vm_a", "ERR no", false, false)
+		ask("vm_a", "ERR no", false, false)
+		ask("vm_b", "ERR no", false, true)
+		ask("vm_b", "KEPT", false, false)
+		ask("vm_a", "DEL", false, false)
 	}
-	if volSwapBusyMu.Lock(); len(volSwapBusySince) != 0 {
-		t.Errorf("still counted: %v", volSwapBusySince)
+	if volSwapMu.Lock(); len(volSwapStates) != 0 {
+		t.Errorf("still known: %v", volSwapStates)
 	}
-	volSwapBusyMu.Unlock()
+	volSwapMu.Unlock()
 }
 
-// A call that did not come back may have left a file under its kept name: the
-// next sync searches the mount, however lately one did.
-func TestVolSwapFilesFailedCallSearches(t *testing.T) {
+// What an unfinished swap left is found by the search for temp files, and
+// the agent is asked to settle it: at once after a call that did not come
+// back, however lately the mount was searched. Nothing is done about it for
+// an agent that would not know the name.
+func TestVolSwapFilesUnfinished(t *testing.T) {
 	root := t.TempDir()
 	mount := "vm_swaperr"
 	t.Cleanup(func() { volTempSwept.Delete(mount) })
-	volExecGuest(t, "sbx_swaperr", func(_ string, _ map[string]json.RawMessage, c net.Conn) { c.Close() })
-	g := volGuestFS{sandboxID: "sbx_swaperr", mountID: mount, root: root, swap: true}
-	volSweepTempsDue(context.Background(), g, mount, 1)
-	const copyName = "notes (conflict 2026-12-27 1816).md"
-	if err := os.WriteFile(filepath.Join(root, ".pt-keep."+copyName), []byte("guest"), 0o644); err != nil {
+	var asked []volSwapReq
+	hangUp := false
+	volExecGuest(t, "sbx_swaperr", func(_ string, req map[string]json.RawMessage, c net.Conn) {
+		if hangUp {
+			c.Close()
+			return
+		}
+		_ = json.Unmarshal(req["swaps"], &asked)
+		_ = writeJSON(c, volGuestFileResp{OK: true, Results: []string{"COPY /x"}})
+	})
+	left := volSwapReq{Path: filepath.Join(root, ".pt-keep.0123456789abcdef.notes (conflict 2026-12-27 1816).md"), Kept: true}
+	if err := os.WriteFile(left.Path, []byte("guest"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	g := volGuestFS{sandboxID: "sbx_swaperr", mountID: mount, root: root}
 	volSweepTempsDue(context.Background(), g, mount, 1)
-	if _, err := os.Stat(filepath.Join(root, copyName)); err == nil {
-		t.Fatal("searched again before it was due")
+	g.swap = true
+	volSweepTempsDue(context.Background(), g, mount, 1)
+	if asked != nil {
+		t.Fatalf("asked %+v of an older agent, or before a search was due", asked)
 	}
+	hangUp = true
 	if _, err := g.swapFiles(context.Background(), []volSwapReq{{Path: root + "/f", Del: true, Expect: &volSwapStamp{}}}); err == nil {
 		t.Fatal("a call the agent did not answer succeeded")
 	}
+	hangUp = false
 	volSweepTempsDue(context.Background(), g, mount, 1)
-	if b, err := os.ReadFile(filepath.Join(root, copyName)); err != nil || string(b) != "guest" {
-		t.Fatalf("the kept file is not under its name: %q %v", b, err)
+	if !reflect.DeepEqual(asked, []volSwapReq{left}) {
+		t.Fatalf("asked %+v, want %+v", asked, left)
 	}
+	if _, err := os.Stat(left.Path); err != nil {
+		t.Fatal("the search removed it")
+	}
+}
+
+// Two mounts got the file an unfinished swap left with a commit, and each
+// gives it its conflict copy name. The merge has one file in the end, and
+// nothing more to do.
+func TestTwoMountsSettleTheSameFile(t *testing.T) {
+	ctx := context.Background()
+	const left, copied = ".pt-keep.0123456789abcdef.f (conflict 2026-12-27 1816).txt", "f (conflict 2026-12-27 1816).txt"
+	entry := func(p string, vid byte) *volimg.Entry {
+		e := &volimg.Entry{Path: p, Type: volimg.TypeFile, Mode: 0o100644, Size: 5, MtimeNs: 5, Vid: [16]byte{vid}}
+		if p == "" {
+			e.Type, e.Mode = volimg.TypeDir, 0o40755
+		}
+		return e
+	}
+	base := volHeadMap{"": entry("", 1), left: entry(left, 1)}
+	head := base
+	for _, vid := range []byte{2, 3} {
+		mine := volHeadMap{"": entry("", 1), copied: entry(copied, vid)}
+		changes := []volimg.Change{{Path: left, Del: true, B: base[left]}, {Path: copied, M: mine[copied]}}
+		plan, err := volimg.PlanJobOpts(ctx, volimg.NewHeadView(head), base, mine, changes, "", volimg.PlanOpts{KeepBoth: true, SideVid: [16]byte{vid},
+			SameBytes: func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error) { return true, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := volHeadMap{}
+		for p, e := range head {
+			next[p] = e
+		}
+		for _, a := range plan.Actions {
+			if delete(next, a.Path); a.Kind == volimg.ActPut {
+				next[a.Path] = a.Entry
+			} else if a.Kind != volimg.ActRemove {
+				t.Errorf("action %+v", a)
+			}
+		}
+		head = next
+	}
+	if len(head) != 2 || head[copied] == nil {
+		t.Errorf("head has %v, want %q alone", head, copied)
+	}
+}
+
+type volHeadMap map[string]*volimg.Entry
+
+func (m volHeadMap) Lookup(_ context.Context, p string) (*volimg.Entry, bool, error) {
+	e, ok := m[p]
+	return e, ok, nil
+}
+
+func (m volHeadMap) Children(_ context.Context, dir, after string, limit int) (out []volimg.Entry, _ error) {
+	for p, e := range m {
+		if p != "" && volimg.ParentOf(p) == dir && p > after {
+			out = append(out, *e)
+		}
+	}
+	slices.SortFunc(out, func(a, b volimg.Entry) int { return strings.Compare(a.Path, b.Path) })
+	return out[:min(len(out), limit)], nil
 }
 
 // A whole sync, with a file a program holds open and one the guest could not
@@ -317,20 +376,34 @@ func TestVolSyncGoesOnUntilABusyFileIsInPlace(t *testing.T) {
 	holds("busy", "old")
 	holds("gone", "old")
 	holds("more", "\x00\x00\x00\x00")
+	if m, _ := volSynced.Load(mount); m != nil {
+		if _, ok := m.(map[string]volSyncedFile)["more"]; ok {
+			t.Error("a file a program touched since is known as the sync's own copy")
+		}
+	}
 	again("busy", "gone", "more")
 
-	delete(refuse, "gone")
-	r = rig.sync(t)
-	// more is there already, and in no commit of this mount yet: behind too.
-	if _, at := r["mountedCommitId"]; at || r["applied"] != 1 {
-		t.Fatalf("result %v, want the removal applied and busy still behind", r)
-	}
-	holds("gone", "")
-	again("busy", "gone")
-
 	delete(refuse, "busy")
-	if r = rig.sync(t); r["applied"] != 1 {
-		t.Fatalf("result %v, want busy applied", r)
+	r = rig.sync(t)
+	if _, at := r["mountedCommitId"]; at || r["applied"] != 1 {
+		t.Fatalf("result %v, want busy applied and the removal still behind", r)
 	}
 	holds("busy", "\x00\x00\x00\x00")
+	again("busy", "gone")
+
+	// The third failure: the file counts as kept, as with the script, and no
+	// sync follows for its sake. The next one still tries it.
+	if r = rig.sync(t); r["mountedCommitId"] != "vc_head" || !reflect.DeepEqual(asked, []string{"gone"}) {
+		t.Fatalf("result %v, asked for %q; want the removal given up", r, asked)
+	}
+	volSyncRetryMu.Lock()
+	if volSyncRetries[mount] != nil {
+		t.Error("a sync follows")
+	}
+	volSyncRetryMu.Unlock()
+	delete(refuse, "gone")
+	if r = rig.sync(t); r["applied"] != 1 {
+		t.Fatalf("result %v, want the removal applied", r)
+	}
+	holds("gone", "")
 }

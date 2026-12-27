@@ -84,9 +84,9 @@ var volSynced sync.Map // mountID -> map[string]volSyncedFile
 // mount a host ever had held one entry per path a sync wrote into it.
 func volSyncedForget(mountID string) {
 	volSynced.Delete(mountID)
-	volSwapBusyMu.Lock()
-	delete(volSwapBusySince, mountID)
-	volSwapBusyMu.Unlock()
+	volSwapMu.Lock()
+	delete(volSwapStates, mountID)
+	volSwapMu.Unlock()
 }
 
 // volOwnCopy reports whether the guest holds exactly the copy an earlier sync
@@ -2344,9 +2344,7 @@ type volGuardResult struct {
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
 	if g.swap && !slices.ContainsFunc(ops, func(o volGuardOp) bool { return !o.del }) {
-		if out, err := g.swapDels(ctx, ops); !errors.Is(err, errVolNoSwap) {
-			return out, err
-		}
+		return g.swapDels(ctx, ops)
 	}
 	out := make([]volGuardResult, 0, len(ops))
 	const chunk = 150

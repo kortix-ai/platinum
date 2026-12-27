@@ -9,7 +9,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -791,7 +790,9 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			continue
 		}
 		n.applied++
-		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		if r.ctimeNs != volSwapTouched {
+			done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		}
 		pl := adopt[k]
 		pl.CtimeNs = r.ctimeNs
 		placed = append(placed, pl)
@@ -901,9 +902,7 @@ func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
 // agent without it volChunkScript, 300 files per exec at most.
 func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]volSwapAnswer, error) {
 	if g.swap {
-		if out, err := g.swapChunk(ctx, ops); !errors.Is(err, errVolNoSwap) {
-			return out, err
-		}
+		return g.swapChunk(ctx, ops)
 	}
 	out := make([]volSwapAnswer, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {
@@ -950,17 +949,9 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 // batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
 // ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
 // own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
-// matched: one of those may be a replace in flight.
-const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + 2>/dev/null; exit 0`
-
-// volKeptScript gives each file swap_files was looking at when its agent
-// ended (".pt-keep.notes (conflict 2026-12-27 1816).md", the agent's
-// keptPrefix) the name after the prefix, and prints it. It is a program's
-// file, or head's copy of it: never removed.
-const volKeptScript = `find "$1" -xdev -name '.pt-keep.* (conflict *' -exec sh -c 'for f; do
-  n=${f##*/}; to=${f%/*}/${n#.pt-keep.}
-  [ -e "$to" ] || [ -L "$to" ] || { mv -n -- "$f" "$to" && echo "$to"; }
-done' sh {} + 2>/dev/null; exit 0`
+// matched: one of those may be a replace in flight. A name swap_files gives a
+// file it takes from its path (".pt-keep.*") is printed too, never removed.
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + \) 2>/dev/null; exit 0`
 
 // volTempSweepEvery: how often a mount's tree is searched for orphaned temp
 // files, besides the first sync of each mount generation in a host agent's
@@ -986,18 +977,16 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 			return
 		}
 	}
-	n, err := g.sweepTemps(ctx)
+	n, kept, err := g.sweepTemps(ctx)
 	if err != nil {
 		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
 		return
 	}
-	kept, err := g.nameKept(ctx)
-	if err != nil {
-		log.Printf("[host-agent] %s: search for files an unfinished swap kept: %v", mountID, err)
-		return
-	}
-	for _, p := range kept {
-		log.Printf("[host-agent] %s: an unfinished swap kept %s", mountID, p)
+	if g.swap && len(kept) > 0 {
+		if _, err := g.swapFiles(ctx, kept); err != nil {
+			log.Printf("[host-agent] %s: %d files an unfinished swap left: %v", mountID, len(kept), err)
+			return
+		}
 	}
 	volTempSwept.Store(mountID, volSweepMark{gen: gen, at: time.Now()})
 	if n > 0 {
@@ -1005,28 +994,24 @@ func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int
 	}
 }
 
-// sweepTemps removes the orphaned sync temp files under g's root and
-// reports how many there were.
-func (g volGuestFS) sweepTemps(ctx context.Context) (int, error) {
-	gone, err := g.search(ctx, volTempSweepScript)
-	return len(gone), err
-}
-
-// nameKept runs volKeptScript under g's root and returns the new names.
-func (g volGuestFS) nameKept(ctx context.Context) ([]string, error) {
-	return g.search(ctx, volKeptScript)
-}
-
-// search runs a script on g's root and returns the lines it prints.
-func (g volGuestFS) search(ctx context.Context, script string) ([]string, error) {
-	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", script, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
+// sweepTemps removes the orphaned sync temp files under g's root. It reports
+// how many there were, and the files an unfinished swap_files left there.
+func (g volGuestFS) sweepTemps(ctx context.Context) (n int, kept []volSwapReq, err error) {
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", volTempSweepScript, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if r.ExitCode != 0 {
-		return nil, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+		return 0, nil, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	return strings.FieldsFunc(r.Stdout, func(c rune) bool { return c == '\n' }), nil
+	for _, l := range strings.Split(r.Stdout, "\n") {
+		if strings.HasPrefix(volimg.BaseOf(l), ".pt-keep.") {
+			kept = append(kept, volSwapReq{Path: l, Kept: true})
+		} else if l != "" {
+			n++
+		}
+	}
+	return n, kept, nil
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.
