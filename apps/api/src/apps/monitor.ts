@@ -22,6 +22,7 @@ import { appAuthority } from '../appDomain';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
+import { SANDBOX_STATES } from '../sandboxState';
 import { RestoreRefused, asItIs, liveRelease, makeDue, mustNotRestore, rebuild, releaseConfig, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
@@ -121,8 +122,8 @@ export const backoffMs = (done: number): number => Math.min(HEALTH.maxBackoffMs,
 
 /** Down, with a disk to start from. */
 const DOWN = ['stopped', 'archived', 'failed-start'];
-/** On its way to another state. */
-const MOVING = ['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'];
+/** On its way to another state: any a VM has but these. One being restored on another host comes back by itself, or ends as failed-start. */
+const MOVING: string[] = SANDBOX_STATES.filter((s) => s !== 'running' && s !== 'deleted' && !DOWN.includes(s));
 
 /** Looks at VMs under way, over all apps: each is a probe and a few queries. */
 let looking = 0;

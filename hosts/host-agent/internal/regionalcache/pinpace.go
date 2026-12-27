@@ -52,6 +52,19 @@ const (
 	// pinProbeWait is how long a pinned write waits for a read probing
 	// the node to answer before it looks again.
 	pinProbeWait = 50 * time.Millisecond
+	// pinSilentAfter is how long a pinned write must have gone without an
+	// answer to count against the node. A caller with less time left than
+	// this says nothing about it.
+	pinSilentAfter = 1500 * time.Millisecond
+	// pinSilentPair is how close together two unanswered writes must be to
+	// count as one outage.
+	pinSilentPair = time.Minute
+	// pinDownFor is how long a silent node's pinned writes go to S3 without
+	// asking it.
+	pinDownFor = 30 * time.Second
+	// pinDownProbe is how long the one write that asks again afterwards has
+	// before the next may (more than the fill timeout).
+	pinDownProbe = 3 * time.Second
 	// maxRetryAfter caps a node's Retry-After.
 	maxRetryAfter = 5 * time.Second
 )
@@ -193,12 +206,47 @@ func (g *pinGate) width() int {
 	return g.limit
 }
 
+// notePinSilent counts a pinned write that got no answer. The writer often
+// has no more time than the write itself (a flush), so its own deadline ends
+// it and the fill windows never hear of the node. A frozen node, one that
+// takes connections and answers nothing, then cost every flush its full
+// budget, block after block.
+//
+// One such write is not enough: a healthy node has hiccups. It takes a
+// second one, sent after the first had already gone unanswered, with no
+// write answered in between; the writes one hiccup catches together count
+// once. The node then stands down for pinned writes only.
+func (e *endpointState) notePinSilent(sent, now time.Time, window func(time.Duration) time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	switch {
+	case !e.pinDownUntil.IsZero(): // the probe, or one sent before the stand-down
+		e.pinDownUntil = now.Add(window(pinDownFor))
+	case e.pinSilentAt.IsZero() || now.Sub(e.pinSilentAt) > pinSilentPair:
+		e.pinSilentAt = now
+	case !sent.Before(e.pinSilentAt):
+		e.pinDownUntil = now.Add(window(pinDownFor))
+	}
+}
+
+// noteWriteAnswered: the node answered a write, whatever it said.
+func (e *endpointState) noteWriteAnswered() {
+	e.mu.Lock()
+	e.pinSilentAt, e.pinDownUntil = time.Time{}, time.Time{}
+	e.mu.Unlock()
+}
+
 // pinWait is how long a pinned write should wait before asking this node,
 // and down when the node stands down for a reason waiting does not cure:
-// it failed reads, or a fill window for being unreachable or full.
+// it failed reads, or a fill window for being unreachable or full, or it
+// answers no pinned write. After a silent node's window the first caller is
+// let through to ask it, and the others stay away until it is answered.
 func (e *endpointState) pinWait(now time.Time) (wait time.Duration, down bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if now.Before(e.pinDownUntil) {
+		return 0, true
+	}
 	if now.Before(e.openUntil) {
 		// Reads slower than their budget, a window or two: busy. Longer
 		// (the windows double), or reads that failed: down.
@@ -217,6 +265,9 @@ func (e *endpointState) pinWait(now time.Time) (wait time.Duration, down bool) {
 		// A read probes the node after its circuit's window: the pin asks
 		// once the probe has answered.
 		return pinProbeWait, false
+	}
+	if !e.pinDownUntil.IsZero() {
+		e.pinDownUntil = now.Add(pinDownProbe)
 	}
 	return 0, false
 }

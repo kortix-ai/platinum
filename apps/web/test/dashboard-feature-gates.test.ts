@@ -76,6 +76,10 @@ describe('a flag-gated tab is conditional in the sidebar', () => {
   }
 });
 
+test('the Apps pages are mounted for one organization at a time (OfOrg, apps-pages.test.tsx)', () => {
+  assert.match(bodyArm('apps'), /h\(OfOrg, \{ org: me\.activeOrgId \}, body\)/);
+});
+
 describe('an ungated tab stays unconditional', () => {
   // No feature switch the page can see, and gating them would hide a surface
   // that works. Secrets especially: its switch is the control plane's keyring,

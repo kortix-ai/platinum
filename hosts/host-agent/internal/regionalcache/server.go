@@ -771,8 +771,10 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		}
 		if err := s.store.PinAs(sha, holder, time.Unix(sec, 0)); err != nil {
 			s.rejectPut(&s.rejectedVolPuts)
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			// Not a busy node: a full table empties as commits reach S3, not
+			// within a second. The writer stores this block there at once
+			// instead of asking again, and its other fills go on.
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 	}
