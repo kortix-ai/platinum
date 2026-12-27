@@ -117,6 +117,7 @@ try:
             its = '/v1/apps/' + first[0]['id']
             shown = call('GET', its)[1]
             seen['env'], seen['url'] = {k: v.get('value') for k, v in shown['runtime_env'].items()}, shown['url'].rstrip('/')
+            seen['of'] = shown.get('preview_of') == {'app_id': app, 'app_slug': slug, 'pull_request': 7}
             tells('opened', '| %s | `aaaaaaa` |' % slug)
             lists('opened', first[0]['id'])
             does('synchronize', b)
@@ -160,7 +161,7 @@ finally:
 
 @check("apps.github_previews", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_previews(ctx):
-    """A pull request that is opened gets an app of its own, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One that a person deletes comes back when somebody has the pull request deployed by hand. One comment on it says which commit is there, from first to last, and the app lists it with that commit, with what its previews are given, lack and cost. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
+    """A pull request that is opened gets an app of its own, which says what it is a preview of, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One that a person deletes comes back when somebody has the pull request deployed by hand. One comment on it says which commit is there, from first to last, and the app lists it with that commit, with what its previews are given, lack and cost. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -173,6 +174,9 @@ def github_previews(ctx):
     want = {"PT_PREVIEW_PR": "7", "PT_PREVIEW_URL": seen["url"], "STAGE": "preview"}
     if seen["env"] != want:
         raise Fail(f"the preview's variables are {seen['env']}, want {want}")
+    ctx.metrics["previews_that_name_their_app"] = int(seen["of"])
+    if not seen["of"]:
+        raise Fail("asked for the preview, the API does not say which app and pull request it is of")
     if [p[:2] for p in seen["pushed"]] != [[True, ["a", "b"]]] or seen["pushed"][0][2] not in ("cancelled", "failed", "superseded"):
         raise Fail(f"a commit was pushed; the previews there are, whether each is the first one, its commits, and how the first ended: {seen['pushed']}")
     ctx.metrics["previews_left"] = sum(not gone for _, gone in seen["closed"])

@@ -11718,6 +11718,31 @@
                     "github_access": {
                       "$ref": "#/components/schemas/AppGithubAccess",
                       "description": "Absent for an app that is not built from a repository on GitHub."
+                    },
+                    "preview_of": {
+                      "type": "object",
+                      "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",
+                      "properties": {
+                        "app_id": {
+                          "type": "string"
+                        },
+                        "app_slug": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Null once that app is gone."
+                        },
+                        "pull_request": {
+                          "type": "integer",
+                          "description": "Its number on GitHub."
+                        }
+                      },
+                      "required": [
+                        "app_id",
+                        "app_slug",
+                        "pull_request"
+                      ]
                     }
                   },
                   "required": [

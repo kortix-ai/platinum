@@ -332,6 +332,13 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
+/** The app and the pull request that it is a preview of; undefined for any other app. */
+async function previewFor({ previewOf, previewNumber }: AppRow) {
+  if (!previewOf) return undefined;
+  const [of] = await db.select({ slug: apps.slug }).from(apps).where(eq(apps.id, previewOf)).limit(1);
+  return { app_id: previewOf, app_slug: of?.slug ?? null, pull_request: previewNumber };
+}
+
 /** What the app's connection allows for its repository; undefined when that is not one on GitHub. */
 async function githubAccess({ source, orgId }: AppRow): Promise<RepoAccess | undefined> {
   const repo = source.kind === 'git' ? gitHubName(source.repo) : null;
@@ -1060,7 +1067,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access });
+    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which

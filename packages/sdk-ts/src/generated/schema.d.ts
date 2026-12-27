@@ -7791,6 +7791,14 @@ export interface operations {
                         slug: string;
                         /** @description Absent for an app that is not built from a repository on GitHub. */
                         github_access?: components["schemas"]["AppGithubAccess"];
+                        /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
+                        preview_of?: {
+                            app_id: string;
+                            /** @description Null once that app is gone. */
+                            app_slug: string | null;
+                            /** @description Its number on GitHub. */
+                            pull_request: number;
+                        };
                     };
                 };
             };
