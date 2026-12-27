@@ -180,5 +180,5 @@
       "why": "the rows are stored and charged; the count of the last 5 s is kept in memory until the next save, and a crash is marked as a time that is not whole"
     }
   ],
-  "rollback": "Unset PT_TELEMETRY_WRITE_URL and deploy: the unit and its settings file go. A revert alone leaves the unit installed; without its program a condition keeps it inactive. Rows on the disk stay in /var/lib/platinum/telemetry. No control-plane table changes; stored_until empties itself within a day."
+  "rollback": "Unset PT_TELEMETRY_WRITE_URL and deploy: the unit and its settings file go. A revert alone leaves the unit installed; without its program a condition keeps it inactive. Rows on the disk stay in /var/lib/platinum/telemetry. No control-plane table changes; stored_until empties itself within two days."
 }
