@@ -17,12 +17,14 @@ const sbx = (id, { gpuSeconds = 0, model = null, gpuCost = 0, cost = 1.5 } = {})
 const point = (n, extra = {}) => ({ bucket: day(n), cpu_seconds: 3600, ram_gib_seconds: 7200, requests: 4, cost_usd: 40, ...extra });
 const USAGE = { since: day(30), total_usd: 555, sandboxes_created: 3, by_event: { 'sandbox.uptime/cpu': { units: 72000, micros: 648000 } } };
 
-const open = async ({ features = {}, byEvent = {}, sandboxes = [sbx('web')], points = [point(1)], truncated = false, usage = {}, gpus } = {}) => {
+const open = async ({ features = {}, byEvent = {}, sandboxes = [sbx('web')], points = [point(1)], truncated = false, usage = {}, gpus } = {}, box) => {
   page = await mountDashboard('billing', {
     '/v1/auth/me': meOf(features), '/v1/auth/orgs/quota': { pool: gpus ? { gpus } : {} },
     '/v1/billing/usage': (url) => url.searchParams.get('series') ? { points }
       : url.searchParams.get('group') ? (sandboxes ? { since: day(30), truncated, runners: { sandboxes: 0, cost_usd: 0 }, by_sandbox: sandboxes } : undefined) : { ...USAGE, ...usage, by_event: { ...USAGE.by_event, ...byEvent } },
   });
+  // A size for the chart, which happy-dom has none of.
+  if (box) page.window.HTMLElement.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: box.width, bottom: box.height, ...box });
   await act(async () => [...page.node.querySelectorAll('[role=tab]')].find(t => t.textContent === 'Usage').click());
   await page.settle();
   const table = [...page.node.querySelectorAll('table')].find(t => t.textContent.includes('core-h'));
@@ -90,6 +92,20 @@ test('the chart is there only when the server sends GPU time by day', async () =
   // null: a day from before the server kept GPU time, which is not a day without any.
   const old = await open({ ...gpu, points: [point(2, { gpu_seconds: null }), point(1, { gpu_seconds: 3600 })] });
   expect(old.card.textContent).toContain('Some days could not be counted and show no bar.');
+});
+
+test('hovering a day tells its hours, and nothing for a day that could not be counted', async () => {
+  const u = await open({ features: { gpuEnabled: true }, points: [point(9, { gpu_seconds: null }), point(3, { gpu_seconds: 7200 })] }, { width: 620, height: 132 });
+  const chart = u.card.querySelector('.recharts-wrapper');
+  const DAYS = 31;
+  const hover = async (n) => {   // the day n days ago, of the days that share the width
+    await act(async () => chart.dispatchEvent(new page.window.MouseEvent('mousemove', { bubbles: true, clientX: 620 * (DAYS - n - 0.5) / DAYS, clientY: 60 })));
+    await page.settle();
+    return u.card.querySelector('.recharts-tooltip-wrapper').textContent;
+  };
+  expect(await hover(3)).toBe(day(3).slice(5, 10) + 'GPU : 2 GPU-hours');
+  expect(await hover(4)).toBe(day(4).slice(5, 10) + 'GPU : 0 GPU-hours');
+  expect(await hover(9)).toBe(day(9).slice(5, 10));
 });
 
 test('hours come from the whole org, and a list cut at 200 sandboxes says there may be more', async () => {

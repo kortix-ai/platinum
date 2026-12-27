@@ -6769,8 +6769,9 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
     api.get('/v1/auth/orgs/quota', { quiet: true }).then(q => { if (alive) setGpus(q?.pool?.gpus || null); }).catch(() => {});
     return () => { alive = false; };
   }, [api, authedAt]);
+  // A day the server could not count (null) stays null: no bar, and no "0 GPU-hours" on hover.
   const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
-    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: (p.gpu_seconds || 0) / 3600 })), [points]);
+    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p.gpu_seconds === null ? null : (p.gpu_seconds || 0) / 3600 })), [points]);
   const uncounted = (points || []).some(p => p.gpu_seconds === null);
   const { seconds, partial } = gpuTotal({ units, bySandbox, points });
   const hours = !ready || !points ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
