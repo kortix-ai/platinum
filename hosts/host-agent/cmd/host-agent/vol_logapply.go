@@ -882,7 +882,8 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		if view {
 			a.g.stepHold, a.g.record = nil, a.recordView
 		}
-		a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
+		a.g.noReplace, a.g.batchStage, a.g.swap = volGuestStageCaps(ctx, sandboxID)
+		a.g.swap = a.g.swap && !view // nothing in the guest writes to a view
 		st.a = a
 	}
 	a.n = n
@@ -981,14 +982,14 @@ func (g *volLogGate) drop() {
 }
 
 // volGuestStageCaps reads the guest agent's capabilities once: noReplace
-// (no replace_file: stage with write_file) and batch (stage_files). An agent
-// that cannot say stages one file per call, as before.
-func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch bool) {
+// (no replace_file: stage with write_file), batch (stage_files) and swap
+// (swap_files). An agent that cannot say stages one file per call, as before.
+func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch, swap bool) {
 	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
-	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap)
+	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap), slices.Contains(caps, volGuestSwapCap)
 }
 
 type volLogSrc struct {

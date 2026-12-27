@@ -890,8 +890,12 @@ func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
 	return ok, ctimes, true
 }
 
-// renameChunk runs volChunkScript, 300 files per exec at most.
+// renameChunk puts a chunk's staged copies in place: swap_files, or for an
+// agent without it volChunkScript, 300 files per exec at most.
 func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, []int64, error) {
+	if g.swap {
+		return g.swapChunk(ctx, ops)
+	}
 	out := make([]bool, 0, len(ops))
 	ctimes := make([]int64, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {

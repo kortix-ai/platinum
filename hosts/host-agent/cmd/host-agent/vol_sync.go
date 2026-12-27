@@ -811,7 +811,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// then deletes deepest first (volSyncLateDels).
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
-	g.noReplace, g.batchStage = volGuestStageCaps(ctx, sandboxID)
+	g.noReplace, g.batchStage, g.swap = volGuestStageCaps(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
 	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
@@ -1900,6 +1900,8 @@ type volGuestFS struct {
 	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
 	// of small files stages in one call (vol_logapply.go).
 	batchStage bool
+	// swap: the guest agent has swap_files (vol_swap.go).
+	swap bool
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -2046,6 +2048,9 @@ type volGuestFileReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []volStageFileReq `json:"files,omitempty"`
+	// swap_files (vol_swap.go): the files, and a conflict copy's label.
+	Swaps []volSwapReq `json:"swaps,omitempty"`
+	Label string       `json:"label,omitempty"`
 	// Root: the mount the paths of a write lie under. The guest agent
 	// resolves every directory beneath it without following a symlink, so
 	// a guest process that swaps one for a link cannot redirect the write.
@@ -2061,7 +2066,8 @@ type volGuestFileResp struct {
 	Size     int64  `json:"size,omitempty"`
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
-	// stage_files: one answer per file, "" for staged.
+	// stage_files: one answer per file, "" for staged. swap_files: one per
+	// file (volGuestFS.swapFiles).
 	Results []string `json:"results,omitempty"`
 }
 
@@ -2077,7 +2083,7 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 		return out, context.DeadlineExceeded
 	}
 	switch r.Op {
-	case "write_file", "replace_file", "stage_files":
+	case "write_file", "replace_file", "stage_files", "swap_files":
 		if r.Root == "" && strings.HasPrefix(g.root, "/") {
 			r.Root = path.Clean(g.root)
 		}
@@ -2331,6 +2337,9 @@ type volGuardResult struct {
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
+	if g.swap && !slices.ContainsFunc(ops, func(o volGuardOp) bool { return !o.del }) {
+		return g.swapDels(ctx, ops)
+	}
 	out := make([]volGuardResult, 0, len(ops))
 	const chunk = 150
 	for i := 0; i < len(ops); i += chunk {
