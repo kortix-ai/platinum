@@ -38,7 +38,8 @@ const PLACE = `fromUnixTimestamp64Micro({at_us:Int64}, 'UTC'), {at_trace:String}
 export const TRACE_QUERIES = {
   /**
    * The newest requests before a place in the list. Among them, traces whose first span is still to come: a request that is
-   * not over, or whose VM never got to say so. One that began outside of any request (a timer) is neither.
+   * not over, or whose VM never got to say so. One that began outside of any request (a timer) is neither, and it can have
+   * begun long before the range: so its first span is looked for in all that is kept, once those with a request are out.
    */
   traces_new: {
     sql: `SELECT * FROM (
@@ -50,10 +51,14 @@ export const TRACE_QUERIES = {
     max(${FAILED}) AS failed, argMin(sandbox_id, ${FIRST}) AS vm, argMin(release, ${FIRST}) AS release_seq, true AS open_still
   FROM app_spans FINAL
   WHERE ${OF_APP} AND entry = false AND ${IN_RANGE} AND ${OF_VM} AND {with_open:UInt8} = 1
-    AND trace_id NOT IN (SELECT trace_id FROM app_spans FINAL WHERE ${KEPT} AND entry = true
-      AND trace_id IN (SELECT trace_id FROM app_spans FINAL WHERE ${OF_APP} AND entry = false AND ${IN_RANGE}))
+    AND trace_id IN (SELECT trace_id FROM app_spans FINAL WHERE ${KEPT} AND entry = false
+      AND trace_id IN (SELECT trace_id FROM app_spans FINAL WHERE ${OF_APP} AND entry = false AND ${IN_RANGE}
+        AND trace_id NOT IN (SELECT trace_id FROM app_spans FINAL WHERE ${KEPT} AND entry = true
+          AND trace_id IN (SELECT trace_id FROM app_spans FINAL WHERE ${OF_APP} AND entry = false AND ${IN_RANGE})))
+      GROUP BY trace_id
+      HAVING argMin(parent_id, ${FIRST}) != '')
   GROUP BY trace_id
-  HAVING argMin(parent_id, ${FIRST}) != '' AND ({errors:UInt8} = 0 OR failed)
+  HAVING ({errors:UInt8} = 0 OR failed)
 )
 WHERE (began, trace, span) < (${PLACE})
 ORDER BY began DESC, trace DESC, span DESC
