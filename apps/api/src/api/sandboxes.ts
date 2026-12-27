@@ -243,7 +243,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
 import { CPU_MAX_WITHOUT_GPU, GPU_TEMPLATE_UNAVAILABLE, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
-import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
+import { GPU_TYPE_RE, gpuTypeOf, hostServesGpuType } from '../gpuModels';
 import { GPU_TEMPLATE_NAME } from '../gpuTemplate';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
@@ -541,8 +541,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  // gpuModel is what billing prices the GPUs by, a PCI id.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, gpuModel: _gpuModel, ...s } = row as T & {
+  // gpu_model is the model it was last placed on, by the name a create asks for
+  // it with; gpuType is only what the create asked for.
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, gpuModel, ...s } = row as T & {
     envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
     gpuModel?: string | null;
   };
@@ -562,7 +563,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, gpu_model: gpuModel ? gpuTypeOf(gpuModel) : null, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -11111,6 +11112,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       sandbox_id: id,
       state: sbx.state,
       cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb, gpus: sbx.gpus,
+      gpu_model: sbx.gpuModel ? gpuTypeOf(sbx.gpuModel) : null,
       created_at: sbx.createdAt,
       uptime_seconds: uptimeSeconds,
       uptime_hours: +(uptimeSeconds / 3600).toFixed(3),
