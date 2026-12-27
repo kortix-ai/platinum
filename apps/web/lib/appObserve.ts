@@ -75,16 +75,27 @@ export function logPage(raw: any): LogPage {
     tail: raw?.tail || null,
   };
 }
+const DAY = 86_400_000;
+/** What tells a row from the others: a line that was read again after more than a day is there twice, with one id. */
+export const rowOf = (l: LogLine): string => `${l.id} ${l.t}`;
+/** Whether these have a line. Followed, it can have come with a time a little off from the one the search gives it. */
+const holds = (lines: LogLine[]) => {
+  const times = new Map<string, number[]>();
+  const add = (l: LogLine) => { const at = times.get(l.id); if (at) at.push(l.t); else times.set(l.id, [l.t]); };
+  lines.forEach(add);
+  return { add, has: (l: LogLine): boolean => !!times.get(l.id)?.some((t) => Math.abs(t - l.t) <= DAY) };
+};
 /** The next page back, under what is shown. A line that came twice all the same is shown once; only a first page says
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
-  const have = new Set(shown.lines.map((l) => l.id));
-  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+  const have = holds(shown.lines);
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l))] };
 }
 
 /** Lines the page holds at most while it follows an app. */
 export const LIVE_MAX = 2000;
-/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. */
+/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. While it is
+ *  followed the same id is the same line, whatever its time. */
 export const newLines = (raw: any, shown: LogLine[]): LogLine[] => {
   const have = new Set(shown.map((l) => l.id));
   return (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine).filter((l: LogLine) => !have.has(l.id)).reverse();
@@ -100,7 +111,7 @@ export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX)
  *  while that is in the range, or from where the search stopped if that is later. */
 export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
   // One that waited can have come with an older page since.
-  const have = new Set(shown.lines.map((l) => l.id)), lines = latest([...fresh.filter((l) => !have.has(l.id)), ...shown.lines]);
+  const have = holds(shown.lines), lines = latest([...fresh.filter((l) => !have.has(l)), ...shown.lines]);
   if (lines.length <= max) return { ...shown, lines };
   const cutAt = lines[max - 1].t;
   return { ...shown, lines: lines.slice(0, max), ...(shown.older && shown.searchedTo != null && shown.searchedTo > cutAt ? { cutAt: undefined } : cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
@@ -221,15 +232,15 @@ export async function readSaved(api: any, path: string, signal?: AbortSignal, tr
 export const DOWNLOAD = { lines: 10_000, bytes: 20_000_000 };
 /** The newest lines, page by page, until that is all of them or `most` is reached: `cut` says which limit it was. */
 export async function readBack(ask: (cursor: string | null, limit: number) => Promise<LogPage>, most = DOWNLOAD): Promise<{ lines: LogLine[]; cut: keyof typeof DOWNLOAD | null }> {
-  const lines: LogLine[] = [], have = new Set<string>(), size = new TextEncoder();
+  const lines: LogLine[] = [], have = holds([]), size = new TextEncoder();
   for (let bytes = 0, cursor: string | null = null; ;) {
     const page: LogPage = await ask(cursor, Math.min(1000, most.lines - lines.length));
     for (const l of page.lines) {
-      if (have.has(l.id)) continue;
+      if (have.has(l)) continue;
       if (lines.length >= most.lines) return { lines, cut: 'lines' };
       bytes += size.encode(logText([l])).length;
       if (bytes > most.bytes) return { lines, cut: 'bytes' };
-      have.add(l.id); lines.push(l);
+      have.add(l); lines.push(l);
     }
     if (!page.older) return { lines, cut: null };
     if (lines.length >= most.lines) return { lines, cut: 'lines' };

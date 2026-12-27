@@ -436,6 +436,40 @@ test('while the store is down it is asked ever more rarely, once a minute in the
   });
 });
 
+test('a line read again after a day is there twice, each a row of its own; one read again sooner is there once', async () => {
+  const DAY = 86_400_000, twice = (ago: number) => line(1, { id: 'same', t: iso(NOW - ago) }), first = logPage(page([twice(1000), line(5)], { older: 'c' }));
+  assert.deepEqual(withOlder(first, logPage(page([line(5), twice(1000), twice(DAY + 2000)]))).lines.map((l) => NOW - l.t), [1000, 5000, DAY + 2000]);
+  assert.deepEqual(withOlder(first, logPage(page([twice(60_000), line(9)]))).lines.map((l) => l.id), ['same', 'l5', 'l9'], 'what is followed can have come with another time than the search gives it');
+  const file = [page([twice(1000)], { older: 'c' }), page([twice(1000), twice(DAY + 2000)])].map(logPage); assert.equal((await readBack(async () => file.shift()!)).lines.length, 2);
+  assert.deepEqual(newLines({ lines: [twice(0)] }, [...first.lines, logPage(page([twice(3 * DAY)])).lines[0]]), [], 'while it is followed the same id is the same line, whenever it was read');
+  const late = logPage(page([twice(0)])).lines, old = withOlder(first, logPage(page([twice(3 * DAY)])));
+  assert.deepEqual(withNewer({ ...old, lines: old.lines.slice(1) }, late).lines.map((l) => NOW - l.t), [0, 5000, 3 * DAY], 'one that waits is not the one of days ago that was read meanwhile');
+  await observe(() => page([twice(1000), twice(DAY + 2000)]), async ({ node }) => {
+    assert.equal(texts(node).length, 2);
+    await act(async () => node.querySelectorAll('.ob-line button')[1].click()); assert.equal(node.querySelectorAll('.ob-detail').length, 1, 'only the one that was pressed opens');
+  });
+});
+
+test('no lines so far is not no lines: it says how far back it looked, and how many there are only at the end', async () => {
+  const back = [page([], { older: 'b', searched_to: iso(NOW - 2 * 3_600_000) }), page([])];
+  await observe((q) => (q.get('cursor') ? back.shift() : page([], { older: 'a', searched_to: iso(NOW - 1_800_000) })), async ({ text, press }) => {
+    assert.match(text(), /Nothing back to \d\d:\d\d\./); assert.doesNotMatch(text(), /0 lines/);
+    await press(/^Keep searching$/); assert.match(text(), /Nothing back to/); assert.doesNotMatch(text(), /0 lines/);
+    await press(/^Keep searching$/); assert.match(text(), /0 lines/);
+  });
+});
+
+test('an API that no longer takes the place Live was at is searched anew, and followed from there; if it takes none, that is said', LONG, async () => {
+  let refuse = 1, n = 0;
+  const search = (q: URLSearchParams) => { if (!q.get('tail')) return page([line(1)], { tail: `t${++n}` }); if (refuse-- > 0) throw refused(400, 'bad_request'); return { lines: [line(0)], tail: 'next' }; };
+  await observe(search, async ({ node, asked, press, text, button }) => {
+    await press(/^Live$/); await wait(2100);
+    assert.doesNotMatch(text(), /could not be loaded/); button(/^Pause$/); assert.equal(n, 3, 'one more search'); assert.equal(searches(asked).at(-1)!.get('tail'), null);
+    await wait(2100); assert.equal(searches(asked).at(-1)!.get('tail'), 't3'); assert.deepEqual(texts(node), ['line 0', 'line 1']);
+    refuse = Infinity; await wait(2100); await wait(2100); assert.match(text(), /could not be loaded/); assert.equal(n, 4, 'and no more than one');
+  });
+});
+
 test('picking a moment stops Live, and an API that cannot follow does not offer it', async () => {
   await observe(() => page([line(1)], { tail: 'a' }), async ({ node, press, button }) => {
     await press(/^Live$/); button(/^Pause$/);

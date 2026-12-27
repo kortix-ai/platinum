@@ -99,7 +99,7 @@ function heldBack(p: Pace, purpose: RepoPurpose): void {
 const tooMuch = (e: unknown, h?: Headers): boolean => e instanceof GitHubError && (e.status === 429
   || (e.status === 403 && (!!h?.get('retry-after') || h?.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(e.message))));
 /** Whether it refused because the App was not given the permission. One repository the installation has not got is refused in other words. */
-const mayNot = (e: unknown): e is GitHubError => e instanceof GitHubError && (e.status === 403 || e.status === 422)
+export const mayNot = (e: unknown): e is GitHubError => e instanceof GitHubError && (e.status === 403 || e.status === 422)
   && /not accessible by integration|permissions requested are not granted/i.test(e.message);
 function waitMs(told: number, h?: Headers): number {
   const after = Number(h?.get('retry-after')), reset = Number(h?.get('x-ratelimit-reset'));

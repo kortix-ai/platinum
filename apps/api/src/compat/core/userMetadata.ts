@@ -32,6 +32,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'envUnset',            // keys PATCH /env removed (sandboxEnvExec.ts)
   'migratingSince',      // migration.ts
   'autoRestoredAt',      // reconciler.ts
+  'gpuLimitEndedFor',    // a recovery ended at the org's GPU limit (reconciler.ts)
   'restoreFailedHosts',  // a restore from backup being retried (reconciler.ts reconcileRestoringFailures)
   'restoreFailedSince',
   'snapshotBuilder',     // seed baker VMs
