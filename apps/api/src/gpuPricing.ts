@@ -2,6 +2,7 @@
 // ('pricing.gpu_hour_micros').
 import { cfgJson, K } from './config';
 import { gpuModelsOf, hostGpus } from './gpuModels';
+import { checkedGpuPrices } from './gpuPriceTable';
 import { gpuPriceFor, num, type GpuHourPrices, type GpuPriceVersion } from './billingMeter';
 
 /**
@@ -23,12 +24,10 @@ function byPciId({ default: fallback, ...types }: Record<string, unknown>): GpuH
   return { ...Object.fromEntries([...byId].filter(([, p]) => p !== base)), default: base };
 }
 
-/** Every table with the instant it took effect, oldest first. One without a valid `from` never does. */
+/** Every table with the instant it took effect, oldest first. */
 export function gpuPriceVersions(): GpuPriceVersion[] {
-  return cfgJson<Array<{ from: string } & Record<string, unknown>>>(K.GPU_HOUR_PRICES)
-    .map(({ from, ...table }) => ({ fromMs: Date.parse(from), prices: byPciId(table) }))
-    .filter((v) => Number.isFinite(v.fromMs))
-    .sort((a, b) => a.fromMs - b.fromMs);
+  return checkedGpuPrices(cfgJson<Array<{ from: string } & Record<string, unknown>>>(K.GPU_HOUR_PRICES))
+    .map(({ from, ...table }) => ({ fromMs: Date.parse(from), prices: byPciId(table) }));
 }
 
 /** The prices in force now. */
@@ -44,6 +43,10 @@ export type GpuCapacityModel = {
   type: string; total: number; allocated: number; free: number;
   price_usd_hour: number | null; price_usd_hour_min: number; price_usd_hour_max: number;
 };
+
+/** How many GPUs are free. Per host, not from the sums: one that quarantined a GPU in use has fewer than it has booked. */
+export const gpusFree = (hosts: Array<{ gpu_total: number; gpu_allocated: number }>): number =>
+  hosts.reduce((n, h) => n + Math.max(h.gpu_total - h.gpu_allocated, 0), 0);
 
 /**
  * The GPUs of these hosts, once for each type a create can ask for. A host of several types is left out: no gpu_type
@@ -62,8 +65,7 @@ export function gpuCapacityModels(hosts: Array<{ gpus: unknown; gpu_total: numbe
     const m = models.get(type) ?? { type, total: 0, allocated: 0, free: 0, price_usd_hour: usd, price_usd_hour_min: usd, price_usd_hour_max: usd };
     m.total += h.gpu_total;
     m.allocated += h.gpu_allocated;
-    // Per host, not from the sums: one that quarantined a GPU in use has fewer than it has booked.
-    m.free += Math.max(h.gpu_total - h.gpu_allocated, 0);
+    m.free += gpusFree([h]);
     m.price_usd_hour_min = Math.min(m.price_usd_hour_min, usd);
     m.price_usd_hour_max = Math.max(m.price_usd_hour_max, usd);
     m.price_usd_hour = m.price_usd_hour_min === m.price_usd_hour_max ? usd : null;

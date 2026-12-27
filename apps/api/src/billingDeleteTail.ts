@@ -29,10 +29,8 @@ export async function deleteTailOptions() {
   const flags = liveFlags();
   const ready = !flags.enforced || await ledgerDedupReady();
   if (!ready) return null;
-  const { gpuVersions = [], ...prices } = livePrices();
-  // The latest GPU price change, one about to happen included: this batch may commit after it.
-  const gpuPriceSinceMs = Math.max(0, ...gpuVersions.map((v) => v.fromMs).filter((ms) => ms <= Date.now() + 60_000));
-  return { flags, prices, gpuPriceSinceMs, billStorage: cfgBool(K.BILL_STORAGE),
+  const { gpuVersions: _dated, ...prices } = livePrices();
+  return { flags, prices, billStorage: cfgBool(K.BILL_STORAGE),
     cap: Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS))) };
 }
 
@@ -88,9 +86,10 @@ export function deleteTerminalTail(id: string, orgId: string, token: string,
       -- tail and use the ordinary Date.parse-based finalizer, never write zero.
       AND (${resume}='' OR ${resume} ~ '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T')
       AND ${state}<>'archived'
-      -- One batch settles at one price. GPU time from before a price change is
-      -- split by the ordinary finalizer (billingMeter.ts gpuPriceSpan).
-      AND (s.gpus=0 OR NOT (${compute}) OR w.billed_through>=${msTime(sql`${opts.gpuPriceSinceMs}::bigint`)})
+      -- GPU prices are dated and this batch has one, picked by this process's
+      -- clock. The ordinary finalizer picks it by the interval, whose instants
+      -- are the database's, and splits at a change (billingMeter.ts gpuPriceSpan).
+      AND s.gpus=0
   ),''),true)`;
   const active = sql`${input} IS NOT NULL`;
   const selectActions = (key: string) => sql`SELECT a->${key} AS v FROM ${actions} a WHERE a->${key}<>'null'::jsonb`;

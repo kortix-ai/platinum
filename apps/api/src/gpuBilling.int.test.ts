@@ -1,7 +1,7 @@
 // GPU-seconds once they have a price: what a sandbox, its organization and its member are charged under every
-// billing.write_mode, by the stop flush, the minute sampler and the DELETE that settles in one batch. The prices are
+// billing.write_mode, by the stop flush, the minute sampler and the DELETE. The prices are
 // injected: the shipped ones are 0 (gpuPricing.test.ts), where gpuMetering.int.test.ts is the behaviour. Real Postgres.
-import { afterAll, afterEach, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
@@ -13,6 +13,7 @@ import { mergeCapSegmentsChunk } from './billingSegmentMerge';
 import { treeSpentMicros } from './sandboxBudget';
 import { __resetPolicyForTest, __setPolicyForTest, K, loadConfig } from './config';
 import { flushAudit } from './audit';
+import { billingSamplerCounters } from './billingSamplerCounters';
 
 const H100 = '10de:2330', UNLISTED = '10de:ffff';
 /** Per GPU-hour, so an h100 is 1000 µ$ a second and any other model 250. */
@@ -202,6 +203,33 @@ for (const m of MODES) {
     });
   }
 
+  dbTest(`${m}: an interval longer than the arrears bound is billed up to it once, however many price changes are in it`, async () => {
+    await mode(m);
+    const spec = (id: string) => ({ sandboxId: id, orgId: ORG, userId: 'u_gpu', cpu: 1, ramMb: 512, diskGb: 2 });
+    // 100,000 s are owed, the bound is 86,400. The changes: inside it, on it, past it, and none.
+    for (const [changes, terminal, gpuMicros] of [
+      [[50_000], true, 36_400 * 1000], [[50_000], false, 36_400 * 1000], [[86_000], false, 400 * 1000],
+      [[50_000, 90_000, 95_000], true, 36_400 * 1000], [[90_000], true, 0], [[], true, 0],
+    ] as const) {
+      const { id } = await running(1, H100);
+      const from = new Date(Date.now() - 100_000_000), at = (secs: number) => new Date(from.getTime() + secs * 1000);
+      await pg`UPDATE sandboxes SET started_at = ${from}, created_at = ${from}, billable_since = ${from} WHERE id = ${id}`;
+      await pg`UPDATE sandboxes SET gpu_model = ${H100} WHERE id = ${id}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${id}`;
+      setPrices([EPOCH, { default: 0 }], ...changes.map((secs, i) => [at(secs), { default: 0, h100: 3_600_000 * (i + 1) }] as [Date, Record<string, number>]));
+      const before = billingSamplerCounters().forgivenSecs;
+      const r = await finalizeInterval({ spec: spec(id), endAt: at(100_000), computeUntil: true, terminal });
+      const u = await getSandboxUsage(ORG, id, from.getTime() - 1000);
+      expect([changes, r.computeSecs, r.storageSecs, u.cpu_seconds]).toEqual([changes, 86_400, 86_400, 86_400]);
+      expect(u.cost_breakdown_usd.gpu).toBeCloseTo(usd(gpuMicros), 5);
+      // What is past the bound is written off once. A stop leaves the storage part to the sampler.
+      expect(billingSamplerCounters().forgivenSecs - before).toBe(terminal ? 2 * 13_600 : 13_600);
+      const [w] = await pg`SELECT billed_through = ${at(100_000)} AS compute, extract(epoch FROM storage_billed_through - ${from}::timestamptz)::int AS storage
+        FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+      expect([w.compute, w.storage]).toEqual([true, terminal ? 100_000 : 86_400]);
+    }
+  });
+
   dbTest(`${m}: after the prices go back to 0, priced time still reads at what it was charged`, async () => {
     await mode(m);
     const { id, from } = await running(2, H100);
@@ -258,10 +286,23 @@ dbTest('accumulators: a priced sandbox adds no row; dual keeps its rows and its 
   expect(seg.micros).toBeCloseTo(micros, 3);
 });
 
-dbTest('several boards of one type on one host are charged at the price of its name, by the flush and the one-batch DELETE', async () => {
+dbTest('a DELETE charges GPU time at the price of its own time, not of the control plane\'s clock', async () => {
+  await mode('accumulators');
+  const { id } = await running(1, H100);
+  const [{ now }] = await pg`SELECT now() AS now`;
+  setPrices([EPOCH, { default: 0 }], [new Date(now.getTime() - 4_000), { default: 0, h100: 3_600_000 }]);
+  await pg`UPDATE sandbox_billing_watermark SET seg_writer_at = clock_timestamp(), billed_through = now() - interval '3.2 seconds', storage_billed_through = now() - interval '3.2 seconds' WHERE sandbox_id = ${id}`;
+  setSystemTime(new Date(Date.now() - 5_000));
+  try {
+    expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);
+  } finally { setSystemTime(); }
+  expect((await segments(id)).map((s) => [s.price, s.secs, s.why])).toEqual([[3_600_000, 3, 'delete']]);
+});
+
+dbTest('several boards of one type on one host are charged at the price of its name, by the flush and the DELETE', async () => {
   await mode('accumulators');
   setPrices([EPOCH, { default: 900_000, h100: 3_600_000, '10de:2331': 7_200_000 }]);
-  const { id } = await running(1, 'h100'); // what a start stamps there
+  const { id } = await running(1, 'h100'); // what a start will stamp there
   await sample(id);
   await owesAMinute(id);
   expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);

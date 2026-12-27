@@ -128,3 +128,20 @@ dbTest('GET /v1/gpu/capacity counts a host, and its model, only while its agent 
     await pg!`UPDATE hosts SET gpu_total = 0, metadata = metadata - 'gpus' WHERE id = ${HOST}`;
   }
 }, 30_000);
+
+dbTest('GET /v1/gpu/capacity: a host with more GPUs booked than it has takes none of another host\'s free ones, in the total as in the models', async () => {
+  const read = async () => await (await get('/v1/gpu/capacity', tokens.full!)).json() as any;
+  const free = (b: any) => [b.gpuFree, b.models.find((m: any) => m.type === 'h100')?.free ?? 0];
+  const gpus = pg!.json({ gpus: [{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }] } as any);
+  const [total, h100] = free(await read());
+  const other = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
+  try {
+    await pg!`UPDATE hosts SET gpu_total = 1, gpu_allocated = 2, metadata = metadata || ${gpus} WHERE id = ${HOST}`; // one in use was quarantined
+    await pg!`UPDATE hosts SET gpu_total = 5, gpu_allocated = 0, metadata = metadata || ${gpus} WHERE id = ${other}`;
+    expect(free(await read())).toEqual([total + 5, h100 + 5]);
+  } finally {
+    await pg!`UPDATE hosts SET gpu_total = 0, gpu_allocated = 0, metadata = metadata - 'gpus' WHERE id = ${HOST}`;
+    await pg!`DELETE FROM host_events WHERE host_id = ${other}`;
+    await pg!`DELETE FROM hosts WHERE id = ${other}`;
+  }
+}, 30_000);

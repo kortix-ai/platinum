@@ -2732,7 +2732,7 @@ app.get('/v1/regions', async (c) => {
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const { LISTS_GPUS_SQL } = await import('./scheduler');
-  const { gpuCapacityModels } = await import('./gpuPricing');
+  const { gpuCapacityModels, gpusFree } = await import('./gpuPricing');
   const rows = await db.execute(sqlExpr`
     SELECT gpu_total, gpu_allocated, metadata->'gpus' AS gpus
       FROM hosts
@@ -2743,7 +2743,7 @@ app.get('/v1/gpu/capacity', async (c) => {
   const gpuAllocated = hosts.reduce((n, h) => n + h.gpu_allocated, 0);
   // GPU *units* free/total is a legit sizing signal; the host COUNT is fleet
   // topology and is deliberately not returned to clients.
-  return c.json({ gpuTotal, gpuAllocated, gpuFree: Math.max(gpuTotal - gpuAllocated, 0), models: gpuCapacityModels(hosts) });
+  return c.json({ gpuTotal, gpuAllocated, gpuFree: gpusFree(hosts), models: gpuCapacityModels(hosts) });
 });
 
 // Fleet-wide capacity for ALL resources, not just GPU. Used by the spawn-modal

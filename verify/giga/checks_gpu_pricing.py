@@ -35,4 +35,6 @@ def gpu_capacity_prices(ctx):
     # Fewer when a host has GPUs of several models: no gpu_type is placed there, so it is in no line.
     if sum(m["total"] for m in models) > b["gpuTotal"]:
         raise Fail(f"the models add up to more than gpuTotal {b['gpuTotal']}: {models}")
+    if sum(m["free"] for m in models) > b["gpuFree"]:
+        raise Fail(f"the models have more free than gpuFree {b['gpuFree']}: {models}")
     ctx.note(f"{b['gpuTotal']} GPUs, {len(models)} models")

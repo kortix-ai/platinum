@@ -40,6 +40,11 @@ describe('the price of a model', () => {
     for (const model of [UNNAMED, null, undefined, '', 'default', 'constructor', '__proto__']) expect(gpuPriceFor(model, p)).toBe(500_000);
   });
 
+  test('a name is priced as itself too, for a host with several boards of it', () => {
+    const p = priced({ default: 9, h100: 5, [H100_PCIE]: 7, l4: 3 });
+    expect(['h100', H100, H100_PCIE, '10de:27b8'].map((m) => gpuPriceFor(m, p))).toEqual([5, 5, 7, 3]);
+  });
+
   test('a price by PCI id wins over its name, whichever is listed first', () => {
     for (const table of [{ default: 0, [H100_PCIE]: 7, h100: 9 }, { default: 0, h100: 9, [H100_PCIE]: 7 }]) {
       const p = priced(table);
@@ -54,11 +59,32 @@ describe('the price of a model', () => {
   });
 });
 
+describe('a table that cannot be dated is refused, not left out', () => {
+  const read = (...from: unknown[]) => { __setPolicyForTest(K.GPU_HOUR_PRICES, from.map((f) => ({ from: f, default: 1 }))); return () => gpuPriceVersions(); };
+
+  test('a from that is not a full UTC instant', () => {
+    for (const bad of ['soon', '', undefined, '2026-11-01', '2026-11-01T00:00:00', '2026-11-01T00:00:00+05:30', '2026-02-30T00:00:00Z', '2026-13-01T00:00:00Z']) {
+      expect(read(EPOCH, bad)).toThrow('is not a UTC instant');
+    }
+    expect(read(EPOCH, '2026-11-01T00:00:00Z')()).toHaveLength(2);
+  });
+
+  test('two tables from one instant, or out of order', () => {
+    for (const next of ['2026-11-01T00:00:00Z', '2026-11-01T00:00:00.000Z', '2026-10-31T23:59:59Z']) {
+      expect(read('2026-11-01T00:00:00Z', next)).toThrow('is not later than');
+    }
+  });
+
+  test('config.ts checks its own when it loads', async () => {
+    expect(await Bun.file(new URL('./config.ts', import.meta.url)).text()).toContain("'pricing.gpu_hour_micros': checkedGpuPrices([");
+  });
+});
+
 describe('a price change', () => {
   const T = Date.parse('2026-11-01T00:00:00Z');
   const change = (afterMs: number) => {
     __setPolicyForTest(K.GPU_HOUR_PRICES, [
-      { from: new Date(T + afterMs).toISOString(), default: 20 }, { from: EPOCH, default: 10 }, { from: 'soon', default: 99 }]);
+      { from: EPOCH, default: 10 }, { from: new Date(T + afterMs).toISOString(), default: 20 }]);
     return { cpu: 1, ram: 1, storage: 1, requests: 0, gpuVersions: gpuPriceVersions() };
   };
   const span = (gpus: number, afterMs: number, baseMs: number, endMs: number) => {
