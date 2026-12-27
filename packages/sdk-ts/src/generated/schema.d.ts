@@ -7424,7 +7424,7 @@ export interface operations {
                          * @description Nothing from before this is kept.
                          */
                         kept_since: string;
-                        /** @description What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first. */
+                        /** @description When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first. */
                         capped: {
                             /** Format: date-time */
                             since: string;
@@ -7432,7 +7432,7 @@ export interface operations {
                             until: string;
                             /** @description Bytes of log text left out. */
                             bytes: number;
-                        } | null;
+                        }[];
                     } | {
                         /** @description One can come twice; its `id` is then the same. */
                         lines: {
@@ -7466,7 +7466,7 @@ export interface operations {
                         tail: string;
                         /** @description There are others already: ask again at once. */
                         more: boolean;
-                        /** @description It was more than 30 s behind and goes on from now: lines before these were left out. The search has them. */
+                        /** @description It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them. */
                         skipped: boolean;
                     };
                 };
