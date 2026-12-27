@@ -180,6 +180,23 @@ test('a full flush goes in small turns, one batch at a time, and visits are coun
   expect(sent.flatMap((s) => s.rows).reduce((a, r) => a + r.requests, 0)).toBe(COUNTERS_MAX.process + 1);
 });
 
+test('a flush ends however many visits keep coming, and the next one has the rest', async () => {
+  const moving = () => { const v = new Visit(); v.to = to(); v.byApp = true; v.sending(); v.answered(200); return v; };
+  const all = Array.from({ length: 1000 }, moving);
+  let refills = 0, done = false;
+  const refill = () => { if (done || refills === 50) return; refills++; for (let i = 0; i < 300; i++) all.push(moving()); setImmediate(refill); };
+  setImmediate(refill);
+  const first = await flush(); done = true;
+  expect(refills).toBeGreaterThan(1);
+  expect(refills).toBeLessThan(10);
+  all[0]!.bytesOut += 3; all.at(-1)!.bytesOut += 7;
+  const rows = [...first.rows, ...(await flush()).rows];
+  expect(rows.reduce((n, r) => n + r.requests, 0)).toBe(all.length);
+  expect(rows.reduce((n, r) => n + r.bytes_out, 0)).toBe(10);
+  for (const v of all) v.sent();
+  expect(requestCountsHeld().open).toBe(0);
+});
+
 test('more left out than there is room to say of whom: since when is kept until it is taken, and then starts anew', async () => {
   takes = () => 0; marks = false;
   const fill = () => { for (let i = 0; i < 20_000; i++) visit(200, { orgId: `org_${i}`, appAccess: { appId: `app_${i}` } }); };

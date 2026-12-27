@@ -208,8 +208,11 @@ export async function flushRequestCounts(): Promise<void> {
 
 async function flush(): Promise<void> {
   const turn = () => new Promise<void>((r) => { setImmediate(r); });
+  // No more than are open now: with steady traffic there are always new ones, and
+  // they come last. The next flush has those.
+  const most = open.size;
   let n = 0;
-  for (const v of open) { v.addBytes(); if (++n % TURN === 0) await turn(); }
+  for (const v of open) { if (n === most) break; v.addBytes(); if (++n % TURN === 0) await turn(); }
 
   const was = counters, day = Math.floor(Date.now() / 86_400_000);
   counters = new Map(); ofOrg = new Map(); held = 0;
