@@ -15,6 +15,7 @@ import {
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
 } from './parts';
+import { Alerts } from './alerts-page';
 import { DeploymentPage } from './deployment-page';
 import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
@@ -23,7 +24,7 @@ import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
 import { Variables, type EnvDraft } from './variables';
 
-const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
+const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', logs: 'Logs', alerts: 'Alerts', variables: 'Variables', settings: 'Settings' };
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
   const { api, telemetry = false } = useApps();
@@ -61,6 +62,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
           : tab === 'observability' ? <ObservePage app={app} only={route.tab === 'logs'} vmLog={<RuntimeLogs app={app} actions={actions} />} />
+          : tab === 'alerts' ? <Alerts key={app.id} app={app} />
             : tab === 'variables' ? <Variables app={app} form={env} />
               : <Settings app={app} form={settings} change={change} />}
     </div>
@@ -109,6 +111,7 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
 /* ── overview ─────────────────────────────────────────────────────────────── */
 
 function Overview({ app, actions, change, domains }: { app: App; actions: AppActions; change: Change<App>; domains: ReturnType<typeof useDomains> }) {
+  const { telemetry = false } = useApps();   // then Observability has them
   const all = app.deployments ?? [];
   const live = all.find((d) => d.id === app.currentDeploymentId);
   const last = all[0];
@@ -131,7 +134,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
       )}
       {(live || last) && <Facts app={app} />}
       <Domains app={app} domains={domains} />
-      {running && runsInVm(app) && <UsageCharts key={app.id} app={app} />}
+      {running && runsInVm(app) && !telemetry && <UsageCharts key={app.id} app={app} />}
       {last && (
         <section>
           <div className="ap-hrow"><h2 className="ap-h">Recent deployments</h2>{all.length > 5 && <a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'deployments' })}>View all</a>}</div>

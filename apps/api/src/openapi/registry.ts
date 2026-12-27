@@ -59,7 +59,7 @@ export const COMPONENTS: Record<string, JSON> = {
   AppAlert: {
     type: 'object',
     properties: {
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
       on: { type: 'boolean' },
       is_default: { type: 'boolean', description: 'Nothing about it was changed, or it was changed back.' },
       threshold: { type: ['number', 'null'], description: 'The limit, in `unit`; null for a kind that measures no number.' },
@@ -77,20 +77,20 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       id: { type: 'string' },
-      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed', 'cpu', 'disk'] },
       ref: { type: ['string', 'null'], description: 'For `deploy_failed`, the deployment that failed.' },
       fired_at: { type: 'string', format: 'date-time' },
       resolved_at: { type: ['string', 'null'], format: 'date-time' },
       resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
-      value: { type: ['number', 'null'] },
+      value: { type: ['number', 'null'], description: 'For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.' },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
       notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
-        channel: { type: 'string', enum: ['email'] },
+        channel: { type: 'string', enum: ['email', 'webhook'] },
         of: { type: 'string', enum: ['fired', 'resolved'] },
         at: { type: 'string', format: 'date-time' },
         to: { type: 'integer', description: 'How many it is for.' },
-        sent: { type: 'integer', description: 'How many of them it was sent to.' },
+        sent: { type: 'integer', description: 'How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.' },
         skipped: { type: ['string', 'null'], description: 'Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.' },
       }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },
@@ -2861,6 +2861,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
     properties: {
       on: { type: 'boolean' },
+      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs) and `disk` (its fullest VM). It fires above it.' },
       for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
       email: { type: 'boolean' },
       webhook: { type: 'boolean' },
@@ -3392,6 +3393,8 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_AMOUNT: JSON = { type: 'object', properties: { rows: { type: 'integer' }, bytes: { type: 'integer', description: 'As JSON, with the names of its fields.' } }, required: ['rows', 'bytes'] };
+const TELEMETRY_UNCERTAIN: JSON = { type: ['string', 'null'], format: 'date-time', description: 'Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.' };
 const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
@@ -3729,7 +3732,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '400': ref('ApiError'),
   },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
-    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has no `app_down`.' },
+    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
     events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
     channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
       email: { type: 'boolean' }, webhook: { type: 'boolean' },
@@ -3763,11 +3766,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
     }, required: ['t', 'info', 'warn', 'error'] } },
     total: { type: ['integer', 'null'], description: 'Null when nothing is counted.' },
-    missing: TELEMETRY_MISSING,
+    missing: TELEMETRY_MISSING, uncertain_before: TELEMETRY_UNCERTAIN,
     vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.', items: { type: 'object', properties: {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
-  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'uncertain_before', 'vms'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
     from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
     points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
@@ -3780,11 +3783,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     }, required: ['t', 'requests', 's2', 's3', 's4', 's5', 'no_answer', 'wakes', 'p50_ms', 'p95_ms', 'p99_ms', 'bytes_in', 'bytes_out'] } },
     total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
     releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
-    missing: TELEMETRY_MISSING,
+    missing: TELEMETRY_MISSING, uncertain_before: TELEMETRY_UNCERTAIN,
     capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
     }, required: ['since', 'until', 'requests'] } },
-  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
+  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'uncertain_before', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -3803,6 +3806,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/telemetry': { '200': { type: 'object', properties: {
+    day: { type: 'object', description: 'The UTC day that `stored`, `left_out` and the limits are of.', properties: { since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' } }, required: ['since', 'until'] },
+    signals: { type: 'array', items: { type: 'object', properties: {
+      signal: { type: 'string', enum: ['logs', 'requests', 'samples'], description: '`samples`: CPU, memory and disk of the VMs.' },
+      kept_days: { type: 'integer' }, kept_since: { type: 'string', format: 'date-time' },
+      stored: { type: 'object', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      limit: { type: 'object', description: 'What one day may hold: of one app, and of all apps of the organization in this region.', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      left_out: { type: 'array', description: 'What was not stored, the most bytes first.', items: { type: 'object', properties: {
+        reason: { type: 'string', description: '`app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment.' },
+        since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+        rows: { type: 'integer', description: '0 for text that was passed over unread.' }, bytes: { type: 'integer' },
+      }, required: ['reason', 'since', 'until', 'rows', 'bytes'] } },
+      resumes_at: { type: ['string', 'null'], format: 'date-time', description: 'Over a limit of the day: until then only part is stored, or nothing.' },
+    }, required: ['signal', 'kept_days', 'kept_since', 'stored', 'limit', 'left_out', 'resumes_at'] } },
+  }, required: ['day', 'signals'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.', properties: {
     points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
       t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },

@@ -73,6 +73,11 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /**
+   * Where its VMs are told to send their traces (apps/traceVars.ts). Decided once, as the release is made: each try to
+   * make a VM has to ask for the same one. Absent: they are told nothing.
+   */
+  traces_to?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
 };
@@ -87,15 +92,15 @@ export type AppAccessMode = 'public' | 'password' | 'token';
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
-export type AppAlertKind = 'app_down' | 'deploy_failed';
+export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'disk';
 /**
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
  */
 export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
-/** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
-export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
+/** Why an alert is over. Only `recovered` is mailed: the owner knows of the others. */
+export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off' | 'deleted';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
@@ -408,7 +413,7 @@ export const appAlertState = pgTable('app_alert_state', {
 }));
 
 // A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the
-// code host last said of it, and what became of it. Nothing writes it yet.
+// code host last said of it, and what became of it. Only the code host's messages write it yet (apps/previews.ts).
 //
 // A message adds 1 to `gen` and makes the row due, no more. The work is done after, by who holds the lease, and is over
 // once `done_gen` has caught up: two messages at once are one piece of work, and one that comes meanwhile is not lost.
@@ -416,8 +421,8 @@ export const appAlertState = pgTable('app_alert_state', {
 // Global, and read and written through dbGlobal only, so a preview and its row here are made in one transaction. No
 // foreign key, as for a preview (above).
 //
-// What will write it holds it to 1,000 rows an organization, 20,000 in all and 8 KiB of `apps` each, and deletes a row
-// at most a day after its pull request has closed.
+// At most 1,000 rows an organization and 20,000 in all, of 8 KiB of JSON each, and one that has nothing left to do goes
+// a day after its last message: previews.ts says the numbers (PREVIEWS) and holds to them.
 export const appPullRequests = pgTable('app_pull_requests', {
   // The code host's own numbers: a repository can be renamed, and its address given to another.
   repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),

@@ -17,7 +17,7 @@ import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
-import { BATCH_BYTES, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
+import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE, STORE_ORG } from './selfTest';
 import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
@@ -85,7 +85,7 @@ type Message = { key: string; n: number };
 /** The rows of one call: safe as a whole, or given back as a whole. */
 type Part = { org: string; data: Buffer; rows: number; counts: Count[]; note: unknown; since: number; message?: Message; ok: () => void; no: (e: Refused) => void };
 /** `head`: what its parts take in the head of the file, at most. */
-type Open = { parts: Part[]; bytes: number; head: number; timer: Timer };
+type Open = { parts: Part[]; bytes: number; head: number; timer: Timer; hurried: boolean };
 /** `rows` of a batch's rows [from, to) the store could not read; when it is one, whose it is. */
 type Unread = { from: number; to: number; rows: number; one: { org: string; app: string; bytes: number; at: number } | null };
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
@@ -263,7 +263,7 @@ export async function openTelemetry(o: Options) {
 
       if ((open.get(kind)?.bytes ?? 0) + bytes > BATCH_BYTES) close(kind);
       let b = open.get(kind);
-      if (!b) open.set(kind, b = { parts: [], bytes: 0, head: 0, timer: setTimeout(() => close(kind), linger(lane)) });
+      if (!b) open.set(kind, b = { parts: [], bytes: 0, head: 0, timer: setTimeout(() => close(kind), linger(lane)), hurried: false });
       b.bytes += bytes; b.head += head;
       const data = Buffer.from(`${lines.join('\n')}\n`), { parts } = b;
       const safe = new Promise<void>((ok, no) => parts.push({ org, data, rows: lines.length, counts: apps, note: lines.length === rows.length ? note : undefined, since, message, ok, no })).then(tellOver).finally(done);
@@ -301,6 +301,20 @@ export async function openTelemetry(o: Options) {
         wake(lane);
       } catch (e) { for (const p of parts) refuse(p, e instanceof Refused ? e.reason : 'disk'); }
     });
+  }
+
+  /** Batches that did not linger since their lane holds more than half its files. */
+  const hurried = Object.fromEntries(LANES.map((l) => [l, 0])) as Record<Lane, number>;
+  /** Somebody waits for the rows of this kind that were shipped so far and cannot wait long: their batch does not linger, whoever began it. */
+  function hurry(kind: Kind): void {
+    const b = open.get(kind), lane = LANE[kind], most = (o.limits ?? SPOOL)[lane].files;
+    if (!b || b.hurried) return;
+    if (spool.used(lane).files * 2 < most) hurried[lane] = 0;
+    else if (hurried[lane] >= most * HURRY_SHARE) return;
+    else hurried[lane]++;
+    b.hurried = true;
+    clearTimeout(b.timer);
+    b.timer = setTimeout(() => close(kind), HURRY_MS);
   }
 
   // ── rows out ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -628,5 +642,5 @@ export async function openTelemetry(o: Options) {
     if (done) unlock();
   }
 
-  return { ship, accept, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, accept, hurry, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }

@@ -5,6 +5,8 @@ import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout } from 'bun:
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
+process.env.PT_WEBHOOK_ALLOW_PRIVATE = '1'; // read as the emitter is loaded: the receiver is on this machine
+
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
@@ -30,7 +32,7 @@ const fire = async (appId: string, kind: string, ms: number, more: { mails?: num
     VALUES (${id}, ${appId}, ${rig.org}, ${kind}, ${kind === 'deploy_failed' ? `dpl_${id}` : null}, ${kind === 'deploy_failed' ? n : null}, '/ answered 500', ${at(ms)}, ${more.mails ? null : at(ms)}, ${more.mails ? at(ms) : null}, ${more.mails ?? 0})`;
   return id;
 };
-const over = (id: string, ms: number, as = 'recovered') => pg`UPDATE app_alert_events SET resolved_at = ${at(ms)}, resolution = ${as}, notify_at = CASE WHEN ${as} = 'recovered' THEN ${at(ms)}::timestamptz ELSE notify_at END WHERE id = ${id}`;
+const over = (id: string, ms: number, as = 'recovered') => pg`UPDATE app_alert_events SET resolved_at = ${at(ms)}, resolution = ${as}, notify_at = ${at(ms)} WHERE id = ${id}`;
 const row = async (id: string) => (await pg`SELECT * FROM app_alert_events WHERE id = ${id}`)[0]!;
 const why = async (id: string) => (await row(id)).notices.email?.fired?.skipped;
 const pass = (ms: number) => notify.notifyPass(at(ms));
@@ -52,7 +54,16 @@ beforeEach(async () => {
   await pg`DELETE FROM app_alert_events WHERE org_id = ${rig.org}`;
   await pg`UPDATE apps SET deleted_at = now() WHERE org_id = ${rig.org} AND deleted_at IS NULL`; // an organization has 20 at most here
 });
-afterAll(async () => { notify.__setMailForTests(null); if (DB_READY) { await rig.down(); await pg`DELETE FROM bauth_user WHERE id LIKE ${`usr_%_${process.pid}_${t0}`}`; } await pg.end(); });
+/** What a webhook of this organization received. */
+let calls: any[] = [], answers = 204;
+const receiver = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async (r) => { calls.push({ hook: new URL(r.url).pathname, ...await r.json() as any }); return new Response(null, { status: answers }); } });
+const hook = async (name: string, events: string[]) => {
+  const id = `wh_an_${name}_${process.pid}_${t0}`;
+  await pg`INSERT INTO webhooks (id, org_id, url, secret, events) VALUES (${id}, ${rig.org}, ${`http://127.0.0.1:${receiver.port}/${name}`}, 's', ${pg.json(events)})`;
+  (await import('../webhookEmitter')).invalidateWebhookSubs(rig.org);
+  return id;
+};
+afterAll(async () => { await receiver.stop(true); notify.__setMailForTests(null); if (DB_READY) { await pg`DELETE FROM webhooks WHERE org_id = ${rig.org}`; await rig.down(); await pg`DELETE FROM bauth_user WHERE id LIKE ${`usr_%_${process.pid}_${t0}`}`; } await pg.end(); });
 
 dbTest('an outage: its owner and admin have one mail each, two processes or not, and one more when it is over', async () => {
   const a = await app('web'), e = await fire(a, 'app_down', 0);
@@ -71,7 +82,7 @@ dbTest('an outage: its owner and admin have one mail each, two processes or not,
   await pass(30 * MIN); await pass(90 * MIN);
   expect(got()).toEqual(['admin: web is up again', 'owner: web is up again']);
   const [seen] = (await rig.call('GET', `/${a}/alerts`)).body.events;
-  expect(seen.notices).toMatchObject([{ channel: 'email', of: 'fired', to: 2, sent: 2, skipped: null }, { channel: 'email', of: 'resolved', to: 2, sent: 2, skipped: null }]);
+  expect(seen.notices.filter((x: any) => x.channel === 'email')).toMatchObject([{ channel: 'email', of: 'fired', to: 2, sent: 2, skipped: null }, { channel: 'email', of: 'resolved', to: 2, sent: 2, skipped: null }]);
   expect((await row(e)).notify_at).toBeNull();
 });
 
@@ -172,7 +183,7 @@ dbTest('a kind from a newer version is left to it, never told of as another', as
   await pass(0);
   expect([got(), (await row(e)).lease_until, (await row(e)).notices]).toEqual([[], null, {}]);
   const { renderAppAlertEmail } = await import('../email/templates/appAlert');
-  expect(() => renderAppAlertEmail({ kind: 'too_many_hats' as any, step: 'fired', app: 'web', detail: null, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: '' })).toThrow('too_many_hats');
+  expect(() => renderAppAlertEmail({ kind: 'too_many_hats' as any, step: 'fired', app: 'web', detail: null, value: null, limit: null, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: '' })).toThrow('too_many_hats');
 });
 
 dbTest('a deploy that failed: what was live still is, unless nothing was', async () => {
@@ -250,6 +261,116 @@ dbTest('nobody is mailed of what ended, was silenced or stopped before, of nothi
   const none = await fire(await app('none'), 'app_down', 0);
   await pass(3 * MIN);
   expect(await why(none)).toBe('no_mail');
-  expect((await rig.call('GET', `/${ids.ended}/alerts`)).body.channels.email).toBe(false);
+  expect((await rig.call('GET', `/${ids.ended}/alerts`)).body.channels).toEqual({ email: false, webhook: false });
   expect(got()).toEqual([]);
+});
+
+dbTest('a webhook gets both ends of every alert, once, however often it is told', async () => {
+  const w = await hook('alerts', ['app.alert_fired', 'app.alert_resolved']), other = await hook('other', ['sandbox.created']);
+  const a = await app('web'), e = await fire(a, 'app_down', 0), d = await fire(a, 'deploy_failed', 0);
+  expect((await rig.call('GET', `/${a}/alerts`)).body.channels.webhook).toBe(true);
+  await pass(0);
+  // The process died before it wrote down that this one is done.
+  await pg`UPDATE app_alert_events SET notices = '{}'::jsonb, notify_at = ${at(0)} WHERE id = ${e}`;
+  await pass(S);
+  // Mail waits for its half hour; webhooks do not, and hear of a deploy too.
+  await over(e, 2 * MIN); await over(d, 2 * MIN);
+  await pass(2 * MIN);
+  await rig.until('the calls', async () => calls.length >= 4);
+  expect(calls.map((c) => `${c.hook} ${c.event} ${c.data.kind}`).sort()).toEqual([
+    '/alerts app.alert_fired app_down', '/alerts app.alert_fired deploy_failed', '/alerts app.alert_resolved app_down', '/alerts app.alert_resolved deploy_failed']);
+  expect(calls.find((c) => c.event === 'app.alert_fired' && c.data.kind === 'app_down').data).toEqual({
+    app_id: a, app_name: 'web', alert_id: e, kind: 'app_down', ref: null, value: null, limit: null, detail: '/ answered 500', fired_at: at(0).toISOString(), resolved_at: null, resolution: null });
+  expect((await row(e)).notices.webhook.resolved).toMatchObject({ to: [w], sent: [w] });
+
+  // A delivery that cannot be written is owed still, and the mail does not wait for it.
+  got();
+  const stuck = await fire(await app('stuck'), 'app_down', 2 * MIN);
+  await pg`ALTER TABLE webhook_deliveries ADD CONSTRAINT an_refuses CHECK (payload->>'alert_id' IS DISTINCT FROM ${pg.unsafe(`'${stuck}'`)}) NOT VALID`;
+  try { await pass(2 * MIN); } finally { await pg`ALTER TABLE webhook_deliveries DROP CONSTRAINT an_refuses`; }
+  expect(got()).toEqual(['admin: stuck is down', 'owner: stuck is down']);
+  expect((await row(stuck)).notices.webhook.fired).toMatchObject({ to: [w], sent: [] });
+  await pass(3 * MIN);
+  expect((await row(stuck)).notices.webhook.fired.sent).toEqual([w]);
+  await rig.until('its call', async () => calls.some((c) => c.data.alert_id === stuck));
+  await pg`DELETE FROM webhook_deliveries WHERE payload->>'alert_id' = ${stuck}`;
+
+  // One that does not answer is the delivery loop's from then on: nothing is owed here.
+  answers = 503;
+  const f = await fire(await app('two'), 'deploy_failed', 0);
+  await pass(4 * MIN);
+  await rig.until('the refusal to be written', async () => (await pg`SELECT 1 FROM webhook_deliveries WHERE webhook_id = ${w} AND status = 'failed' AND next_retry_at IS NOT NULL`).length === 1);
+  expect((await row(f)).notify_at).toBeNull();
+
+  await rig.call('PUT', `/${a}/alerts/deploy_failed`, { webhook: false });
+  const g = await fire(a, 'deploy_failed', 5 * MIN);
+  await pass(5 * MIN);
+  expect((await row(g)).notices.webhook.fired.skipped).toBe('off');
+
+});
+
+dbTest('the webhooks are chosen before the first is called: a crash in between neither doubles one nor adds one', async () => {
+  await pg`DELETE FROM webhooks WHERE org_id = ${rig.org}`;
+  calls = []; answers = 204;
+  const both = ['app.alert_fired', 'app.alert_resolved'], [w1, w2] = [await hook('one', both), await hook('two', both)];
+  const e = await fire(await app('web'), 'app_down', 0);
+  // The second cannot be written, and the process is gone before it hears of that.
+  await pg`ALTER TABLE webhook_deliveries ADD CONSTRAINT an_half CHECK (webhook_id <> ${pg.unsafe(`'${w2}'`)}) NOT VALID`;
+  try { await pass(0); } finally { await pg`ALTER TABLE webhook_deliveries DROP CONSTRAINT an_half`; }
+  await rig.until('the first call', async () => calls.length === 1);
+  expect((await row(e)).notices.webhook.fired).toMatchObject({ sent: [] });
+  expect((await row(e)).notices.webhook.fired.to.sort()).toEqual([w1, w2].sort());
+  // Meanwhile a third is made, and the alert ends. Who was chosen gets both ends, who was not gets neither.
+  await hook('three', both);
+  await over(e, 30 * S);
+  await pass(MIN);
+  await rig.until('the calls', async () => calls.length >= 4);
+  await Bun.sleep(200);
+  expect(calls.map((c) => `${c.hook} ${c.event}`).sort()).toEqual(['/one app.alert_fired', '/one app.alert_resolved', '/two app.alert_fired', '/two app.alert_resolved']);
+  // As any delivery's, the id begins with the time: that is how old ones are found and deleted.
+  const { decodeTime } = await import('ulid');
+  expect((await pg`SELECT id FROM webhook_deliveries WHERE webhook_id = ${w1} ORDER BY id`).map((x) => decodeTime(x.id.slice(4)))).toEqual([at(0).getTime(), at(30 * S).getTime()]);
+});
+
+dbTest('an app deleted between choosing whom to tell of the end and telling them: they are told', async () => {
+  await pg`DELETE FROM webhooks WHERE org_id = ${rig.org}`;
+  calls = []; answers = 204;
+  const w = await hook('end', ['app.alert_fired', 'app.alert_resolved']);
+  const a = await app('web'), e = await fire(a, 'app_down', 0);
+  await pass(0);
+  await over(e, MIN);
+  await pg`ALTER TABLE webhook_deliveries ADD CONSTRAINT an_end CHECK (event <> 'app.alert_resolved') NOT VALID`;
+  try { await pass(MIN); } finally { await pg`ALTER TABLE webhook_deliveries DROP CONSTRAINT an_end`; }
+  expect((await row(e)).notices.webhook.resolved).toMatchObject({ to: [w], sent: [] });
+  expect((await rig.call('DELETE', `/${a}`)).status).toBeLessThan(300);
+  await pg`UPDATE app_alert_events SET notify_at = ${at(MIN)} WHERE id = ${e}`; // of now, and these passes are in the past
+  await pass(2 * MIN);
+  await rig.until('the end', async () => calls.some((c) => c.event === 'app.alert_resolved'));
+  expect(calls.map((c) => [c.event, c.data.resolution])).toEqual([['app.alert_fired', null], ['app.alert_resolved', 'recovered']]);
+});
+
+dbTest('a webhook that heard of an alert hears of its end, however it ends, and why; nobody is mailed of an end the owner chose', async () => {
+  await pg`DELETE FROM webhooks WHERE org_id = ${rig.org}`;
+  calls = []; answers = 204;
+  await hook('ends', ['*']);
+  const ids = Object.fromEntries(await Promise.all(['recovered', 'asleep', 'stopped', 'off', 'deleted', 'gone'].map(async (x) => [x, await app(x)] as const)));
+  const e = Object.fromEntries(await Promise.all(Object.entries(ids).filter(([x]) => x !== 'gone').map(async ([x, id]) => [x, await fire(id, 'app_down', 0)] as const)));
+  await pass(0); got();
+  await rig.call('PUT', `/${ids.off}/alerts/app_down`, { on: false });
+  await pg`UPDATE apps SET stopped_at = now() WHERE id = ${ids.stopped!}`;
+  for (const x of ['asleep', 'stopped', 'off']) await over(e[x]!, MIN, x);
+  await over(e.recovered!, MIN);
+  // One that was deleted before anybody heard of its alert leaves nothing.
+  const unheard = await fire(ids.gone!, 'app_down', 0);
+  for (const x of ['deleted', 'gone']) expect((await rig.call('DELETE', `/${ids[x]}`)).status).toBeLessThan(300);
+  expect(await row(unheard)).toBeUndefined();
+  await pg`UPDATE app_alert_events SET notify_at = ${at(MIN)} WHERE id = ${e.deleted!}`; // of now, and these passes are in the past
+  await pass(MIN);
+  await rig.until('the ends', async () => calls.filter((c) => c.event === 'app.alert_resolved').length >= 5);
+  expect(calls.filter((c) => c.event === 'app.alert_resolved').map((c) => [c.data.app_name, c.data.resolution]).sort()).toEqual(['asleep', 'deleted', 'off', 'recovered', 'stopped'].map((x) => [x, x]));
+  await pass(40 * MIN);
+  expect(got()).toEqual(['admin: recovered is up again', 'owner: recovered is up again']);
+  const { pruneAlerts } = await import('./alerts');
+  await pruneAlerts();
+  expect(await row(e.deleted!)).toBeUndefined();
 });

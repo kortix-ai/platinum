@@ -70,10 +70,11 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
 
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
- * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
+ * and where its traces go is no edit of its owner's.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, ...shape } = c;
   return shape;
 };
 
@@ -112,7 +113,7 @@ export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
 };
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
-export class PreviewRefused extends Error { constructor() { super('this app is a preview of a pull request. It follows the pull request and the app it was made from, and cannot be changed by itself'); } }
+export class PreviewRefused extends Error { constructor(why = 'this app is a preview of a pull request. It follows the pull request and the app it was made from, and cannot be changed by itself') { super(why); } }
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
 
 /** A release that is not to be restored: why, and what to do instead. */
@@ -452,7 +453,8 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
   // A soft delete fires no cascade.
-  for (const t of [appRuntime, appAlertEvents, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  for (const t of [appRuntime, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  await (await import('./alertNotify')).endAlerts(appId);
   wake();
 }
 

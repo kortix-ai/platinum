@@ -22,7 +22,7 @@ const refused = (status: number, code = '', more = {}) => Object.assign(new Erro
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
 const at = (tab: AppTab) => <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>;
 /** Mounts it over `search`, which gets each search's parameters. Everything asked for is in `asked`. */
-async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); }, element = null as ReactNode } = {}) {
+async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); }, metrics = (_: URLSearchParams): any => { throw refused(501); }, element = null as ReactNode } = {}) {
   const asked: string[] = [];
   const get = async (path: string) => {
     asked.push(path);
@@ -33,6 +33,7 @@ async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { as
     if (u.pathname.endsWith('/logs/search')) return search(u.searchParams);
     if (u.pathname.endsWith('/logs/summary')) return summary(u.searchParams);
     if (u.pathname.endsWith('/requests')) return requests(u.searchParams);
+    if (u.pathname.endsWith('/metrics')) return metrics(u.searchParams);
     return u.pathname.endsWith('/logs') ? { logs: 'from inside the VM' } : [];
   };
   await mount({ get }, element ?? at(tab), (p) => run({ ...p, asked }));
@@ -81,7 +82,7 @@ test('what each failure asks for next', () => {
 
 test('with a store Observability is there in place of Logs, and the old address still opens it', async () => {
   await observe(() => page([line(1)]), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Variables', 'Settings']);
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Alerts', 'Variables', 'Settings']);
     assert.equal(node.querySelector('.ap-tabs [aria-current]').textContent, 'Observability');
     assert.deepEqual(texts(node), ['line 1']); assert.ok(!asked.some((p) => /\/logs\?/.test(p)), 'the VM is not asked');
   }, { tab: 'logs' });
@@ -91,7 +92,7 @@ test('without a store the page is as it was: the Logs tab, read from the VM, at 
   for (const tab of ['logs', 'observability'] as const) {
     const asked: string[] = [];
     await mount({ get: async (p: string) => { asked.push(p); return p === '/v1/apps/app_1' ? APP : { logs: 'from inside the VM' }; } }, <AppPage route={{ page: 'app', id: 'app_1', tab }} />, async ({ node, text }) => {
-      assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
+      assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Logs', 'Alerts', 'Variables', 'Settings']);
       assert.match(text(), /from inside the VM/); assert.deepEqual(searches(asked), []);
     });
   }
@@ -748,7 +749,7 @@ test('only the logs: no chart is asked for, and the way back is there', async ()
 
 test('a static site has its visitors, and no log', async () => {
   await observe(() => assert.fail('it prints nothing'), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Settings']);
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Alerts', 'Settings']);
     assert.equal(captions(node).length, 4); assert.deepEqual(asked.filter((p) => /logs|requests|metrics/.test(p)), ['/v1/apps/app_1/requests?range=24h']);
   }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App, requests: () => counted([step(1)]) });
 });
@@ -782,7 +783,7 @@ test('visits left out at several times are said together, with each time', async
 
 test('a time that was not counted breaks the line and is marked; it is no drop to zero', async () => {
   const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 };
-  const lines = (node: any) => [...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.querySelector('path').getAttribute('d').match(/M/g)?.length ?? 0);
+  const lines = (node: any) => [...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => [...p.querySelector('g').querySelectorAll('path')].reduce((n: number, l: any) => n + l.getAttribute('d').match(/M/g).length, 0));
   const points = [step(0), step(1), step(2, none), step(3), step(4)];
   await observe(() => page([]), async ({ node }) => { assert.deepEqual([lines(node), node.querySelector('.ap-missing')], [[2, 1, 2, 1], null], 'no visitors are a zero'); }, { requests: () => counted(points) });
   await observe(() => page([]), async ({ node }) => {
@@ -831,7 +832,7 @@ test('over 30 days the moment read out has its day, the last one too', async () 
 test('a static site says when its visitors cannot be read, and asks again', async () => {
   const site = { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App; let old = true;
   await observe(() => assert.fail('it prints nothing'), async ({ node, text, polls }) => {
-    assert.match(text(), /Not available right now\. Trying again/);
+    assert.match(text(), /Requests are not available right now\. Trying again/);
     old = false; await act(async () => polls.pop()!()); assert.equal(captions(node).length, 4);
   }, { app: site, requests: () => { if (old) throw refused(404, 'not_found'); return counted([step(1)]); } });
 });
@@ -955,4 +956,94 @@ test('a release\'s empty search offers no wider one, for it went over all its ti
     await type('Search logs', 'nope'); await wait(350); assert.match(text(), /Search everything kept/);
     await press(/Search everything kept/); assert.equal(node.querySelector('.ob-chip'), null);
   }, release(GONE));
+});
+
+const sample = (i: number, more: any = {}) => ({ t: iso(NOW - i * 60_000), cpu_pct: 20 + i, mem_mb: 512, mem_limit_mb: 2048, vms: 2, disk_used_mb: 3072, disk_limit_mb: 10_240, ...more });
+const used = (points: any[], more: any = {}) => ({ points, mem_limit_mb: 2048, step_s: 60, ...more });
+const resources = (node: any) => [...node.querySelectorAll('.ob-usage figcaption')].map((f: any) => f.textContent);
+
+test('Enter on a sample picks its own time, not all the time until the app was up again', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    const plot = node.querySelector('.ob-usage .ap-plot'); await send(plot, 'keydown', { key: 'Home' }); await send(plot, 'keydown', { key: 'Enter' });
+    const q = searches(asked).at(-1)!; assert.deepEqual([q.get('since'), q.get('until')], [iso(NOW - 40 * 60_000), iso(NOW - 39 * 60_000 - 1)]);
+  }, { metrics: () => used([sample(40), sample(2), sample(1)]) });
+});
+
+test('CPU, memory and disk over the page\'s range, read at the moment the other charts are; Overview has them no more', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked, press, show }) => {
+    assert.deepEqual(resources(node), ['CPU21%Now', 'Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+    await send(node.querySelectorAll('.ob-requests .ap-plot')[1], 'keydown', { key: 'Home' });
+    assert.match(resources(node)[0], /^CPU23%\d\d:\d\d$/);
+    assert.equal(node.querySelectorAll('.ob-usage .ap-mark').length, 3, 'a release is on these too');
+    await act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === '30d').click());
+    assert.ok(asked.includes('/v1/apps/app_1/metrics?range=30d'));
+    const before = asked.length;
+    await show(at('overview'));
+    assert.equal(asked.slice(before).some((p) => p.includes('/metrics')), false); assert.equal(node.querySelector('.ap-chart'), null);
+  }, { requests: () => counted([step(1), step(2), step(3)]), metrics: () => used([sample(3), sample(2), sample(1)]) });
+});
+
+test('the last sample of an app that sleeps is not of now; one with nothing in the range says so; an API that gives no disk has two charts', async () => {
+  await observe(() => page([]), async ({ node }) => { assert.match(resources(node).join('|'), /^CPU50%Last at .*\d\d:\d\d\|Memory512 MiB of 2 GiBLast at .*\d\d:\d\d\|Disk3 GiB of 10 GiBLast at .*\d\d:\d\d$/); }, { metrics: () => used([sample(32), sample(31), sample(30)]) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /No samples in this time\./); }, { metrics: () => used([]) });
+  await observe(() => page([]), async ({ node }) => { assert.equal(resources(node).length, 2); }, { metrics: () => used([sample(2, { disk_used_mb: undefined }), sample(1, { disk_limit_mb: undefined })]) });
+});
+
+test('a gap and what is of now go by the step the API gives; one sample alone is drawn', async () => {
+  const drawn = (node: any) => [...node.querySelector('.ob-usage .ap-plot').querySelectorAll('path')].map((p: any) => [p.getAttribute('class'), p.getAttribute('d').match(/M/g).length]);
+  // Two runs an hour and a half apart, and one sample between them.
+  const runs = [92, 91, 90, 45, 2, 1, 0].map((i) => sample(i * 5));
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual([drawn(node), /Now/.test(resources(node)[0])], [[[null, 2], ['ap-lone', 1]], true]); }, { metrics: () => used(runs, { step_s: 300 }) });
+  // The same samples four minutes old: of now where one comes every five, and not where one comes every minute.
+  for (const [step_s, now] of [[300, true], [60, false]] as const) await observe(() => page([]), async ({ node }) => { assert.deepEqual([drawn(node), /Now/.test(resources(node)[0])], [[['ap-lone', 1]], now]); }, { metrics: () => used([sample(4)], { step_s }) });
+});
+
+test('while the API does not answer, what was read ages: "Now" becomes the time of the last sample, and the chart stays where it was', async () => {
+  const real = Date.now;
+  let down = false;
+  try {
+    await observe(() => page([]), async ({ node, polls, text }) => {
+      const axis = () => node.querySelector('.ob-usage .ap-axis').textContent, was = axis();
+      assert.match(resources(node)[0], /Now$/);
+      down = true; Date.now = () => real() + 20 * 60_000;
+      await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
+      assert.match(resources(node).join('|'), /^CPU21%Last at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d$/); assert.equal(axis(), was); assert.match(text(), /Not available right now/);
+    }, { metrics: () => { if (down) throw refused(503); return used([sample(3), sample(2), sample(1)]); } });
+  } finally { Date.now = real; }
+});
+
+test('a disk that could not be read is asked for again soon, and only then the page says so; what was read before stays', LONG, async () => {
+  const bare = { disk_used_mb: null, disk_limit_mb: null }, off = { disk_unavailable: true };
+  let n = 0;
+  await observe(() => page([]), async ({ node, text, polls }) => {
+    await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
+    assert.equal(n, 2); assert.doesNotMatch(text(), /Disk could not/);
+    await wait(3100); assert.equal(n, 3); assert.match(text(), /Disk could not be read right now/);
+    assert.deepEqual(resources(node).slice(1), ['Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+  }, { metrics: () => (n++ ? used([sample(2, bare), sample(1, bare), sample(0, bare)], off) : used([sample(2), sample(1)])) });
+  n = 0;
+  await observe(() => page([]), async ({ node, text }) => {
+    assert.equal(resources(node).length, 2);
+    await wait(3100); assert.equal(resources(node).length, 3); assert.doesNotMatch(text(), /Disk could not/);
+  }, { metrics: () => (n++ ? used([sample(1)]) : used([sample(1, bare)], off)) });
+  // The newest sample is there before how full the disks are.
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(resources(node).slice(2), ['Disk3 GiB of 10 GiBNow']), { metrics: () => used([sample(2), sample(1), sample(0, bare)]) });
+});
+
+test('an API that knows two ranges is not read as if it had the others', async () => {
+  await observe(() => page([]), async ({ node }) => {
+    assert.equal(resources(node).length, 3);
+    await act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === '7d').click());
+    assert.equal(node.querySelector('.ob-usage'), null);
+  }, { metrics: () => used([sample(2), sample(1)], { step_s: undefined }) });
+});
+
+test('a store that is down leaves CPU and memory of the last hour; of one VM they are shown only by an API that can', async () => {
+  await observe(() => { throw refused(503); }, async ({ node, text }) => { assert.equal(resources(node).length, 3); assert.match(text(), /Requests are not available right now/); },
+    { requests: () => { throw refused(503); }, metrics: () => used([sample(2), sample(1)]) });
+  for (const [knows, charts] of [[true, 3], [false, 0]] as const) await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, asked }) => {
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.ok(asked.includes(`/v1/apps/app_1/metrics?range=1h&vm=${OLD}`)); assert.equal(resources(node).length, charts);
+  }, { metrics: () => used([sample(2), sample(1)], knows ? {} : { step_s: undefined }) });
 });
