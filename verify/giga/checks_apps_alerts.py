@@ -154,7 +154,7 @@ def alert_email(ctx):
 
 @check("apps.alert_webhook", "lifecycle", kind="correctness", cost="heavy", serial=True)
 def alert_webhook(ctx):
-    """A deploy that fails, and the good one after it, reach a webhook that asks for app alerts: one app.alert_fired and one app.alert_resolved, both signed. A webhook for other events gets neither."""
+    """A deploy that fails, and the good one after it, reach a webhook that asks for app alerts: one app.alert_fired and one app.alert_resolved, both signed. When the alert is turned off while it fires, the webhook hears that it is over too, and why. A webhook for other events gets neither."""
     with apps_on(ctx) as apps, Undo(ctx) as undo:
         rcv, secret, tag = Receiver(ctx), hide("giga-" + secrets.token_hex(16)), ctx.run_id
         new_webhook(ctx, undo, rcv.at(f"alerts/{tag}"), ["app.alert_fired", "app.alert_resolved"], secret)
@@ -178,6 +178,13 @@ def alert_webhook(ctx):
             raise Fail(f"release {bad} failed and {good} went live; the webhook got {said}")
         if len({envelope(r)["data"]["alert_id"] for r in calls}) != 1 or not all(sig_ok(r, secret) for r in calls):
             raise Fail("the two calls name two alerts, or one is not signed with the webhook's secret")
+        bad = _failed_deploy(apps, aid, ctx, 2)
+        _until("the third call", lambda: len(got("alerts")) >= 3, 90, 1)
+        apps.call("PUT", f"/{aid}/alerts/deploy_failed", {"on": False})
+        _until("the fourth call", lambda: len(got("alerts")) >= 4, 90, 1)
+        ends = [(d["ref"], d["resolution"]) for d in (envelope(r)["data"] for r in got("alerts")[2:])]
+        if ends != [(bad, None), (bad, "off")]:
+            raise Fail(f"release {bad} failed and the alert was turned off; the webhook got {ends}")
         if got("other"):
             raise Fail("a webhook for template events got an alert")
 

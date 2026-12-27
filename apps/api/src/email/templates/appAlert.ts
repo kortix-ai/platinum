@@ -17,6 +17,8 @@ export type AppAlertEmailProps = {
   resolvedAt: Date | null;
   /** How many alerts like it, in the last day, were not mailed. */
   untold: number;
+  /** The app has a release that is live. Not while its first deploys fail. */
+  serves: boolean;
   url: string;
   recipientEmail: string;
 };
@@ -25,22 +27,26 @@ const RED = { color: '#ef4444', tint: '#321719', glyph: '▲' }, GREEN = { color
 const at = (d: Date) => d.toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) + ' UTC';
 const took = (ms: number) => { const m = Math.max(1, Math.round(ms / 60_000)), h = Math.floor(m / 60); return h ? `${h} h ${m % 60} min` : `${m} min`; };
 
-function level(p: AppAlertEmailProps, over: Date | null) {
+type Says = { subject: string; figure: string; label: string; body: [string, string]; cta: string };
+function level(p: AppAlertEmailProps, over: Date | null): Says {
   const what = p.kind === 'cpu' ? 'CPU' : 'disk', label = p.kind === 'cpu' ? 'of its cpu' : 'of its disk';
   const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : 'the disk of its fullest VM';
-  return over
-    ? { subject: `${p.app} is back under its ${what} limit`, figure: `< ${p.limit}%`, label, body: ['', ` uses less than ${p.limit}% of ${whose} again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
+  return over // Not under which: its owner may have raised it since.
+    ? { subject: `${p.app} is back under its ${what} limit`, figure: 'OK', label: what.toLowerCase(), body: ['', ` is back under the limit for ${whose}, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
     : { subject: `${p.app} uses ${p.value}% of its ${what}`, figure: `${p.value}%`, label, body: ['', ` uses ${p.value}% of ${whose}, and its limit is ${p.limit}%. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
 }
 
 export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; html: string; text: string } {
   const over = p.step === 'resolved' && p.resolvedAt ? p.resolvedAt : null;
-  const says = p.kind === 'deploy_failed'
-    ? { subject: `A deploy of ${p.app} failed`, figure: 'Failed', label: 'deploy', body: ['A deploy of ', ` failed on ${at(p.firedAt)}. What was live before it still is.`], cta: 'See the deploy' }
-    : p.kind !== 'app_down' ? level(p, over)
-    : over
+  const texts: Record<AppAlertKind, () => Says> = {
+    deploy_failed: () => ({ subject: `A deploy of ${p.app} failed`, figure: 'Failed', label: 'deploy', body: ['A deploy of ', ` failed on ${at(p.firedAt)}. ${p.serves ? 'What was live before it still is.' : 'The app has no live release yet.'}`], cta: 'See the deploy' }),
+    app_down: () => (over
       ? { subject: `${p.app} is up again`, figure: 'Up', label: 'app', body: ['', ` answers its health check again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
-      : { subject: `${p.app} is down`, figure: 'Down', label: 'app', body: ['', ` does not answer its health check. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
+      : { subject: `${p.app} is down`, figure: 'Down', label: 'app', body: ['', ` does not answer its health check. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' }),
+    cpu: () => level(p, over), disk: () => level(p, over),
+  };
+  if (!Object.hasOwn(texts, p.kind)) throw new Error(`no mail is written for the alert "${p.kind}"`);
+  const says = texts[p.kind]();
   const why = !over && p.detail ? `What we saw: ${p.detail}` : '';
   const more = p.untold ? `${p.untold} more like it in the last day ${p.untold === 1 ? 'was' : 'were'} not mailed: at most one goes out in 30 minutes.` : '';
   const html = renderFrame({
@@ -48,7 +54,7 @@ export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; h
     preview: why || `${p.app}${says.body[1]}`,
     hero: { ...(over ? GREEN : RED), figure: says.figure, label: says.label },
     heading: says.subject,
-    body: para(`${says.body[0]}${strong(esc(p.app))}${esc(says.body[1]!)}`) + (why && para(esc(why))) + (more && note(esc(more))),
+    body: para(`${says.body[0]}${strong(esc(p.app))}${esc(says.body[1])}`) + (why && para(esc(why))) + (more && note(esc(more))),
     cta: { label: says.cta, url: p.url },
     footer: `Sent to ${esc(p.recipientEmail)} because you're an owner or admin of this organization. Each app's settings say what it alerts about.`,
   });

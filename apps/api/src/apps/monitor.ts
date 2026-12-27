@@ -122,6 +122,10 @@ export const backoffMs = (done: number): number => Math.min(HEALTH.maxBackoffMs,
 const DOWN = ['stopped', 'archived', 'failed-start'];
 /** On its way to another state. */
 const MOVING = ['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'];
+/** It does not run and nothing is bringing it up: stopped, or gone. */
+export const isDown = (state: string | null) => state === null || (state !== 'running' && !MOVING.includes(state));
+/** The app was not asked, so a bad answer from before does not go on. One waiting for a cold restart keeps it: visitors go by it (well). */
+const notAsked = (v: Vm) => (v.restart === 'cold' ? {} : { unhealthySince: null });
 
 /** Looks at VMs under way, over all apps: each is a probe and a few queries. */
 let looking = 0;
@@ -175,7 +179,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
     const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!ok && (await on.vmState(id)).state !== 'running') return;
-    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now }); return; }
+    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
     if (ok) {
       const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
@@ -197,7 +201,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], now
     return;
   }
   if (MOVING.includes(vm.state)) {
-    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now });
+    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...notAsked(rt) });
     return;
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
