@@ -426,6 +426,8 @@ grep -q 'func scopeBusPrewarmEnabled() bool { return os.Getenv("PT_SCOPE_BUS_PRE
   || fail "chscope_native_warm.go no longer reads PT_SCOPE_BUS_PREWARM as on at exactly 1"
 grep -q 'strconv.Atoi(strings.TrimSpace(os.Getenv("PT_CH_PREFAULT_THREADS")))' "$HA/prefault_threads.go" \
   || fail "prefault_threads.go no longer reads PT_CH_PREFAULT_THREADS as an integer; re-check the allowed values"
+grep -qE 'prefaultThreadsMax *= *8' "$HA/prefault_threads.go" \
+  || fail "prefault_threads.go's thread cap is no longer 8; re-check PT_CH_PREFAULT_THREADS's allowed range (0..8)"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────
