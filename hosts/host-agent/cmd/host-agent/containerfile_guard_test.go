@@ -609,7 +609,7 @@ func TestBuildGuardObserveBuildsAndLogsOneLine(t *testing.T) {
 	buf := captureGuardLog(t)
 	got, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, df)
 	done()
-	if err != nil || len(got) < 2 || got[len(got)-2] != "-f" || got[len(got)-1] != df {
+	if err != nil || len(got) < 2 || got[len(got)-2] != "-f" || got[len(got)-1] != scopedCopy(t, got, df, testCacheScope) {
 		t.Fatalf("observe: argv %q err %v; want the build to go ahead on %s", got, err, df)
 	}
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")

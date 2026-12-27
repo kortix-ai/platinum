@@ -119,8 +119,9 @@ func buildWorkDir(pattern string) (string, error) {
 // heredocs are expanded, so this is where a Containerfile buildah would
 // mishandle is refused (guardContainerfile in containerfile_guard.go; under
 // PT_BUILD_GUARD=observe it is only logged), before anything is chowned or
-// run. The argv ends in `-f containerfile`, the file just checked: callers do
-// not pass their own -f, so podman builds nothing the guard has not read.
+// run. The argv ends in `-f <file>`, a copy of the file just checked with the
+// scope's lines (build_step_scope.go): callers do not pass their own -f, so podman
+// builds nothing the guard has not read.
 //
 // A file with cache mounts then claims its scope (claimBuildCache, waiting for
 // a running build of the same org whose cache ids nest with its own) and has
@@ -134,7 +135,11 @@ func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv
 		return nil, done, err
 	}
 	scope := resolveBuildCacheScope(cacheScope, templateID)
-	file := []string{"-f", containerfile}
+	scoped, src, err := scopedContainerfile(ctxDir, containerfile, scope)
+	if err != nil {
+		return nil, done, fmt.Errorf("build cache scope: %w", err)
+	}
+	file := []string{"-f", scoped}
 	rootless := buildRootless()
 	if !rootless {
 		tmp, err := rootfulBuildCacheDir(scope)
@@ -142,6 +147,9 @@ func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv
 			return nil, done, fmt.Errorf("build cache dir: %w", err)
 		}
 		argv = append([]string{"env", "TMPDIR=" + tmp, "podman", "build", "--network=host"}, podmanCgroupParentArgs()...)
+		if !stepsAreScoped(src, []string{"podman"}) {
+			argv = append(argv, "--no-cache")
+		}
 		argv = append(argv, file...)
 	} else {
 		launcher, err := rootlessLauncher()
@@ -160,7 +168,11 @@ func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv
 		}
 		// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
 		argv = append(argv, "--cache-scope", scope)
-		argv = append(append(argv, "build", "--network=host"), file...)
+		argv = append(argv, "build", "--network=host")
+		if !stepsAreScoped(src, []string{"bash", launcher}) {
+			argv = append(argv, "--no-cache")
+		}
+		argv = append(argv, file...)
 	}
 	if !scan.cacheMounts {
 		return argv, done, nil
