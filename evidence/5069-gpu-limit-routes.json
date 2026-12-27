@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-limit-routes",
   "pr": 5069,
-  "commit": "83ef64c2476ae5380a9aebe9c046e7dc910dfb04",
+  "commit": "049efcef2e2df6983889f0e930832f4030c2d9b8",
   "claim": "Of six creates at once for an organization's last GPU, one is admitted and five answer 429; before, all six were admitted. A create without GPUs sends the same 18 SQL statements.",
   "metrics": [
     {
@@ -28,10 +28,10 @@
     {
       "id": "verify/giga/checks_gpu_limits.py::gpu.org_limit_enforced",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced (a local API server, no host agent; run 20261226T235710-18c7f1)",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced (a local API server, no host agent; run 20261227T001853-e5a310)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Same check against the server at 9aaaf7738: 3 GPUs with a limit of 2 answer HTTP 503 no capacity, want 429 pool_exceeded for gpus (run 20261226T235709-eb9294)."
+      "without_change": "Same check against the server at 9aaaf7738: 3 GPUs with a limit of 2 answer HTTP 503 no capacity, want 429 pool_exceeded for gpus (run 20261227T001850-15da9e)."
     },
     {
       "id": "apps/api/src/api/sandboxes.gpuLimit.int.test.ts",
@@ -39,13 +39,13 @@
       "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 17) bun test src/api/sandboxes.gpuLimit.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the routes as at the base, 14 of 16 fail. With only the lock taken out, 4 of 16 fail: two races of creates, the doubled Idempotency-Key and the race of two restores. With a failed-start sandbox's open boot command left out of the count, 3 of 16 fail: a create is admitted (201, not 429) while the host can still report that sandbox running."
+      "without_change": "With the routes and the reconciler as at the base, 24 of 28 fail. With the previous version of this change, 10 of 28 fail: a resize and a start held up past their claim boot a third GPU (limit 2), an archived sandbox boots after its GPU was given away, and a boot that a lost host never answered is counted for good."
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "83ef64c2476ae5380a9aebe9c046e7dc910dfb04",
+      "commit": "049efcef2e2df6983889f0e930832f4030c2d9b8",
       "result": "pass",
       "detail": "gpu.org_limit_enforced passed on a local API server of this commit and failed on its base's. The organization had GPU access, so the check saw the 429 itself.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_enforced"
