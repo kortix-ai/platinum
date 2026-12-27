@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -528,9 +529,9 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 						return false
 					}
 					d.rig.adopt = func() { t.Cleanup(monoclock.Advance(slow)) }
-					asked := false
+					var asked atomic.Bool
 					swapGuest(t, sbx, func([]volSwapReq) []string {
-						if asked = true; !answers {
+						if asked.Store(true); !answers {
 							return nil
 						}
 						return []string{"KEPT"}
@@ -544,8 +545,8 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 					} else if _, msg := d.rig.run(); msg != "" {
 						err = errors.New(msg)
 					}
-					if (err == nil) != answers || asked != wantAsked {
-						t.Errorf("asked: %v, want %v; %v", asked, wantAsked, err)
+					if (err == nil) != answers || asked.Load() != wantAsked {
+						t.Errorf("asked: %v, want %v; %v", asked.Load(), wantAsked, err)
 					}
 					if took := time.Since(t0); took > 3*time.Second {
 						t.Errorf("took %s", took)

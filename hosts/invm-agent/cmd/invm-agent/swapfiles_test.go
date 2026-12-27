@@ -676,36 +676,41 @@ func TestSwapFilesNames(t *testing.T) {
 }
 
 // The last a program that watches the directory hears of a file put in place
-// is that it came.
+// is that it came, and of one removed that it went.
 func TestSwapFilesTellsAWatcherTheFileCame(t *testing.T) {
 	g := newGapGuest(t)
-	s := g.change("old", false)
 	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK)
 	if err != nil {
 		t.Skip(err)
 	}
 	defer unix.Close(fd)
-	if _, err := unix.InotifyAddWatch(fd, g.dir, unix.IN_MOVE|unix.IN_CREATE|unix.IN_DELETE); err != nil {
-		t.Fatal(err)
-	}
-	if said := g.swap(s); !strings.HasPrefix(said, "OK ") {
-		t.Fatal(said)
-	}
-	buf := make([]byte, 4096)
-	n, err := unix.Read(fd, buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var last uint32
-	for b := buf[:n]; len(b) >= unix.SizeofInotifyEvent; {
-		mask, size := binary.NativeEndian.Uint32(b[4:]), unix.SizeofInotifyEvent+int(binary.NativeEndian.Uint32(b[12:]))
-		if strings.TrimRight(string(b[unix.SizeofInotifyEvent:size]), "\x00") == "f.txt" {
-			last = mask
+	for _, del := range []bool{false, true} {
+		s, want := g.change("old", del), uint32(unix.IN_MOVED_TO)
+		if del {
+			want = unix.IN_MOVED_FROM
 		}
-		b = b[size:]
-	}
-	if last != unix.IN_MOVED_TO {
-		t.Errorf("last event of the file is %#x, want IN_MOVED_TO", last)
+		if _, err := unix.InotifyAddWatch(fd, g.dir, unix.IN_MOVE|unix.IN_CREATE|unix.IN_DELETE); err != nil {
+			t.Fatal(err)
+		}
+		if said := g.swap(s); said != "DEL" && !strings.HasPrefix(said, "OK ") {
+			t.Fatal(said)
+		}
+		buf := make([]byte, 4096)
+		n, err := unix.Read(fd, buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var last uint32
+		for b := buf[:n]; len(b) >= unix.SizeofInotifyEvent; {
+			mask, size := binary.NativeEndian.Uint32(b[4:]), unix.SizeofInotifyEvent+int(binary.NativeEndian.Uint32(b[12:]))
+			if strings.TrimRight(string(b[unix.SizeofInotifyEvent:size]), "\x00") == "f.txt" {
+				last = mask
+			}
+			b = b[size:]
+		}
+		if last != want {
+			t.Errorf("removal %v: the last event of the file is %#x, want %#x", del, last, want)
+		}
 	}
 }
 

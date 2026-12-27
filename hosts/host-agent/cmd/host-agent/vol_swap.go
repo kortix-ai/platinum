@@ -42,7 +42,8 @@ type volHeld struct {
 	unsure atomic.Bool
 }
 
-// begin notes a hold of d that was granted at at, extend that it was renewed.
+// begin notes a hold of d whose answer came at at: it counts from a moment
+// before (vold's HoldFor), which volSwapAfter covers. extend: it was renewed.
 func (h *volHeld) begin(at int64, d time.Duration) {
 	h.unsure.Store(false)
 	h.extend(at, d)
