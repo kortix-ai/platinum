@@ -1,6 +1,6 @@
 // Dev tools fake data for the Observability page: what the store would have kept of a mock app (devtools-apps.ts).
 // LOCAL ONLY, like the rest. Every line and number is computed from its time, so a read answers the same twice, and
-// nothing is kept here. The bodies follow the API's contract for /v1/apps/:id/logs/search.
+// nothing is kept here. The bodies follow the API's contract for /v1/apps/:id/logs.
 
 /** A mock answer with a status of its own (devtools.tsx turns it into the response). */
 export class MockReply { constructor(readonly status: number, readonly body: any) {} }
@@ -9,6 +9,8 @@ export type Observed = {
   slug: string; port: number; unhealthy: boolean; asleepSince: number | null;
   /** The two ways a read can go wrong: the organization is over its limit, or the store does not answer. */
   saved?: 'capped' | 'down';
+  /** It has secrets, so a search by text is not counted. */
+  secrets: boolean;
   vms: Array<{ id: string; release: number; from: number; to: number | null }>;
 };
 type Line = { id: string; t: number; level: string; source: 'app' | 'platform'; text: string; vm: string; release: number; trace: string | null };
@@ -57,9 +59,31 @@ function* matching(o: Observed, q: URLSearchParams, from: number, to: number, no
 const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
 const shown = (l: Line) => ({ ...l, t: iso(l.t), cut: 0 });
 
+/** Seconds a bucket can last. */
+const STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 14_400, 21_600, 43_200, 86_400];
+export function logSummary(o: Observed, q: URLSearchParams, now: number): any {
+  if (o.saved === 'down') return down();
+  const until = Math.min(now, Date.parse(q.get('until') ?? iso(now))), since = Math.max(Date.parse(q.get('since')!), Math.floor(now / DAY - 7) * DAY);
+  const first = (step: number) => Math.floor(since / step) * step, step = STEPS.map((s) => s * S).find((s) => (until - first(s)) / s < 48)!;
+  const buckets = new Map<number, any>(), vms = new Map<string, any>();
+  for (let t = first(step); t <= until; t += step) buckets.set(t, { t: iso(t), info: 0, warn: 0, error: 0 });
+  let total = 0;
+  const none = o.secrets && q.get('q') ? 'A search by text is not counted for an app that has secrets, as the count could tell what was taken out of its lines.' : null;
+  const of = new URLSearchParams(q); if (none) of.delete('q');
+  for (const l of matching(o, of, since, until, now)) {
+    buckets.get(Math.floor(l.t / step) * step)[l.level]++; total++;
+    vms.set(l.vm, { id: l.vm, release: l.release, last_at: iso(l.t) });
+  }
+  return { step_s: step / S, not_counted: none, buckets: none ? [] : [...buckets.values()], total: none ? null : total, missing: [], vms: [...vms.values()].slice(-50) };
+}
+
 /** It looks back a day at a time, so a search for something rare stops on the way, as the real one does. */
 export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   if (o.saved === 'down') return down();
+  if (q.get('tail')) {
+    const at = Number(q.get('tail')), skipped = at < now - 30 * S;
+    return { lines: skipped ? [] : [...matching(o, q, at - 10 * S, now, now)].sort((a, b) => a.t - b.t).map(shown), tail: String(now), more: false, skipped };
+  }
   const limit = Number(q.get('limit') ?? 200), cursor = q.get('cursor');
   const [since, until, last] = cursor ? JSON.parse(atob(cursor)) as [number, number, string | null] : [Date.parse(q.get('since') ?? iso(now - HOUR)), Date.parse(q.get('until') ?? iso(now + S)), null];
   const start = Math.max(since, now - KEPT), look = Math.max(start, until - DAY);
@@ -68,7 +92,7 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   const lines = found.slice(0, limit), end = lines[lines.length - 1], full = found.length > limit;
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
-    searched_to: iso(full ? end.t : look), tail: null, kept_since: iso(now - KEPT),
+    searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
     capped: o.saved === 'capped' ? { since: iso(now - 25 * MIN), until: null, bytes: 3_412_000_000 } : null,
   };
 }

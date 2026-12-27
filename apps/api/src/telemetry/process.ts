@@ -9,7 +9,8 @@
 // safe. A batch may reach the store twice; it carries the same token and its rows the same identity both times.
 //
 // Nothing here is needed by an app, a deploy or a control plane, and nothing of theirs waits for it.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dlopen } from 'bun:ffi';
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
@@ -18,8 +19,8 @@ import { Books } from './books';
 import { StoreError, insert } from './http';
 import { BATCH_BYTES, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
-import { STORED_TABLE } from './selfTest';
-import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool } from './spool';
+import { STORED_TABLE, STORE_ORG } from './selfTest';
+import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
 
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 const KINDS = Object.keys(TABLES) as Kind[];
@@ -90,14 +91,29 @@ type Unread = { from: number; to: number; rows: number; one: { org: string; app:
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
 const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
 
-/** Throws when another process answers on the socket. Ask it before openTelemetry(), which takes the directory as its own. */
-export async function alone(socket: string): Promise<void> {
-  if (existsSync(socket) && await fetch('http://telemetry/v1/status', { unix: socket, signal: AbortSignal.timeout(2_000) } as RequestInit).then((r) => r.ok, () => false)) throw new Error('another telemetry process answers on this socket');
+/** Which rows of a call are taken out of the day's allowance as one, by their places: of spans those of one trace, as a
+ *  request without its steps, or steps without their request, would say something else than what happened. */
+function* together(kind: Kind, rows: readonly RowOf[Kind][]): Iterable<number[]> {
+  if (kind !== 'spans') { for (let i = 0; i < rows.length; i++) yield [i]; return; }
+  const traces = new Map<string, number[]>();
+  (rows as readonly RowOf['spans'][]).forEach((r, i) => { const key = `${r.app_id}\t${r.trace_id}`, t = traces.get(key); if (t) t.push(i); else traces.set(key, [i]); });
+  yield* traces.values();
+}
+
+/** Takes a directory for this process alone, until what it returns is called or the process ends, however it does: the
+ *  kernel keeps the lock, not a file. Throws when another has it. */
+function lock(dir: string): () => void {
+  const { symbols } = dlopen(process.platform === 'darwin' ? 'libc.dylib' : 'libc.so.6', { flock: { args: ['i32', 'i32'], returns: 'i32' } });
+  const fd = openSync(dir, 'r');
+  // LOCK_EX | LOCK_NB
+  if (symbols.flock(fd, 2 | 4)) { closeSync(fd); throw new Error(`another telemetry process has ${dir}`); }
+  return () => closeSync(fd);
 }
 
 export async function openTelemetry(o: Options) {
   const stateDir = join(o.dir, 'state');
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const unlock = lock(o.dir);
   // This box, for as long as its disk lives, and this process on it.
   const boxFile = Bun.file(join(stateDir, 'box')), known = await boxFile.exists() ? (await boxFile.text()).trim() : '';
   const box = known || crypto.randomUUID().slice(0, 12).replace('-', '');
@@ -119,7 +135,7 @@ export async function openTelemetry(o: Options) {
   // A process that did not stop in order may have left rows out and not written it down.
   if (known && !books.whole) lost('usage');
   const spool = new Spool({
-    dir: join(o.dir, 'spool'), limits: o.limits, free: o.free, found: (s, head) => books.found(s, head), dropped: (head, lane, why) => gone(head, lane, why),
+    dir: join(o.dir, 'spool'), limits: o.limits, free: o.free, spare: (s) => s.id <= books.saved, found: (s, head) => books.found(s, head), dropped: (head, lane, why) => gone(head, lane, why),
   });
   await books.save().catch(() => {});
 
@@ -165,6 +181,26 @@ export async function openTelemetry(o: Options) {
     return taken;
   }
 
+  /**
+   * As ship(), for rows of one app and a caller that has someone waiting: resolves as soon as they are in a batch, before
+   * that is on the disk. A crash in that second loses them. The caller keeps nothing, so what there is no room for on the
+   * disk, now or then, is counted here as gone. While the process starts or stops, or has no memory for them at the
+   * moment, they are not taken and still the caller's, to bring again.
+   */
+  async function accept<K extends Kind>(kind: K, rows: readonly RowOf[K][]): Promise<number> {
+    if (ending) throw new Refused('stopping');
+    const none = (e: unknown) => {
+      if (!(e instanceof Refused)) return;
+      lost(kind); droppedRows += rows.length;
+      say(kind, rows[0]!.org_id, rows[0]!.app_id, 'refused', rows.length, 0);
+    };
+    try {
+      const { taken, safe } = await take(kind, rows);
+      safe.catch(none);
+      return taken;
+    } catch (e) { if (!passes(e)) none(e); throw e; }
+  }
+
   const linger = (lane: Lane) => (ending ? 0 : (o.lingerMs ?? LINGER_MS) * (failing(lane) ? LINGER_DOWN : 1));
 
   /** Puts rows in a batch. `safe` settles when that is on the disk, or is not kept. `own`: rows this process makes itself.
@@ -191,26 +227,32 @@ export async function openTelemetry(o: Options) {
       let bytes = 0;
       /** What is left out: told once the rest is safe, because a caller who is refused brings it all again. */
       const over = new Map<string, Parameters<typeof say>>();
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i]!;
-        if (!isId(r.org_id) || !isId(r.app_id)) { badRows++; lost(kind); continue; }
-        // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
-        if (!memory(bytes + noteBytes + MiB)) throw new Refused('memory');
-        const line = JSON.stringify(stamped && !(r as any).writer ? { ...r, writer, flush, row: i } : r);
-        const size = Buffer.byteLength(line) + 1;
-        const limit = own ? null : message && spool.orgFull(lane, r.org_id) ? 'spool_full' : books.take(kind, r.org_id, r.app_id, size);
+      for (const of of together(kind, rows)) {
+        const made: string[] = [], r = rows[of[0]!]!;
+        let size = 0;
+        for (const i of of) {
+          const row = rows[i]!;
+          if (!isId(row.org_id) || !isId(row.app_id)) { badRows++; lost(kind); continue; }
+          // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
+          if (!memory(bytes + size + noteBytes + MiB)) throw new Refused('memory');
+          const line = JSON.stringify(stamped && !(row as any).writer ? { ...row, writer, flush, row: i } : row);
+          made.push(line); size += Buffer.byteLength(line) + 1;
+        }
+        if (!made.length) continue;
+        const limit = own ? null : message && spool.orgFull(lane, r.org_id) ? 'spool_full' : books.take(kind, r.org_id, r.app_id, size, made.length);
         if (limit) {
           // What says that rows were left out is not left out itself: it is added up, by the minute it is about.
-          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: 1, bytes: size };
+          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: made.length, bytes: size };
           const minute = Date.parse((r as RowOf['requests']).minute) || since;
           const key = `${r.org_id}\t${r.app_id}\t${u.signal}\t${u.reason}\t${minute}`, was = over.get(key);
           if (was) { was[4] += u.rows; was[5] += u.bytes; } else over.set(key, [u.signal, r.org_id, r.app_id, u.reason, u.rows, u.bytes, minute]);
           continue;
         }
-        lines.push(line); bytes += size;
+        for (const line of made) lines.push(line);
+        bytes += size;
         if (own) continue;
         const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
-        if (c) { c.rows++; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: 1, bytes: size });
+        if (c) { c.rows += made.length; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: made.length, bytes: size });
         if (bytes > SHIP_BYTES) throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`);
       }
       const tellOver = () => { for (const x of over.values()) say(...x); };
@@ -320,18 +362,22 @@ export async function openTelemetry(o: Options) {
   }
 
   /** Segments that are done with, and what is told once their file is gone. Not before: a crash in between would send it and
-   *  tell it again, and the crash itself is a mark. A file that cannot be deleted is tried again, and only that. */
+   *  tell it again, and the crash itself is a mark. They stay `sending`, so nothing else is done with them. */
   const settled = new Map<Segment, { head: Head | null; tell: () => void }>();
-  async function finish(s: Segment, head: Head | null, tell: () => void): Promise<void> {
-    settled.set(s, { head, tell });
-    await spool.remove(s, head);
-    settled.delete(s);
-    tell();
+  function finish(s: Segment, head: Head | null, tell: () => void): Promise<void> { settled.set(s, { head, tell }); return sweep([s]); }
+  /** Deletes their files, once the books on the disk say what the control planes were told of them: at once, or after the
+   *  next save. One that cannot be deleted is tried again after each. */
+  async function sweep(of: Iterable<Segment> = settled.keys()): Promise<void> {
+    let stuck: unknown;
+    for (const s of of) if (s.id <= books.saved) {
+      const { head, tell } = settled.get(s)!;
+      try { await spool.remove(s, head); } catch (e: any) { stuck = e?.code ?? e; continue; }
+      if (settled.delete(s)) tell();
+    }
+    if (stuck) console.warn(`[telemetry] what is stored cannot be deleted from the spool (${stuck}), and counts until it is`);
   }
 
   async function store(s: Segment): Promise<void> {
-    const was = settled.get(s);
-    if (was) return finish(s, was.head, was.tell);
     const head = spool.head(s);
     if (!head || !await spool.whole(s, head)) return finish(s, head, () => gone(head, s.lane, 'damaged', s.rows));
     let unread: Unread[] = [];
@@ -354,23 +400,22 @@ export async function openTelemetry(o: Options) {
     while (!stopping) {
       const list = spool.waiting(lane), s = list.find((x) => !x.sending && x.refused < REFUSED_MAX) ?? list.find((x) => !x.sending);
       if (!s) { await pause(lane, 'idle', 60_000); continue; }
+      // Its turn, also while it waits for the pace.
+      s.sending = true;
       const now = performance.now(), at = Math.max(now, nextInsert);
       nextInsert = at + (o.paceMs ?? 250);
       if (at > now) await Bun.sleep(at - now);
       if (stopping) return;
-      s.sending = true;
       try {
         await store(s);
-        if (me.said !== 'nothing') console.log(`[telemetry] the store takes ${lane} again; ${spool.waiting(lane).length} batches wait`);
+        if (me.said !== 'nothing') console.log(`[telemetry] the store takes ${lane} again; ${list.filter((x) => !x.sending).length} batches wait`);
         Object.assign(me, { failures: 0, since: 0, error: null, said: 'nothing' });
         for (const x of list) if (x.kind === s.kind && x.refused >= REFUSED_MAX) { x.refused = REFUSED_MAX - 1; x.last = true; }
       } catch (e: any) {
         s.sending = false;
         const why = e instanceof StoreError ? e.message : `what waits for it here failed (${e?.name ?? 'error'})`;
-        // Only its file is left: the others go first, and it is tried again after each.
-        if (settled.has(s)) { s.refused = REFUSED_MAX; s.last = false; }
-        else if (e instanceof StoreError && !refusal(e)) s.last = false;
-        else if (++s.refused >= REFUSED_MAX && s.last) { giveUp(s, why); continue; }
+        if (e instanceof StoreError && !refusal(e)) s.last = false;
+        else if (++s.refused >= REFUSED_MAX && s.last) { await giveUp(s, why); continue; }
         me.failures++; me.since ||= Date.now(); me.error = why;
         report(lane);
         await pause(lane, 'waits', Math.min(10_000, (o.backoffMs ?? 1_000) * 2 ** Math.min(me.failures - 1, 6)));
@@ -378,14 +423,13 @@ export async function openTelemetry(o: Options) {
     }
   }
 
-  /** The next round deletes it. */
-  function giveUp(s: Segment, why: string): void {
+  function giveUp(s: Segment, why: string): Promise<void> {
     const head = spool.head(s);
-    s.refused = 0;
-    settled.set(s, { head, tell: () => {
+    s.sending = true;
+    return finish(s, head, () => {
       gone(head, s.lane, 'refused', s.rows);
       capabilityLost('telemetry.batch', `one batch of ${s.kind} failed ${REFUSED_MAX} times, and again after another was stored; its ${s.rows} rows were dropped and counted. ${why}.`, {}, 'warning');
-    } });
+    });
   }
 
   function report(lane: Lane): void {
@@ -494,7 +538,7 @@ export async function openTelemetry(o: Options) {
     if (spool.lowDisk && !lowSaid) capabilityLost('telemetry.disk', 'less than 5 GiB is free on the disk of this control-plane box: saved logs and counters of apps may not take more of it, so what the telemetry store does not take at once is refused or dropped, and counted.', {}, 'warning');
     lowSaid = spool.lowDisk;
     rollCall();
-    const marks = KINDS.map((signal) => ({ writer: box, signal, until: storedUntil(signal), lost_at: lostAt[signal] })).filter((m) => m.until);
+    const marks = KINDS.map((signal) => ({ org_id: STORE_ORG, writer: box, signal, until: storedUntil(signal), lost_at: lostAt[signal] })).filter((m) => m.until);
     if (!marks.length) return;
     await insert(o.writeUrl, `INSERT INTO ${STORED_TABLE} FORMAT JSONEachRow`, {
       body: marks.map((m) => JSON.stringify({ ...m, until: iso(m.until), lost_at: iso(m.lost_at) ?? '1970-01-01T00:00:00Z' })).join('\n'),
@@ -539,7 +583,7 @@ export async function openTelemetry(o: Options) {
   void others().catch((e) => { if (!books.known) console.warn(`[telemetry] what apps used today is not known yet (${e?.message ?? e}); nothing is taken until it is`); });
   every(5 * 60_000, others);
   every(5_000, async function firstUse() { if (!books.known) await others(); });
-  every(o.saveMs ?? 5_000, async function save() { await books.save(); });
+  every(o.saveMs ?? 5_000, async function save() { await books.save(); await sweep(); });
   every(o.tellMs ?? TELL_MS, async function usage() { await tell(); });
   every(o.markMs ?? 15_000, mark);
 
@@ -547,7 +591,7 @@ export async function openTelemetry(o: Options) {
   let lanes: Promise<unknown> = Promise.resolve();
   /** Starts sending what waits and answering the control planes. */
   async function listen(socket: string): Promise<void> {
-    await alone(socket);
+    // One that a crash left: the directory is this process's own.
     rmSync(socket, { force: true });
     lanes = Promise.all(LANES.map(run));
     server = Bun.serve({
@@ -571,6 +615,8 @@ export async function openTelemetry(o: Options) {
       for (const l of LANES) { out[l].idle?.(); out[l].waits?.(); }
       // A store that is slow to answer is not waited for: the batch goes again, under the same token.
       await Promise.race([lanes, Bun.sleep(ms / 2)]);
+      await books.save();
+      await sweep();
       await books.save(true);
       return true;
     };
@@ -578,7 +624,9 @@ export async function openTelemetry(o: Options) {
     if (!done) console.warn('[telemetry] this process did not stop in order; the time is marked as not whole when it is back');
     stopping = true;
     await Promise.race([server?.stop(true), Bun.sleep(500)]);
+    // Not in order: something may still write, so it goes with the process.
+    if (done) unlock();
   }
 
-  return { ship, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, accept, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }

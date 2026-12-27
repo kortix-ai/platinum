@@ -41,6 +41,11 @@ storeTest('a second run, and two at once, change nothing', async () => {
   expect(await versions()).toEqual([0, ...schemaFiles().map((f) => f.version)]);
 });
 
+storeTest('the read login sees what the files make and nothing else, so a release without the newest of them proves the store too', async () => {
+  const seen = (await statement(store.readUrl, `SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name FORMAT TSVRaw`, { timeoutMs: 5_000 })).trim().split('\n');
+  expect(seen).toEqual([...schemaFiles().flatMap((f) => f.tables), 'schema_version'].sort());
+});
+
 storeTest('two first runs at once make one store', async () => {
   const other = await testStore();
   try {

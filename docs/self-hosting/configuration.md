@@ -11,7 +11,7 @@ The control plane reads its settings from `infra/compose/.env`. `setup.sh` write
 Edit `.env`, or run `setup.sh` again with the flag. Then recreate the containers:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose up -d
 ```
 

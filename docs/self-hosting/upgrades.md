@@ -11,7 +11,7 @@ An upgrade pulls new images for the control plane and runs the new migrations. T
 Take a database dump before every upgrade. A migration cannot be undone, so the dump is the only way back.
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose exec -T postgres pg_dump -U platinum -Fc platinum > platinum-$(date +%F).dump
 cp .env env-$(date +%F).backup
 ```
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compo
   | bash -s -- --version X.Y.Z
 ```
 
-It checks out that version in `/opt/platinum`, keeps every secret, pulls the images and restarts the stack. It also prints a new host install command.
+It finds the control plane in `/opt/platinum-control-plane` or `/opt/platinum`, checks out that version there, keeps every secret, pulls the images and restarts the stack. It also prints a new host install command.
 
 After a by-hand install, check out the release, then pull and restart:
 

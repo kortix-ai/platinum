@@ -18,7 +18,7 @@ const newDir = () => { const d = mkdtempSync(join(tmpdir(), 'telemetry-int-')); 
 const until = async (f: () => boolean | Promise<boolean>, ms = 10_000) => { for (const end = Date.now() + ms; !await f(); await Bun.sleep(10)) if (Date.now() > end) throw new Error('it did not happen'); };
 async function start(o: Partial<Options> = {}) {
   const dir = o.dir ?? newDir();
-  const t = await openTelemetry({ writeUrl: store.writeUrl, dir, lingerMs: 5, paceMs: 0, backoffMs: 5, ...o });
+  const t = await openTelemetry({ writeUrl: store.writeUrl, dir, lingerMs: 5, paceMs: 0, backoffMs: 5, saveMs: 20, ...o });
   await until(() => t.status().accepting);
   return { t, dir, socket: join(dir, 's'), [Symbol.asyncDispose]: () => t.stop() };
 }
@@ -157,7 +157,7 @@ storeTest('up to when a signal is stored: the box furthest behind decides, and s
   await Bun.sleep(5_100);   // the reader asks the store at most every 5 s
   expect(await storedUntil('samples')).toEqual({ until: new Date(behind), lost_at: null });
   // What was left out is told by app in the usage table: as long as that is behind or not whole, no count is.
-  const say = (writer: string, signal: string, until: number, lost: number, at: number) => store.owner(`INSERT INTO stored_until (writer, signal, until, lost_at, at) VALUES ('${writer}', '${signal}', ${[until, lost, at].map((t) => `fromUnixTimestamp64Milli(${t})`).join(', ')})`);
+  const say = (writer: string, signal: string, until: number, lost: number, at: number) => store.owner(`INSERT INTO stored_until (org_id, writer, signal, until, lost_at, at) VALUES ('platinum-store', '${writer}', '${signal}', ${[until, lost, at].map((t) => `fromUnixTimestamp64Milli(${t})`).join(', ')})`);
   await say('box_c', 'usage', behind - 5_000, t0 - 7_000, Date.now());
   // A box nobody heard for hours holds nobody back, and what it held was not stored.
   await say('box_d', 'requests', t0 - 9_000_000, 0, t0 - 8_000_000);
