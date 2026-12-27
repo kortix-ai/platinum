@@ -19,7 +19,7 @@ import { StoreError, insert } from './http';
 import { BATCH_BYTES, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE } from './selfTest';
-import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool } from './spool';
+import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
 
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 const KINDS = Object.keys(TABLES) as Kind[];
@@ -176,13 +176,14 @@ export async function openTelemetry(o: Options) {
 
   /**
    * As ship(), for rows of one app and a caller that has someone waiting: resolves as soon as they are in a batch, before
-   * that is on the disk. A crash in that second loses them. The caller keeps nothing, so what there is no room for, now or
-   * on the disk then, is counted here as gone; only while the process starts or stops are they still the caller's.
+   * that is on the disk. A crash in that second loses them. The caller keeps nothing, so what there is no room for on the
+   * disk, now or then, is counted here as gone. While the process starts or stops, or has no memory for them at the
+   * moment, they are not taken and still the caller's, to bring again.
    */
   async function accept<K extends Kind>(kind: K, rows: readonly RowOf[K][]): Promise<number> {
     if (ending) throw new Refused('stopping');
     const none = (e: unknown) => {
-      if (!(e instanceof Refused) || e.reason === 'starting') return;
+      if (!(e instanceof Refused)) return;
       lost(kind); droppedRows += rows.length;
       say(kind, rows[0]!.org_id, rows[0]!.app_id, 'refused', rows.length, 0);
     };
@@ -190,7 +191,7 @@ export async function openTelemetry(o: Options) {
       const { taken, safe } = await take(kind, rows);
       safe.catch(none);
       return taken;
-    } catch (e) { none(e); throw e; }
+    } catch (e) { if (!passes(e)) none(e); throw e; }
   }
 
   const linger = (lane: Lane) => (ending ? 0 : (o.lingerMs ?? LINGER_MS) * (failing(lane) ? LINGER_DOWN : 1));
