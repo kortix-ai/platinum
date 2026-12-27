@@ -594,7 +594,7 @@ async function endReleaseVm(c: Claim): Promise<boolean> {
 
 /** What to do about a health check that does not pass, from what it last saw. */
 export function healthHint(seen: { kind: string; status?: number }, cfg: { port: number; health_path: string }): string {
-  if (seen.kind === 'unreachable') return 'The app\'s host could not be reached, so the app was never asked. Deploy again in a few minutes.';
+  if (seen.kind === 'unreachable') return 'Platinum could not complete the health check. Deploy again in a few minutes.';
   if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.`;
   if (seen.status === 401 || seen.status === 403) return 'The health path asks for a login. Point it at a path that does not, or turn on "allow 401 and 403" if every path does.';
   if (seen.status === 400) return 'The app refused the request. If it only accepts known host names, allow the name in X-Forwarded-Host, or turn its host check off.';
@@ -650,7 +650,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
   if (spent() < TUNING.healthMaxMs) return { v };
   const printed = await on.appLog(v.sandboxId!);
-  const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
+  const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
   return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
 }
 

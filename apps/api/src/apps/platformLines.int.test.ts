@@ -97,6 +97,13 @@ dbTest('what a host, a build or our own code said of a failure is in our logs, a
     const b = await rig.create('web:1', 'x');
     expect((await rig.ended(b.d)).status).toBe('failed');
     await until(b.id, /release 1/);
+    // The way to the app broke, maybe after the app had the request: nobody knows, and nothing says that it was or was not asked.
+    __setAppsPlatformForTests({ probe: async () => ({ kind: 'unreachable', detail: RAW }) });
+    const e = await rig.create('web:1', 'x'), end = await rig.ended(e.d);
+    expect(end.status).toBe('failed');
+    await until(e.id, /release 1/);
+    expect(lines(e.id)).toEqual(['release 1 failed: Platinum could not complete the health check']);
+    expect(end.error).toMatchObject({ code: 'health_failed', message: expect.stringContaining('could not be checked'), hint: 'Platinum could not complete the health check. Deploy again in a few minutes.' });
     __setAppsPlatformForTests(null);
     expect([lines(a.id), lines(b.id)]).toEqual([['release 1 failed: its VM did not start, or did not stay up'], ['release 1 failed: something went wrong on our side']]);
 
@@ -118,7 +125,7 @@ dbTest('what a host, a build or our own code said of a failure is in our logs, a
     expect(JSON.stringify(rows)).not.toContain('raw-internal');
     for (const id of [a.id, b.id, c.id]) expect(ours.some((l) => l.includes(id) && l.includes('raw-internal'))).toBe(true);
     __setAppsPlatformForTests(null);
-    for (const id of [a.id, b.id, c.id]) await rig.call('DELETE', `/${id}`);
+    for (const id of [a.id, b.id, c.id, e.id]) await rig.call('DELETE', `/${id}`);
   } finally { console.warn = warn; __setAppsPlatformForTests(null); __setMonitorPlatformForTests(null); }
 });
 

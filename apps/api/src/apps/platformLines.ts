@@ -8,14 +8,14 @@
 import { offer } from '../telemetry/client';
 import type { DeployErrorCode } from './schema';
 
-/** `unreachable`: the health check did not get as far as the app. */
+/** `unreachable`: the health check broke off on our side of the app. Whether the app had the request is not known. */
 export type Why = DeployErrorCode | 'unreachable';
 const WHY: Record<Why, string> = {
   build_failed: 'the image could not be built or pulled',
   release_failed: 'the release command did not succeed',
   boot_failed: 'its VM did not start, or did not stay up',
   health_failed: 'the app did not pass its health check',
-  unreachable: 'its host could not be reached, so the app was never asked',
+  unreachable: 'Platinum could not complete the health check',
   quota: 'a limit was reached, or credits have run out',
   cancelled: 'it was cancelled',
   internal: 'something went wrong on our side',
