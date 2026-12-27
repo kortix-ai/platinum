@@ -157,7 +157,7 @@ dbTest('of two deploys that failed the one with the higher number is the newer, 
   expect([await why(first), await why(second)]).toEqual(['newer', undefined]);
 });
 
-dbTest('a provider that gave no clear answer is asked first the next time, with the same key', async () => {
+dbTest('a provider that gave no clear answer is named the next time, with the same key', async () => {
   await fire(await app('web'), 'app_down', 0);
   const asked: (string | undefined)[][] = [];
   says = (m) => { asked.push([m.to.split('-')[0], m.provider, m.idempotencyKey]); return m.to.startsWith('admin') && !m.provider ? { sent: false, unclear: true, provider: 'second' } : null; };
