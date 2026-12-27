@@ -438,11 +438,11 @@ export function pushTarget(payload: any, tracked: string | undefined): { branch:
 }
 
 /** The commit a push moved the branch to, when the delivery was short enough to read it. */
-function pushCommit(payload: any, branch: string): DeployCommit | null {
+function pushCommit(payload: any, branch: string, repo: DeployCommit['repo']): DeployCommit | null {
   const sha = String(payload.after ?? '');
   if (!/^[0-9a-f]{40}$/.test(sha)) return null;
   const head = payload.head_commit;
-  return { sha, branch, message: clip(head?.message, 2000), author: clip(head?.author?.username ?? head?.author?.name, 200) };
+  return { sha, branch, message: clip(head?.message, 2000), author: clip(head?.author?.username ?? head?.author?.name, 200), repo };
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
@@ -451,13 +451,14 @@ export const PUSH = { answerMs: 7_000, againMs: 500 };
 /**
  * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
  * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
- * which marks the delivery failed on GitHub, to be sent again.
+ * which marks the delivery failed on GitHub, to be sent again. What more there is to know of the commit is not waited for
+ * as long. `repo`: the one that was pushed to, when GitHub says so itself.
  */
-async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
-  const said = pushCommit(payload, branch);
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number, repo: DeployCommit['repo']): Promise<DeployCommit> {
+  const said = pushCommit(payload, branch, repo);
   for (let behind = false; ;) {
     const left = until - Date.now();
-    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said, until - 1_000), Bun.sleep(left).then(() => null)]) : null;
     if (!now) {
       throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
         : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
@@ -506,8 +507,11 @@ export async function handleGitPush(c: any): Promise<Response> {
   return deployPush(c, app, payload, true);
 }
 
-/** Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the mounts the app had. */
-async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean): Promise<Response> {
+/**
+ * Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the
+ * mounts the app had. `repo`: the one that was pushed to, when GitHub says so itself.
+ */
+async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean, repo?: DeployCommit['repo']): Promise<Response> {
   const push = pushTo(app, payload);
   if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
   const branch = push.branch!;
@@ -520,7 +524,7 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean)
   return refusals(c, async () => {
     for (;;) {
       const seen = (await newestRelease(app.id, db))?.id;
-      const commit = await commitOfPush(app, payload, branch, until);
+      const commit = await commitOfPush(app, payload, branch, until, repo);
       const answer = await act(app.id, async (x): Promise<Response | null> => {
         // The commit is of the repository that was pushed to.
         const now = pushTo(x.app, payload, app.source);
@@ -572,13 +576,14 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
   const payload = pushPayload(read);
-  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name;
+  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
   if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
     return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
   }
+  const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
   const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
     try {
-      const r = await deployPush(c, app, payload, false);
+      const r = await deployPush(c, app, payload, false, from);
       return { app: app.id, status: r.status, ...await r.json() as object };
     } catch (e: any) {
       console.error(`[apps] push to ${app.id}: ${e?.message ?? e}`);
