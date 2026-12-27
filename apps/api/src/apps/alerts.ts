@@ -112,9 +112,14 @@ export type Served = { v: VmRow; state: string | null; silent: boolean };
 /** What is known of one VM. Null: nothing. */
 function tells({ v, state, silent }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
   if (sleeps && v.health === 'sleeping') return 'asleep';
-  // Of an app that sleeps, only the monitor can say whether a VM that is stopped is asleep.
-  if (hasEnded(state)) return silent || (sleeps && (state === 'stopped' || state === 'archived')) ? null : { down: v.detail ?? 'its VM does not run' };
-  if (state !== 'running' || !v.checkedAt || now.getTime() - v.checkedAt.getTime() > ALERTS.freshMs) return null;
+  const fresh = !!v.checkedAt && now.getTime() - v.checkedAt.getTime() <= ALERTS.freshMs;
+  if (hasEnded(state)) {
+    // Of an app that sleeps, only the monitor can say whether a VM that is stopped is asleep. And one the monitor has
+    // just stopped, to start it again, has not ended: it says nothing of the start yet (monitor.ts recover).
+    const asleep = sleeps && (state === 'stopped' || state === 'archived'), ours = fresh && v.restart === 'start' && v.restarts > 0 && !v.detail;
+    return silent || asleep || ours ? null : { down: v.detail ?? 'its VM does not run' };
+  }
+  if (state !== 'running' || !fresh) return null;
   // One bad answer leaves a VM `healthy` for a while (monitor.ts), so that word alone is not enough.
   if (v.health === 'healthy' && !v.unhealthySince && v.healthySince) return 'well';
   // One about to be started again (`start`), or waiting for its turn (`cold`), keeps this from before.
