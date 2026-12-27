@@ -39,7 +39,7 @@ export const latencyBucket = (ms: number): number => (ms < 1 ? 0 : Math.min(LATE
 export const bucketMs = (bucket: number): number => (bucket === 0 ? 0.5 : 2 ** ((bucket - 0.5) / 4));
 
 type Series = Pick<RequestRow, 'org_id' | 'app_id' | 'release' | 'sandbox_id' | 'kind' | 'answered_by' | 'status'>;
-type Counter = Series & { minute: string; requests: number; bytesIn: number; bytesOut: number; latencyMs: number; buckets: Uint32Array | null };
+type Counter = Series & { minute: string; requests: number; bytesIn: number; bytesOut: number; latencyMs: number; messages: number; buckets: Uint32Array | null };
 /** Why visits are missing from a minute. behind: the store's writer took no more (client.ts). */
 type LeftOut = 'series' | 'app_day' | 'org_day' | 'process_day' | 'behind';
 
@@ -47,8 +47,10 @@ type LeftOut = 'series' | 'app_day' | 'org_day' | 'process_day' | 'behind';
 let counters = new Map<string, Map<string, Counter>>();
 let ofOrg = new Map<string, number>();
 let held = 0;
-/** Visits whose bytes are still moving. As many as the proxy admits (proxyAdmission.ts). */
+/** Visits whose bytes are still moving, and open WebSockets. As many as the proxy admits (proxyAdmission.ts). */
 const open = new Set<Visit>();
+/** How many WebSockets are open to a VM and release now. */
+const sockets = new Map<string, number>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** What is still to be said of visits left out, by app, minute and reason: kept until it is taken. */
 const leftOut = new Map<string, UsageRow>();
@@ -99,7 +101,7 @@ function counterOf(s: Series, visits: number): Counter | null {
     leaveOut(s, minute, 'series', visits);
     return null;
   }
-  const c: Counter = { ...s, minute, requests: 0, bytesIn: 0, bytesOut: 0, latencyMs: 0, buckets: null };
+  const c: Counter = { ...s, minute, requests: 0, bytesIn: 0, bytesOut: 0, latencyMs: 0, messages: 0, buckets: null };
   if (!app) counters.set(s.app_id, app = new Map());
   app.set(key, c);
   ofOrg.set(s.org_id, org + 1);
@@ -113,7 +115,11 @@ export type VisitRoute = {
   release?: number; staticSite?: unknown; appAccess?: { appId: string };
 };
 
-/** One visit, however many VMs it was sent to: counted once, when it is answered. */
+/**
+ * One visit, however many VMs it was sent to: counted once, when it is answered.
+ * A WebSocket is one too, answered 101 when the app took it. Its messages are
+ * added as they pass, both ways.
+ */
 export class Visit {
   /** The app it was let in to. None: it is not counted. */
   to: VisitRoute | undefined;
@@ -121,14 +127,24 @@ export class Visit {
   byApp = false;
   bytesIn = 0;
   bytesOut = 0;
+  messages = 0;
   private readonly start = performance.now();
   private moving = false;
   private series: Series | undefined;
+  constructor(readonly socket = false) {}
 
   /** It is sent to a VM. What another one took of it without answering is not counted. */
   sending(): void { this.bytesIn = this.bytesOut = 0; this.moving = true; }
   /** No byte of it moves any more. */
-  sent(): void { this.moving = false; if (open.delete(this)) this.addBytes(); }
+  sent(): void {
+    this.moving = false;
+    if (!open.delete(this)) return;
+    if (this.socket) {
+      const at = placeOf(this.series!), left = sockets.get(at)! - 1;
+      if (left) sockets.set(at, left); else sockets.delete(at);
+    }
+    this.addMoved();
+  }
 
   /** A static site's answer: sent from here, as long as it says it is. */
   site(status: number, length: string | null): void { this.byApp = status < 500; this.bytesOut = Number(length ?? 0); }
@@ -140,31 +156,41 @@ export class Visit {
     this.series = {
       org_id: to.orgId, app_id: to.appAccess.appId, release: to.release ?? 0, sandbox_id: to.sbxId,
       // Not running: this visit wakes it, or waits with the one that does.
-      kind: to.staticSite !== undefined ? 'static' : to.autoResume && to.state !== 'running' ? 'wake' : 'http',
+      kind: this.socket ? 'websocket' : to.staticSite !== undefined ? 'static' : to.autoResume && to.state !== 'running' ? 'wake' : 'http',
       answered_by: this.byApp ? 'app' : 'platform', status,
     };
-    if (this.moving) open.add(this); // counted or left out: what moves later may find room
+    if (this.moving) { // counted or left out: what moves later may find room, and it is open either way
+      open.add(this);
+      if (this.socket) { const at = placeOf(this.series); sockets.set(at, (sockets.get(at) ?? 0) + 1); }
+    }
     const c = counterOf(this.series, 1);
-    if (!c) { this.bytesIn = this.bytesOut = 0; return; }
+    if (!c) { this.bytesIn = this.bytesOut = this.messages = 0; return; }
     c.requests++;
-    // A visitor who left was sent no first byte.
-    if (this.byApp || status !== 499) {
+    // A visitor who left was sent no first byte, and a WebSocket has none to wait for.
+    if (!this.socket && (this.byApp || status !== 499)) {
       const ms = performance.now() - this.start;
       c.latencyMs += ms;
       (c.buckets ??= new Uint32Array(LATENCY_BUCKETS))[latencyBucket(ms)]!++;
     }
-    this.addBytes(c);
+    this.addMoved(c);
   }
 
-  /** Add what moved since the last time: to the minute it moved in, and never as another visit. */
-  addBytes(c: Counter | null = this.bytesIn || this.bytesOut ? counterOf(this.series!, 0) : null): void {
-    if (c) { c.bytesIn += this.bytesIn; c.bytesOut += this.bytesOut; }
-    this.bytesIn = this.bytesOut = 0;
+  /** The app took the WebSocket: it is open until sent(). */
+  opened(): void { this.byApp = this.moving = true; this.answered(101); }
+
+  /**
+   * Add what moved since the last time: to the minute it moved in, and never as
+   * another visit. A WebSocket has a row even when nothing did: how many are open.
+   */
+  addMoved(c: Counter | null = this.socket || this.bytesIn || this.bytesOut ? counterOf(this.series!, 0) : null): void {
+    if (c) { c.bytesIn += this.bytesIn; c.bytesOut += this.bytesOut; c.messages += this.messages; }
+    this.bytesIn = this.bytesOut = this.messages = 0;
   }
 }
+const placeOf = (s: Series): string => `${s.app_id} ${s.sandbox_id} ${s.release}`;
 
 /** What a row is charged for: no row is longer as JSON, its buckets aside, and those are an index and a count each. */
-const rowBytes = (r: RequestRow): number => 520 + (r.bucket?.length ?? 0) * 14;
+const rowBytes = (r: RequestRow): number => 560 + (r.bucket?.length ?? 0) * 14;
 
 /** Charge `bytes` to today, or give them back; the limit they would break, if any, and then nothing is charged. */
 function charge({ org_id, app_id }: RequestRow, bytes: number): LeftOut | null {
@@ -212,16 +238,22 @@ async function flush(): Promise<void> {
   // they come last. The next flush has those.
   const most = open.size;
   let n = 0;
-  for (const v of open) { if (n === most) break; v.addBytes(); if (++n % TURN === 0) await turn(); }
+  for (const v of open) { if (n === most) break; v.addMoved(); if (++n % TURN === 0) await turn(); }
 
-  const was = counters, day = Math.floor(Date.now() / 86_400_000);
+  const was = counters, now = new Date(), day = Math.floor(now.getTime() / 86_400_000);
   counters = new Map(); ofOrg = new Map(); held = 0;
   if (today.day !== day) { today.day = day; today.process = 0; today.org = new Map(); today.app = new Map(); }
+  // sockets_open is no sum over flushes: a process's latest row of a VM and
+  // release says it, for as long as open_at is not older than two flushes. A
+  // process that ended without a word is then gone from it. (When a row arrived
+  // says nothing: it may have waited on a disk.)
+  const open_at = now.toISOString().slice(0, 19).replace('T', ' '), openThen = new Map(sockets);
   let rows: RequestRow[] = [];
   for (const app of was.values()) for (const { bytesIn, bytesOut, latencyMs, buckets, ...c } of app.values()) {
     const bucket: number[] = [], bucket_count: number[] = [];
     if (buckets) for (let i = 0; i < LATENCY_BUCKETS; i++) if (buckets[i]) { bucket.push(i); bucket_count.push(buckets[i]!); }
     const row: RequestRow = { ...c, bytes_in: bytesIn, bytes_out: bytesOut, latency_ms_sum: Math.round(latencyMs), bucket, bucket_count };
+    if (c.kind === 'websocket' && c.status === 101) { row.sockets_open = openThen.get(placeOf(c)) ?? 0; row.open_at = open_at; }
     const over = charge(row, rowBytes(row));
     if (over) leaveOut(row, row.minute, over, row.requests); else rows.push(row);
     if (++n % TURN === 0) { hand(rows); rows = []; await turn(); }
