@@ -2,7 +2,7 @@
 // Run: PT_INT_TELEMETRY_URL=… DATABASE_URL=… NODE_ENV=test bun src/api/observe/observe.bench.ts [lines, in millions] [only those whose name has this]
 import postgres from 'postgres';
 import { Observed } from './fixture';
-import { fromNow, next, sealLive } from './live';
+import { fromNow, sealLive } from './live';
 
 const DAY = 86_400_000, millions = Number(process.argv[2] ?? 10), only = process.argv[3] ?? '';
 const pg = postgres(process.env.DATABASE_URL!, { max: 2 });
@@ -30,7 +30,7 @@ try {
   await time('errors of the last hour', 'logs/search', { level: 'error' });
   await time('a rare text, the whole week', 'logs/search', { since: week, q: 'needle' }, 5);
   await time('a text no line has, the whole week', 'logs/search', { since: week, q: 'nowhere' }, 5);
-  await time('live, nothing new', 'logs/search', { tail: sealLive(next(fromNow(Date.now()), [], false, Date.now() + 3_600_000)) });
+  await time('live, nothing new', 'logs/search', { tail: sealLive(fromNow(Date.now() + 40_000)) });
   await on.store.insert('logs', Array.from({ length: 500 }, (_, i) => ({ org_id: org!, app_id: app, ts: new Date().toISOString(), sandbox_id: 'sbx_0', boot: 'c', pos: i * 120, release: 1, line: `GET /orders/${i} status=200 duration=12ms agent=Mozilla/5.0` })));
   await time('live, 200 new lines', 'logs/search', { tail: sealLive(fromNow(Date.now())) });
 } finally { await on.down(); await pg.end(); }
