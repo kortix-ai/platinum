@@ -399,12 +399,12 @@ dbTest('a lost host, restored on another: the old boot ends in that move, and on
 });
 
 /** The host reports the VMs it has up; what it is told to kill. */
-async function beat(owned: string[]): Promise<string[]> {
+async function beat(owned: string[], agentSays: object = { staleReapV: 1 }): Promise<string[]> {
   const agent = new Hono<{ Variables: { auth: any } }>();
   agent.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, orgId: 'org_admin', scopes: ['host:*'] }); await next(); });
   agent.route('/', hostsRoute);
   const [was] = await pg`SELECT metadata, pool, state FROM hosts WHERE id = ${HOST}`;
-  const r = await agent.request(`/${HOST}/heartbeat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownedSandboxes: owned }) });
+  const r = await agent.request(`/${HOST}/heartbeat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownedSandboxes: owned, ...agentSays }) });
   expect(r.status, await r.clone().text()).toBe(200);
   await pg`UPDATE hosts SET metadata = ${pg.json(was!.metadata)}, pool = ${was!.pool}, state = ${was!.state}, proxy_reachable = true WHERE id = ${HOST}`; // a bare beat reports no GPUs
   return ((await r.json()) as any).stale;
@@ -451,6 +451,18 @@ dbTest('a stopped sandbox with GPUs is left to a boot or teardown its host has y
     expect(await beat([id!, cpu]), `${op} ${status}`).toEqual([]);
     await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
     expect(await beat([id!, cpu]), op).toEqual([id!]);
+  }
+});
+
+// An agent that goes by the id alone could kill the VM of a later start, and kills a guest without syncing its disk.
+dbTest('only an agent that says it reaps the VM it reported is told of a stopped sandbox with GPUs', async () => {
+  const [down, gone] = await made(2);
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (${down!}, ${gone!})`;
+  await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${gone!}`;
+  for (const state of ['stopped', 'archiving', 'archived']) {
+    await pg`UPDATE sandboxes SET state = ${state} WHERE id = ${down!}`;
+    for (const older of [{}, { staleReapV: 0 }]) expect(await beat([down!, gone!], older), state).toEqual([gone!]);
+    expect(await beat([down!, gone!], { staleReapV: 1 }), state).toEqual([down!, gone!]);
   }
 });
 
