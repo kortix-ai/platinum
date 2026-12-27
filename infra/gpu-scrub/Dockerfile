@@ -4,17 +4,32 @@
 #
 # The kernel, headers and driver branch are infra/templates/cuda's (that file says
 # why each is what it is); infra/test/gpu-scrub.test.sh fails when they differ.
-ARG BASE=docker.io/library/ubuntu:24.04
+#
+# Nothing here moves by itself: the base is named by digest, every package comes
+# from one dated snapshot of the archive, and the driver by its exact version. To
+# take a newer driver, change all three; the image's version (build-image.sh) and
+# the host agent's gpuScrubVersion change with them.
+ARG REPO=docker.io/library/ubuntu
 
-FROM ${BASE} AS index
-RUN apt-get update -qq
+# ubuntu:24.04 of 2026-12-14
+FROM ${REPO}@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS index
+ARG SNAPSHOT=20261220T000000Z
+# The base has no CA certificates to check the snapshot's with; the signature on the
+# archive's index, which decides what is installed, is checked all the same.
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
+ && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main restricted universe multiverse\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "$SNAPSHOT" > /etc/apt/sources.list.d/snapshot.sources \
+ && printf 'Acquire::Retries "3";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/90snapshot \
+ && apt-get -qq -o Acquire::https::Verify-Peer=false update \
+ && apt-get -qq -y -o Acquire::https::Verify-Peer=false install --no-install-recommends ca-certificates >/dev/null \
+ && apt-get -qq update
 
 FROM index AS modules
 ARG DRIVER=595-server
+ARG DRIVER_VERSION=595.112.07-0ubuntu0.24.04.1
 ARG KVER=6.8.0-88
 ARG KBUILD=6.8.0-88.89
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl kmod libelf1t64 zstd "nvidia-kernel-source-${DRIVER}-open"
+RUN apt-get install -y -qq --no-install-recommends build-essential curl kmod libelf1t64 zstd "nvidia-kernel-source-${DRIVER}-open=${DRIVER_VERSION}"
 RUN cd /tmp && lp=https://launchpad.net/ubuntu/+archive/primary/+files \
  && for f in "linux-headers-${KVER}_${KBUILD}_all" "linux-headers-${KVER}-generic_${KBUILD}_amd64" "linux-modules-${KVER}-generic_${KBUILD}_amd64"; do \
       curl -fsSLO --retry 3 "$lp/$f.deb" || exit 1; done \
@@ -39,16 +54,18 @@ RUN set -eu; src=$(ls -d /usr/src/nvidia-[0-9]*); mkdir /modules; \
 
 FROM index AS disk
 ARG DRIVER=595-server
+ARG DRIVER_VERSION=595.112.07-0ubuntu0.24.04.1
+ARG VERSION=dev
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get install -y -qq --no-install-recommends e2fsprogs gcc kmod libc6-dev \
-      "libnvidia-compute-${DRIVER}" "nvidia-kernel-common-${DRIVER}"
+      "libnvidia-compute-${DRIVER}=${DRIVER_VERSION}" "nvidia-kernel-common-${DRIVER}=${DRIVER_VERSION}"
 COPY --from=modules /modules /r/modules
 COPY pt-gpu-scrub.c /src/
 # The chroot run gets as far as looking for a GPU: every library it needs is there.
 RUN set -eu; lib=/usr/lib/x86_64-linux-gnu; \
     mkdir -p /r/dev /r/proc /r/sys /r/tmp /r/etc /r$lib /r/lib64 /r/usr/sbin /out; \
     ln -s usr/lib /r/lib; \
-    gcc -O3 -o /r/usr/sbin/pt-gpu-scrub /src/pt-gpu-scrub.c; \
+    gcc -O3 -DPT_SCRUB_VERSION="\"$VERSION\"" -o /r/usr/sbin/pt-gpu-scrub /src/pt-gpu-scrub.c; \
     driver=$(modinfo -F version /r/modules/nvidia.ko); \
     for l in libcuda libnvidia-ptxjitcompiler libnvidia-ml; do \
       [ -f "$lib/$l.so.$driver" ] || { echo "the kernel module is $driver, there is no $l.so.$driver"; exit 1; }; \

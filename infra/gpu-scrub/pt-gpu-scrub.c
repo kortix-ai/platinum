@@ -1,13 +1,16 @@
 // pt-gpu-scrub: the init of the GPU scrub image. It overwrites the memory of the
-// one GPU attached to its VM, reads all of it back, prints a receipt, powers off.
+// one GPU attached to its VM, reads all of it back, does both again with zeros,
+// prints a receipt, powers off.
 //
-//   PT-GPU-SCRUB {"ok":true,"device":"10de:2330","uuid":"GPU-...","total":N,
-//                 "free":N,"scrubbed":N,"verified":N,"ms":N}
+//   PT-GPU-SCRUB {"ok":true,"version":"0123456789abcdef","device":"10de:2330",
+//                 "uuid":"GPU-...","total":N,"free":N,"scrubbed":N,"verified":N,
+//                 "zeroed":N,"ms":N}
 //   PT-GPU-SCRUB {"ok":false,"error":"..."}
 //
 // Sizes are bytes. "free" is what CUDA said could be allocated, "scrubbed" what
-// was allocated and written, "verified" what read back as it was written. This
-// program only reports; whoever reads the receipt decides if it is enough.
+// was allocated and written, "verified" what read back as the pattern written to
+// it, "zeroed" what read back as zero after that. "version" is build-image.sh's.
+// This program only reports; whoever reads the receipt decides if it is enough.
 //
 // Every chunk gets a pattern of its own and is read back only after the last one
 // was written, so two chunks that share memory cannot both pass.
@@ -37,6 +40,10 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef PT_SCRUB_VERSION
+#define PT_SCRUB_VERSION "dev"
+#endif
 
 #define MIB (1024ul * 1024)
 #define CHUNK_MAX (1024 * MIB)
@@ -195,17 +202,21 @@ static void load_cuda(void) {
 
 static struct { devptr at; size_t size; } chunks[MAX_CHUNKS];
 static int nchunks;
-static size_t scrubbed, next_byte;
+static size_t scrubbed;
 static void *ctx;
 static struct { void *buf; size_t verified; } readers[READERS];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
 // Never zero, and never the same for two chunks.
 static uint32_t pattern(int chunk) { return 0xA5000000u ^ (0x9E3779B1u * (uint32_t)(chunk + 1)); }
+static uint32_t zero(int chunk) { return (void)chunk, 0; }
 
-// A reader takes the next unread slice of all chunks laid end to end.
+// What the readers are to find, and the next unread byte of all chunks laid end to end.
+static uint32_t (*expected)(int);
+static int cur;
+static size_t next_byte;
+
 static int take(int *chunk, size_t *off, size_t *len) {
-  static int cur;
   int got = 0;
   pthread_mutex_lock(&mu);
   if (cur < nchunks && next_byte == chunks[cur].size) cur++, next_byte = 0;
@@ -226,7 +237,7 @@ static void *reader(void *arg) {
   size_t off, len;
   while (take(&c, &off, &len)) {
     CU(MemcpyDtoH(buf, chunks[c].at + off, len));
-    const uint64_t want = pattern(c) * 0x100000001ull, *p = buf;
+    const uint64_t want = expected(c) * 0x100000001ull, *p = buf;
     uint64_t bad = 0;
     for (size_t i = 0; i < len / 8; i++) bad |= p[i] ^ want;
     if (bad) die("GPU memory did not read back as written (chunk %d, slice at %zu MiB)", c, off / MIB);
@@ -239,13 +250,27 @@ static void fill(uint32_t (*with)(int)) {
   for (int i = 0; i < nchunks; i++) CU(MemsetD32(chunks[i].at, with(i), chunks[i].size / 4));
   CU(CtxSynchronize());
 }
-static uint32_t zero(int chunk) { return (void)chunk, 0; }
+
+// write_and_read_back returns how many bytes read back as `with` wrote them. A
+// wrong one ends the scrub.
+static size_t write_and_read_back(uint32_t (*with)(int)) {
+  pthread_t th[READERS];
+  size_t good = 0;
+  fill(with);
+  expected = with, cur = 0, next_byte = 0;
+  for (intptr_t i = 0; i < READERS; i++) {
+    readers[i].verified = 0;
+    if (pthread_create(&th[i], NULL, reader, (void *)i) != 0) die("no reader thread");
+  }
+  for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL), good += readers[i].verified;
+  return good;
+}
 
 static void scrub(void) {
   struct timespec t0, t1;
   char device[16], uuid[40], *u = uuid;
   int count = 0, dev, rc = 0;
-  size_t total, free_, ignored, verified = 0, first = CHUNK_MAX;
+  size_t total, free_, ignored, verified, zeroed, first = CHUNK_MAX;
   cuuuid id;
 
   clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -253,7 +278,7 @@ static void scrub(void) {
   find_gpu(device, sizeof device);
   CU(Init(0));
   CU(DeviceGetCount(&count));
-  if (count != 1) die("CUDA sees %d devices, want 1 (a GPU left in MIG mode has none)", count);
+  if (count != 1) die("CUDA sees %d devices, want 1", count);
   CU(DeviceGet(&dev, 0));
   CU(DeviceGetUuid(&id, dev));
   for (int i = 0; i < 16; i++) u += sprintf(u, "%s%02x", i == 4 || i == 6 || i == 8 || i == 10 ? "-" : "", id.bytes[i]);
@@ -279,16 +304,13 @@ static void scrub(void) {
   if (rc != CUDA_ERROR_OUT_OF_MEMORY) die("cuMemAlloc: %s (%d)", cu_name(rc), rc);
   for (int i = 0; i < nchunks; i++) scrubbed += chunks[i].size;
 
-  fill(pattern);
-  pthread_t th[READERS];
-  for (intptr_t i = 0; i < READERS; i++)
-    if (pthread_create(&th[i], NULL, reader, (void *)i) != 0) die("no reader thread");
-  for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL), verified += readers[i].verified;
-  fill(zero); // the next owner finds zeros, not our pattern
+  verified = write_and_read_back(pattern);
+  zeroed = write_and_read_back(zero); // what the next owner finds
 
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  receipt("{\"ok\":true,\"device\":\"%s\",\"uuid\":\"GPU-%s\",\"total\":%zu,\"free\":%zu,\"scrubbed\":%zu,\"verified\":%zu,\"ms\":%ld}",
-          device, uuid, total, free_, scrubbed, verified, (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+  receipt("{\"ok\":true,\"version\":\"" PT_SCRUB_VERSION "\",\"device\":\"%s\",\"uuid\":\"GPU-%s\",\"total\":%zu,\"free\":%zu,"
+          "\"scrubbed\":%zu,\"verified\":%zu,\"zeroed\":%zu,\"ms\":%ld}",
+          device, uuid, total, free_, scrubbed, verified, zeroed, (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
 }
 
 int main(void) {

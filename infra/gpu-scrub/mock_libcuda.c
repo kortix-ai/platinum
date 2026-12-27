@@ -1,9 +1,10 @@
 // A libcuda for infra/test/gpu-scrub.test.sh: one GPU made of host memory.
 //   MOCK_VRAM_MIB  its size (default 70)
-//   MOCK_FAULT     init    cuInit fails            nodev   no device (MIG mode)
+//   MOCK_FAULT     init    cuInit fails            nodev   no device visible
 //                  short   half of "free" cannot be allocated
 //                  greedy  the first fill and copy take 1 MiB, and fail without it
 //                  stuck   writes after the first do nothing
+//                  nozero  writes of zero do nothing
 //                  flip    one bit of the last chunk reads back wrong
 //                  alias   two chunks share the same memory
 //                  crash   segfault while writing
@@ -52,6 +53,7 @@ int cuMemsetD32_v2(devptr p, unsigned v, size_t n) {
   if (take_own()) return 2;
   if (fault("crash") && memsets) raise(SIGSEGV);
   if (memsets++ && fault("stuck")) return 0;
+  if (v == 0 && fault("nozero")) return 0;
   for (size_t i = 0; i < n; i++) ((unsigned *)p)[i] = v;
   return 0;
 }
