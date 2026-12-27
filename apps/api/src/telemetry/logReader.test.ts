@@ -3,6 +3,7 @@ import { BEHIND, BEHIND_KEEP, DAY, FIRST, LINE_COST, READS_ALL, TRICKLE_APP, TRI
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
 import type { LogRow, ProgressRow } from './rows';
+import { Refused } from './spool';
 
 const T0 = 20_000 * 86_400_000 + 3_600_000, KiB = 1024, MiB = 1024 * KiB;
 const enc = new TextEncoder();
@@ -24,6 +25,8 @@ class World {
   emptied = new Map<string, number>();
   /** What an app has left of its day, where it is not all of it. */
   left = new Map<string, number>();
+  /** So many calls find that others took the memory meanwhile. */
+  crowded = 0;
   storeUp = true; diskUp = true; memory = 64 * MiB; confirm = true;
   readers: LogReader[] = [];
 
@@ -33,7 +36,8 @@ class World {
       piece: async (vm, path, offset, limit) => { expect(path).toBe(LOG_FILE); return this.guests.get(vm.sandbox)!.piece(offset, limit); },
       small: async (vm, path) => { expect(path).toBe(BOOT_FILE); return this.guests.get(vm.sandbox)!.bootId(); },
       ship: async (rows, note, since) => {
-        if (!this.diskUp) throw new Error('no room');
+        if (!this.diskUp) throw new Refused('spool_full');
+        if (this.crowded) { this.crowded--; throw new Refused('memory'); }
         // As process.ts does it: what the day has no room for is counted there, and then the note does not come back.
         const taken = rows.filter((x) => {
           const size = JSON.stringify(x).length + 1, left = this.left.get(x.app_id);
@@ -173,6 +177,12 @@ test('lines that this machine does not take stay in the VM, are not counted, and
   w.memory = 64 * MiB;
   await w.pass(r, 1_000);
   expect(w.lines('s').at(-1)).toBe('one more');
+  // Memory that others took while this was read is back in a moment: it goes again then, not after five seconds as for the disk.
+  w.crowded = 1;
+  g.print('and another\n');
+  await w.pass(r, 3_500);
+  expect(w.crowded).toBe(0);
+  expect(w.lines('s').at(-1)).toBe('and another');
 });
 
 test('an org whose apps flood, or do not answer, does not hold up the lines of another', async () => {

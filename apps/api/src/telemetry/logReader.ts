@@ -76,7 +76,7 @@ const FAILED_MS = 60_000;
 const LINE_MS = 10_000;
 /** The boot is asked for this often even when nothing says it changed. */
 const BOOT_MS = 60_000;
-/** After the store did not answer, and after this machine had no room for lines. */
+/** After the store did not answer, and after this machine's disk had no room for lines. Room in memory is back sooner: MORE_MS. */
 const STORE_MS = 10_000, REFUSED_MS = 5_000;
 /** Progress is written for all VMs at once, of those where it moved, and once a day of the others: rows expire. */
 const TELL_MS = 30_000, TELL_AGAIN_MS = 86_400_000;
@@ -297,7 +297,7 @@ export class LogReader {
     return async () => {
       let taken = 0;
       // Refused: nothing moved, so they are read again.
-      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return; }
+      if (rows.length) try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch (e: any) { v.nextAt = this.d.now() + (e?.reason === 'memory' ? MORE_MS : REFUSED_MS); return; }
       // Either its note comes back, or nothing of it is on its way to the store, or it waits for the next batch.
       const all = taken > 0 && taken === rows.length, none = !taken && c.gap === null;
       if (none) c.stored = joined(c.stored, [range]);
