@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-page",
   "pr": 5094,
-  "commit": "3bd4218d877c16ec0c7342fa03658988bac2d709",
+  "commit": "e4a088ea8b9903d0fe9ce634d4bb543912830648",
   "claim": "The Observability page lists an app's traced requests: 5 of 5 that were stored are shown, where before it listed none.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 5,
       "n": 5,
       "where": "local",
-      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces (branch apps/trace-read, 92bea03d0) and its store: 4 traces with 5 requests were inserted, one of them without its first step, and the rows were read with the order set to newest; before: the parent has no list"
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces (branch apps/trace-read, ba61d38f8) and its store: 4 traces with 5 requests were inserted, one of them without its first step, and the rows were read with the order set to newest; before: the parent has no list"
     }
   ],
   "tests": [
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "3bd4218d877c16ec0c7342fa03658988bac2d709",
+      "commit": "e4a088ea8b9903d0fe9ce634d4bb543912830648",
       "result": "pass",
-      "detail": "web.apps_pages passed in 44.4 s on a production build of this commit's pages.",
+      "detail": "web.apps_pages passed in 90.7 s on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
