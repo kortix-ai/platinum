@@ -842,10 +842,15 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
 .dx-bcard { padding: 20px; border: 1px solid var(--dx-line); background: var(--dx-page); }
 .dx-bcard .border-zinc-900 { border-color: var(--dx-line); }
 /* Billing > Usage: the GPU card, the figure on the left and its days on the right. */
-.dx-gpu-card { display: grid; gap: 20px 40px; align-items: end; }
+.dx-gpu-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px 40px; align-items: end; }
 .dx-gpu-figure { margin-top: 14px; font-size: 34px; line-height: 40px; letter-spacing: -0.01em; color: var(--dx-text); }
 .dx-gpu-note { margin-top: 6px; font-size: 12px; line-height: 16px; color: var(--dx-muted); }
 .dx-gpu-now { display: flex; align-items: center; gap: 12px; margin-top: 18px; font-size: 13px; line-height: 16px; color: var(--ui-body); }
+/* A phone's card is 72px narrower inside than the screen: a long figure is set smaller. */
+@media (max-width: 480px) { .dx-gpu-figure { font-size: min(34px, calc((100vw - 72px) / (var(--len) * .62))); } }
+/* As on the limit's own row: where there is no room, narrower blocks. */
+.dx-gpu-now .gpu-pips { flex: 0 1 auto; min-width: 0; }
+.dx-gpu-now .gpu-pips i { flex: 0 1 16px; min-width: 2px; }
 @media (min-width: 768px) { .dx-gpu-card { grid-template-columns: minmax(200px, auto) minmax(0, 1fr); } }
 /* With GPUs the totals grow by digits. The cost gets a row of its own until there is width for a wider tile beside the
  * other four, and a figure longer than its tile (--len characters) is set smaller instead of cut off. */

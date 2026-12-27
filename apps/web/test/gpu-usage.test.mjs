@@ -91,27 +91,49 @@ test('hours come from the whole org, and a list cut at 200 sandboxes says there 
   const features = { gpuEnabled: true };
   const priced = sbx('train', { gpuSeconds: 7200, model: 'h100', gpuCost: 6 }), free = sbx('try', { gpuSeconds: 7200 });
   const all = await open({ features, truncated: true, sandboxes: [priced], byEvent: { 'sandbox.uptime/gpu': { units: 36000, micros: 30_000_000 } } });
-  expect(all.card.textContent).toContain('$30.0010 GPU-hours in 30 days');
-  expect(all.card.textContent).not.toContain('There may be more');
+  expect(all.card.textContent).toContain('$30.00≥ 10 GPU-hours in 30 days');   // the money is all of it, the hours may not be
   await page.close();
   const some = await open({ features, truncated: true, sandboxes: [free] });
   expect(some.card.querySelector('.dx-gpu-figure').textContent).toBe('≥ 2 h');
-  expect(some.card.textContent).toContain('Counted from your 200 costliest sandboxes. There may be more.');
+  expect(some.card.textContent).toContain('GPU time without a price is only known for your 200 costliest sandboxes. There may be more.');
+  await page.close();
+  const days = await open({ features, truncated: true, sandboxes: [free], points: [point(1, { gpu_seconds: 36000 })] });
+  expect(days.card.querySelector('.dx-gpu-figure').textContent).toBe('10 h');
+  expect(days.card.textContent).not.toContain('There may be more');
   await page.close();
   const failed = await open({ features, sandboxes: null });
   expect(failed.card.querySelector('.dx-gpu-figure').textContent).toBe('—');
+});
+
+test('200 sandboxes without a GPU say nothing about the others: never a bare zero', async () => {
+  const u = await open({ features: { gpuEnabled: true }, truncated: true, sandboxes: Array.from({ length: 200 }, (_, i) => sbx('cpu-' + i)) });
+  expect(u.card.querySelector('.dx-gpu-figure').textContent).toBe('—');
+  expect(u.card.textContent).toContain('There may be more.');
 });
 
 test('which answer the total comes from', () => {
   const rows = (truncated, ...by_sandbox) => ({ truncated, by_sandbox });
   const paid = { gpu_seconds: 100, gpu_cost_usd: 1 }, free = { gpu_seconds: 100, gpu_cost_usd: 0 };
   expect(gpuTotal({ units: 100, bySandbox: rows(false, paid, free) })).toEqual({ seconds: 200, partial: false });
-  expect(gpuTotal({ units: 500, bySandbox: rows(true, paid) })).toEqual({ seconds: 500, partial: false });
+  expect(gpuTotal({ units: 500, bySandbox: rows(true, paid) })).toEqual({ seconds: 500, partial: true });
   expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free) })).toEqual({ seconds: 500, partial: true });
-  // Days that also count unpriced time are the whole org's.
+  // The days are the whole org's, a zero included.
+  expect(gpuTotal({ bySandbox: rows(true), points: [{ gpu_seconds: 0 }] })).toEqual({ seconds: 0, partial: false });
+  expect(gpuTotal({ bySandbox: rows(true), points: [{}] })).toEqual({ seconds: 0, partial: true });
   expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free), points: [{ gpu_seconds: 700 }] })).toEqual({ seconds: 700, partial: false });
   expect(gpuTotal({ units: 500, bySandbox: null })).toEqual({ seconds: 500, partial: true });
 });
+
+test.skipIf(!chrome)('the GPU card fits a phone: its figure, 16 blocks and their count', async () => {
+  await open({ features: { gpuEnabled: true }, gpus: { used: 12, cap: 16 }, byEvent: { 'sandbox.uptime/gpu': { units: 12_345_678 * 3600, micros: 1e12 } } });
+  const got = await layout(page.node.innerHTML, [320, 375, 768, 1024, 1440], '.dx-gpu-card, .dx-gpu-figure, .dx-gpu-note, .dx-gpu-now, .dx-gpu-now i, .dx-gpu-now span');
+  for (const [width, found] of Object.entries(got)) {
+    expect(found.filter(e => e.text === '12 of 16 in use').length).toBeGreaterThan(0);
+    const inner = found[0].right - 20;   // the card's padding
+    expect([width, found.slice(1).filter(e => e.clipped || e.width < 2 || e.right > inner + 1).map(e => e.text)]).toEqual([width, []]);
+    expect([width, found[0].right <= Number(width)]).toEqual([width, true]);
+  }
+}, 60_000);
 
 test.skipIf(!chrome)('large totals are never cut off, in any of the five tiles', async () => {
   await open({

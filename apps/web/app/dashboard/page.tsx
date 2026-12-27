@@ -6772,7 +6772,8 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
   const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
     .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: (p.gpu_seconds || 0) / 3600 })), [points]);
   const { seconds, partial } = gpuTotal({ units, bySandbox, points });
-  const hours = !ready ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
+  const hours = !ready || !points ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
+  const figure = micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h';
   const unpriced = seconds > 0 && !(micros > 0);
   const capped = gpus && gpus.cap > 0;
   return h('section', { className: 'dx-bcard dx-gpu-card mb-4', 'aria-label': 'GPU usage' },
@@ -6780,11 +6781,11 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
       h('h2', { className: 'dx-card-title flex items-center gap-2' }, h(NvidiaLogo, { size: 18 }), 'GPU'),
       hours == null
         ? h('span', { className: 'skeleton block', style: { width: 140, height: 40, marginTop: 14 } })
-        : h('div', { className: 'dx-gpu-figure tabular-nums' }, micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h'),
+        : h('div', { className: 'dx-gpu-figure tabular-nums', style: { '--len': figure.length } }, figure),
       hours != null && h('div', { className: 'dx-gpu-note' },
         micros > 0 ? `${hours} GPU-hours in 30 days` : 'GPU-hours in 30 days' + (unpriced ? ', price not set' : '')),
       hours != null && partial && h('div', { className: 'dx-gpu-note' }, bySandbox
-        ? 'Counted from your 200 costliest sandboxes. There may be more.'
+        ? 'GPU time without a price is only known for your 200 costliest sandboxes. There may be more.'
         : 'Hours per sandbox are unavailable right now. There may be more.'),
       gpus && h('div', { className: 'dx-gpu-now' },
         capped && gpus.cap <= 16 && h(GpuPips, { used: gpus.used, cap: gpus.cap }),
