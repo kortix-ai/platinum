@@ -45,7 +45,7 @@ mock.module('./config', () => ({ ...realConfig, cfgBool: (k: string) => (k === r
 let on = true;
 const offered: any[] = [];
 mock.module('./telemetry/store', () => ({ telemetryOn: () => on }));
-mock.module('./telemetry/client', () => ({ offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
+mock.module('./telemetry/client', () => ({ markLost: () => true, offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
 
 const { __setTcpConnectForTests, proxySandboxRequest } = await import('./sandboxProxy');
 const { flushRequestCounts, requestCountsHeld } = await import('./telemetry/requests');
@@ -56,10 +56,10 @@ const host = 'shop.apps.sbx-counts.example';
 const ask = (path = '/', init: RequestInit = {}, h = host, signal?: AbortSignal) =>
   proxySandboxRequest(new Request(`http://${h}${path}`, { ...init, headers: { host: h, ...init.headers } }), signal);
 const visit = async (...a: Parameters<typeof ask>) => { const r = await ask(...a); await r.arrayBuffer(); return r.status; };
-const counted = () => { offered.length = 0; flushRequestCounts(); return offered; };
-const short = () => counted().map((r) => [r.kind, r.answered_by, r.status, r.requests]);
+const counted = async () => { offered.length = 0; await flushRequestCounts(); return offered; };
+const short = async () => (await counted()).map((r) => [r.kind, r.answered_by, r.status, r.requests]);
 
-beforeEach(() => { on = true; row = {}; vms = ['A']; gone.clear(); seen.length = 0; more = Promise.resolve(); routeCache.clear(); __forgetShunnedForTests(); counted(); });
+beforeEach(async () => { on = true; row = {}; vms = ['A']; gone.clear(); seen.length = 0; more = Promise.resolve(); routeCache.clear(); __forgetShunnedForTests(); await counted(); });
 afterAll(() => { edge.stop(true); });
 
 test('the exact status, who answered, the VM and its release, and the bytes both ways', async () => {
@@ -67,7 +67,7 @@ test('the exact status, who answered, the VM and its release, and the bytes both
   for (let i = 0; i < 10; i++) expect(await visit('/?s=500')).toBe(500);
   await visit('/', { method: 'POST', body: 'x'.repeat(3000), headers: { 'content-length': '3000' } });
   await visit('/', { method: 'HEAD' });
-  const rows = counted();
+  const rows = await counted();
   expect(rows).toHaveLength(2);
   expect(rows[0]).toMatchObject({ org_id: 'org_a', app_id: 'app_a', sandbox_id: `sbx_01TEST${'A'.repeat(20)}`, release: 7, kind: 'http', answered_by: 'app', status: 200, requests: 42, bytes_in: 3000, bytes_out: 40 * 5 + 4 });
   expect(rows[1]).toMatchObject({ answered_by: 'app', status: 500, requests: 10, bytes_out: 50 });
@@ -77,9 +77,9 @@ test('the exact status, who answered, the VM and its release, and the bytes both
 test('a visit its first VM did not take is one visit, to the VM that answered', async () => {
   vms = ['A', 'B'];
   gone.add('A');
-  for (let i = 0; i < 20 && !seen.includes('A'); i++) { counted(); routeCache.clear(); expect(await visit()).toBe(200); }
+  for (let i = 0; i < 20 && !seen.includes('A'); i++) { await counted(); routeCache.clear(); expect(await visit()).toBe(200); }
   expect(seen.slice(-2)).toEqual(['A', 'B']);
-  expect(counted()).toMatchObject([{ requests: 1, status: 200, answered_by: 'app', sandbox_id: `sbx_01TEST${'B'.repeat(20)}`, bytes_out: 5 }]);
+  expect(await counted()).toMatchObject([{ requests: 1, status: 200, answered_by: 'app', sandbox_id: `sbx_01TEST${'B'.repeat(20)}`, bytes_out: 5 }]);
 });
 
 test('a visit to a host that cannot be reached goes on to another VM, and is one visit; to none, it is one the platform answered', async () => {
@@ -88,23 +88,23 @@ test('a visit to a host that cannot be reached goes on to another VM, and is one
   __setTcpConnectForTests((() => { dials++; return Promise.reject(new Error('refused')); }) as any);
   try { expect(await visit()).toBe(502); } finally { __setTcpConnectForTests(null); }
   expect(dials).toBe(2);
-  expect(short()).toEqual([['http', 'platform', 502, 1]]);
+  expect(await short()).toEqual([['http', 'platform', 502, 1]]);
 });
 
 test('a VM that is gone, with no other: one visit nobody answered', async () => {
   gone.add('A');
   expect(await visit()).toBe(503);
   expect(await visit('/refused')).toBe(503);
-  expect(short()).toEqual([['http', 'platform', 503, 2]]);
+  expect(await short()).toEqual([['http', 'platform', 503, 2]]);
   gone.clear();
   expect(await visit('/refused')).toBe(404);
-  expect(short()).toEqual([['http', 'platform', 404, 1]]);
+  expect(await short()).toEqual([['http', 'platform', 404, 1]]);
 });
 
 test('a visit that finds the app asleep is a wake', async () => {
   row = { state: 'stopped', app_sleep: 5 };
   await visit();
-  expect(short()).toEqual([['wake', 'app', 200, 1]]);
+  expect(await short()).toEqual([['wake', 'app', 200, 1]]);
 });
 
 test('whom the gate turns away, a stopped app, a sandbox\'s own preview and an unknown host are no visits', async () => {
@@ -115,7 +115,7 @@ test('whom the gate turns away, a stopped app, a sandbox\'s own preview and an u
   routeCache.clear(); vms = [];
   expect(await visit()).toBe(404);
   expect(await visit('/', {}, `80-01test${'a'.repeat(20)}.sbx-counts.example`)).toBe(200);
-  expect(counted()).toEqual([]);
+  expect(await counted()).toEqual([]);
 });
 
 test('a long answer: the visit at its first byte, the bytes as they pass, none lost and none twice', async () => {
@@ -123,11 +123,11 @@ test('a long answer: the visit at its first byte, the bytes as they pass, none l
   more = new Promise((r) => { go = r; });
   const body = (await ask('/slow')).body!.getReader();
   await body.read();
-  expect(counted()).toMatchObject([{ requests: 1, bytes_out: 1000 }]);
+  expect(await counted()).toMatchObject([{ requests: 1, bytes_out: 1000 }]);
   expect(requestCountsHeld().open).toBe(1);
   go();
   while (!(await body.read()).done);
-  expect(counted()).toMatchObject([{ requests: 0, bytes_out: 234 }]);
+  expect(await counted()).toMatchObject([{ requests: 0, bytes_out: 234 }]);
   expect(requestCountsHeld().open).toBe(0);
 });
 
@@ -136,11 +136,20 @@ test('a visitor who leaves in the middle of the answer lets go of it', async () 
   const r = await ask('/slow');
   await r.body!.cancel();
   expect(requestCountsHeld().open).toBe(0);
-  expect(counted()).toMatchObject([{ requests: 1, status: 200, bytes_out: 1000 }]);
+  expect(await counted()).toMatchObject([{ requests: 1, status: 200, bytes_out: 1000 }]);
+});
+
+test('a visit that fails before it is sent is one 500, and is let go of', async () => {
+  const req = new Request(`http://${host}/`, { method: 'POST', body: 'x', headers: { host, 'content-length': '1' } });
+  req.body!.getReader();                                   // whoever sends it on finds it taken
+  await expect(proxySandboxRequest(req)).rejects.toThrow();
+  expect(requestCountsHeld().open).toBe(0);
+  expect(await short()).toEqual([['http', 'platform', 500, 1]]);
+  expect(requestCountsHeld().armed).toBe(false);
 });
 
 test('no store: nothing is held, and no timer runs', async () => {
   on = false;
   await visit();
-  expect(requestCountsHeld()).toEqual({ counters: 0, leftOut: 0, open: 0, armed: false });
+  expect(requestCountsHeld()).toMatchObject({ counters: 0, apps: 0, leftOut: 0, open: 0, armed: false });
 });
