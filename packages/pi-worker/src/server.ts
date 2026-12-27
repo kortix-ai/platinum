@@ -7,7 +7,7 @@
 //   GET  /health                   liveness, no auth (the sandbox ready check)
 //   GET  /v1/state                 status, waiting event ids, last seq
 //   POST /v1/events                {"events": [...]} → the persisted events, in order
-//   PUT  /v1/env                   {"env": {...}} → the variables of commands started from now on
+//   POST /v1/sync                  {"rev"}: unless on it already, read the session's configuration again and run on it → {"applied": "now" | "when_idle"}
 //   GET  /v1/events?after=&limit=  persisted events after a seq
 //   GET  /v1/events/stream?after=&deltas=   SSE: replay after `after`, then live
 //   GET|PUT|DELETE /v1/files?path=          the session's files (files.ts)
@@ -17,7 +17,7 @@
 
 import { timingSafeEqual } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import type { DeltaEvent, SessionEvent } from './protocol.ts';
+import type { DeltaEvent, SessionEvent, WorkerBoot } from './protocol.ts';
 import { BlobError, MAX_BLOB_BYTES } from './blobs.ts';
 import { handleFiles } from './files.ts';
 import type { Message } from './messages.ts';
@@ -43,7 +43,8 @@ export function isLocalAddress(ip: string): boolean {
 
 type PeerOf = (req: Request) => string | undefined;
 
-export function createHandler(runtime: WorkerRuntime, token: string, opts: { refuseLocal?: boolean } = {}) {
+export function createHandler(runtime: WorkerRuntime, token: string, opts: { refuseLocal?: boolean; reboot?: () => Promise<WorkerBoot> } = {}) {
+  let syncing: Promise<unknown> = Promise.resolve();
   const answered = new Map<string, { status: number; body: unknown }>();
   const inFlight = new Map<string, Promise<{ status: number; body: unknown }>>();
   const authed = (req: Request) => {
@@ -108,11 +109,18 @@ export function createHandler(runtime: WorkerRuntime, token: string, opts: { ref
     if (req.method === 'GET' && url.pathname === '/v1/state') {
       return Response.json({ status: runtime.status, pending_event_ids: runtime.pendingEventIds, last_seq: runtime.log.lastSeq });
     }
-    if (req.method === 'PUT' && url.pathname === '/v1/env') {
+    if (req.method === 'POST' && url.pathname === '/v1/sync') {
+      if (!opts.reboot) return json(404, { error: 'no such route', code: 'not_found' });
+      // One at a time, each reading after the last is done: whatever order two
+      // changes are announced in, the worker ends on the newest.
       const body: any = await req.json().catch(() => null);
-      if (!body || typeof body.env !== 'object' || body.env === null) return json(400, { error: 'body must be {"env": {...}}', code: 'invalid_request' });
-      runtime.setEnv(body.env);
-      return json(200, { ok: true });
+      const mine = syncing.catch(() => {}).then(async () => (runtime.onRev(body?.rev) ? 'now' : runtime.reconfigure(await opts.reboot!())));
+      syncing = mine;
+      try { return json(200, { applied: await mine }); }
+      catch (e) {
+        if (e instanceof ClientError) return json(409, { error: e.message, code: e.code });
+        throw e;
+      }
     }
     if (req.method === 'POST' && url.pathname === '/v1/events') {
       const body: any = await req.json().catch(() => null);
@@ -126,7 +134,7 @@ export function createHandler(runtime: WorkerRuntime, token: string, opts: { ref
         try {
           return { status: 200, body: { data: await runtime.handle(body.events) } };
         } catch (e: any) {
-          if (e instanceof ClientError) return { status: e.code === 'not_waiting' ? 409 : 400, body: { error: e.message, code: e.code } };
+          if (e instanceof ClientError) return { status: e.code === 'not_waiting' || e.code === 'config_refused' ? 409 : 400, body: { error: e.message, code: e.code } };
           runtime.logger.error('events', e);
           return { status: 500, body: { error: String(e?.message ?? e), code: 'worker_error' } };
         }

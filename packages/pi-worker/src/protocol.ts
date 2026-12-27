@@ -68,6 +68,8 @@ export interface AgentConfig {
 /** What the worker boots with, from the control plane (or a file, locally). */
 export interface WorkerBoot {
   session_id: string;
+  /** Names this configuration (agent and env): a worker asked to sync on the one it has does nothing. */
+  rev?: string;
   agent: AgentConfig;
   /** The working directory of the agent's tools, in the session's sandbox. Null only in a test without a computer. */
   computer: { cwd: string } | null;

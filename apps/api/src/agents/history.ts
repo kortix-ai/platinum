@@ -168,7 +168,7 @@ export async function deleteHistory(sessionId: string) {
   await dbGlobal.delete(agentSessionBlobs).where(eq(agentSessionBlobs.sessionId, sessionId));
   for (const b of blobs) {
     const [kept] = await dbGlobal.select({ id: agentSessionBlobs.sessionId }).from(agentSessionBlobs).where(eq(agentSessionBlobs.storageKey, b.key)).limit(1);
-    if (!kept) await agentBlobStore().remove(b.key).catch(() => {});
+    if (!kept) await agentBlobStore().remove(b.key).catch((e) => console.error(`[agents] ${sessionId}: the bytes at ${b.key} are not deleted:`, e?.message ?? e));
   }
   await dbGlobal.delete(agentSessionEvents).where(eq(agentSessionEvents.sessionId, sessionId));
 }

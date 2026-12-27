@@ -79,3 +79,22 @@ test('when one volume cannot be made, the other is deleted and the reason is the
   await expect(new PlatinumProvisioner(api).createVolumes(auth, 'ses_01ABC', async () => {})).rejects.toMatchObject({ status: 403, code: 'quota_exceeded' });
   expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual(['/vol_1?missing_ok=true']);
 });
+
+test('a fork of a just-stopped session waits until both volumes are saved', async () => {
+  const { api } = platform(false);
+  const states = [['mounted', 'mounted'], ['parked', 'unflushed'], ['parked', 'parked']];
+  let reads = 0;
+  api.sandboxes = async () => { const [a, b] = states[Math.min(reads++, 2)]!; return { status: 200, body: { mounts: [{ volume_id: 'vol_s', state: a }, { volume_id: 'vol_w', state: b }, { volume_id: 'vol_shared', state: 'mounted' }] } }; };
+  await new PlatinumProvisioner(api).untilSaved(auth, { id: 's', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' });
+  expect(reads).toBe(3);
+});
+
+test('a stop keeps the memory unless a new process is wanted, and says when nothing was running', async () => {
+  const { api } = platform(false);
+  const sent: unknown[] = [];
+  api.sandboxes = async (_a, _m, _p, body) => { sent.push(body); return { status: sent.length < 3 ? 202 : 409, body: {} }; };
+  const p = new PlatinumProvisioner(api);
+  const s = { id: 's', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'v', workspaceVolumeId: 'w' };
+  expect([await p.stopWorker(auth, s), await p.stopWorker(auth, s, { fresh: true }), await p.stopWorker(auth, s, { fresh: true })]).toEqual([true, true, false]);
+  expect(sent).toEqual([undefined, { memory: 'discard' }, { memory: 'discard' }]);
+});

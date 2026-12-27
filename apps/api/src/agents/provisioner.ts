@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Hono } from 'hono';
+import { LIVE_MOUNT_STATES } from '../vol/volumeMountState';
 import type { AuthCtx } from '../auth';
 import { internalRequest } from '../compat/core/dispatch';
 import { exclusiveMountsEnabled, orgSpecLimits } from '../config';
@@ -99,6 +100,8 @@ export interface Provisioner {
   createVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes>;
   /** Saves a running session's two volumes as they are now, for a fork of them. */
   commitVolumes(auth: AuthCtx, s: SessionRef, cwd: string): Promise<VolumesAt>;
+  /** Waits until a stopped session's volumes hold everything its sandbox wrote. Refused, retryable, when that takes too long. */
+  untilSaved(auth: AuthCtx, s: SessionRef): Promise<void>;
   /** Two volumes for a new session, copy-on-write copies of another session's. */
   forkVolumes(auth: AuthCtx, from: SessionRef, at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes>;
   /**
@@ -108,8 +111,14 @@ export interface Provisioner {
    * on the same volumes.
    */
   ensureWorker(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp>;
-  /** Stops the session's sandbox; the volumes stay. */
-  stopWorker(auth: AuthCtx, s: SessionRef): Promise<void>;
+  /** What ensureWorker would build the session's sandbox from now: one made from another key is out of date. */
+  imageKey(auth: AuthCtx, input: CreateWorkerInput): string;
+  /**
+   * Stops the session's sandbox; the volumes stay. Its memory is kept, so the
+   * same worker process goes on when it starts, unless `fresh`: then the next
+   * start boots a new one. False: it was not running, and nothing changed.
+   */
+  stopWorker(auth: AuthCtx, s: SessionRef, opts?: { fresh?: boolean }): Promise<boolean>;
   /** Whether the session's sandbox is running now. Never wakes it. `unknown`: the platform did not say. */
   isRunning(auth: AuthCtx, s: SessionRef): Promise<'running' | 'stopped' | 'unknown'>;
   /** The sandbox's own log (the worker's stdout), for when the worker cannot answer. Never wakes it. */
@@ -258,6 +267,9 @@ const EXPOSE_WORKER = { port: WORKER_PORT, public: false, ttl_seconds: 7 * 86400
 const exposedEndpoint = (e: { url: string; token?: string }): WorkerEndpoint => ({ url: String(e.url).replace(/\?t=.*$/, '').replace(/\/$/, ''), previewToken: e.token });
 const volumeSlug = (sessionId: string) => sessionId.toLowerCase().replace(/_/g, '-');
 
+/** How long a fork of a just-stopped session waits for its last writes. */
+const SAVE_WAIT_MS = 15_000;
+
 export class PlatinumProvisioner implements Provisioner {
   readonly kind = 'platinum' as const;
   constructor(private readonly api: PlatformApi = inProcessPlatform) {}
@@ -297,6 +309,21 @@ export class PlatinumProvisioner implements Provisioner {
     };
     const [state, workspace] = await Promise.all([commit(WORKER_STATE_DIR), commit(cwd)]);
     return { state, workspace };
+  }
+
+  async untilSaved(auth: AuthCtx, s: SessionRef): Promise<void> {
+    if (!s.sandboxId) return;
+    const until = Date.now() + SAVE_WAIT_MS;
+    for (;;) {
+      const r = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}/volumes`);
+      if (r.status === 404) return;
+      if (r.status === 200 && Array.isArray(r.body?.mounts)) {
+        const open = r.body.mounts.some((m: any) => [s.stateVolumeId, s.workspaceVolumeId].includes(m.volume_id) && (LIVE_MOUNT_STATES as readonly string[]).includes(m.state));
+        if (!open) return;
+      }
+      if (Date.now() > until) throw new ProvisionError('the session was just stopped and its files are still being saved; retry shortly', 409, 'volume_busy');
+      await Bun.sleep(250);
+    }
   }
 
   async forkVolumes(auth: AuthCtx, from: SessionRef, at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
@@ -471,10 +498,15 @@ export class PlatinumProvisioner implements Provisioner {
     return r.status === 200 && Array.isArray(r.body?.lines) ? r.body.lines.map(String) : null;
   }
 
-  async stopWorker(auth: AuthCtx, s: SessionRef) {
-    if (!s.sandboxId) return;
-    const r = await this.api.sandboxes(auth, 'POST', `/${s.sandboxId}/stop`);
+  imageKey(auth: AuthCtx, input: CreateWorkerInput) {
+    return sessionImageKey(input.sandbox, sessionSize(input.sandbox, this.api.sizeLimits(auth)), input.secrets);
+  }
+
+  async stopWorker(auth: AuthCtx, s: SessionRef, opts: { fresh?: boolean } = {}) {
+    if (!s.sandboxId) return false;
+    const r = await this.api.sandboxes(auth, 'POST', `/${s.sandboxId}/stop`, opts.fresh ? { memory: 'discard' } : undefined);
     if (r.status >= 400 && r.status !== 409 && r.status !== 404) fail(`stop sandbox ${s.sandboxId}`, r);
+    return r.status < 400;
   }
 
   async destroy(auth: AuthCtx, s: SessionRef) {
@@ -551,16 +583,21 @@ export class LocalProvisioner implements Provisioner {
     return v;
   }
 
-  async commitVolumes(): Promise<VolumesAt> { return {}; }
+  async commitVolumes(_auth: AuthCtx, s: SessionRef): Promise<VolumesAt> {
+    const at = join(this.dir(s.id), 'commits', crypto.randomUUID());
+    for (const d of ['state', 'computer']) cpSync(join(this.dir(s.id), d), join(at, d), { recursive: true, verbatimSymlinks: true });
+    return { state: at, workspace: at };
+  }
+  async untilSaved(): Promise<void> {}
 
-  async forkVolumes(auth: AuthCtx, from: SessionRef, _at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
+  async forkVolumes(auth: AuthCtx, from: SessionRef, at: VolumesAt, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
     const v = await this.createVolumes(auth, sessionId, onCreated);
-    for (const d of ['state', 'computer']) cpSync(join(this.dir(from.id), d), join(this.dir(sessionId), d), { recursive: true, verbatimSymlinks: true });
+    for (const d of ['state', 'computer']) cpSync(join(at.state ?? this.dir(from.id), d), join(this.dir(sessionId), d), { recursive: true, verbatimSymlinks: true });
     return v;
   }
 
   async ensureWorker(_auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp> {
-    const key = sessionImageKey(input.sandbox, sessionSize(input.sandbox, { maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 }), input.secrets);
+    const key = this.imageKey(_auth, input);
     const p = this.procs.get(s.id);
     if (p) return { sandboxId: s.sandboxId!, imageKey: s.imageKey ?? key, endpoint: { url: `http://127.0.0.1:${p.port}` }, how: 'running' };
     const sandboxId = `local-${s.id}-${Date.now().toString(36)}`;
@@ -598,12 +635,17 @@ export class LocalProvisioner implements Provisioner {
 
   async isRunning(_auth: AuthCtx, s: SessionRef): Promise<'running' | 'stopped' | 'unknown'> { return this.procs.has(s.id) ? 'running' : 'stopped'; }
 
+  imageKey(_auth: AuthCtx, input: CreateWorkerInput) {
+    return sessionImageKey(input.sandbox, sessionSize(input.sandbox, { maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 }), input.secrets);
+  }
+
   async stopWorker(_auth: AuthCtx, s: SessionRef) {
     const p = this.procs.get(s.id);
-    if (!p) return;
+    if (!p) return false;
     this.procs.delete(s.id);
     p.child.kill('SIGTERM');
     await new Promise((r) => p.child.once('exit', r));
+    return true;
   }
 
   /** Kills the worker without letting it shut down: a host loss, for tests. */

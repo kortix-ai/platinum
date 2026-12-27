@@ -745,9 +745,7 @@ test("the session's own variables reach the agent's commands, change on a live w
   await rt.handle([{ type: 'user.message', content: [{ type: 'text', text: '/bash echo p=$PROJECT' }] }]);
   await waitFor(rt, (e) => e.type === 'agent.message' && e.content[0].text === 'done: p=one-73');
   await waitFor(rt, idle('end_turn'));
-  const handler = createHandler(rt, 'tok');
-  const res = await handler(new Request('http://w/v1/env', { method: 'PUT', headers: { authorization: 'Bearer tok' }, body: '{"env":{"PROJECT":"two"}}' }));
-  expect(res.status).toBe(200);
+  await sync(rt, { session_id: 'ses_env', agent: agent(), computer: { cwd: '/workspace' }, env: { PROJECT: 'two' } });
   await rt.handle([{ type: 'user.message', content: [{ type: 'text', text: '/bash echo p=$PROJECT' }] }]);
   await waitFor(rt, (e) => e.type === 'agent.message' && e.content[0].text === 'done: p=two');
 });
@@ -806,4 +804,106 @@ test.if(asRoot)('as the unprivileged user, the agent cannot read or change the t
   await expect(c.stat(join(state, 'events.jsonl'))).rejects.toMatchObject({ code: 'EACCES' });
   expect((await c.list(work)).map((e) => e.name)).toEqual(['a']);
   expect(readFileSync(join(state, 'events.jsonl'), 'utf8')).toBe('{}\n');
+});
+
+/** What the control plane does after a change: the worker reads its configuration again. */
+async function sync(rt: WorkerRuntime, boot: WorkerBoot, rev?: string) {
+  let reads = 0;
+  const res = await createHandler(rt, 'tok', { reboot: async () => { reads++; return boot; } })(
+    new Request('http://w/v1/sync', { method: 'POST', headers: { authorization: 'Bearer tok' }, body: JSON.stringify({ rev }) }));
+  return { status: res.status, body: await res.json() as any, reads };
+}
+const text = (t: string, client_id?: string) => ({ type: 'user.message' as const, content: [{ type: 'text' as const, text: t }], ...(client_id ? { client_id } : {}) });
+const bootWith = (a: Partial<ReturnType<typeof agent>>, rev?: string): WorkerBoot => ({ session_id: 'ses_test', rev, agent: { ...agent(), ...a }, computer: { cwd: '/workspace' } });
+
+test('a changed configuration is taken in the running worker, with the conversation; the same rev is not read again', async () => {
+  const { rt } = await start();
+  await rt.handle([text('/bash echo one')]);
+  await waitFor(rt, idle('end_turn'));
+  const v2 = bootWith({ version: agent().version + 1, tools: [{ type: 'custom', name: 'only_tool', description: 'd', input_schema: { type: 'object' } }] as any }, 'r2');
+  expect(await sync(rt, v2, 'r2')).toMatchObject({ status: 200, body: { applied: 'now' }, reads: 1 });
+  expect(await sync(rt, v2, 'r2')).toMatchObject({ status: 200, body: { applied: 'now' }, reads: 0 });
+  expect(rt.log.list(0, 1e9).find((e) => e.type === 'session.updated')).toMatchObject({ agent_version: { from: agent().version, to: agent().version + 1 } });
+  const at = rt.log.lastSeq;
+  // The new version has no bash: the scripted model's call to it is refused.
+  await rt.handle([text('/bash echo two')]);
+  await waitFor(rt, (e) => e.type === 'session.status_idle' && e.seq > at);
+  expect(JSON.stringify(rt.log.list(at, 1e9))).not.toContain('done: two');
+});
+
+test('a configuration that comes in a run waits for its end, and the next message runs on it', async () => {
+  const { rt } = await start();
+  await rt.handle([text('/bash sleep 1; echo slow')]);
+  expect(await sync(rt, bootWith({ version: agent().version + 1 }, 'r2'), 'r2')).toMatchObject({ body: { applied: 'when_idle' } });
+  expect(rt.log.list(0, 1e9).some((e) => e.type === 'session.updated')).toBe(false);
+  await waitFor(rt, (e) => e.type === 'agent.message' && e.content[0].text === 'done: slow');
+  await waitFor(rt, idle('end_turn'));
+  await rt.handle([text('/bash echo next')]);
+  await waitFor(rt, (e) => e.type === 'agent.message' && e.content[0].text === 'done: next');
+  expect(rt.log.list(0, 1e9).some((e) => e.type === 'session.updated')).toBe(true);
+});
+
+test('an interrupt and its message sent again are answered, and the run they started goes on', async () => {
+  const { rt } = await start();
+  const batch = [{ type: 'user.interrupt' as const }, text('/bash sleep 1; echo survived', 'm-1')];
+  const first = await rt.handle(batch);
+  const again = await rt.handle(batch);
+  expect(again.map((e) => e.seq)).toEqual([first[1].seq]);
+  await waitFor(rt, idle('end_turn'));
+  expect(rt.log.list(0, 1e9).filter((e) => e.type === 'agent.message').map((e: any) => e.content[0].text)).toContain('done: survived');
+  expect(rt.log.list(0, 1e9).filter((e) => e.type === 'user.interrupt')).toHaveLength(1);
+});
+
+test('a message waiting out an interrupted run is not run once a second interrupt came', async () => {
+  const { rt } = await start();
+  await rt.handle([text("/bash trap '' TERM; sleep 1; echo x")]);
+  await waitFor(rt, (e) => e.type === 'agent.tool_use');
+  await rt.handle([{ type: 'user.interrupt' }]);
+  const waiting = rt.handle([text('/bash echo never')]);
+  await rt.handle([{ type: 'user.interrupt' }]);
+  await waiting;
+  await Bun.sleep(300);
+  expect(rt.status).toBe('idle');
+  expect(JSON.stringify(rt.log.list(0, 1e9))).not.toContain('done: never');
+  expect(rt.log.list(0, 1e9).at(-1)).toMatchObject({ type: 'session.status_idle', stop_reason: { type: 'interrupted' } });
+});
+
+test('after a configuration that cannot run is taken back, tools still ask, and custom tools still reach the client', async () => {
+  const tools = [{ type: 'agent_toolset', default_config: { permission_policy: 'always_ask' } }, { type: 'custom', name: 'ask_user', description: 'd', input_schema: { type: 'object' } }] as any;
+  const { rt } = await start({ ...agent(), tools });
+  const refused = await sync(rt, bootWith({ tools, model: { provider: 'anthropic', id: 'no-such-model' } as any }, 'bad'), 'bad');
+  expect(refused).toMatchObject({ status: 409, body: { code: 'config_refused' } });
+  await expect(rt.handle([text('/bash echo no')])).rejects.toMatchObject({ code: 'config_refused' });
+  expect(await sync(rt, bootWith({ tools }, 'r1'), 'r1')).toMatchObject({ status: 200, body: { applied: 'now' } });
+  await rt.handle([text('/bash echo asked')]);
+  await waitFor(rt, idle('requires_action'));
+  expect(rt.log.list(0, 1e9).find((e) => e.type === 'agent.tool_use')).toMatchObject({ evaluated_permission: 'ask' });
+  await rt.handle([{ type: 'user.tool_confirmation', tool_use_id: rt.pendingEventIds[0]!, result: 'allow' }]);
+  await waitFor(rt, idle('end_turn'));
+  const at = rt.log.lastSeq;
+  await rt.handle([text('/tool ask_user {}')]);
+  await waitFor(rt, (e) => e.type === 'agent.custom_tool_use' && e.seq > at);
+});
+
+test('a worker that boots on a configuration that cannot run stays up, says so, and takes the one that can', async () => {
+  const { rt } = await start({ ...agent(), model: { provider: 'anthropic', id: 'no-such-model' } as any });
+  expect(rt.log.list(0, 1e9).find((e) => e.type === 'session.error')).toBeDefined();
+  await expect(rt.handle([text('hi')])).rejects.toMatchObject({ code: 'config_refused' });
+  expect(await sync(rt, bootWith({}, 'r2'), 'r2')).toMatchObject({ status: 200 });
+  await rt.handle([text('/bash echo up')]);
+  await waitFor(rt, (e) => e.type === 'agent.message' && e.content[0].text === 'done: up');
+});
+
+test('a changed configuration ends the old extensions before the new ones start, and drops skills it no longer names', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'piw-ext-'));
+  dirs.push(dir);
+  const out = join(dir, 'probe.log');
+  writeFileSync(join(dir, 'package.json'), '{"name":"probe-ext","version":"1.0.0","pi":{"extensions":["./index.ts"]}}');
+  writeFileSync(join(dir, 'index.ts'), `import { appendFileSync } from 'node:fs';
+export default function (pi) { for (const e of ['session_start', 'session_shutdown']) pi.on(e, () => appendFileSync(${JSON.stringify(out)}, e + ' ')); }`);
+  const skill = (name: string) => ({ name, description: `about ${name}`, content: 'x' });
+  const { rt, stateDir } = await start({ ...agent(), extensions: [dir], skills: [skill('one'), skill('two')] } as any);
+  await sync(rt, bootWith({ version: 9, extensions: [dir], skills: [skill('one')] } as any, 'r2'), 'r2');
+  expect(readFileSync(out, 'utf8')).toBe('session_start session_shutdown session_start ');
+  expect(readdirSync(join(stateDir, 'skills'))).toEqual(['one']);
 });

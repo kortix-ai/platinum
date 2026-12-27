@@ -23,7 +23,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import type { ImageContent, Model } from '@earendil-works/pi-ai';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import type { Computer } from './computer.ts';
 import { EventLog } from './eventlog.ts';
@@ -86,13 +86,17 @@ function waiting(map: Map<string, Waiter>, id: string): string | undefined {
   return undefined;
 }
 
+/** How long the extensions of a session that ends may take to let go of what they hold. */
+const SHUTDOWN_MS = 3000;
+
 export class WorkerRuntime {
   readonly log: EventLog;
   readonly logger: WorkerLog;
   readonly blobs: BlobStore;
   readonly messages = new MessageView();
-  private session!: AgentSession;
-  private readonly agent: AgentConfig;
+  /** PI's session. None while one is being opened, and after one could not be. */
+  private session: AgentSession | undefined;
+  private agent: AgentConfig;
   private inbox: { text: string; images: ImageContent[] }[] = [];
   private running = false;
   private drained: Promise<void> = Promise.resolve();
@@ -101,28 +105,99 @@ export class WorkerRuntime {
   /** Tool calls waiting on the client, by tool_use_id: a confirmation or a custom tool's result. */
   private readonly confirmations = new Map<string, Waiter>();
   private readonly customResults = new Map<string, Waiter>();
-  private readonly customTools: Map<string, CustomToolConfig>;
-  private readonly policies: Map<string, PermissionPolicy>;
+  private customTools = new Map<string, CustomToolConfig>();
+  private policies = new Map<string, PermissionPolicy>();
+  /** A new PI session being made for a changed configuration (reconfigure); a message waits for it. */
+  private loading: Promise<void> | null = null;
+  /** A configuration that came in the middle of a run: taken once the run is over. */
+  private next: AgentConfig | null = null;
+  /** The configuration it was last given (WorkerBoot.rev). */
+  private rev: string | undefined;
+  /** Why the session's configuration cannot run. Set, no message is taken until one that can comes. */
+  private refused: string | null = null;
+  /** Interrupts so far: a message that was waiting when one came is not run after it. */
+  private interrupts = 0;
+  /** Batches being applied, by the client ids in them: the same one sent again waits for its answer. */
+  private readonly applying = new Map<string, Promise<SessionEvent[]>>();
   /** User messages by the client's own id: a message sent again is answered, not run again. */
   private readonly byClientId = new Map<string, SessionEvent>();
 
   constructor(private readonly opts: RuntimeOptions) {
     this.agent = opts.boot.agent;
+    this.rev = opts.boot.rev;
     this.log = new EventLog(join(opts.stateDir, 'events.jsonl'));
     this.blobs = new BlobStore(opts.stateDir);
     this.logger = opts.logger ?? new WorkerLog(opts.stateDir, true);
     this.log.subscribe((e) => this.logger.sessionEvent(e));
     for (const e of this.log.list(0, Number.MAX_SAFE_INTEGER)) { this.messages.apply(e); this.remember(e); }
     this.log.subscribe((e) => { if ('seq' in e) this.messages.apply(e); });
-    this.customTools = new Map(this.agent.tools.filter((t): t is CustomToolConfig => t.type === 'custom').map((t) => [t.name, t]));
-    this.policies = new Map();
     this.setEnv(opts.boot.env ?? {});
   }
 
   /** The session's own variables, for commands started from now on. */
   setEnv(env: Record<string, string>) { this.opts.computer?.setEnv(env); }
 
+  /**
+   * Runs the session on its configuration as it is now: its variables at once,
+   * and for a changed agent a new PI session over the same transcript, in this
+   * process, so streams and the sandbox stay up. Idle: before this answers. In
+   * a run: once it is over. A configuration PI cannot run is refused, and the
+   * session takes no message on the old one in its place.
+   */
+  async reconfigure(boot: WorkerBoot): Promise<'now' | 'when_idle'> {
+    this.setEnv(boot.env ?? {});
+    this.rev = boot.rev;
+    while (this.loading) await this.loading.catch(() => {});
+    if (!this.refused && sameAgent(boot.agent, this.agent)) { this.next = null; return 'now'; }
+    if (this.running) { this.next = boot.agent; return 'when_idle'; }
+    await this.load(boot.agent);
+    return 'now';
+  }
+
+  /** Whether `rev` names the configuration this runs on (or takes when its run is over). */
+  onRev(rev: unknown): boolean { return !!rev && rev === this.rev && !this.refused; }
+
+  /**
+   * Opens PI on `agent`, once the session before it is closed: its extensions
+   * and MCP connections are gone before their successors start. When that fails
+   * no PI session is left, and the next message or configuration tries again.
+   */
+  private load(agent: AgentConfig): Promise<void> {
+    const p = (async () => {
+      await this.close();
+      this.agent = agent;
+      try {
+        await this.open();
+        this.refused = null;
+      } catch (e: any) {
+        await this.close();
+        this.refused = String(e?.message ?? e);
+        this.logger.error('open', e);
+        throw new ClientError(this.refused, 'config_refused');
+      }
+      this.noteBoot();
+    })();
+    this.loading = p;
+    const done = () => { if (this.loading === p) this.loading = null; };
+    p.then(done, done);
+    return p;
+  }
+
+  /** Ends the PI session, telling its extensions first: PI's own dispose does not, and they would keep what they hold. */
+  private async close() {
+    const old = this.session;
+    if (!old) return;
+    this.session = undefined;
+    try {
+      const told = (old as any).extensionRunner?.emit({ type: 'session_shutdown', reason: 'reload' });
+      await Promise.race([told, Bun.sleep(SHUTDOWN_MS)]);
+    } catch (e) { this.logger.error('session_shutdown', e); }
+    try { old.dispose(); } catch { /* it is out of use either way */ }
+  }
+
   private remember(e: SessionEvent) {
+    // A fork's own messages start here: an id its source used is free again.
+    if (e.type === 'session.forked') this.byClientId.clear();
     if (e.type === 'user.message' && e.client_id) this.byClientId.set(e.client_id, e);
   }
 
@@ -153,11 +228,17 @@ export class WorkerRuntime {
     const fork = this.opts.boot.forked_from;
     const sessionId = this.opts.boot.session_id;
     if (fork && !this.log.list(0, Number.MAX_SAFE_INTEGER).some((e) => e.type === 'session.forked' && e.session_id === sessionId)) {
-      this.log.append({ type: 'session.forked', session_id: sessionId, from: { session_id: fork.session_id, at_seq: this.log.lastSeq } });
+      this.remember(this.log.append({ type: 'session.forked', session_id: sessionId, from: { session_id: fork.session_id, at_seq: this.log.lastSeq } }));
     }
 
-    // The last boot's agent version and worker release: a change is part of the session's story.
-    const bootFile = join(stateDir, 'boot.json');
+    // A configuration that cannot run leaves the worker up, to say why and to
+    // take the next one: exiting, it could be reached only by a restart.
+    await this.load(this.agent).catch((e) => { this.log.append({ type: 'session.error', error: { message: `the session's configuration cannot run: ${e.message}` } }); });
+  }
+
+  /** The last boot's agent version and worker release: a change is part of the session's story. */
+  private noteBoot() {
+    const bootFile = join(this.opts.stateDir, 'boot.json');
     const now = { agent_version: this.agent.version, worker: this.opts.workerBundle ?? null };
     let last: typeof now | null = null;
     try { last = JSON.parse(readFileSync(bootFile, 'utf8')); } catch { /* first boot */ }
@@ -173,6 +254,14 @@ export class WorkerRuntime {
       }
     }
     writeFileSync(bootFile, JSON.stringify(now));
+  }
+
+  /** PI on this.agent, over the session's transcript. */
+  private async open() {
+    const { stateDir } = this.opts;
+    const agentDir = join(stateDir, 'pi-agent');
+    this.customTools = new Map(this.agent.tools.filter((t): t is CustomToolConfig => t.type === 'custom').map((t) => [t.name, t]));
+    this.policies = new Map();
 
     // The workspace is not trusted: PI runs as root, and the agent (or a repo
     // it clones) writes the workspace. A trusted project would load
@@ -196,6 +285,7 @@ export class WorkerRuntime {
     }
 
     const skillsDir = join(stateDir, 'skills');
+    rmSync(skillsDir, { recursive: true, force: true }); // only this version's, not one it dropped
     for (const s of this.agent.skills) {
       mkdirSync(join(skillsDir, s.name), { recursive: true });
       writeFileSync(join(skillsDir, s.name, 'SKILL.md'),
@@ -403,7 +493,7 @@ export class WorkerRuntime {
   private onPiEvent(e: any) {
     // abort() is a no-op before PI starts the run, so an interrupt that landed
     // in that window is applied as the run starts.
-    if (e.type === 'agent_start' && this.interrupted) { void this.session.abort(); return; }
+    if (e.type === 'agent_start' && this.interrupted) { void this.session?.abort(); return; }
     if (e.type === 'message_update' && e.assistantMessageEvent?.type === 'text_delta') {
       this.log.emitDelta({ type: 'agent.message_delta', delta: e.assistantMessageEvent.delta });
       return;
@@ -441,8 +531,25 @@ export class WorkerRuntime {
   // ── client events ─────────────────────────────────────────────────────
 
   /** Applies a batch of client events in order. Throws ClientError on a bad one, before applying any. */
-  async handle(events: UserEvent[]) {
+  async handle(events: UserEvent[]): Promise<SessionEvent[]> {
+    // A batch whose messages all came before is that batch again (its answer
+    // was lost): answered with what was recorded, and nothing in it is applied
+    // twice, or an interrupt sent with a message would cut that message's run.
+    const messages = events.filter((e) => e?.type === 'user.message') as Extract<UserEvent, { type: 'user.message' }>[];
+    const ids = messages.map((m) => m.client_id);
+    if (ids.length && ids.every((i) => i && (this.byClientId.has(i) || this.applying.has(i)))) {
+      for (const i of ids) await this.applying.get(i!);
+      return ids.map((i) => this.byClientId.get(i!)!);
+    }
+    const work = this.apply(events);
+    for (const i of ids) if (i) this.applying.set(i, work);
+    try { return await work; }
+    finally { for (const i of ids) if (i && this.applying.get(i) === work) this.applying.delete(i); }
+  }
+
+  private async apply(events: UserEvent[]): Promise<SessionEvent[]> {
     for (const ev of events) this.validate(ev);
+    let asked = this.interrupts;
     // Content becomes references before anything is recorded: an image or a
     // long text is a blob, so the log never holds the bytes. A bad reference
     // refuses the whole batch, as a bad event does.
@@ -450,11 +557,13 @@ export class WorkerRuntime {
     for (const ev of events) {
       if (ev.type === 'user.message' || ev.type === 'user.custom_tool_result') content.set(ev, await this.store(ev.content));
     }
-    const accepted = [];
+    const accepted: SessionEvent[] = [];
     for (const ev of events) {
       switch (ev.type) {
         case 'user.interrupt': {
           accepted.push(this.log.append({ type: 'user.interrupt' }));
+          this.interrupts++;
+          asked++;
           if (this.running) {
             this.interrupted = true;
             this.inbox = [];
@@ -465,7 +574,7 @@ export class WorkerRuntime {
             this.customResults.clear();
             // Answered now, not once the run has wound down: a tool can take a
             // while to die. session.status_idle says when it is over.
-            void this.session.abort().catch((e) => this.logger.error('abort', e));
+            void this.session?.abort().catch((e) => this.logger.error('abort', e));
           }
           break;
         }
@@ -473,14 +582,21 @@ export class WorkerRuntime {
           const recorded = content.get(ev)!;
           // An interrupted run is over before a message after it is applied, so
           // the message starts a new run instead of being swept up by the old one.
-          while (this.running && this.interrupted) await this.drained;
+          while (this.loading || (this.running && this.interrupted)) await (this.loading?.catch(() => {}) ?? this.drained);
+          // Tried again: what stopped it may have been a registry or a network that is back.
+          if (this.refused) await this.load(this.agent).catch((e) => { throw new ClientError(`the session's configuration cannot run: ${e.message}`, 'config_refused'); });
           const sent = ev.client_id ? this.byClientId.get(ev.client_id) : undefined;
           if (sent) { accepted.push(sent); break; }
           const event = this.log.append({ type: 'user.message', content: recorded, ...(ev.client_id ? { client_id: ev.client_id } : {}) });
           this.remember(event);
           accepted.push(event);
+          if (this.interrupts !== asked) {
+            // Interrupted while it waited: it is part of the session, and its turn is over before it began.
+            if (!this.running) this.log.append({ type: 'session.status_idle', stop_reason: { type: 'interrupted' } });
+            break;
+          }
           const msg = this.forModel(recorded);
-          if (this.running && this.session.isStreaming) await this.session.steer(msg.text, msg.images);
+          if (this.running && this.session?.isStreaming) await this.session.steer(msg.text, msg.images);
           else { this.inbox.push(msg); if (!this.running) this.drained = this.drain(); }
           break;
         }
@@ -530,12 +646,13 @@ export class WorkerRuntime {
     const beat = this.opts.heartbeat ? setInterval(() => { this.opts.heartbeat!().catch(() => {}); }, this.opts.heartbeatMs ?? HEARTBEAT_MS) : null;
     while (this.inbox.length && !this.interrupted) {
       const next = this.inbox.shift()!;
-      const before = this.session.messages.length;
+      const pi = this.session!; // no run starts without one, and it is not replaced in a run
+      const before = pi.messages.length;
       try {
-        await this.session.prompt(next.text, { images: next.images, expandPromptTemplates: false });
+        await pi.prompt(next.text, { images: next.images, expandPromptTemplates: false });
         // Judged on how the run ended, after PI's own retries: an attempt that
         // failed and was retried successfully is not an error.
-        const last = this.session.messages.slice(before).filter((m: any) => m.role === 'assistant').at(-1) as any;
+        const last = pi.messages.slice(before).filter((m: any) => m.role === 'assistant').at(-1) as any;
         if (last?.stopReason === 'error') this.lastError = last.errorMessage ?? 'the model request failed';
       } catch (e: any) {
         this.lastError = String(e?.message ?? e);
@@ -551,6 +668,10 @@ export class WorkerRuntime {
     if (beat) clearInterval(beat);
     this.running = false;
     this.inbox = [];
+    const next = this.next;
+    this.next = null;
+    // Taken before idle is announced, so a message sent on it runs on the new configuration.
+    if (next) this.load(next).catch((e) => { this.log.append({ type: 'session.error', error: { message: `the session's new configuration cannot run: ${e.message}` } }); });
     this.log.append({ type: 'session.status_idle', stop_reason: reason });
   }
 
@@ -618,10 +739,22 @@ export class WorkerRuntime {
   }
 
   async dispose() {
-    try { if (this.running) await this.session.abort(); } catch { /* best effort */ }
-    this.session?.dispose();
+    try { if (this.running) await this.session?.abort(); } catch { /* best effort */ }
+    await this.close();
     this.log.close();
   }
+}
+
+/** Whether two configurations run the same: the name is only a label. */
+function sameAgent(a: AgentConfig, b: AgentConfig): boolean {
+  const key = ({ name: _name, ...rest }: AgentConfig) => JSON.stringify(sorted(rest));
+  return key(a) === key(b);
+}
+/** Keys in one order: a stored configuration comes back from the database in its own. */
+function sorted(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sorted);
+  if (!v || typeof v !== 'object') return v;
+  return Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, x]) => [k, sorted(x)]));
 }
 
 export class ClientError extends Error {

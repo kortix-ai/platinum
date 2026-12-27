@@ -37,6 +37,9 @@ const HEALTH = `bun -e "fetch('http://127.0.0.1:${WORKER_PORT}/health').then(r=>
 // An image that has no Bun gets it from the official installer. apt or apk
 // brings what the installer needs; an image with neither must already have
 // Bun on its PATH.
+// The worker is compiled with the pinned Bun: an image's own may be too old to.
+// An image without one gets it for good; one with another keeps its own.
+const BUILD_BUN = '/opt/pt-build-bun';
 const ENSURE_BUN = [
   'set -e',
   'if ! command -v bun >/dev/null 2>&1; then',
@@ -44,6 +47,12 @@ const ENSURE_BUN = [
   '  elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl unzip ca-certificates bash libstdc++ libgcc;',
   '  fi',
   `  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v${BUN_VERSION}"`,
+  `elif [ "$(bun --version)" != "${BUN_VERSION}" ]; then`,
+  // Its own bun fetches it, from npm: no curl or package mirror needed.
+  `  mkdir -p ${BUILD_BUN}/bin && cd ${BUILD_BUN} && echo '{}' > package.json && bun add bun@${BUN_VERSION}`,
+  // One build per libc and CPU level comes down: the one that runs here.
+  `  for b in node_modules/@oven/*/bin/bun; do if [ "$($b --version 2>/dev/null || true)" = "${BUN_VERSION}" ]; then cp "$b" bin/bun; break; fi; done`,
+  '  bin/bun --version',
   'fi',
   'bun --version',
 ].join('\n');
@@ -72,10 +81,11 @@ const PI = './node_modules/@earendil-works/pi-coding-agent/dist';
 const COMPILE_WORKER = [
   'set -e',
   `cd ${WORKER_DIR}`,
+  `if [ -x ${BUILD_BUN}/bin/bun ]; then PATH=${BUILD_BUN}/bin:$PATH; fi`,
   'bun install --production',
   `bun build --compile --bytecode --format=esm --minify-syntax --no-compile-autoload-bunfig --no-compile-autoload-dotenv ./worker.js ${PI}/utils/image-resize-worker.js --outfile pi-worker`,
   'cp node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm .',
-  'rm -rf node_modules worker.js "$HOME/.bun/install/cache"',
+  `rm -rf node_modules worker.js "$HOME/.bun/install/cache" ${BUILD_BUN}`,
 ].join('\n');
 
 export interface SessionImage {
