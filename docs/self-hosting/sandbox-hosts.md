@@ -32,7 +32,7 @@ The one-command install prints an install command. To mint another, run the inst
 
 ```bash
 # on the control plane, in /opt/platinum/infra/compose
-ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/admin/hosts/bootstrap-tokens \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"label":"host-1","region":"eu-west"}'
@@ -59,7 +59,7 @@ curl -fsSL -H 'Authorization: Bearer htok_…' https://api.example.com/install.s
   | sudo bash -s -- htok_… https://api.example.com eu-west eu-west
 ```
 
-The arguments after the token are the API URL, the region and the zone. Add the host's address as a fifth argument when the control plane reaches it on a private address. Pass these as arguments: `sudo` drops environment variables.
+The arguments after the token are the API URL, the region and the zone. When the control plane has a private address (`PT_PRIVATE_IP`), the installer registers the host with its own address on that network. To choose the address yourself, add it as a fifth argument. Pass these as arguments: `sudo` drops environment variables.
 
 The installer writes its output to `/var/log/platinum-install.log`. It reboots the machine when it is done. Set `PT_INSTALL_REBOOT=0` to reboot yourself.
 
