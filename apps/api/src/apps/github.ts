@@ -56,32 +56,51 @@ export type AppRepo = { repositoryId: number; installationId: number };
 const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, comment: { pull_requests: 'write' } } as const;
 export type RepoPurpose = keyof typeof PURPOSES;
 
-/** GitHub wants no more of an installation before `until`. No other GitHubError passes by waiting: not a missing permission. */
+/** Nothing more can go to GitHub for an installation before `until`: it said so, or too many writes are in line already. */
 export class GitHubWait extends GitHubError {
-  constructor(readonly until: number) { super(429, 'GitHub wants no more requests for this connection yet'); }
+  constructor(readonly until: number) { super(429, 'no more can be sent to GitHub for this connection yet'); }
 }
 
 /** What GitHub asks of a client: a second between two writes, and a minute, then longer, after a refusal that gives no time. */
 const WRITE_EVERY_MS = 1_000, WAIT_MS = 60_000;
-/** Installations and tokens remembered at most. */
+/** Writes in line for one installation at most, the one being sent included: the last is sent about as many seconds later. */
+const MAX_WRITES = 30;
+/** What the App may not do is asked again after this long: its owner can have approved it since. */
+const DENIED_MS = 10 * 60_000;
+/** Tokens remembered at most, and installations that nothing holds back. */
 const MAX_KEPT = 1_000;
 
-/** Kept per installation, as GitHub counts: when its next write may go, until when it is to wait, and how often in a row it was told so. */
-type Pace = { writeAt: number; waitUntil: number; told: number };
+/**
+ * What THIS PROCESS knows of an installation: when its next write may go, how many are in line and where that ends, until
+ * when nothing may be sent and how often in a row GitHub said so, and what it said the App may not do, by purpose. GitHub
+ * counts per installation, whoever asks, and no process knows what another sends. So only one may write: the leader
+ * (leader.ts).
+ */
+type Pace = { writeAt: number; writes: number; line: Promise<void>; waitUntil: number; told: number; denied: Partial<Record<RepoPurpose, { until: number; why: GitHubError }>> };
 const paces = new Map<number, Pace>();
+const idle = (p: Pace, now: number): boolean => !p.writes && p.writeAt <= now && p.waitUntil <= now && !Object.values(p.denied).some((d) => d.until > now);
 function paceOf(installationId: number): Pace {
   let p = paces.get(installationId);
   if (!p) {
     const now = Date.now();
-    if (paces.size >= MAX_KEPT) for (const [id, q] of paces) if (q.writeAt <= now && q.waitUntil <= now) paces.delete(id);
-    paces.set(installationId, p = { writeAt: 0, waitUntil: 0, told: 0 });
+    if (paces.size >= MAX_KEPT) for (const [id, q] of paces) if (idle(q, now)) paces.delete(id);
+    paces.set(installationId, p = { writeAt: 0, writes: 0, line: Promise.resolve(), waitUntil: 0, told: 0, denied: {} });
   }
   return p;
+}
+/** Throws what GitHub said last, while that holds: to wait, for the whole installation, or that the App may not, for this purpose only. */
+function heldBack(p: Pace, purpose: RepoPurpose): void {
+  const now = Date.now(), no = p.denied[purpose];
+  if (p.waitUntil > now) throw new GitHubWait(p.waitUntil);
+  if (no && no.until > now) throw no.why;
 }
 
 /** Whether GitHub refused because of how much it was asked. A 403 is also how it refuses what the App may not do. */
 const tooMuch = (e: unknown, h?: Headers): boolean => e instanceof GitHubError && (e.status === 429
   || (e.status === 403 && (!!h?.get('retry-after') || h?.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(e.message))));
+/** Whether it refused because the App was not given the permission. One repository the installation has not got is refused in other words. */
+const mayNot = (e: unknown): e is GitHubError => e instanceof GitHubError && (e.status === 403 || e.status === 422)
+  && /not accessible by integration|permissions requested are not granted/i.test(e.message);
 function waitMs(told: number, h?: Headers): number {
   const after = Number(h?.get('retry-after')), reset = Number(h?.get('x-ratelimit-reset'));
   if (after > 0) return after * 1000;
@@ -89,21 +108,57 @@ function waitMs(told: number, h?: Headers): number {
   return WAIT_MS * 2 ** Math.min(told - 1, 6);
 }
 
-/** One request for an installation, unless GitHub wants it to wait. */
-async function ask(installationId: number, path: string, token: string, opts: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<any> {
+/** One request for an installation, unless something GitHub said holds it back. */
+async function ask(installationId: number, purpose: RepoPurpose, path: string, token: string, opts: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<any> {
   const p = paceOf(installationId);
-  if (p.waitUntil > Date.now()) throw new GitHubWait(p.waitUntil);
+  heldBack(p, purpose);
   let h: Headers | undefined;
   try {
     const r = await callGitHub(path, token, { ...opts, onResponse: (x) => { h = x; } });
     p.told = 0;
     return r;
   } catch (e) {
-    if (!tooMuch(e, h)) throw e;
+    if (!tooMuch(e, h)) {
+      if (mayNot(e)) p.denied[purpose] = { until: Date.now() + DENIED_MS, why: e };
+      throw e;
+    }
     // Requests sent together are refused together: told once.
     if (p.waitUntil <= Date.now()) p.told++;
     p.waitUntil = Math.max(p.waitUntil, Date.now() + waitMs(p.told, h));
     throw new GitHubWait(p.waitUntil);
+  }
+}
+
+/** `p`, or why `signal` ended when that comes first. */
+function unless<T>(signal: AbortSignal | undefined, p: Promise<T>): Promise<T> {
+  if (!signal) return p;
+  return new Promise((ok, no) => {
+    const stop = () => no(signal.reason);
+    if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+    void p.then(ok, no).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
+/**
+ * Send a write when its turn comes: one at a time, a second after the one before it was sent. It does not get in line
+ * while GitHub holds it back, nor behind MAX_WRITES others. Once `signal` ends it leaves, and those behind it move up.
+ */
+async function inTurn<T>(p: Pace, purpose: RepoPurpose, send: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  heldBack(p, purpose);
+  if (p.writes >= MAX_WRITES) throw new GitHubWait(Date.now() + MAX_WRITES * WRITE_EVERY_MS);
+  const before = p.line;
+  let leave!: () => void;
+  p.line = new Promise((done) => { leave = done; });
+  p.writes++;
+  try {
+    await unless(signal, before);
+    // What the one before it was told holds for all that waited behind it.
+    heldBack(p, purpose);
+    await unless(signal, Bun.sleep(Math.max(0, p.writeAt - Date.now())));
+    return await send();
+  } finally {
+    p.writes--;
+    void before.then(leave);
   }
 }
 
@@ -115,7 +170,7 @@ const tokenKey = (r: AppRepo, purpose: RepoPurpose) => `${r.repositoryId}:${r.in
 export async function repoToken(repo: AppRepo, purpose: RepoPurpose): Promise<string> {
   const key = tokenKey(repo, purpose), hit = repoTokens.get(key);
   if (hit && hit.until > Date.now()) return hit.token;
-  const made = ask(repo.installationId, `/app/installations/${repo.installationId}/access_tokens`, githubAppJwt(), {
+  const made = ask(repo.installationId, purpose, `/app/installations/${repo.installationId}/access_tokens`, githubAppJwt(), {
     method: 'POST', body: { repository_ids: [repo.repositoryId], permissions: PURPOSES[purpose] },
   });
   // Whoever asks while GitHub makes it gets the same one.
@@ -133,22 +188,24 @@ export async function repoToken(repo: AppRepo, purpose: RepoPurpose): Promise<st
 
 /**
  * Ask GitHub about a repository, or write to it, for one purpose. `path` is what follows the repository's own address.
- * All that is asked for one installation keeps one pace: a write waits here until a second after the one before it, and
- * once GitHub says it was too much, nothing is sent until the time it gave, and each call throws GitHubWait.
+ * Only the leader may write (Pace). A write waits here for its turn, or until `signal` ends. Once GitHub says it was too
+ * much, every call for the installation throws GitHubWait until the time it gave; once it says that the App may not do
+ * this, every call for this purpose throws that for ten minutes. Neither asks it again before.
  */
 export async function callRepo(repo: AppRepo, purpose: RepoPurpose, path: string, opts: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<any> {
-  const token = await repoToken(repo, purpose);
-  if ((opts.method ?? 'GET') !== 'GET') {
-    const p = paceOf(repo.installationId), now = Date.now(), at = Math.max(now, p.writeAt);
-    p.writeAt = at + WRITE_EVERY_MS;
-    if (at > now) await Bun.sleep(at - now);
-  }
-  try { return await ask(repo.installationId, `/repositories/${repo.repositoryId}/${path}`, token, opts); }
-  catch (e) {
-    // Revoked since: the App was suspended or taken away. The next call asks for another.
-    if (e instanceof GitHubError && e.status === 401) repoTokens.delete(tokenKey(repo, purpose));
-    throw e;
-  }
+  const p = paceOf(repo.installationId), write = (opts.method ?? 'GET') !== 'GET';
+  const send = async () => {
+    // Looked up when it is sent: while a write waited its token can have run out, or been revoked.
+    const token = await unless(opts.signal, repoToken(repo, purpose));
+    if (write) p.writeAt = Date.now() + WRITE_EVERY_MS;
+    try { return await ask(repo.installationId, purpose, `/repositories/${repo.repositoryId}/${path}`, token, opts); }
+    catch (e) {
+      // The App was suspended or taken away, or may do less than when it was made. The next call asks for another.
+      if (mayNot(e) || (e instanceof GitHubError && e.status === 401)) repoTokens.delete(tokenKey(repo, purpose));
+      throw e;
+    }
+  };
+  return write ? inTurn(p, purpose, send, opts.signal) : send();
 }
 
 // installation_id → the GitHub account (login) it belongs to.
