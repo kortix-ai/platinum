@@ -33,7 +33,6 @@ try {
   await time('counts of the last hour', 'logs/summary', {}, 5);
   await time('counts of the whole week', 'logs/summary', { since: week }, 5);
   await time('counts of a rare text, the whole week', 'logs/summary', { since: week, q: 'needle' }, 5);
-  await time('live, nothing new', 'logs/search', { tail: sealLive(next(fromNow(Date.now()), [], false, Date.now() + 3_600_000)) });
   await time('live, nothing new', 'logs/search', { tail: sealLive(fromNow(Date.now() + 40_000)) });
   await on.store.insert('logs', Array.from({ length: 500 }, (_, i) => ({ org_id: org!, app_id: app, ts: new Date().toISOString(), sandbox_id: 'sbx_0', boot: 'c', pos: i * 120, release: 1, line: `GET /orders/${i} status=200 duration=12ms agent=Mozilla/5.0` })));
   await time('live, 200 new lines', 'logs/search', { tail: sealLive(fromNow(Date.now())) });
