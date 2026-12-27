@@ -1107,7 +1107,10 @@ class Run:
         wall, slack = t1 - t0, USAGE_WINDOW / 2
         self.check(f"{wall:.0f} s with one GPU added {u1 - u0:.0f} GPU-seconds (±{slack:.0f}: written once a minute)",
                    abs((u1 - u0) - wall) <= slack and u1 > u0, (u0, u1))
-        costs = b.get("cost_breakdown_usd")
+        costs, total = b.get("cost_breakdown_usd"), b.get("cost_usd")   # every control plane has both, GPUs priced or not
+        parts = list(costs.values()) if isinstance(costs, dict) else []
+        self.check("the sandbox's cost is the sum of its parts, the GPU's too, and none is below 0",
+                   bool(parts) and all(number(v) and v >= 0 for v in (total, *parts)) and abs(total - sum(parts)) <= 1e-5, (total, costs))
         cost = costs.get("gpu") if isinstance(costs, dict) else None
         if price is None and "gpu_hours" not in b:
             self.check("no charge for a GPU whose price is not published", not cost, cost)
@@ -1125,9 +1128,6 @@ class Run:
         # What rounding forgives must not hide a charge that is missing, or below nothing.
         if not self.check(what, fits(cost, u1, low, high) and (cost > 0 or low == 0 == cost), cost):
             return
-        total = b.get("cost_usd")
-        self.check("the sandbox's cost is the sum of its parts, the GPU's too",
-                   number(total) and all(number(v) and v >= 0 for v in costs.values()) and abs(total - sum(costs.values())) <= 1e-5, (total, costs))
         if low == 0 == cost:   # a board of this type may be free. That this one is, or that nobody charged for it, look the same
             org = self.charged()
             self.check("the organization is not charged for it either", org == org0, (org0, org))

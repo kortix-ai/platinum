@@ -42,7 +42,7 @@ class Cloud:
         self.has, self.cap, self.ended = ALL - set(without), 8 if broken in ("other 503", "their id in a 503") else 2, 0   # ended: GPU-seconds of deleted sandboxes
         self.journal, self.drilled, self.job, self.looked, self.before = [], set(), None, 0, None
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
-        self.nonce, self.usage_seen = "", False
+        self.nonce, self.usage_seen, self.bad_cost = "", False, None
         self.created, self.wrong = [], []   # the ids of this run's own creates; what the script must not do. Raised, it would only be one more lost answer to it
         self.keys, self.vms, self.leaked, self.theirs = {}, {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
@@ -197,6 +197,11 @@ class Cloud:
             if br == "charged twice":
                 cost["gpu"] *= 2
             hours = {"gpu_hours": 0 if br == "no gpu_hours" else round(secs / 3600, 4)} if "price" in self.has and not br.endswith("without gpu_hours") else {}
+            if self.bad_cost:   # besides what `broken` says of the price
+                cost["cpu"], total = self.bad_cost
+                return 200, {"gpu_seconds": secs, **hours, "cost_breakdown_usd": cost, "cost_usd": sum(cost.values()) if total is None else total}
+            if br in ("empty breakdown", "no costs at all"):
+                return 200, {"gpu_seconds": secs, **hours, **({"cost_breakdown_usd": {}, "cost_usd": 0} if br == "empty breakdown" else {})}
             return 200, {"gpu_seconds": secs, **hours, "cost_breakdown_usd": {"no breakdown": None, "no gpu cost": {"cpu": .01}}.get(br, cost), "cost_usd": .01 if br == "gpu not in the total" else sum(cost.values())}
         if op == "stop" and not body:
             b["state"] = "stopped"
@@ -610,6 +615,21 @@ class Script(unittest.TestCase):
             rc, r, out, _ = run("varies, and this one is free", strict=strict)
             self.assertEqual((rc, r.n["FAIL"], r.n["NOT HERE"], r.n["SKIPPED"]), (int(strict), 0, 0, 1), out)
             self.assertIn("this type costs $0 to $2/h", out)
+
+    def test_the_other_costs_count_without_a_gpu_price_too(self):
+        for broken, without in (("", ["price"]), ("unpriced", []), ("varies, and this one is free", []), ("", [])):
+            for bad in ((-.01, None), (-.01, .01), (.01, -.01), ("0.01", .01), (None, 0), (.01, 5), (.01, "0.01")):   # cpu, total (None: the sum)
+                with self.subTest(broken, without=without, bad=bad):
+                    cloud = Cloud(broken, without); cloud.bad_cost = bad
+                    with mock.patch(__name__ + ".Cloud", lambda *a: cloud):
+                        rc, r, out, _ = run(broken, without=without, strict=False)
+                    self.assertEqual((rc, "STOPPED EARLY" in out), (1, False), out)
+                    self.assertRegex(out, r"✗.*the sum of its parts, the GPU's too, and none is below 0")
+
+    def test_a_usage_without_costs_is_no_pass_without_a_gpu_price_either(self):
+        for broken in ("empty breakdown", "no costs at all"):
+            rc, _, out, _ = run(broken, without=["price"])
+            self.assertEqual((rc, "STOPPED EARLY" in out), (1, False), out)
 
     def test_a_usage_without_a_gpu_cost_does_not_end_the_run(self):
         for broken in ("no breakdown", "no gpu cost"):
