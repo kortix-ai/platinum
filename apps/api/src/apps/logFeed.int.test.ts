@@ -34,7 +34,7 @@ async function app(o: { org?: string; state?: string; env?: any; sandboxOrg?: st
 
 dbTest('the VMs of apps that run are told, under their own org, app and release, with the address of their host', async () => {
   const a = await app(), b = await app(), asleep = await app({ state: 'stopped' });
-  const mine = (await feed.vmsToRead()).filter((v) => orgs.includes(v.org));
+  const mine = (await feed.vmsToRead()).filter((v) => orgs.includes(v.org)).sort((x, y) => x.release - y.release);
   expect(mine).toEqual([a, b].map((x) => ({ sandbox: x.vm, org: x.org, app: x.id, release: x.seq, deployment: x.d, started: expect.any(String), leaving: false, host: 'https://10.9.8.7:18048' })));
   expect(mine.some((v) => v.sandbox === asleep.vm)).toBe(false);
   // A new start is another one, so the reader looks which boot it is.
@@ -63,8 +63,24 @@ dbTest('secrets go only for the releases that are asked for, and one that cannot
   expect(sent).toHaveLength(2);
   expect(sent[0].secrets).toBeUndefined();
   expect(sent[1].secrets).toEqual({ [a.d]: ['the-token-value'], [broken.d]: null });
-  expect(sent[1].vms).toEqual(sent[0].vms);
+  expect(sent[1].vms).toEqual([]);
   // Nothing new: one message.
   await feed.feedLogs(async (f) => { sent.push(f); return { need: [] }; });
   expect(sent).toHaveLength(3);
+});
+
+dbTest('every VM of an app is told, however many there are, in parts that end', async () => {
+  const a = await app(), N = 5_003;
+  // As many more as the first, each in an app_vms row of its own.
+  await pg`INSERT INTO sandboxes SELECT (jsonb_populate_record(s, jsonb_build_object('id', 'sbx_many_' || lpad(i::text, 6, '0') || '_' || ${process.pid}::text))).* FROM sandboxes s, generate_series(2, ${N}) i WHERE s.id = ${a.vm}`;
+  await pg`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) SELECT 'avm_many_' || i || '_' || ${process.pid}::text, ${a.id}, ${a.d}, 'sbx_many_' || lpad(i::text, 6, '0') || '_' || ${process.pid}::text, 'serving' FROM generate_series(2, ${N}) i`;
+  const sent: any[] = [], t0 = Date.now();
+  await feed.feedLogs(async (f) => { sent.push(f); return { need: [] }; });
+  expect(Date.now() - t0).toBeLessThan(5_000);
+  const told = sent.flatMap((f) => f.vms).filter((v) => v.app === a.id).map((v) => v.sandbox);
+  expect(told.length).toBe(N);
+  expect(new Set(told).size).toBe(N);
+  expect(sent.map((f) => f.page)).toEqual(sent.map((_, i) => ({ first: i === 0, last: i === sent.length - 1 })));
+  await pg`DELETE FROM app_vms WHERE app_id = ${a.id}`;
+  await pg`DELETE FROM sandboxes WHERE id LIKE ${`sbx_many_%_${process.pid}`}`;
 });

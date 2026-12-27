@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test';
-import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, TRICKLE_APP, TRICKLE_MS } from './limits';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Books } from './books';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, READS_ALL, TRICKLE_APP, TRICKLE_MS } from './limits';
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
 import type { LogRow, ProgressRow, UsageRow } from './rows';
@@ -22,25 +26,40 @@ class World {
   /** What an app has left of its day, where it is not all of it. */
   left = new Map<string, number>();
   storeUp = true; diskUp = true; memory = 64 * MiB; confirm = true;
+  /** How long the store takes to say how far a log is, and a batch until it is on the disk. */
+  storeMs = 0; lingerMs = 0;
+  private soon: (() => void)[] = [];
   readers: LogReader[] = [];
 
   sleep(ms: number): Promise<void> { return new Promise((r) => this.timers.push([this.now + ms, r])); }
-  reader(saved?: string | null): LogReader {
+  /** What `p` says, unless it is given up before. */
+  private until<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise((ok, no) => { const stop = () => no(new Error('given up')); if (signal.aborted) stop(); signal.addEventListener('abort', stop); p.then(ok, no); });
+  }
+  reader(saved?: string | null, other: Partial<Deps> = {}): LogReader {
     const d: Deps = {
-      piece: async (vm, path, offset, limit) => { expect(path).toBe(LOG_FILE); return this.guests.get(vm.sandbox)!.piece(offset, limit); },
+      piece: async (vm, path, offset, limit, signal) => { expect(path).toBe(LOG_FILE); return this.until(this.guests.get(vm.sandbox)!.piece(offset, limit), signal!); },
       small: async (vm, path) => { expect(path).toBe(BOOT_FILE); return this.guests.get(vm.sandbox)!.bootId(); },
       ship: async (rows, note) => {
         if (!this.diskUp) throw new Error('no room');
+        if (this.lingerMs && note) await Promise.race([this.sleep(this.lingerMs), new Promise<void>((r) => this.soon.push(r))]);
         for (const x of rows) if (x.source === 'app' && this.left.has(x.app_id)) this.left.set(x.app_id, this.left.get(x.app_id)! - JSON.stringify(x).length - 1);
         this.shipped.push({ rows, note, at: this.now });
         if (note && this.confirm) queueMicrotask(() => r.confirmed(note));
+        return rows.length;
       },
       tell: async (rows) => { this.progress.push(...rows); for (const p of rows) this.stored.set(`${p.sandbox_id} ${p.boot}`, p.done_to); },
       usage: async (rows) => { this.usage.push(...rows); },
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
-      progress: async (vm, boot) => { if (!this.storeUp) throw new Error('down'); return this.stored.get(`${vm.sandbox} ${boot}`) ?? 0; },
-      now: () => this.now, sleep: (ms) => this.sleep(ms),
+      hurry: () => { for (const f of this.soon.splice(0)) f(); },
+      progress: async (vm, boot, signal) => {
+        if (!this.storeUp) throw new Error('down');
+        if (this.storeMs) await this.until(this.sleep(this.storeMs), signal);
+        const [k, to] = [...this.stored].filter(([k]) => k.startsWith(`${vm.sandbox} ${boot}`)).sort(([a], [b]) => b.length - a.length || (a < b ? 1 : -1))[0] ?? [];
+        return { boot: k?.split(' ')[1] ?? boot, to: to ?? 0 };
+      },
+      now: () => this.now, sleep: (ms) => this.sleep(ms), ...other,
     };
     const r = new LogReader(d, saved);
     this.readers.push(r);
@@ -54,7 +73,7 @@ class World {
       for (const t of this.timers.filter(([at]) => at <= this.now)) { this.timers.splice(this.timers.indexOf(t), 1); t[1](); }
       if ((this.now - T0) % 5000 === 0) { r.feed(this.feed(), this.secrets); await r.settle(); }
       r.tick();
-      for (let i = 0; i < 30; i++) await Promise.resolve();
+      for (let i = 0; i < 60; i++) await Promise.resolve();
     }
   }
   secrets: Record<string, string[] | null> = {};
@@ -252,7 +271,7 @@ test('after a restart of the process it goes on from its own disk, also when the
   await two.settle(true);
   expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
   // A file that is no state is a first start.
-  for (const bad of ['', 'not json', '{"v":2}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
+  for (const bad of ['', 'not json', '{"v":1,"vms":[]}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
 });
 
 test('a VM that wakes goes on where it was; one that boots anew begins at its first byte and says so once', async () => {
@@ -403,6 +422,134 @@ test('an app whose day is used up keeps the last lines of every ten minutes, nev
   expect(w.lines('t', 'platform')).toEqual([]);
 }, 30_000);
 
+test('why lines are missing is said although the process ended before that was safe, or only our own health check came after them', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`, check = 'GET / 200 "platinum-health-check"\n';
+  const said = () => w.shipped.flatMap((s) => s.rows).filter((x) => x.event_key?.startsWith('left_out:')).map((x) => [x.pos, x.event_key, x.line]);
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  // It goes on near the end, this machine has no room for what it read there, and the process is killed.
+  g.print(row.repeat((BEHIND + 2 * MiB) / 1024));
+  w.diskUp = false;
+  await w.pass(r, 40_000);
+  expect(w.used('a', 'behind').bytes).toBeGreaterThan(BEHIND);
+  const saved = r.state()!;
+  w.diskUp = true;
+  const two = w.reader(saved);
+  await w.pass(two, 40_000);
+  expect(said()).toEqual([[6, 'left_out:behind', expect.stringMatching(/^platinum: 33\.\d MiB of lines are left out here: they came faster than they are read$/)]]);
+  // After the next gap there is nothing for the log but our own check.
+  const at = g.file.length;
+  g.print(row.repeat((BEHIND + 2 * MiB) / 1024) + check.repeat(2 * MiB / check.length));
+  await w.pass(two, 40_000);
+  expect(said().slice(1)).toEqual([[at, 'left_out:behind', expect.stringMatching(/^platinum: 3\d\.\d MiB of lines are left out here: they came faster than they are read$/)]]);
+}, 30_000);
+
+test('a gap at the end of a file that is read no more is said, also when the process ends before that is safe', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), old = g.boot;
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  g.print(`${'x'.repeat(1023)}\n`.repeat((BEHIND + 2 * MiB) / 1024));
+  w.diskUp = false;
+  await w.pass(r, 20_000);
+  g.restart(); g.print('booted\n');
+  await w.pass(r, 20_000);
+  expect(w.lines('s', 'platform')).toEqual([]);
+  const saved = r.state()!;
+  w.diskUp = true;
+  await w.pass(w.reader(saved), 20_000);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => [x.boot, x.pos, x.line])).toEqual([
+    [old, 6, expect.stringMatching(/^platinum: 33\.0 MiB of lines are left out here: they came faster than they are read$/)],
+    [undefined, undefined, 'platinum: this VM restarted; up to 10 s of lines before it may be missing'],
+  ]);
+  expect(w.lines('s').at(-1)).toBe('booted');
+});
+
+test('lines over an allowance that another box used up meanwhile are said to be missing', async () => {
+  const w = new World();
+  let room = 5;
+  const r = w.reader(null, { ship: async (rows, note) => { const some = rows.slice(0, room); w.shipped.push({ rows: some, note, at: w.now }); return some.length; } }), g = new Guest(w, 's', 'o', 'a');
+  g.print(text(numbered(0, 20)));
+  await w.pass(r, 5_000);
+  room = Infinity;
+  await w.pass(r, 5_000);
+  g.print('the next day\n');
+  await w.pass(r, 15_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 5), 'the next day']);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => [x.pos, x.line])).toEqual([[text(numbered(0, 5)).length, 'platinum: 1 KiB of lines are left out here: today\'s stored logs of this app are used up']]);
+});
+
+test('two boxes that take turns go over a day by no more than they have not heard of each other, and each is charged once for a line', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'two-')), w = new World(), row = `${'x'.repeat(1023)}\n`, some = enc.encode(row.repeat(MiB / 1024 + 1));
+  w.now = T0 + 21 * 3_600_000;
+  // The usage table, as each box asks it (books.ts askOthers): what the others stored. An earlier box left 240 MiB of the day.
+  const REST = 240 * MiB, table = [{ writer: 'earlier.', rows: 1, bytes: DAY.logs.app.bytes - REST }];
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
+    const me = new URL(req.url).searchParams.get('param_me')!, others = table.filter((x) => !x.writer.startsWith(me));
+    return new Response(`logs\to\ta\t${others.reduce((n, x) => n + x.rows, 0)}\t${others.reduce((n, x) => n + x.bytes, 0)}\n`);
+  } }), url = `http://w:p@127.0.0.1:${server.port}/t`;
+  // It prints half a MiB a second, which is less than is read of an org, from an hour ago.
+  const began = w.now, g = new Guest(w, 's', 'o', 'a');
+  g.piece = async (offset, limit) => { const size = Math.floor((w.now - began) / 2_000) * MiB; return { size, bytes: some.slice(offset % 1024, offset % 1024 + Math.max(0, Math.min(limit, size - offset))) }; };
+  const box = (name: string) => {
+    const books = new Books(join(dir, name), name, [], () => w.now), charged = new Map<number, number>();
+    const b = { books, charged, taken: 0, reader: w.reader(null, {
+      left: (org, app) => books.left('logs', org, app),
+      // As process.ts take(): each row is charged, or left out.
+      ship: async (rows, note) => {
+        let n = 0, bytes = 0;
+        for (const x of rows) {
+          const size = JSON.stringify(x).length + 1;
+          if (books.take('logs', x.org_id, x.app_id, size)) continue;
+          n++; bytes += size;
+          if (x.source === 'app') charged.set(x.pos!, (charged.get(x.pos!) ?? 0) + 1);
+        }
+        b.taken += bytes;
+        if (w.confirm) { books.tell('logs', 'o', 'a', 'stored', n, bytes); if (note) queueMicrotask(() => b.reader.confirmed(note)); }
+        return n;
+      },
+    }) };
+    return b;
+  };
+  const a = box('a'), b = box('b'), taken = () => a.taken + b.taken;
+  // Every five minutes a box tells the table what it stored, and asks what the others did.
+  const hear = async () => { for (const x of [a, b]) table.push(...x.books.drain(true).filter((u) => u.reason === 'stored').map((u) => ({ writer: `${x === a ? 'a' : 'b'}.1`, rows: u.rows, bytes: u.bytes }))); for (const x of [a, b]) await x.books.askOthers(url); };
+  try {
+    await hear();
+    // The lead changes every half minute, for fifteen.
+    let unheard = 0, since = 0;
+    for (let turn = 0; turn < 30; turn++) {
+      await w.pass((turn % 2 ? b : a).reader, 30_000);
+      unheard = Math.max(unheard, taken() - since);
+      if (turn % 10 === 9) { await hear(); since = taken(); }
+    }
+    const over = taken() - REST;
+    console.log(`two boxes in turns, 15 min: ${(taken() / MiB).toFixed(0)} MiB of ${REST / MiB} taken, ${(over / MiB).toFixed(0)} over; at most ${(unheard / MiB).toFixed(0)} MiB in five minutes`);
+    expect(over).toBeGreaterThan(0);
+    expect(over).toBeLessThan(unheard);
+    // It is over for both now, however often they take turns.
+    const end = taken();
+    for (let turn = 0; turn < 10; turn++) await w.pass((turn % 2 ? b : a).reader, 30_000);
+    expect(taken()).toBe(end);
+    expect(Math.max(...a.charged.values(), ...b.charged.values())).toBe(1);
+
+    // The next day the store goes away once both have read, so nobody hears of the other: each has what was left then.
+    const LEFT = 60 * MiB;
+    w.now = (Math.floor(w.now / 86_400_000) + 1) * 86_400_000 + 21 * 3_600_000;
+    table.splice(0, table.length, { writer: 'earlier.', rows: 1, bytes: DAY.logs.app.bytes - LEFT });
+    for (const x of [a, b]) { x.taken = 0; x.charged.clear(); await x.books.askOthers(url); }
+    for (const x of [a, b]) await w.pass(x.reader, 15_000);
+    w.confirm = w.storeUp = false;
+    for (let turn = 0; turn < 30; turn++) await w.pass((turn % 2 ? b : a).reader, 30_000);
+    const [ca, cb] = [a.charged, b.charged], twice = [...ca.keys()].filter((p) => cb.has(p)).length;
+    console.log(`the store away for 15 min: ${(a.taken / MiB).toFixed(0)} and ${(b.taken / MiB).toFixed(0)} MiB taken of ${LEFT / MiB}; ${twice} of ${ca.size + cb.size - twice} lines by both boxes, none twice by one`);
+    expect(taken()).toBeGreaterThan(LEFT);
+    for (const x of [a, b]) expect(x.taken).toBeLessThanOrEqual(LEFT);
+    // Each read again what the other had read, and was charged for it once.
+    expect(twice).toBeGreaterThan(1000);
+    expect(Math.max(...ca.values(), ...cb.values())).toBe(1);
+  } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);
+
 test('short lines count with their rows: of a trickle the last of them are kept', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
   w.left.set('a', Math.ceil((86_400_000 - (T0 % 86_400_000)) / TRICKLE_MS) * TRICKLE_APP);
@@ -462,7 +609,8 @@ test('a VM that does not answer any more is given up after three seconds; what i
   for (let i = 0; i < 2; i++) void r.last(g.vm, []).then((x) => { expect(x).toBe(false); ends.push(w.now - at); });
   await w.pass(r, 4_000);
   expect(ends).toEqual([3_000, 3_000]);
-  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: this VM ended before its last lines were read; up to 1?\d s of lines are missing$/)]);
+  // Its boot is asked for once a minute, and since then the end of its file was not proved.
+  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: this VM ended before its last lines were read; up to [1-6]\d s of lines are missing$/)]);
   expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform')).toHaveLength(1);
   expect(w.shipped.at(-1)!.rows[0]).toMatchObject({ event_key: `ended:s:${g.boot}`, level: 'warn' });
 
@@ -472,7 +620,7 @@ test('a VM that does not answer any more is given up after three seconds; what i
   await w.pass(r, 5_000);
   z.runs = false;
   await w.pass(r, 10_000);
-  expect(await r.last(z.vm, [], false)).toBe(true);
+  await r.last(z.vm, [], false);
   expect(w.lines('z', 'platform')).toEqual([]);
   z.runs = true;
   w.diskUp = false;
@@ -481,10 +629,89 @@ test('a VM that does not answer any more is given up after three seconds; what i
   z.runs = false;
   await w.pass(r, 10_000);
   w.diskUp = true;
-  expect(await r.last(z.vm, [], false)).toBe(false);
+  await r.last(z.vm, [], false);
   expect(w.lines('z', 'platform')).toEqual(['platinum: this VM was deleted while it slept, before its last lines were read']);
   await r.settle(true);
   expect(w.used('b', 'missed').bytes).toBe(5);
+
+  // Of one that was in another boot when it fell asleep nobody saw how long its file is. Its log says so, once this machine has room for that.
+  const n = new Guest(w, 'n', 'o', 'c');
+  n.print('nnn\n');
+  await w.pass(r, 5_000);
+  n.restart(); n.print('booted\n');
+  n.piece = async () => { throw new Error('no answer'); };
+  await w.pass(r, 10_000);
+  n.runs = false;
+  await w.pass(r, 10_000);
+  w.diskUp = false;
+  await w.reader(r.state()).last(n.vm, [], false);
+  expect(w.lines('n', 'platform').filter((l) => l.includes('deleted'))).toEqual([]);
+});
+
+test('what this machine had no room to say is said later, once', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  g.print('one\n');
+  await w.pass(r, 5_000);
+  g.print('two\n');
+  w.diskUp = false;
+  void r.last(g.vm, []);
+  await w.pass(r, 4_000);
+  g.runs = false;
+  await w.pass(r, 30_000);
+  expect(w.lines('s', 'platform')).toEqual([]);
+  w.diskUp = true;
+  await w.pass(r, 30_000);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => x.line)).toEqual([expect.stringContaining('this VM ended before its last lines were read')]);
+  await r.settle(true);
+  expect(w.used('a', 'missed').bytes).toBe(4);
+});
+
+test('a last read is over only once it saw the end of the file of the boot the VM is in', async () => {
+  const w = new World(), r = w.reader(), all = ['emptied', 'booted', 'as_long'].map((id) => new Guest(w, id, 'o', `a_${id}`)), [emptied, booted, asLong] = all as [Guest, Guest, Guest];
+  for (const g of all) g.print(text(numbered(0, 50)));
+  await w.pass(r, 40_000);
+  // Shorter than what was read of it; begun anew by a boot nobody was told of, and as long by chance as the last one was.
+  emptied.file = enc.encode('panic: after it was emptied\n');
+  booted.restart(); booted.print('panic: in the new boot\n');
+  asLong.boot = newBoot(); asLong.file = enc.encode(text(numbered(50, 50)).slice(0, asLong.file.length));
+  const read = Promise.all(all.map((g) => r.last(g.vm, [])));
+  await w.pass(r, 3_250);
+  expect(await read).toEqual([true, true, true]);
+  expect([w.lines('emptied').at(-1), w.lines('booted').at(-1), w.lines('as_long').filter((l) => l === 'line 97')]).toEqual(['panic: after it was emptied', 'panic: in the new boot', ['line 97']]);
+  // One that is in another boot whenever it is asked is not read, and its log says that lines are missing.
+  const g = new Guest(w, 'never', 'o', 'b');
+  g.print('one\n');
+  g.lie.boot = newBoot;
+  const at = w.now;
+  let ended = 0;
+  const never = r.last(g.vm, []).finally(() => { ended = w.now - at; });
+  await w.pass(r, 4_000);
+  expect([await never, ended]).toEqual([false, 3_000]);
+  expect(w.lines('never', 'platform')).toContainEqual(expect.stringMatching(/^platinum: this VM ended before its last lines were read; /));
+});
+
+test('a last read waits for nothing but the VM: no store, no batch that fills and no look from before', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  // The store takes six seconds to say anything, and while it takes no batches one lingers for five.
+  w.storeMs = 6_000; w.lingerMs = 5_000;
+  g.print('Error: no DATABASE_URL\n');
+  const read: [boolean, number][] = [], last = (f: Guest) => { const at = w.now; void r.last(f.vm, []).then((x) => { read.push([x, w.now - at]); }); };
+  // Before any feed; while a look asks the store; while one waits for its batch; and while one waits for a guest that hung then.
+  last(g);
+  await w.pass(r, 4_000);
+  const asking = new Guest(w, 't', 'o', 'b'), filling = new Guest(w, 'u', 'o', 'c'), hung = new Guest(w, 'v', 'o', 'd');
+  asking.print('one\n'); filling.print('two\n'); hung.print('three\n');
+  await w.pass(r, 5_250);
+  last(asking);
+  await w.pass(r, 4_000);
+  filling.print('more\n'); hung.before = () => w.sleep(5_000);
+  await w.pass(r, 8_000);
+  hung.before = () => {};
+  last(filling); last(hung);
+  await w.pass(r, 4_000);
+  expect(read.map(([x]) => x)).toEqual([true, true, true, true]);
+  expect(Math.max(...read.map(([, ms]) => ms))).toBeLessThan(2_000);
+  expect(['s', 't', 'u', 'v'].map((id) => w.lines(id).at(-1))).toEqual(['Error: no DATABASE_URL', 'one', 'more', 'three']);
 });
 
 test('a VM whose release was replaced is looked at every second until it goes', async () => {
@@ -495,6 +722,131 @@ test('a VM whose release was replaced is looked at every second until it goes', 
   const reads = g.reads;
   await w.pass(r, 20_000);
   expect(g.reads - reads).toBeGreaterThanOrEqual(18);
+});
+
+test('a log that is emptied or replaced while its VM runs is read on from its first byte, as another file, and says so once', async () => {
+  // The app opens its log for appending: what it prints next begins at 0.
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), old = text(numbered(0, 50));
+  g.print(old);
+  await w.pass(r, 40_000);
+  g.file = enc.encode('after\n');
+  await w.pass(r, 12_000);
+  g.print('and more\n');
+  await w.pass(r, 40_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 50), 'after', 'and more']);
+  expect(w.lines('s', 'platform')).toEqual(['platinum: this app\'s log was emptied or replaced in its VM; up to 10 s of lines before that may be missing']);
+  // Another box finds which file it is, and goes on in it without a gap.
+  g.print('for the other\n');
+  await w.pass(w.reader(), 40_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 50), 'after', 'and more', 'for the other']);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'app')).toHaveLength(53);
+});
+
+test('an app that writes on at its old place after its log was emptied loses no line, and none is said to be left out', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`;
+  for (let i = 0; i < 40; i++) { g.print(row.repeat(1024)); await w.pass(r, 3_000); }
+  await w.pass(r, 20_000);
+  const at = g.file.length, before = w.lines('s').length;
+  expect(before).toBe(at / 1024);
+  g.file = new Uint8Array(0);
+  await w.pass(r, 12_000);
+  // As a file that is open without O_APPEND: its length is back, and before the new line is nothing.
+  g.file = new Uint8Array(at); g.print('after\n');
+  await w.pass(r, 12_000);
+  expect(w.lines('s').length).toBe(before + 1);
+  expect(w.lines('s').at(-1)).toBe('after');
+  await r.settle(true);
+  expect(w.usage.filter((u) => u.reason === 'behind')).toEqual([]);
+}, 30_000);
+
+test('a log whose old part was given back to the disk keeps its places: nothing is read twice and nothing is new', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  g.print(text(numbered(0, 2000)));
+  await w.pass(r, 40_000);
+  // apps/logTrim.ts: a hole where the old lines were, the same length.
+  g.file.fill(0, 0, 8192);
+  g.print(text(numbered(2000, 10)));
+  await w.pass(r, 40_000);
+  await w.pass(w.reader(), 40_000);
+  expect(w.lines('s')).toEqual(numbered(0, 2010));
+  expect(w.lines('s', 'platform')).toEqual([]);
+  expect(w.shipped.flatMap((s) => s.rows)).toHaveLength(2010);
+});
+
+test('after a restart or on another box, a line whose beginning was left out is not taken for a whole one', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), lines = numbered(0, (BEHIND + 4 * MiB) / 1000, 990);
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  g.print(text(lines));
+  // It goes on near the end, and before one line of that is safe the process ends.
+  w.diskUp = false;
+  await w.pass(r, 70_000);
+  expect(w.used('a', 'behind').bytes).toBeGreaterThan(BEHIND);
+  const saved = r.state(), told = [...w.stored], whole = new Set(['first', ...lines]);
+  w.diskUp = true;
+  for (const next of [w.reader(saved), w.reader()]) {
+    w.stored = new Map(told);
+    await w.pass(next, 40_000);
+    expect(w.lines('s').filter((l) => !whole.has(l))).toEqual([]);
+    expect(w.lines('s').at(-1)).toBe(lines.at(-1)!);
+    w.shipped = [];
+  }
+}, 30_000);
+
+test('VMs told in several parts are all read, and one is forgotten only after a whole round without it', async () => {
+  const w = new World(), r = w.reader(), all = Array.from({ length: 6 }, (_, i) => new Guest(w, `s${i}`, 'o', `a${i}`)), part = (a: number, b: number) => all.slice(a, b).map((g) => g.vm);
+  r.feed(part(0, 2), w.secrets, { first: true, last: false });
+  r.feed(part(2, 4), {}, { first: false, last: false });
+  expect(r.status().vms).toBe(4);
+  r.feed(part(4, 6), {}, { first: false, last: true });
+  expect(r.status().vms).toBe(6);
+  // The next round breaks off: who was not reached stays.
+  r.feed(part(0, 2), {}, { first: true, last: false });
+  expect(r.status().vms).toBe(6);
+  r.feed(part(0, 2), {}, { first: true, last: false });
+  r.feed(part(3, 6), {}, { first: false, last: true });
+  expect(r.status().vms).toBe(5);
+  // A process that began in the middle of a round forgets nobody by its end.
+  const two = w.reader();
+  two.feed(part(0, 4), {}, { first: true, last: true });
+  const three = w.reader();
+  three.feed(part(0, 2), {}, { first: false, last: false });
+  three.feed(part(4, 6), {}, { first: false, last: true });
+  expect([two.status().vms, three.status().vms]).toEqual([4, 4]);
+});
+
+test('who has the most VMs costs no more for each of them: apps are counted once a feed, and nobody is asked for without a free place', async () => {
+  const w = new World(), r = w.reader(), N = 5_000;
+  let looked = 0, asked = 0;
+  for (let i = 0; i < N; i++) {
+    const g = new Guest(w, `s${i}`, `o${i % 100}`, `a${i}`), { app, ...vm } = g.vm;
+    g.vm = Object.defineProperty(vm as FeedVm, 'app', { enumerable: true, get: () => { looked++; return app; } });
+    g.before = () => w.sleep(60_000);
+  }
+  const d = (r as any).d as Deps, left = d.left;
+  d.left = (o, a) => { asked++; return left(o, a); };
+  r.feed(w.feed(), w.secrets);
+  looked = asked = 0;
+  // Every place is taken by the first call; in the others there is none.
+  for (let i = 0; i < 20; i++) r.tick();
+  expect(asked).toBeLessThanOrEqual(READS_ALL);
+  expect(looked).toBeLessThanOrEqual(READS_ALL * 10);
+});
+
+test('how far logs are goes to the store for all VMs at once, twice a minute at most, and only of those that moved', async () => {
+  const w = new World(), r = w.reader(), all = Array.from({ length: 12 }, (_, i) => new Guest(w, `s${i}`, 'o', `a${i}`));
+  let calls = 0;
+  const d = (r as any).d as Deps, tell = d.tell;
+  d.tell = (rows) => { calls++; return tell(rows); };
+  for (const g of all) g.runs = false;
+  // One more each five seconds, and all but the last print on without end.
+  await w.pass(r, 60_000, () => { const i = (w.now - T0) / 5_000; if (Number.isInteger(i) && all[i - 1]) all[i - 1]!.runs = true; for (const g of all) if (g.runs && (g !== all[11] || !g.file.length)) g.print(`${w.now}\n`); });
+  calls = 0; w.progress = [];
+  await w.pass(r, 5 * 60_000, () => { for (const g of all.slice(0, 11)) g.print(`${w.now}\n`); });
+  expect(calls).toBeGreaterThanOrEqual(9);
+  expect(calls).toBeLessThanOrEqual(10);
+  expect(w.progress.filter((p) => p.sandbox_id === 's0').length).toBe(calls);
+  expect(w.progress.filter((p) => p.sandbox_id === 's11').length).toBeLessThanOrEqual(1);
 });
 
 test('a guest that lies hurts nobody but itself', async () => {

@@ -28,6 +28,9 @@ export const MEMORY_BYTES = 64 * MiB;
 /** A batch is written once it holds this much, or after LINGER_MS: LINGER_DOWN times that while the store takes nothing,
  *  so that a day without it is fewer files than a lane may hold. */
 export const BATCH_BYTES = 8 * MiB, LINGER_MS = 1_000, LINGER_DOWN = 5;
+/** A batch somebody waits for is written this soon, while its lane holds less than half its files. So at most 20 a
+ *  second, and a long day without the store with many of them still has the other half for full waits. */
+export const HURRY_MS = 50;
 /** The most one ship() takes: twice a batch, so a reader's full batch of short lines fits with what is around them. */
 export const SHIP_BYTES = 16 * MiB, SHIP_ROWS = 50_000;
 /** What a caller may attach to a batch. */
