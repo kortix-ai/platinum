@@ -280,6 +280,7 @@ function startInBackground(auth: AuthCtx, row: SessionRow, token: string, events
   void provisionSession(auth, row, token).then(async (ready) => {
     if (!ready || !events?.length) return;
     await workerFetch(auth, row.id, '/v1/events', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ events }) })
+      .then(async (r) => { if (!r.ok) throw new Error(`HTTP ${r.status} ${(await r.text()).slice(0, 500)}`); })
       .catch((e) => console.error(`[agents] ${row.id}: initial events not delivered:`, e?.message ?? e));
   });
 }
