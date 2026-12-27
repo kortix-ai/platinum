@@ -28,6 +28,8 @@ export type AppMetrics = {
     /** Of the VM whose disk was fullest. */ disk_used_mb: number | null; disk_limit_mb: number | null;
   }>;
   step_s: number;
+  /** The store that knows how full the disks are did not say so now: the points' `disk_used_mb` is null for that, whatever the disks hold. */
+  disk_unavailable: boolean;
   /** Of the VMs that run now. */
   mem_limit_mb: number | null; vms: number;
 };
@@ -50,19 +52,20 @@ async function runningNow(app: AppRow, vm?: string): Promise<Pick<AppMetrics, 'm
 
 /** What is kept with the app, and its disks if the store says them in time. */
 async function recent(app: AppRow, range: '1h' | '24h', signal: AbortSignal): Promise<AppMetrics> {
+  let disk_unavailable = false;
   const [now, [rt], steps] = await Promise.all([
     runningNow(app),
     db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1),
-    telemetryOn() ? stored(app, range, '', signal, DISK_MS).catch(() => []) : [],
+    telemetryOn() ? stored(app, range, '', signal, DISK_MS).catch(() => { disk_unavailable = true; return []; }) : [],
   ]);
   const step_s = RANGES[range][1], disks = new Map(steps.map((s) => [s.t_s, s]));
   return {
     points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)).map((p) => {
-      // The two are written by the same look, or by one a minute apart.
-      const at = Math.floor(p.t / step_s) * step_s, d = disks.get(at) ?? disks.get(at - step_s);
+      // Of the same minute, or quarter of an hour, or not known: an older one says nothing about this one.
+      const d = disks.get(Math.floor(p.t / step_s) * step_s);
       return { ...p, disk_used_mb: d?.disk_most ?? null, disk_limit_mb: d?.disk_most_of ?? null };
     }),
-    step_s, ...now,
+    step_s, disk_unavailable, ...now,
   };
 }
 
@@ -73,7 +76,7 @@ async function history(app: AppRow, range: Range, vm: string | undefined, signal
     points: steps.map((s) => ({
       t: s.t_s, cpu_pct: round(s.cpu_avg, 2), mem_mb: round(s.mem_avg), vms: s.vms_max, mem_limit_mb: round(s.mem_of_avg), disk_used_mb: s.disk_most, disk_limit_mb: s.disk_most_of,
     })),
-    step_s: RANGES[range][1], ...now,
+    step_s: RANGES[range][1], disk_unavailable: false, ...now,
   };
 }
 
