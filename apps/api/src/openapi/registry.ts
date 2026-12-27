@@ -1090,7 +1090,14 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
       },
       app: {
-        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'slug'] }, { type: 'null' }],
+        oneOf: [{
+          type: 'object',
+          properties: {
+            id: { type: 'string' }, slug: { type: 'string' },
+            pull_request: { type: 'integer', description: 'Only when the VM ran a preview of the app: the number of the pull request it was for.' },
+          },
+          required: ['id', 'slug'],
+        }, { type: 'null' }],
         description: 'Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.',
       },
     },

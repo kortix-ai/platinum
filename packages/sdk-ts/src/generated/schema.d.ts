@@ -4025,6 +4025,8 @@ export interface components {
             app?: {
                 id: string;
                 slug: string;
+                /** @description Only when the VM ran a preview of the app: the number of the pull request it was for. */
+                pull_request?: number;
             } | null;
         };
         BillingEventPage: {

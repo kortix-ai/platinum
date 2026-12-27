@@ -1155,6 +1155,7 @@ class App(BaseModel):
     """
     id: str
     slug: str
+    pull_request: int | None = Field(None, description='Only when the VM ran a preview of the app: the number of the pull request it was for.')
 
 
 class BillingEvent(BaseModel):

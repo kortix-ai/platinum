@@ -65,12 +65,31 @@ dbTest('every VM of an app, its release command\'s too, names it: while it runs,
   expect(await named(rig.org, vms)).toEqual([app, app, app]);
 });
 
+dbTest("a preview's VMs name the app it is of and the pull request, also once nothing is left of the preview", async () => {
+  const { act } = await import('./deploys'), { deletePreview } = await import('./previews');
+  const web = await rig.create('web:1', 'v1'), id = (await rig.call('POST', '/', { slug: rig.slug(), port: 8080 })).body.id as string;
+  await pg`UPDATE apps SET preview_of = ${web.id}, preview_repository = 700, preview_number = 12 WHERE id = ${id}`;
+  // With a release command, which has a VM of its own. No preview has one, but whose that VM is does not go by it.
+  const d = await act(id, async (x) => { await x.save({ source: { kind: 'image', image: 'web:2' }, releaseCmd: ['npm', 'run', 'migrate'] }); return x.queue({ by: null, trigger: 'push', createdBy: null }); }, { preview: true });
+  const live = await rig.ended(d.id), own = (await rig.ended(web.d)).sandbox_id, vms = [live.sandbox_id, rig.ran.at(-1)!.sandboxId];
+  expect([live.status, new Set([own, ...vms]).size]).toEqual(['live', 3]);
+  await charge(rig.org, [own, ...vms]);
+  const app = { id: web.id, slug: web.slug }, preview = { ...app, pull_request: 12 };
+  expect(await named(rig.org, [own, ...vms])).toEqual([app, preview, preview]);
+  await deletePreview(id);
+  await rig.settled(id);
+  await pg`DELETE FROM apps WHERE id = ${id}`;
+  await rig.call('DELETE', `/${web.id}`);
+  await rig.settled(web.id);
+  expect(await named(rig.org, [own, ...vms])).toEqual([app, preview, preview]);
+});
+
 dbTest('nothing else names an app, whatever its caller says of it: a sandbox made from the app\'s own image with all that an app\'s VM has in its metadata, another organization\'s, a VM from before the mark, a build', async () => {
   const a = await rig.create('web:1', 'v1');
   expect((await rig.ended(a.d)).status).toBe('live');
   const [{ id: vm, template_id: image }] = await rig.vms();
   const metadataOf = async (id: string) => (await pg`SELECT metadata FROM sandboxes WHERE id = ${id}`)[0]!.metadata;
-  const forged = await rig.sandbox('POST', '/', { template: image, metadata: { ...await metadataOf(vm), platinum_app_id: a.id } });
+  const forged = await rig.sandbox('POST', '/', { template: image, metadata: { ...await metadataOf(vm), platinum_app_id: a.id, platinum_app_pull_request: 12 } });
   expect([forged.status, await metadataOf(forged.body.id)]).toEqual([201, { persistent: true, app_id: a.id }]);
   const org = await makeOrg(pg);
   try {

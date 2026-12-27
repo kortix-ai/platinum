@@ -3434,6 +3434,10 @@
                   },
                   "slug": {
                     "type": "string"
+                  },
+                  "pull_request": {
+                    "type": "integer",
+                    "description": "Only when the VM ran a preview of the app: the number of the pull request it was for."
                   }
                 },
                 "required": [

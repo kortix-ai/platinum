@@ -24,6 +24,7 @@ import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
+import { chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { connectionToken } from './github';
@@ -196,7 +197,7 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * and one that comes late makes nothing: to a release it no longer holds, or
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
-async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
+async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
   key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
@@ -208,7 +209,7 @@ async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
       // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
-      appId: d.appId,
+      appMarks: chargedTo(app),
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -364,7 +365,7 @@ export const platform = {
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
   createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -381,7 +382,7 @@ export const platform = {
    * again: its id is cleared when it is deleted.
    */
   createReleaseVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
-    return makeVm(d, cfg, { key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), refusedAs: 'release_failed', record: async (tx, sandboxId) =>
+    return makeVm(app, d, cfg, { key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), refusedAs: 'release_failed', record: async (tx, sandboxId) =>
       (await tx.update(appDeployments).set({ releaseSandboxId: sandboxId })
         .where(and(eq(appDeployments.id, d.id), isNull(appDeployments.releaseSandboxId), isNull(appDeployments.releaseSentAt))).returning({ id: appDeployments.id })).length > 0,
     });
