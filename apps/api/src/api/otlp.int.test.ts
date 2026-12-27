@@ -1,6 +1,6 @@
 // Traces from the request an app's VM sends to the rows its owner's lists are read from: the real endpoint, telemetry
 // process, store and Postgres. Everything a VM sends is hostile until proven otherwise, and most of this is about that.
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, setSystemTime, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -180,6 +180,39 @@ it('too many batches are told to wait: of one VM first, and other VMs go on', as
   expect(no.every((r) => Number(r.headers.get('retry-after')) >= 1)).toBe(true);
   expect((await send(quiet.token, batch(span('y')))).status).toBe(200);
   await stored(loud, all.filter((r) => r.status === 200).length);
+});
+
+it('when every VM begins at once, a few ask the database and the others are told to come back; it stays there for everyone else', async () => {
+  const vms = await Promise.all(Array.from({ length: 24 }, () => vmOf()));
+  const { db } = await import('../db/client'), { sql } = await import('drizzle-orm');
+  const at: number[] = [], lock = Promise.withResolvers<void>(), held = Promise.withResolvers<void>();
+  // A database that is slow with just this question.
+  const slow = pg.begin(async (tx: any) => { await tx`LOCK TABLE app_vms IN ACCESS EXCLUSIVE MODE`; held.resolve(); await lock.promise; });
+  await held.promise;
+  const t0 = performance.now(), sent = vms.map((v) => send(v.token, batch(span('GET /'))).then((r) => { at.push(performance.now() - t0); return r; }));
+  await Bun.sleep(500);
+  const early = at.length, else_ = await Promise.race([db.execute(sql`SELECT 1`).then(() => 'answered'), Bun.sleep(2_000).then(() => 'waits')]);
+  lock.resolve(); await slow;
+  expect([early, else_]).toEqual([20, 'answered']);
+  const answers = await Promise.all(sent), later = answers.filter((r) => r.status === 503);
+  expect([later.length, answers.filter((r) => r.status === 200).length]).toEqual([20, 4]);
+  for (const r of later) { const s = Number(r.headers.get('retry-after')); expect(s >= 1 && s <= 5).toBe(true); }
+  // They come back, and are known then.
+  for (const v of vms) expect((await send(v.token, batch(span('GET /')))).status).toBe(200);
+}, 20_000);
+
+it('after going back to a release whose VM still runs, its spans are of the release before for half a minute at most', async () => {
+  const vm = await vmOf(), next = `dpl_${ulid()}`;
+  expect((await send(vm.token, batch(span('GET /1')))).status).toBe(200);
+  // As apps/deploys.ts does it: the same VM under a release of its own.
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status) VALUES (${next}, ${vm.app}, ${vm.org}, 8, ${pg.json({ kind: 'image', image: 'web:1' })}, 'live')`;
+  await pg`UPDATE app_vms SET deployment_id = ${next} WHERE id = ${vm.vm}`;
+  const t0 = Date.now();
+  try {
+    setSystemTime(t0 + 29_000); expect((await send(vm.token, batch(span('GET /2')))).status).toBe(200);
+    setSystemTime(t0 + 31_000); expect((await send(vm.token, batch(span('GET /3')))).status).toBe(200);
+  } finally { setSystemTime(); }
+  expect((await stored(vm, 3)).map((r) => [r.name, r.release])).toEqual([['GET /1', 7], ['GET /2', 7], ['GET /3', 8]]);
 });
 
 it('what an app keeps secret is not in the store, nor any other credential', async () => {

@@ -42,6 +42,7 @@ import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+import { telemetryOn } from '../telemetry/store';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -290,6 +291,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
       // the answer must not name a feature the org does not have.
       ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
+      // Logs and metrics of apps are kept here (telemetry/store.ts): the dashboard then reads those, else a VM's own.
+      // The same predicate the routes answer 404 telemetry_off behind. Absent while off.
+      ...(appsEnabled(auth.orgId) && telemetryOn() ? { appsTelemetry: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
