@@ -37,7 +37,7 @@ import { dbGlobal } from './db/global';
 import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
-import { reapExpiredHostCommands } from './hostCommandReaper';
+import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
@@ -6968,6 +6968,23 @@ export async function restoreLostStopSnap(): Promise<void> {
 }
 
 
+/** Run `take`, which moves the sandbox off its lost host and answers the rows it took, with the end of the boots that
+ *  host still held (endBootsOnLostHost). A take that found the row moved by something else changes nothing. */
+async function takeOffLostHost(row: { id: string; host_id: string; gpus: number | null }, take: (tx: any) => Promise<any>): Promise<any[]> {
+  const notOurs = new Error('row moved');
+  try {
+    return await db.transaction(async (tx) => {
+      await endBootsOnLostHost(tx, row);
+      const rows = await take(tx) as any[];
+      if (!rows.length) throw notOurs;
+      return rows;
+    });
+  } catch (e) {
+    if (e === notOurs) return [];
+    throw e;
+  }
+}
+
 // §1.5 Host-loss auto-failover, extracted from cycle() so the settlement it
 // now performs can be driven directly by a test. Behaviour is unchanged: the
 // cycle calls it in the same place, and everything it touches was already
@@ -6984,6 +7001,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // satisfied by any row in the CP's own region, which is where a shared dev
   // database's foreign fixtures live too.
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
+  const lostHost = sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+  const ended = await reapBootsOnLostHosts(sandboxId ? sql`${lostHost} ${onlySandbox}` : lostHost);
+  if (ended.length) console.warn(`[reconciler] ended ${ended.length} GPU boot(s) their lost host never answered: ${ended.slice(0, 5).join(', ')}`);
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
@@ -7022,9 +7043,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
      WHERE s.state IN ('running', 'starting', 'resuming')
        AND s.deleted_at IS NULL
        AND s.org_id <> ${BUILDER_ORG_ID}
-       AND h.state = 'lost'
-       AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       AND ${lostHost}
        ${onlySandbox}
      LIMIT 50
   `);
@@ -7073,7 +7092,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // about S3, not about the host: the rootfs is sitting on the unreachable
         // machine, intact, and a stale backup is strictly MORE data than none.
         // Tombstoning it deleted both copies the moment the host came back.
-        const upd = await db.execute(sql`
+        const upd = await takeOffLostHost(row, (tx) => tx.execute(sql`
           WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
           UPDATE ${sandboxes}
              SET state = 'failed-start',
@@ -7087,7 +7106,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
                OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
              )
            RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-        `);
+        `));
         const stale = (upd as any[])[0];
         if (!stale) continue; // concurrent backup landed; let next cycle decide
         await settleTransition({
@@ -7148,14 +7167,14 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // Retarget the sandbox and the restore command as one commit.
       let claimed = false;
       try {
-        claimed = await db.transaction(async (tx) => {
+        claimed = (await takeOffLostHost(row, async (tx) => {
           const [locked] = await tx.select({
             hostId: sandboxes.hostId,
             state: sandboxes.state,
             deletedAt: sandboxes.deletedAt,
           })
             .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
-          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return [];
           await tx.update(sandboxes).set({
             prevHostId: row.host_id,
             hostId: sched.hostId,
@@ -7185,8 +7204,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
               kernelPath: (tplRow as any).kernelPath,
             },
           }, tx);
-          return true;
-        });
+          return [sbxId];
+        })).length > 0;
       } catch (error: any) {
         await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: admission failed — ${error?.message ?? error}`);
@@ -7230,7 +7249,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // rootfs still occupied. It only ever moves the retention clock
       // (COALESCE(deleted_at, stopped_at, created_at)) FORWARD, so nothing is
       // aged out sooner by it.
-      const lost = (await db.execute(sql`
+      const lost = (await takeOffLostHost(row, (tx) => tx.execute(sql`
         WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
         UPDATE ${sandboxes}
            SET state = 'failed-start',
@@ -7245,7 +7264,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            AND deleted_at IS NULL
            AND host_id = ${row.host_id}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-      `) as any[])[0];
+      `)))[0];
       if (!lost) continue;
       if (lost) {
         await settleTransition({

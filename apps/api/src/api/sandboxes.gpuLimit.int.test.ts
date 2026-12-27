@@ -13,12 +13,16 @@ import { K, __setConfigValueForTest } from '../config';
 import { hostsRoute, oneTripCompletionCounts } from './hosts';
 import { orgGpusHeld, orgGpuViolation, resetRegionSupplyCache } from '../orgPool';
 import { db } from '../db/client';
+import * as billing from '../billingFinalize';
+import * as scheduler from '../scheduler';
+import * as rootVolume from '../vol/rootVolume';
+import { reconcileLostHostSandboxes, revertStaleStartWithoutCommand } from '../reconciler';
 import { flushAudit } from '../audit';
 import { __resetBucketsForTest } from '../rateLimit';
 
 const POOL = `gpulimit${process.pid}`;
 let pg: ReturnType<typeof postgres>;
-let ORG = '', TPL = '', HOST = '';
+let ORG = '', TPL = '', HOST = '', OTHER = '';
 
 const app = new Hono<{ Variables: { auth: any } }>();
 let role = 'org';
@@ -64,7 +68,7 @@ const oneOf = (rs: Array<{ status: number; body: any }>) => {
 };
 
 async function clear() {
-  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`DELETE FROM host_commands WHERE host_id IN (${HOST}, ${OTHER})`;
   await pg`DELETE FROM volume_mounts WHERE org_id = ${ORG}`;
   await pg`DELETE FROM volumes WHERE org_id = ${ORG}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`;
@@ -78,6 +82,7 @@ beforeAll(async () => {
   TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`} WHERE id = ${TPL}`;
   HOST = await makeHost(pg, { state: 'draining', region: 'fr-par' });
+  OTHER = await makeHost(pg, { state: 'draining', region: 'fr-par' });
 });
 beforeEach(async () => {
   __resetBucketsForTest();
@@ -100,7 +105,7 @@ afterAll(async () => {
   await clear();
   for (const t of ['billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${ORG}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
-  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+  await pg`DELETE FROM hosts WHERE id IN (${HOST}, ${OTHER})`;
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
 });
@@ -215,7 +220,7 @@ dbTest('clone and fork of a root volume: refused at the limit before the volume 
 
 /** The host's answer to a sandbox's boot command, as its agent sends it. */
 async function answer(sandboxId: string, commandId: string, up: boolean) {
-  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${commandId}`;
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${commandId} AND finished_at IS NULL`;
   const agent = new Hono<{ Variables: { auth: any } }>();
   agent.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, orgId: 'org_admin', scopes: ['host:*'] }); await next(); });
   agent.route('/', hostsRoute);
@@ -260,6 +265,136 @@ dbTest('a boot written off frees its GPU once its host says it failed, or once t
   await answer(a!, cmd, false);
   expect(await stateOf(a!)).toBe('failed-start');
   expect((await create()).status).toBe(201);
+});
+
+/** What the reconciler does to a start claim older than its grace with no boot command yet. */
+const revert = (id: string) => revertStaleStartWithoutCommand({ id, state: 'starting', cmd_op: 'sandbox.stop', cmd_status: 'done', claim_fresh: false });
+const held = () => orgGpusHeld(db, ORG);
+
+dbTest('resize: held up past its claim, it finds the GPU given to another sandbox and boots nothing', async () => {
+  const [id] = await made(1, 'stopped');
+  await made(1);
+  const real = billing.finalizeInterval;
+  let other = 0;
+  const slow = spyOn(billing, 'finalizeInterval').mockImplementation(async (args) => {
+    slow.mockRestore();
+    await revert(id!);
+    other = (await create()).status;
+    return real(args);
+  });
+  try {
+    const r = await post(`/${id}/resize`, { cpu: 2 });
+    expect([other, r.status, r.body.code]).toEqual([201, 409, 'operation_in_progress']);
+  } finally { slow.mockRestore(); }
+  expect([await stateOf(id!), await commands(id!), await held(), await booked()]).toEqual(['stopped', 0, 2, 2]);
+  expect((await pg`SELECT cpu, metadata->'resize_prev' AS prev FROM sandboxes WHERE id = ${id!}`)[0]).toMatchObject({ cpu: 1, prev: null });
+});
+
+dbTest('start of a root volume: held up past its claim, it boots nothing either', async () => {
+  const [id] = await made(1, 'stopped');
+  await onRootVolume(id!);
+  await made(1);
+  await pg`UPDATE hosts SET vol_v = 1 WHERE id = ${HOST}`;
+  let other = 0;
+  const spies = [
+    spyOn(rootVolume, 'repointRootMount').mockImplementation(async () => { await revert(id!); other = (await create()).status; }),
+    spyOn(rootVolume, 'repointExclusiveMounts').mockImplementation(async () => 0),
+  ];
+  try {
+    const r = await post(`/${id}/start`);
+    expect([r.status, r.body.code, other]).toEqual([409, 'conflict', 201]);
+  } finally { for (const s of spies) s.mockRestore(); }
+  expect([await stateOf(id!), await commands(id!), await held(), await booked()]).toEqual(['stopped', 0, 2, 2]);
+});
+
+/** The restore an archived sandbox's start waits for, once queued. */
+async function restoreOf(id: string) {
+  for (let i = 0; i < 200; i++) {
+    const [r] = await pg`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.unarchive'`;
+    if (r) return r.id as string;
+    await Bun.sleep(10);
+  }
+  throw new Error('no restore was queued');
+}
+const restored = (cmd: string) => pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
+
+for (const op of ['start', 'resume']) {
+  dbTest(`${op} of an archived sandbox: the GPU taken once its restore left it stopped, it is refused`, async () => {
+    const [id] = await made(1, 'archived', { archive_s3_key: 'archives/gpu-limit' });
+    await made(1);
+    const started = post(`/${id}/${op}`);
+    const cmd = await restoreOf(id!);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id!}`; // reconcileStuckArchive
+    expect((await create()).status).toBe(201);
+    await restored(cmd);
+    expect(await started).toMatchObject(full(2, 2));
+    expect([await stateOf(id!), await held()]).toEqual(['stopped', 2]);
+  });
+
+  dbTest(`${op} of an archived sandbox: once restored it boots, counted once`, async () => {
+    const [id] = await made(1, 'archived', { archive_s3_key: 'archives/gpu-limit' });
+    await made(1);
+    const started = post(`/${id}/${op}`);
+    await restored(await restoreOf(id!));
+    expect((await started).status).toBeLessThan(300);
+    expect([await stateOf(id!), await held()]).toEqual(['starting', 2]);
+    expect((await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${id!} AND op = 'sandbox.start'`).length).toBe(1);
+  });
+}
+
+const lose = () => pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - interval '20 minutes' WHERE id = ${HOST}`;
+for (const state of ['failed-start', 'stopped', 'provisioning', 'starting']) {
+  dbTest(`a lost host's unanswered boot ends with a ${state} sandbox's stay there: its GPU is free and a late report changes nothing`, async () => {
+    const [id] = await made(1);
+    const cmd = await boot(id!);
+    await pg`UPDATE host_commands SET created_at = now() - interval '2 days', op = ${state === 'provisioning' ? 'sandbox.create' : 'sandbox.start'} WHERE id = ${cmd}`;
+    await pg`UPDATE sandboxes SET state = ${state}, started_at = now() - interval '3 days', stopped_at = now() WHERE id = ${id!}`;
+    expect(await held()).toBe(1);
+    await reconcileLostHostSandboxes(id!); // the host still answers
+    expect(await held()).toBe(1);
+    await lose();
+    await reconcileLostHostSandboxes(id!);
+    expect((await pg`SELECT status, finished_at IS NOT NULL AS ended FROM host_commands WHERE id = ${cmd}`)[0]).toMatchObject({ status: 'failed', ended: true });
+    if (state === 'provisioning') await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${id!}`; // reconcileProvisioningRows
+    expect(await held()).toBe(0);
+    const after = await stateOf(id!);
+    await answer(id!, cmd, true);
+    expect([await stateOf(id!), await held()]).toEqual([after, 0]);
+  });
+}
+
+/** A sandbox starting on a host that is lost, with a backup made at `at`. */
+async function startingOnLostHost(at: Date | null) {
+  const [id] = await made(1);
+  const cmd = await boot(id!);
+  await pg`UPDATE sandboxes SET state = 'starting', backup_s3_key = 'backups/gpu-limit', backup_interval_min = 60, last_backup_at = ${at} WHERE id = ${id!}`;
+  return [id!, cmd] as const;
+}
+const ended = async (cmd: string) => (await pg`SELECT finished_at IS NOT NULL AS ended FROM host_commands WHERE id = ${cmd}`)[0]!.ended as boolean;
+
+dbTest('a lost host, the backup too old: the boot ends with the sandbox', async () => {
+  const [id, cmd] = await startingOnLostHost(null);
+  await lose();
+  await reconcileLostHostSandboxes(id);
+  expect([await stateOf(id), await ended(cmd), await held()]).toEqual(['failed-start', true, 0]);
+  await answer(id, cmd, true);
+  expect([await stateOf(id), await held()]).toEqual(['failed-start', 0]);
+});
+
+dbTest('a lost host, restored on another: the old boot ends in that move, and only if the move happens', async () => {
+  const [id, cmd] = await startingOnLostHost(new Date());
+  const [gone, goneCmd] = await startingOnLostHost(new Date());
+  await lose();
+  const placed = { hostId: OTHER, vsockCid: 4242 } as any;
+  const schedule = spyOn(scheduler, 'schedule').mockImplementation(async () => placed);
+  try {
+    await reconcileLostHostSandboxes(id);
+    schedule.mockImplementation(async () => { await pg`UPDATE sandboxes SET state = 'stopping' WHERE id = ${gone}`; return placed; });
+    await reconcileLostHostSandboxes(gone);
+  } finally { schedule.mockRestore(); }
+  expect([await stateOf(id), await ended(cmd), await stateOf(gone), await ended(goneCmd), await held()]).toEqual(['restoring', true, 'stopping', false, 2]);
+  await answer(id, cmd, true);
+  expect((await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`)[0]).toMatchObject({ state: 'restoring', host_id: OTHER });
 });
 
 dbTest('the count under the lock asks for no second connection', async () => {

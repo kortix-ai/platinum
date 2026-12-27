@@ -2396,6 +2396,22 @@ function startClaimHeld(claim: StartClaim) {
   return claim.state === 'unarchiving' ? sqlExpr`state IN ('unarchiving', 'stopped')` : sqlExpr`state = ${claim.state}`;
 }
 
+/**
+ * An archived GPU box whose bytes are back takes its start claim again. The restore may have left the row
+ * 'stopped' (startClaimHeld), which holds no GPU, so another box can have had the last one meanwhile: counted
+ * again here, and from here on the claim is 'starting' like any other. null = the claim is no longer ours.
+ */
+async function reclaimRestoredGpuBox(sbx: { id: string; orgId: string; gpus: number }, claim: StartClaim): Promise<{ claim: StartClaim } | { refusal: PoolRefusal } | null> {
+  const { claimed, refusal } = await claimWithinGpuLimit(sbx, sqlExpr`
+    UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+     WHERE id = ${sbx.id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
+       AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
+    RETURNING extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
+  if (refusal) await dropStartClaim(sbx.id, claim);   // restored: a stopped box
+  else invalidateSbx(sbx.id);
+  return refusal ? { refusal } : claimed.length ? { claim: { state: 'starting', token: claimed[0].claim_token } } : null;
+}
+
 const hasAppId = (sbx: { metadata: unknown }) => typeof (sbx.metadata as { app_id?: unknown } | null)?.app_id === 'string';
 /** What its app says about a visit waking this sandbox; null when it is no app's VM. No query, and nothing loaded, without a metadata.app_id. */
 const appWakeOf = async (sbx: { id: string; orgId: string; templateId: string | null; metadata: unknown }) =>
@@ -2717,13 +2733,13 @@ async function startWhenRelocated(
  * last one (vol/commits.ts assertRootWriter).
  */
 async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect,
-  o: { minSecretPolicyV: number; volNeeds: any; waitSince: number; route: 'start' | 'resume' }) {
+  o: { claim: StartClaim; minSecretPolicyV: number; volNeeds: any; waitSince: number; route: 'start' | 'resume' }) {
   const id = sbx.id;
   const rootVol = await import('../vol/rootVolume');
   const giveBack = async (status: 409 | 503 | 403, body: Record<string, unknown>) => {
     const back = sbx.state === 'failed-start' || sbx.state === 'archived' ? sbx.state : 'stopped';
     // Only the claim this request holds (a DELETE in between keeps the row).
-    await transitionSandboxState(db, id, { from: ['starting', 'unarchiving'], to: back });
+    await transitionSandboxState(db, id, { from: ['starting', 'unarchiving'], to: back, claimToken: o.claim.token });
     invalidateSbx(id);
     return c.json(body, status);
   };
@@ -2800,9 +2816,12 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
           const moved = await tx.update(sandboxes).set({
             state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
             internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
-          }).where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+          }).where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt),
+            // With GPUs only on the claim that counted them: a claim the reconciler took back holds none.
+            sbx.gpus ? and(eq(sandboxes.state, o.claim.state), sqlExpr`extract(epoch from lifecycle_claimed_at)::text = ${o.claim.token}`) : undefined,
+          )).returning({ id: sandboxes.id });
           // Deleted while the start waited: a row must not come back from that.
-          if (!moved.length) throw new VolConflict(409, 'conflict', 'the sandbox was deleted');
+          if (!moved.length) throw new VolConflict(409, 'conflict', sbx.gpus ? 'the sandbox was deleted, or its start took too long and was given up; start it again' : 'the sandbox was deleted');
           await enqueueHostCommand({
             hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
             payload: { sandboxId: id, cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
@@ -12069,7 +12088,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (rootSandbox && asResume) return handBack(); // /resume asks the org pool before its root-volume start
     if (rootSandbox) {
       handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
-      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
+      return startRootVolumeSandbox(c, auth, sbx, { claim, minSecretPolicyV, volNeeds, waitSince, route: 'start' });
     }
     // A volume mounted exclusively: wait for the last session to let go of
     // it, or refuse, before anything is reserved, as a root-volume start does.
@@ -12240,6 +12259,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const cmd = await waitForCommand(unCmd, unarchiveInlineWaitMs());
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
+      if (sbx.gpus) {
+        const again = await reclaimRestoredGpuBox(sbx, claim);
+        if (!again) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+        if ('refusal' in again) return c.json(poolExceededBody(again.refusal), 429);
+        holdStartClaim(c, id, claim = again.claim);
+      }
     }
 
     // STOPPED BOX ON A DEAD HOST — re-place it from its S3 stop-snap.
@@ -13157,21 +13182,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The cold boot also gives the root filesystem a journal that can grow
       // online (host-agent rootfs_journal.go), so a live grow refused before
       // it (diskGrow.unsupported) may be tried again.
-      await db.execute(sqlExpr`
-        UPDATE ${sandboxes}
-           SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
-               metadata = (COALESCE(metadata, '{}'::jsonb) - 'diskGrow') || jsonb_build_object(
-                 'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
-         WHERE id = ${id}`);
-      await enqueueHostCommand({
-        hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
-        payload: {
-          sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
-          vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath,
-          // A resize's restart is a cold boot: the org's burst vCPUs for its template, as its create had (seedBaker.ts).
-          ...burstColdPayloadFor(sbx.orgId, tpl, newCpu, sbx.gpus, (sbx as any).runtime),
-        },
+      //
+      // With its boot, and only on the claim this request took. A resize held up
+      // past the claim's grace finds the row given back by the reconciler: its GPUs
+      // may be another box's by then, so nothing is written and nothing boots.
+      const queued = await db.transaction(async (tx) => {
+        const ours = await tx.execute(sqlExpr`
+          UPDATE ${sandboxes}
+             SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
+                 metadata = (COALESCE(metadata, '{}'::jsonb) - 'diskGrow') || jsonb_build_object(
+                   'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
+           WHERE id = ${id} AND state = 'starting' AND host_id = ${sbx.hostId} AND deleted_at IS NULL
+             AND extract(epoch from lifecycle_claimed_at)::text = ${resizeClaim.token}
+          RETURNING id`) as unknown as unknown[];
+        if (!ours.length) return false;
+        await enqueueHostCommand({
+          hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
+          payload: {
+            sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
+            vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath,
+            // A resize's restart is a cold boot: the org's burst vCPUs for its template, as its create had (seedBaker.ts).
+            ...burstColdPayloadFor(sbx.orgId, tpl, newCpu, sbx.gpus, (sbx as any).runtime),
+          },
+        }, tx);
+        return true;
       });
+      if (!queued) {
+        await releaseCapacity(sbx.hostId!, newCpu, bootRam, newDisk, sbx.gpus ?? 0).catch(() => {});
+        invalidateSbx(id);
+        return err(c, 409, 'operation_in_progress', 'the resize took too long and its claim was given up; the sandbox keeps its size, resize it again');
+      }
+      wakeHost(sbx.hostId!);
     } catch (e: any) {
       await releaseCapacity(sbx.hostId!, newCpu, bootRam, newDisk, sbx.gpus ?? 0).catch(() => {});
       await transitionSandboxState(db, id, {
@@ -14306,7 +14347,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
-      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'resume' });
+      return startRootVolumeSandbox(c, auth, sbx, { claim, minSecretPolicyV, volNeeds, waitSince, route: 'resume' });
     }
     // A volume mounted exclusively: as on /start.
     if (volNeeds.minVolV > 0) {
