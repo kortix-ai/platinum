@@ -3,6 +3,7 @@
 // one, a refusal changes nothing, and a sandbox without GPUs never meets it. The
 // hosts are a pool of their own with GPUs to spare, so only the limit refuses.
 import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
@@ -13,6 +14,8 @@ import { K, __setConfigValueForTest } from '../config';
 import { hostsRoute, oneTripCompletionCounts } from './hosts';
 import { orgGpusHeld, orgGpuViolation, resetRegionSupplyCache } from '../orgPool';
 import { db } from '../db/client';
+import { hostCommands } from '../db/schema';
+import { BOOT_AWAITS_LOST_HOST_SQL } from '../hostCommandReaper';
 import * as billing from '../billingFinalize';
 import * as scheduler from '../scheduler';
 import * as rootVolume from '../vol/rootVolume';
@@ -396,6 +399,70 @@ dbTest('a lost host, restored on another: the old boot ends in that move, and on
   await answer(id, cmd, true);
   expect((await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`)[0]).toMatchObject({ state: 'restoring', host_id: OTHER });
 });
+
+/** The host reports the VMs it has up; what it is told to kill. */
+async function beat(owned: string[]): Promise<string[]> {
+  const agent = new Hono<{ Variables: { auth: any } }>();
+  agent.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, orgId: 'org_admin', scopes: ['host:*'] }); await next(); });
+  agent.route('/', hostsRoute);
+  const [was] = await pg`SELECT metadata, pool, state FROM hosts WHERE id = ${HOST}`;
+  const r = await agent.request(`/${HOST}/heartbeat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ownedSandboxes: owned }) });
+  expect(r.status, await r.clone().text()).toBe(200);
+  await pg`UPDATE hosts SET metadata = ${pg.json(was!.metadata)}, pool = ${was!.pool}, state = ${was!.state}, proxy_reachable = true WHERE id = ${HOST}`; // a bare beat reports no GPUs
+  return ((await r.json()) as any).stale;
+}
+
+dbTest('a lost host comes back with the VM of a boot given up on: it is told to kill it, and no later or ordinary one', async () => {
+  const [id] = await made(1);
+  const cmd = await boot(id!);
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${cmd}`;
+  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id!}`;
+  await lose();
+  await reconcileLostHostSandboxes(id!);
+  expect([await ended(cmd), await held()]).toEqual([true, 0]);
+  await answer(id!, cmd, true);
+  // Kept past the commands' retention for as long as the host is lost.
+  const kept = async () => (await db.execute(sql`SELECT id FROM ${hostCommands} WHERE ${BOOT_AWAITS_LOST_HOST_SQL}`) as any[]).map((c) => c.id);
+  expect(await kept()).toEqual([cmd]);
+  await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`;
+  expect(await kept()).toEqual([]);
+  const [plain] = await made(1);
+  await answer(plain!, await boot(plain!), true);
+  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${plain!}`;
+  expect(await beat([id!, plain!])).toEqual([id!]);
+  // Started again since: that VM is the new boot's, while it runs and once it is stopped.
+  invalidateSbx(id!);
+  expect((await post(`/${id}/start`)).status).toBeLessThan(300);
+  expect(await beat([id!])).toEqual([]);
+  await answer(id!, await boot(id!), true);
+  expect([await stateOf(id!), await beat([id!])]).toEqual(['running', []]);
+  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id!}`;
+  expect(await beat([id!])).toEqual([]);
+});
+
+for (const state of ['provisioning', 'starting', 'running']) {
+  dbTest(`a lost host that is back before a ${state} sandbox's boot could be ended keeps it`, async () => {
+    const [id] = await made(1);
+    const cmd = await boot(id!);
+    await pg`UPDATE sandboxes SET state = ${state}, started_at = now() - interval '3 days' WHERE id = ${id!}`;
+    await lose();
+    let pass: Promise<unknown> = Promise.resolve();
+    await pg.begin(async (tx) => {
+      await tx`SELECT 1 FROM host_commands WHERE id = ${cmd} FOR UPDATE`; // the host's report, being written
+      const [me] = await tx`SELECT pg_backend_pid() AS pid`;
+      pass = reconcileLostHostSandboxes(id!);
+      for (let i = 0; !(await pg`SELECT 1 FROM pg_stat_activity WHERE ${me!.pid} = ANY(pg_blocking_pids(pid))`).length; i++) {
+        if (i > 200) throw new Error('the pass never waited for the command');
+        await Bun.sleep(10);
+      }
+      await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`;
+    });
+    await pass;
+    expect([await stateOf(id!), await ended(cmd), await held()]).toEqual([state, false, 1]);
+    await answer(id!, cmd, true);
+    expect(await stateOf(id!)).toBe('running');
+  });
+}
 
 dbTest('the count under the lock asks for no second connection', async () => {
   resetRegionSupplyCache();

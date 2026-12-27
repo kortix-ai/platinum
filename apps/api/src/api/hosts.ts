@@ -66,6 +66,7 @@ import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { GPU_BOOT_OPS } from '../gpu';
+import { bootGivenUpSql } from '../hostCommandReaper';
 import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2304,6 +2305,9 @@ const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(
 // VM the control plane now records as running. Ids are unnested rather than
 // matched against sandboxes, so a row that was deleted or moved to another host
 // is still answered.
+//
+// Nor is a sandbox with GPUs that is down while the VM of a boot nobody waits for any more is up: its GPUs are not
+// counted (orgPool.ts orgGpusHeld). Such a sandbox never hot-pauses, so no VM of a stopped one is meant to be there.
 async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   const arrLit = `{${owned.join(',')}}`;
   // failed-start is NOT live: the host already gave up on that VM (or the
@@ -2322,7 +2326,8 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
                         WHERE s.id = o.id
                           AND s.host_id = ${hostId}
                           AND s.deleted_at IS NULL
-                          AND s.state NOT IN ('deleted', 'failed-start'))
+                          AND s.state NOT IN ('deleted', 'failed-start')
+                          AND NOT (s.gpus > 0 AND s.state IN ('stopped', 'archiving', 'archived') AND ${bootGivenUpSql(hostId)}))
   `) as any[];
   const booting = rows.filter(r => r.booting === true).map(r => String(r.id));
   if (booting.length) {

@@ -54,18 +54,46 @@ const gpuBootOps = sql.join(GPU_BOOT_OPS.map((op) => sql`${op}`), sql`, `);
 
 /**
  * The same for the boots left behind: their sandbox was already failed-start or stopped when the host was lost, or is
- * a first boot no other pass judges while its command is open. `lost`: the host `h` is lost, in this region.
+ * a first boot no other pass judges while its command is open. `lost`: the host `h` is lost, in this region. Asked
+ * again once the commands are locked, with the host held as it is: the wait can be for the host's own report, and a
+ * host that is back runs its boot.
  */
 export async function reapBootsOnLostHosts(lost: SQL): Promise<string[]> {
-  const rows = await db.execute(sql`
-    UPDATE ${hostCommands} hc SET status = 'failed', finished_at = NOW(), error_message = ${BOOT_ON_LOST_HOST}
-      FROM sandboxes s, hosts h
-     WHERE s.gpus > 0 AND s.deleted_at IS NULL AND s.state IN ('failed-start', 'stopped', 'provisioning')
-       AND h.id = s.host_id AND ${lost}
-       AND hc.sandbox_id = s.id AND hc.host_id = s.host_id AND hc.finished_at IS NULL AND hc.op IN (${gpuBootOps})
-    RETURNING hc.sandbox_id`) as unknown as Array<{ sandbox_id: string }>;
-  return rows.map((r) => r.sandbox_id);
+  return db.transaction(async (tx) => {
+    const boots = (only: SQL, lock: SQL) => tx.execute(sql`
+      SELECT hc.id, hc.sandbox_id FROM ${hostCommands} hc
+        JOIN sandboxes s ON s.id = hc.sandbox_id AND s.host_id = hc.host_id
+        JOIN hosts h ON h.id = s.host_id
+       WHERE s.gpus > 0 AND s.deleted_at IS NULL AND s.state IN ('failed-start', 'stopped', 'provisioning')
+         AND ${lost} AND hc.finished_at IS NULL AND hc.op IN (${gpuBootOps}) ${only}
+       ORDER BY hc.id FOR ${lock}`) as unknown as Promise<Array<{ id: string; sandbox_id: string }>>;
+    const among = (rows: Array<{ id: string }>) => sql`IN (${sql.join(rows.map((r) => sql`${r.id}`), sql`, `)})`;
+    const seen = await boots(sql``, sql`UPDATE OF hc`);
+    if (!seen.length) return [];
+    const still = await boots(sql`AND hc.id ${among(seen)}`, sql`SHARE OF s, h`);
+    if (!still.length) return [];
+    await tx.execute(sql`
+      UPDATE ${hostCommands} SET status = 'failed', finished_at = NOW(), error_message = ${BOOT_ON_LOST_HOST}
+       WHERE id ${among(still)}`);
+    return still.map((r) => r.sandbox_id);
+  });
 }
+
+/**
+ * The newest boot of sandbox `s` on this host is one the control plane ended without the host's answer (above, at its
+ * visibility timeout, or at the agent's restart). The VM may be up all the same, and a late report of it is ignored.
+ * Any later boot, answered or not, makes the VM that boot's.
+ */
+export const bootGivenUpSql = (hostId: string) => sql`COALESCE((
+  SELECT c.status = 'failed' AND c.error_message LIKE '%[reconcile: %' FROM ${hostCommands} c
+   WHERE c.sandbox_id = s.id AND c.host_id = ${hostId}
+     AND c.op IN (${gpuBootOps}, 'sandbox.restore', 'sandbox.restore_clone', 'sandbox.clone')
+   ORDER BY c.created_at DESC, c.id DESC LIMIT 1), false)`;
+
+/** A command past its retention still needed by bootGivenUpSql: its host is still lost, and its VM may come back with it. */
+export const BOOT_AWAITS_LOST_HOST_SQL = sql`(${hostCommands.errorMessage} = ${BOOT_ON_LOST_HOST} AND EXISTS (
+  SELECT 1 FROM sandboxes s JOIN hosts h ON h.id = s.host_id
+   WHERE s.id = ${hostCommands.sandboxId} AND h.id = ${hostCommands.hostId} AND h.state = 'lost' AND s.deleted_at IS NULL))`;
 
 /** Give back the commands a host's PREVIOUS agent process held, now instead of at
  * their visibility timeout (40 min for a create, hostCommandPolicy.ts).

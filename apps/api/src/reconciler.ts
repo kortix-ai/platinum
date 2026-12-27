@@ -37,7 +37,7 @@ import { dbGlobal } from './db/global';
 import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
-import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
+import { BOOT_AWAITS_LOST_HOST_SQL, endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
@@ -2368,6 +2368,7 @@ async function cycle(): Promise<void> {
       DELETE FROM ${hostCommands}
        WHERE status IN ('done', 'failed')
          AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
+         AND NOT COALESCE(${BOOT_AWAITS_LOST_HOST_SQL}, false)
        RETURNING id
     `);
     if ((reapedCmds as any[]).length > 100) {
@@ -6968,8 +6969,13 @@ export async function restoreLostStopSnap(): Promise<void> {
 }
 
 
+/** The host `h` is lost, in this region, for longer than a blip. */
+const lostHostSql = () => sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+
 /** Run `take`, which moves the sandbox off its lost host and answers the rows it took, with the end of the boots that
- *  host still held (endBootsOnLostHost). A take that found the row moved by something else changes nothing. */
+ *  host still held (endBootsOnLostHost). A take that found the row moved by something else, or the host back by the
+ *  time it held the locks, changes nothing. The host last: a completion locks command, sandbox, host. */
 async function takeOffLostHost(row: { id: string; host_id: string; gpus: number | null }, take: (tx: any) => Promise<any>): Promise<any[]> {
   const notOurs = new Error('row moved');
   try {
@@ -6977,6 +6983,8 @@ async function takeOffLostHost(row: { id: string; host_id: string; gpus: number 
       await endBootsOnLostHost(tx, row);
       const rows = await take(tx) as any[];
       if (!rows.length) throw notOurs;
+      const lost = await tx.execute(sql`SELECT 1 FROM hosts h WHERE h.id = ${row.host_id} AND ${lostHostSql()} FOR SHARE`) as any[];
+      if (!lost.length) throw notOurs;
       return rows;
     });
   } catch (e) {
@@ -7001,8 +7009,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // satisfied by any row in the CP's own region, which is where a shared dev
   // database's foreign fixtures live too.
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
-  const lostHost = sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+  const lostHost = lostHostSql();
   const ended = await reapBootsOnLostHosts(sandboxId ? sql`${lostHost} ${onlySandbox}` : lostHost);
   if (ended.length) console.warn(`[reconciler] ended ${ended.length} GPU boot(s) their lost host never answered: ${ended.slice(0, 5).join(', ')}`);
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
