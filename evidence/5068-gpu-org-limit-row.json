@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-org-limit-row",
   "pr": 5068,
-  "commit": "7448e430465b709b3de1e86569325f48dee73f78",
+  "commit": "cc48a9ae2d5dcc6fc3b1bedf5f4a0f1b0bae9e5e",
   "claim": "The Organization page shows GPUs in use out of the limit, one block per GPU: 8 blocks for a limit of 8, where the page had 0.",
   "metrics": [
     {
@@ -45,7 +45,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "7448e430465b709b3de1e86569325f48dee73f78",
+      "commit": "cc48a9ae2d5dcc6fc3b1bedf5f4a0f1b0bae9e5e",
       "result": "pass",
       "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
