@@ -9,6 +9,7 @@
 
 import { LOG_QUERIES } from './queries/logs';
 import { USAGE_QUERIES } from './queries/usage';
+import { TRACE_QUERIES } from './queries/traces';
 
 export type Query = {
   sql: string;
@@ -29,6 +30,7 @@ ORDER BY signal, reason`,
   },
   ...LOG_QUERIES,
   ...USAGE_QUERIES,
+  ...TRACE_QUERIES,
 } satisfies Record<string, Query>;
 
 export type QueryName = keyof typeof QUERIES;

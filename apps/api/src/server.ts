@@ -152,6 +152,7 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
+import { flushRequestCounts } from './telemetry/requests';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
@@ -5000,9 +5001,12 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
-  // Then nothing offers telemetry any more. What waits goes to the process beside this one, or is marked as lost: 3 s at
-  // most, and nothing without a store.
-  await stopTelemetryClient(3_000);
+  // The last visits to apps are counted, and then nothing offers telemetry any more. What waits goes to the process beside
+  // this one, or is marked as lost, as is what the flush did not get to in its second: 3 s at most for both, and nothing
+  // without a store.
+  const telemetryUntil = Date.now() + 3_000;
+  await Promise.race([flushRequestCounts().catch(() => {}), Bun.sleep(1_000)]);
+  await stopTelemetryClient(telemetryUntil - Date.now());
   // Shadow delivery drains after native settlement, never before: an abandoned
   // export lease is reclaimed by the next worker, but unsettled usage is money.
   try { await drainUsageExport(5_000); } catch {}
