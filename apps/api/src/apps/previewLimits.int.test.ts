@@ -1,5 +1,5 @@
 // How many previews there may be and what they may take, how much the row of a pull request holds, and when it goes. The
-// rows are made here, as nothing makes a preview yet; the limits, their lock and the pool are real.
+// rows are made here, thousands of them; the limits, their lock and the pool are real.
 // Run: bun test src/apps/previewLimits.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, mock, setDefaultTimeout } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
@@ -24,7 +24,7 @@ const AGREED = { ...PREVIEWS };
 let web: AppRow, docs: AppRow, theirs: AppRow, acme: string, other: string;
 
 const ago = (ms: number) => new Date(Date.now() - ms);
-const SAID = { open: true, fork: false, base: 'main', default_branch: 'main', branch: 'feature', sha: SHA };
+const SAID = { open: true, fork: false, base: 'main', default_branch: 'main', branch: 'feature', sha: SHA, title: 'More', author: 'ada' };
 let n = 0;
 /** An app with previews on; what is given is written over that. */
 async function parent(org: string, over: object = {}): Promise<AppRow> {

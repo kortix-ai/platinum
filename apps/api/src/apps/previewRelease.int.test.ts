@@ -1,10 +1,11 @@
 // What a preview has of the app it is of, how long it builds, and what it keeps, as whole deploys of one show. Its row is
-// made here, as nothing makes one yet; the queue, the worker and the proxy are real (apps/testRig.ts).
+// made here; the queue, the worker and the proxy are real (apps/testRig.ts), and GitHub is stood in for, at fetch.
 // Run: bun test src/apps/previewRelease.int.test.ts
-import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, spyOn } from 'bun:test';
+import { generateKeyPairSync } from 'node:crypto';
 import { K, cfgJson, __setConfigValueForTest as set } from '../config';
 import { db } from '../db/client';
-import { encrypt, encryptJson } from '../secrets';
+import { encrypt } from '../secrets';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { previewSlug } from './previewName';
 import { apps, type AppPreviews, type AppSource } from './schema';
@@ -12,9 +13,18 @@ import type { AppRow } from './state';
 import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
-const pg = intPg(4), rig = new Rig(pg), SHA = 'a'.repeat(40), PR = { repositoryId: 700, number: 12 };
+const pg = intPg(4), rig = new Rig(pg), SHA = 'a'.repeat(40), PR = { repositoryId: 700, number: 12 }, REPO = { repositoryId: PR.repositoryId, installationId: 90 };
 // Loaded once the rig is up: what these load reads the edge's port then.
 let previews: typeof import('./previews'), act: typeof import('./deploys').act, agreed: typeof previews.PREVIEWS, connection: string;
+/** What GitHub was asked tokens for. Each is named after the repositories it opens. */
+const asked: unknown[] = [], real = globalThis.fetch;
+const github = spyOn(globalThis, 'fetch').mockImplementation((async (to: any, init: any) => {
+  const u = new URL(String(to?.url ?? to));
+  if (u.hostname !== 'api.github.com') return real(to, init);
+  const body = JSON.parse(init.body);
+  asked.push({ path: u.pathname, ...body });
+  return Response.json({ token: `token-for-${body.repository_ids ?? 'all'}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+}) as any);
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -23,7 +33,9 @@ beforeAll(async () => {
   [previews, { act }] = [await import('./previews'), await import('./deploys')];
   agreed = { ...previews.PREVIEWS };
   connection = `gc_${rig.org}`;
-  await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${connection}, ${rig.org}, 'github', 'pat', ${pg.json(encryptJson({ pat: 'token-of-the-connection' }) as any)})`;
+  await pg`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${connection}, ${rig.org}, 'github', 'github_app_installation', ${REPO.installationId})`;
+  set(K.GITHUB_APP_ID, 'previews');
+  set(K.GITHUB_APP_PRIVATE_KEY, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
 });
 afterEach(async () => {
   if (!DB_READY) return;
@@ -32,6 +44,7 @@ afterEach(async () => {
   for (const { id } of await pg`SELECT id FROM apps WHERE org_id = ${rig.org} AND deleted_at IS NULL`) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
 });
 afterAll(async () => {
+  github.mockRestore();
   if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); }
   await pg.end();
 });
@@ -39,7 +52,7 @@ afterAll(async () => {
 /** Everything an app can have. What starts with `mark` is its own: no preview has it. */
 const sealed = encrypt('mark-sealed'), ownToken = encrypt('mark-token');
 const source = (): AppSource => ({ kind: 'git', repo: 'https://github.com/acme/shop', ref: 'main', subdir: 'web', dockerfile: 'Dockerfile.web', connection_id: connection, token_enc: ownToken });
-const chosen = (): AppPreviews => ({ on_since: '2026-12-01T00:00:00Z', on_by: 'user_who', repo: { repositoryId: PR.repositoryId, installationId: 90 }, address: 'https://github.com/acme/shop', connection_id: connection,
+const chosen = (): AppPreviews => ({ on_since: '2026-12-01T00:00:00Z', on_by: 'user_who', repo: REPO, address: 'https://github.com/acme/shop', connection_id: connection,
   runtime_env: { DATABASE_URL: { value: 'for previews' }, KEY: { secret: encrypt('a key for previews') } }, build_env: { STAGE: { value: 'preview' } } });
 const everything = () => ({
   name: 'mark-name', source: source(), port: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
@@ -74,12 +87,14 @@ dbTest('a preview has this of its app, and nothing else', async () => {
 
 dbTest('a preview is deployed with its own variables, and nothing of its app gets into it', async () => {
   const of = await parent(), id = `${of.id}_preview`;
-  const d = await act(id, (x) => x.queue({ by: null, trigger: 'push', createdBy: x.app.createdBy, commit: { sha: SHA, branch: 'feature', message: 'more', author: 'Ada' } }),
+  const d = await act(id, (x) => x.queue({ by: null, trigger: 'push', createdBy: x.app.createdBy, commit: { sha: SHA, branch: 'feature', message: 'more', author: 'Ada', repo: REPO } }),
     { preview: true, make: (g) => g.insert(apps).values(previews.previewRow(of, PR, id)) });
   const live = await rig.ended(d.id), url = `https://${previewSlug(of, 12)}.apps.sbx.test`;
   expect(live).toMatchObject({ status: 'live', error: null });
   const built = rig.built.get(live.template_id), [vm] = await pg`SELECT * FROM sandboxes WHERE id = ${live.sandbox_id}`;
-  expect(built).toMatchObject({ op: 'template.build_from_git', repo: 'https://github.com/acme/shop', ref: '', commit: SHA, subdir: 'web', dockerfile: 'Dockerfile.web', token: 'token-of-the-connection', buildEnv: { STAGE: 'preview', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url } });
+  expect(built).toMatchObject({ op: 'template.build_from_git', repo: 'https://github.com/acme/shop', ref: '', commit: SHA, subdir: 'web', dockerfile: 'Dockerfile.web', token: 'token-for-700', buildEnv: { STAGE: 'preview', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url } });
+  // Its token reads the one repository, and nothing else that the connection was given.
+  expect(asked).toEqual([{ path: '/app/installations/90/access_tokens', repository_ids: [700], permissions: { contents: 'read' } }]);
   const { PT_APP_CMD, ...env } = vm!.env_vars;
   expect(env).toEqual({ PORT: '3000', DATABASE_URL: 'for previews', KEY: 'a key for previews', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url });
   expect(PT_APP_CMD).toContain('server.js');
@@ -88,9 +103,14 @@ dbTest('a preview is deployed with its own variables, and nothing of its app get
   // It asks for the password its app asks for.
   expect((await rig.visit(previewSlug(of, 12))).status).toBe(401);
 
+  // One that does not say which repository it is of is not built with a token for all of them.
+  const bare = await act(id, (x) => x.queue({ by: null, trigger: 'push', createdBy: null, commit: { sha: 'b'.repeat(40), branch: 'feature', message: null, author: null } }), { preview: true });
+  expect(await rig.ended(bare.id)).toMatchObject({ status: 'failed', template_id: null, error: { code: 'internal' } });
+  expect(asked).toHaveLength(1);
+
   const written = JSON.stringify([built, vm, live, await rig.app(id), await pg`SELECT * FROM templates WHERE id = ${live.template_id}`, await pg`SELECT * FROM app_vms WHERE app_id = ${id}`,
     await pg`SELECT * FROM app_deployment_logs WHERE deployment_id = ${d.id}`, await pg`SELECT * FROM host_commands WHERE sandbox_id = ${live.sandbox_id} OR payload->>'templateId' = ${live.template_id}`]);
-  for (const its of ['for previews', 'token-of-the-connection']) expect(written).toContain(its);
+  for (const its of ['for previews', 'token-for-700']) expect(written).toContain(its);
   for (const its of ['mark-', 'vol_mark', sealed.c, ownToken.c]) expect([its, written.includes(its)]).toEqual([its, false]);
 });
 

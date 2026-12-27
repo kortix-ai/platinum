@@ -1,12 +1,12 @@
 // Previews: an app of its own for each pull request of another app's repository. The app says that it is one
-// (apps.preview_of), and app_pull_requests what there is to do for a pull request (schema.ts). Nothing makes one yet:
-// here is what is written down of GitHub's messages, what a preview has of that app, how many there may be, when one is
+// (apps.preview_of), and app_pull_requests what there is to do for a pull request (schema.ts), which previewPass.ts does.
+// Here is what is written down of GitHub's messages, what a preview has of that app, how many there may be, when one is
 // to go, and how one is deleted.
 //
 // Who holds more than one of these takes them in this order: the preview's app lock, its row, the row of the app it is
 // of, the admission lock, the pull request's row, a release's row, app_vms. Whoever holds the row of an app asks for
 // none of its previews.
-import { and, count, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, count, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { appAuthority, appScheme } from '../appDomain';
 import { auditRaw } from '../audit';
 import { appsEnabled } from '../config';
@@ -41,7 +41,7 @@ export const PREVIEWS = {
 };
 
 export type PullRequest = typeof appPullRequests.$inferSelect;
-type Key = Pick<PullRequest, 'repositoryId' | 'number' | 'orgId'>;
+export type Key = Pick<PullRequest, 'repositoryId' | 'number' | 'orgId'>;
 /** Who works on a pull request: the token its row was taken with, and its `gen` then. Whoever takes it next has another token, and each message adds 1 to `gen`. */
 export type Claim = Key & { token: string; gen: number };
 
@@ -86,8 +86,7 @@ export async function previewMessage(event: 'pull_request' | 'installation', p: 
  * is not in `had`. One that names another, as from before the App was installed again, takes this one. Returns how many.
  */
 async function newRows(repo: AppRepo, number: number, had: string[]): Promise<number> {
-  const on = await dbGlobal.selectDistinct({ orgId: apps.orgId }).from(apps).where(and(isNull(apps.deletedAt), sql`${apps.previews}->>'on_since' IS NOT NULL`,
-    sql`${apps.previews}->'repo'->>'repositoryId' = ${String(repo.repositoryId)}`, sql`${apps.previews}->'repo'->>'installationId' = ${String(repo.installationId)}`));
+  const on = await dbGlobal.selectDistinct({ orgId: apps.orgId }).from(apps).where(onFor(repo));
   const orgs = on.map((a) => a.orgId).filter((id) => !had.includes(id) && appsEnabled(id));
   if (!orgs.length) return 0;
   return dbGlobal.transaction(async (tx) => {
@@ -103,11 +102,15 @@ async function newRows(repo: AppRepo, number: number, had: string[]): Promise<nu
   });
 }
 
+/** The apps that have previews on for a repository, through that installation. */
+export const onFor = (repo: AppRepo): SQL => and(isNull(apps.deletedAt), sql`${apps.previews}->>'on_since' IS NOT NULL`,
+  sql`${apps.previews}->'repo'->>'repositoryId' = ${String(repo.repositoryId)}`, sql`${apps.previews}->'repo'->>'installationId' = ${String(repo.installationId)}`)!;
+
 /** One at a time on the whole platform, for what has a limit on the whole platform. Held for milliseconds, until the transaction ends. */
-const admission = (tx: Tx) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('app-previews'))`);
+export const admission = (tx: Tx) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('app-previews'))`);
 
 /** Write what a pull request's row, which `tx` holds, is to say now. More than a row may hold is not written: it ends the transaction. */
-export async function record(tx: Tx, pr: PullRequest, now: Partial<Pick<PullRequest, 'said' | 'saidAt' | 'apps' | 'comment'>>): Promise<void> {
+export async function record(tx: Tx, pr: PullRequest, now: Partial<Pick<PullRequest, 'said' | 'saidAt' | 'eventAt' | 'apps' | 'comment'>>): Promise<void> {
   const { said, apps: of, comment } = { ...pr, ...now }, bytes = Buffer.byteLength(JSON.stringify([said, of, comment])), n = Object.keys(of).length;
   if (n > PREVIEWS.rowApps || bytes > PREVIEWS.rowBytes) throw new Error(`the row of pull request ${pr.number} of repository ${pr.repositoryId} would speak of ${n} apps in ${bytes} bytes`);
   await tx.update(appPullRequests).set(now).where(at(pr));
@@ -235,7 +238,8 @@ export function noPreview({ of, pr, disconnected, last }: { of: AppRow; pr: Pull
   // It builds from something else than when previews were turned on, or they were turned on again for something else.
   if (source.kind !== 'git' || source.repo !== on.address || source.connection_id !== on.connection_id || pr.repositoryId !== on.repo.repositoryId) return 'moved';
   if (disconnected) return 'disconnected';
-  if (pr.gone) return 'uninstalled';
+  // The one that reaches the repository now is another: a repository has one installation at a time.
+  if (pr.gone || pr.installationId !== on.repo.installationId) return 'uninstalled';
   if (said && !said.open) return 'closed';
   if (said?.fork) return 'fork';
   if (said && said.base !== (source.ref || said.default_branch)) return 'other_base';
@@ -244,14 +248,25 @@ export function noPreview({ of, pr, disconnected, last }: { of: AppRow; pr: Pull
   return null;
 }
 
-const at = (k: Key) => and(eq(appPullRequests.repositoryId, k.repositoryId), eq(appPullRequests.number, k.number), eq(appPullRequests.orgId, k.orgId));
+export const at = (k: Key) => and(eq(appPullRequests.repositoryId, k.repositoryId), eq(appPullRequests.number, k.number), eq(appPullRequests.orgId, k.orgId));
 /** A pull request's row, held until the transaction ends. */
-const rowOf = async (tx: Tx, k: Key): Promise<PullRequest | undefined> => (await tx.select().from(appPullRequests).where(at(k)).for('update'))[0];
+export const rowOf = async (tx: Tx, k: Key): Promise<PullRequest | undefined> => (await tx.select().from(appPullRequests).where(at(k)).for('update'))[0];
+/** The same for whoever has claimed it; undefined when a message came since, or somebody else has taken it. */
+export async function claimed(tx: Tx, claim: Claim): Promise<PullRequest | undefined> {
+  const pr = await rowOf(tx, claim);
+  return pr?.leaseToken === claim.token && pr.gen === claim.gen ? pr : undefined;
+}
+/** Whether the organization removed the connection that app `of` has previews through. */
+export async function disconnected(tx: Tx, of: AppRow): Promise<boolean> {
+  if (!of.previews) return false;
+  const [c] = await tx.select({ deletedAt: gitConnections.deletedAt }).from(gitConnections).where(eq(gitConnections.id, of.previews.connection_id));
+  return !!c?.deletedAt;
+}
 
-/** The pull request's row names no preview of app `of` any more. With `hold`, its commit is not started again by itself. */
-async function forget(tx: Tx, pr: PullRequest, of: string, hold: boolean): Promise<void> {
+/** The pull request's row names no preview of app `of` any more. `held`: a commit that is not started again by itself. */
+async function forget(tx: Tx, pr: PullRequest, of: string, held?: string): Promise<void> {
   const { [of]: _, ...rest } = pr.apps;
-  await tx.update(appPullRequests).set({ apps: hold && pr.said ? { ...rest, [of]: { held: pr.said.sha } } : rest }).where(at(pr));
+  await tx.update(appPullRequests).set({ apps: held ? { ...rest, [of]: { held } } : rest }).where(at(pr));
 }
 
 /** `first` is done in the delete's own transaction, before anything else is written: what it throws ends the delete. */
@@ -264,7 +279,7 @@ function remove(id: string, first: (x: Acting) => Promise<void>): Promise<string
 export const deletePreview = (id: string): Promise<string[]> => remove(id, async ({ app, tx }) => {
   const pr = await rowOf(tx, { repositoryId: app.previewRepository!, number: app.previewNumber!, orgId: app.orgId });
   // A row that names another preview says nothing of this one.
-  if (pr && (pr.apps[app.previewOf!]?.preview ?? id) === id) await forget(tx, pr, app.previewOf!, true);
+  if (pr && (pr.apps[app.previewOf!]?.preview ?? id) === id) await forget(tx, pr, app.previewOf!, pr.said?.sha);
 });
 
 /** Ends a delete with nothing done. */
@@ -279,11 +294,11 @@ export async function dropPreview(id: string, claim: Claim): Promise<boolean> {
   let why = null as NoPreview | null;
   try {
     await remove(id, async (x) => {
-      const { of, pr } = await held(x, claim);
-      const [connection] = of.previews ? await x.tx.select({ deletedAt: gitConnections.deletedAt }).from(gitConnections).where(eq(gitConnections.id, of.previews.connection_id)) : [];
-      why = noPreview({ of, pr, disconnected: !!connection?.deletedAt, last: await newestRelease(id, x.tx) });
+      const { of, pr } = await held(x, claim), last = await newestRelease(id, x.tx);
+      why = noPreview({ of, pr, disconnected: await disconnected(x.tx, of), last });
       if (!why) throw new Stays('there is no reason any more');
-      await forget(x.tx, pr, of.id, why === 'idle');
+      // The commit that nobody added to, and not one that was pushed just now.
+      await forget(x.tx, pr, of.id, why === 'idle' ? last?.commit?.sha : undefined);
     });
   } catch (e) {
     if (e instanceof AppGone) return true;
@@ -300,8 +315,8 @@ export async function dropPreview(id: string, claim: Claim): Promise<boolean> {
 async function held({ app, tx }: Acting, claim: Claim): Promise<{ of: AppRow; pr: PullRequest }> {
   if (!app.previewOf) throw new Stays('it is no preview');
   // An edit of that app waits until this is done.
-  const [of] = await tx.select().from(apps).where(eq(apps.id, app.previewOf)).for('share'), pr = await rowOf(tx, claim);
-  if (pr?.leaseToken !== claim.token || pr.gen !== claim.gen) throw new Stays('the pull request changed, or somebody else works on it');
+  const [of] = await tx.select().from(apps).where(eq(apps.id, app.previewOf)).for('share'), pr = await claimed(tx, claim);
+  if (!pr) throw new Stays('the pull request changed, or somebody else works on it');
   const itsOwn = app.orgId === pr.orgId && app.previewRepository === pr.repositoryId && app.previewNumber === pr.number;
   if (!itsOwn || of?.orgId !== app.orgId || pr.apps[of.id]?.preview !== app.id) throw new Stays('the pull request does not name it');
   return { of, pr };

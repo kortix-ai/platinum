@@ -121,12 +121,12 @@ export type AppPreviews = {
 };
 /**
  * What the code host said of a pull request, all of it from one answer: half an answer is not kept. `fork`: its branch
- * is not in the repository itself.
+ * is not in the repository itself. `title` and `author` are to be read, and decide nothing.
  */
-export type PullRequestFacts = { open: boolean; fork: boolean; base: string; default_branch: string; branch: string; sha: string };
+export type PullRequestFacts = { open: boolean; fork: boolean; base: string; default_branch: string; branch: string; sha: string; title: string; author: string | null };
 /**
- * What became of a pull request for one app: its preview, or why it has none. `held`: the commit that is not started
- * again unless a person asks, and `asked`: one did.
+ * What became of a pull request for one app: its preview, and what the commit that is to be deployed to it `waits` for
+ * (apps/previewPass.ts). `held`: the commit that is not started again unless a person asks, and `asked`: one did.
  */
 export type PullRequestApp = { preview?: string; waits?: string; held?: string; asked?: true };
 /** Our one comment on a pull request: its number, a hash of its text as last written, and when that was. */
@@ -192,7 +192,7 @@ export const apps = pgTable('apps', {
   accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
   // Which alerts the owner changed, one entry per kind; none = every default (apps/alertRules.ts).
   alerts: jsonb('alerts').$type<AppAlertSettings>().notNull().default({}),
-  // A preview is an app of its own, for one pull request of another app. Nothing writes these yet.
+  // A preview is an app of its own, for one pull request of another app (apps/previewPass.ts makes it).
   // On the app that has previews: what its owner chose. Null = never turned on.
   previews: jsonb('previews').$type<AppPreviews>(),
   // On a preview: the app it is of, and its pull request. Written as its row is made and never after, so a preview
@@ -413,7 +413,7 @@ export const appAlertState = pgTable('app_alert_state', {
 }));
 
 // A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the
-// code host last said of it, and what became of it. Only the code host's messages write it yet (apps/previews.ts).
+// code host last said of it, and what became of it.
 //
 // A message adds 1 to `gen` and makes the row due, no more. The work is done after, by who holds the lease, and is over
 // once `done_gen` has caught up: two messages at once are one piece of work, and one that comes meanwhile is not lost.

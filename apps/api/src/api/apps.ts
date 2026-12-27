@@ -47,6 +47,7 @@ import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
+import { spendRefusal } from '../apps/spend';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
@@ -63,9 +64,6 @@ import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
-import { creditGateBlockReason } from '../billingGate';
-import { isOverLimit } from '../spendLimits';
-import { isUserOverLimit } from '../userSpendLimits';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
@@ -342,36 +340,6 @@ async function githubAccess({ source, orgId }: AppRow): Promise<RepoAccess | und
   return repoAccess(conn, repo);
 }
 
-// The spend gates a push must pass, because nothing else on its path asks them
-// (security review M5). This route sits before the /v1 middleware, so the
-// tombstone / suspension / hard-limit / per-user-cap checks in server.ts never
-// run; deploy() then drives the template and sandbox routes through an
-// in-process loopback that skips every middleware as well, and the create
-// handler's credit gate only fires after the template build has already run.
-// Same verdicts and codes as server.ts and the sandbox create handler. The
-// per-user cap is the app creator's: a push is that member's standing "deploy
-// on push" instruction, and the one they could no longer issue through POST
-// /v1/apps/:id/deploy once capped. Fail-open like every one of these gates.
-// Refused, not queued: GitHub records the delivery as failed and does not
-// retry it, so nothing loops.
-async function gitPushSpendRefusal(app: typeof apps.$inferSelect): Promise<{ status: 402 | 403 | 410; body: { error: string; code: string } } | null> {
-  // tombstone, suspension and the prepaid-credit check in one round trip
-  // (allowlist scoping and the internal-org exemption live inside it).
-  const reason = await creditGateBlockReason(app.orgId);
-  if (reason === 'org_deleted') return { status: 410, body: { error: 'this organization has been deleted', code: 'organization_deleted' } };
-  if (reason === 'org_suspended') return { status: 403, body: { error: 'this organization is suspended', code: 'organization_suspended' } };
-  if (isOverLimit(app.orgId)) {
-    return { status: 402, body: { error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset', code: 'usage_limit_exceeded' } };
-  }
-  if (app.createdBy && isUserOverLimit(app.orgId, app.createdBy)) {
-    return { status: 402, body: { error: "the app creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' } };
-  }
-  if (reason === 'insufficient_credits') {
-    return { status: 402, body: { error: 'insufficient credits — add credits to deploy', code: 'insufficient_credits' } };
-  }
-  return null;
-}
-
 // ── bounded read of a push delivery ─────────────────────────────────────────
 // The handler used c.req.text(): an unauthenticated body up to Bun's 128 MiB
 // request cap, buffered whole before the signature was checked. A flat 1 MiB
@@ -531,7 +499,8 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
   const push = pushTo(app, payload);
   if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
   const branch = push.branch!;
-  const refused = await gitPushSpendRefusal(app);
+  // Refused, not queued: GitHub records the delivery as failed and does not retry it, so nothing loops.
+  const refused = await spendRefusal(app.orgId, app.createdBy);
   if (refused) {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);

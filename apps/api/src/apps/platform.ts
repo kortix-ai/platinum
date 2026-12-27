@@ -26,7 +26,7 @@ import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
-import { connectionToken } from './github';
+import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -112,7 +112,8 @@ const onGitHub = (repo: string): boolean => { try { return new URL(repo).origin 
 
 /** What a repository is read with: the token of a private one, and the installation that gave it, when the GitHub App did. */
 export type SourceAccess = { token?: string; installationId?: number };
-export async function sourceAccess(orgId: string, source: AppRow['source']): Promise<SourceAccess> {
+/** `only`: of all that the connection was given, this one repository, to be read. */
+export async function sourceAccess(orgId: string, source: AppRow['source'], only?: AppRepo): Promise<SourceAccess> {
   if (source.kind !== 'git') return {};
   if (source.token_enc) return { token: decrypt(source.token_enc) };
   if (!source.connection_id) return {};
@@ -121,8 +122,9 @@ export async function sourceAccess(orgId: string, source: AppRow['source']): Pro
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
-  try { return { token: await connectionToken(conn), installationId: conn.installationId ?? undefined }; }
+  try { return { token: only ? await repoToken(only, 'clone') : await connectionToken(conn), installationId: conn.installationId ?? undefined }; }
   catch (e) {
+    if (e instanceof GitHubWait) throw new NotYet(e.message, Math.min(Math.max(1_000, e.until - Date.now()), 60_000));
     // Its installation ended on GitHub's side: asking again does not bring it back.
     if (e instanceof GitHubError && (e.status === 404 || (e.status === 403 && /suspended/i.test(e.message)))) {
       throw new Refused('build_failed', 'GitHub no longer accepts this connection: the app was uninstalled or suspended there', 'Connect GitHub again, choose the new connection under Settings, then deploy again.');
@@ -255,7 +257,10 @@ export const platform = {
     } else if (src.kind === 'static') {
       throw new Refused('internal', 'a static release has no build'); // apps/worker.ts unpacks it
     } else {
-      const { token } = await sourceAccess(d.orgId, src);
+      // A preview builds what anybody who can push a branch wrote: its token opens the repository of that branch, no other.
+      const only = app.previewOf ? d.commit?.repo : undefined;
+      if (app.previewOf && !only) throw new Refused('internal', "a preview's release has to say which repository it is of");
+      const { token } = await sourceAccess(d.orgId, src, only);
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;

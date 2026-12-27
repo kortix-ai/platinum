@@ -124,6 +124,7 @@ import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
 import { startCommitStatuses } from './apps/commitStatus';
+import { startPreviews } from './apps/previewPass';
 import { startAppsAlerts } from './apps/alerts';
 import { startLogFeed } from './apps/logFeed';
 import { startAppLogTrim } from './apps/logTrim';
@@ -4010,10 +4011,11 @@ startTelemetryClient();
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
 // plane is driven there; what a dead one held is picked up here), the live apps'
-// health, what GitHub shows of a deploy, and the alerts. Region leader: app_deployments is regional.
+// health, what GitHub shows of a deploy, the previews of pull requests, and the alerts. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
 startCommitStatuses(() => regionLeader.isLeader());
+startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
 // Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
 startLogFeed(() => regionLeader.isLeader());

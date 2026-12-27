@@ -1,5 +1,5 @@
-// Which preview is deleted by itself, what that leaves behind, and what it waits for. The previews are rows made here, as
-// nothing makes one yet; the delete, its locks and what follows it are real (apps/testRig.ts).
+// Which preview is deleted by itself, what that leaves behind, and what it waits for. The previews are rows made here; the
+// delete, its locks and what follows it are real (apps/testRig.ts).
 // Run: bun test src/apps/previewDelete.int.test.ts
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, setDefaultTimeout, spyOn } from 'bun:test';
 import { flushAudit } from '../audit';
@@ -22,7 +22,7 @@ const spies = (['log', 'warn'] as const).map((k) => { const real = console[k]; r
 const REPO = 700, SHA = 'a'.repeat(40), CONNECTION = `gc_previews_${process.pid}`;
 const SOURCE = { kind: 'git', repo: 'https://github.com/acme/web', connection_id: CONNECTION };
 const ON = { on_since: '2026-12-01T00:00:00Z', on_by: null, repo: { repositoryId: REPO, installationId: 90 }, address: SOURCE.repo, connection_id: CONNECTION, runtime_env: {}, build_env: {} };
-const SAID = { open: true, fork: false, base: 'main', default_branch: 'main', branch: 'feature', sha: SHA };
+const SAID = { open: true, fork: false, base: 'main', default_branch: 'main', branch: 'feature', sha: SHA, title: 'More', author: 'ada' };
 /** What the row says of another app with previews for that repository. */
 const OTHERS = { app_of_others: { preview: 'app_preview_of_others' } };
 
@@ -63,7 +63,7 @@ async function made(live?: string): Promise<Made> {
   await pg`INSERT INTO apps (id, org_id, slug, source, port, previews) VALUES (${of}, ${rig.org}, ${rig.slug()}, ${pg.json(SOURCE)}, 80, ${pg.json(ON)})`;
   if (!live) {
     await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${preview}, ${rig.org}, ${rig.slug()}, ${pg.json(SOURCE)}, 80)`;
-    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status) VALUES (${`dpl_${preview}`}, ${preview}, ${rig.org}, 1, ${pg.json(SOURCE)}, 'live')`;
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, commit) VALUES (${`dpl_${preview}`}, ${preview}, ${rig.org}, 1, ${pg.json(SOURCE)}, 'live', ${pg.json({ sha: SHA })})`;
   }
   await pg`UPDATE apps SET preview_of = ${of}, preview_repository = ${REPO}, preview_number = ${number} WHERE id = ${preview}`;
   await pullRequest(claim, { [of]: { preview } });
@@ -94,11 +94,14 @@ dbTest('a preview goes for each reason there is, and for nothing that only looks
     ['moved', (m) => previewsOf(m, { repo: { repositoryId: 701, installationId: 90 } })],
     ['disconnected', (m) => builds(m, gone), (m) => previewsOf(m, gone)],
     ['uninstalled', (m) => row(m, { gone: true })],
+    ['uninstalled', (m) => row(m, { installation_id: 91 })],
     ['closed', (m) => says(m, { open: false })],
     ['fork', (m) => says(m, { fork: true })],
     ['other_base', (m) => says(m, { base: 'next' })],
     ['other_base', (m) => builds(m, { ref: 'next' })],
     ['idle', (m) => deployed(m, 15)],
+    // One that was pushed since is not held.
+    ['idle', (m) => deployed(m, 15), (m) => says(m, { sha: 'b'.repeat(40) })],
     // Nothing is against it.
     ['', async () => {}],
     // The code host was never heard. An app without a branch deploys the default one, whatever that is.
