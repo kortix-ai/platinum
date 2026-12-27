@@ -27,22 +27,30 @@ export function ruleOf(settings: AppAlertSettings, kind: AppAlertKind): AlertRul
   return { on, threshold: null, for_minutes, email, webhook };
 }
 
+/** What was before says nothing for the alert as it is set now: when it was last turned on, or asked for another threshold or length of time. */
+export const countedFrom = (settings: AppAlertSettings, kind: AppAlertKind): number =>
+  Math.max(0, ...[settings[kind]?.on_since, settings[kind]?.changed_at].map((t) => (t ? Date.parse(t) : 0)));
+
 export const isDefault = (settings: AppAlertSettings, kind: AppAlertKind) => Bun.deepEquals(ruleOf(settings, kind), ruleOf({}, kind));
 
 /**
  * Change some fields of one alert, or with null all of them back to the default.
  * One statement on the one entry, so two people changing two alerts, or two fields
  * of one, both get what they asked for. Turning it on is stamped: what failed
- * while it was off is not told of now. No part of a release and of no use to the
- * proxy, so updated_at is left alone. Null: the app is gone.
+ * while it was off is not told of now. So is another threshold or length of time,
+ * and both stamps outlive a reset (countedFrom). No part of a release and of no
+ * use to the proxy, so updated_at is left alone. Null: the app is gone.
  */
-export async function changeRule(app: { id: string; orgId: string }, kind: AppAlertKind, change: Omit<AppAlertSetting, 'on_since'> | null): Promise<AppAlertSettings | null> {
+export async function changeRule(app: { id: string; orgId: string }, kind: AppAlertKind, change: Omit<AppAlertSetting, 'on_since' | 'changed_at'> | null): Promise<AppAlertSettings | null> {
   const was = sql`coalesce(${apps.alerts} -> ${kind}::text, '{}'::jsonb)`;
-  const next = change ? sql`(${was} || ${JSON.stringify(change)}::text::jsonb)` : sql`'{}'::jsonb`;
-  const isOn = (entry: typeof was) => sql`coalesce((${entry} ->> 'on')::boolean, ${DEFAULTS[kind].on}::boolean)`;
+  const next = change ? sql`(${was} || ${JSON.stringify(change)}::text::jsonb)` : sql`(${was} - '{on,threshold,for_minutes,email,webhook}'::text[])`;
+  const rule = DEFAULTS[kind];
+  const isOn = (entry: typeof was) => sql`coalesce((${entry} ->> 'on')::boolean, ${rule.on}::boolean)`;
+  const asks = (entry: typeof was) => sql`(coalesce((${entry} ->> 'for_minutes')::numeric, ${rule.for_minutes}::numeric), (${entry} ->> 'threshold')::numeric)`;
   const [row] = await dbGlobal.update(apps).set({
     alerts: sql`${apps.alerts} || jsonb_build_object(${kind}::text, ${next}
-      || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END)`,
+      || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END
+      || CASE WHEN ${asks(next)} IS DISTINCT FROM ${asks(was)} THEN jsonb_build_object('changed_at', now()) ELSE '{}'::jsonb END)`,
   }).where(and(eq(apps.id, app.id), eq(apps.orgId, app.orgId), isNull(apps.deletedAt))).returning({ alerts: apps.alerts });
   return row?.alerts ?? null;
 }

@@ -85,7 +85,7 @@ export type AppAlertKind = 'app_down' | 'deploy_failed';
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
  */
-export type AppAlertSetting = { on?: boolean; on_since?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
+export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
 /** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
 export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
@@ -355,7 +355,7 @@ export const appAlertState = pgTable('app_alert_state', {
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   orgId: text('org_id').notNull(),
-  state: text('state').$type<'ok' | 'bad'>().notNull(),
+  state: text('state').$type<'ok' | 'bad' | 'unsure'>().notNull(),
   since: timestamp('since', { withTimezone: true }).notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.appId, t.kind] }),
