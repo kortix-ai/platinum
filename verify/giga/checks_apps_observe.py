@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlencode, urlsplit
 
+from app_trace_vm import TraceVm
 from checks_apps import IMAGE, _name, _until, apps_on
 from core import Fail, Skip, check
 
@@ -103,9 +104,8 @@ class Tracing:
             self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
             self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
             return
-        self.app = apps.create({"kind": "image", "image": IMAGE})
-        apps.live(self.app["id"], self.app["deployment"]["id"])
-        self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+        self.own = TraceVm(ctx, apps)
+        self.app, self.vm = self.own.app, self.own.vm
 
     def request(self):
         """A request that took a second and was answered 503, with one step inside it. Its trace's id."""
@@ -122,19 +122,15 @@ class Tracing:
         _store(self.ctx, "app_spans", rows)  # an SDK that got no answer sends them again
 
     def _send(self, trace, t0, spans):
-        """From inside the VM, with what the platform gave the app to send them with. Skip where it gives nothing."""
+        """From inside the VM."""
         ns = int(t0 * 1000) * 10**6
         batch = {"resourceSpans": [{"scopeSpans": [{"spans": [
             {"traceId": trace, "spanId": f"{i + 1:016x}", "parentSpanId": f"{1:016x}" if i else "", "name": name, "kind": kind, "startTimeUnixNano": str(ns + i * 10**6),
              "endTimeUnixNano": str(ns + 10**9 - i * 10**6), "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attributes.items()]}
             for i, (name, kind, attributes) in enumerate(spans)]}]}]}
-        script = ('[ -n "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" ] || { echo none; exit 0; }; H="$OTEL_EXPORTER_OTLP_TRACES_HEADERS"; '
-                  'curl -sS -m 20 -w " %{http_code}" -H "content-type: application/json" -H "${H%%=*}: ${H#*=}" --data-binary "$1" "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"')
-        r = self.apps.call("POST", f"/{self.app['id']}/vms/{self.vm}/exec", {"cmd": ["sh", "-c", script, "sh", json.dumps(batch)], "timeout_ms": 30_000})
-        if r["stdout"].strip() == "none":
-            raise Skip("this installation gives its apps nowhere to send traces yet")
-        if r["exit_code"] != 0 or not r["stdout"].endswith(" 200") or "rejected" in r["stdout"]:
-            raise Fail(f"a trace sent from an app's VM: {str(r)[:300]}")
+        code, answer, _ = self.own.send(json.dumps(batch).encode())
+        if code != 200 or "rejected" in answer:
+            raise Fail(f"a trace sent from an app's VM -> HTTP {code}: {answer[:300]}")
 
     @property
     def how(self):
@@ -160,8 +156,9 @@ def traces_list(ctx):
         _until(f"trace {trace}", found, STORED_S, 1)
         ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
         want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False, "incomplete": False}
-        if not p.direct and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
-            raise Fail("the app sent a trace, and its list says that it cannot")
+        # A release told the VM where to send, or the check had to: the list has to say which.
+        if not p.direct and (sends := apps.call("GET", f"/{p.app['id']}/traces")["sends"]) != (not p.own.gave):
+            raise Fail(f"the app's list says that it {'can' if sends else 'cannot'} send traces, and a release told its VM {'nothing' if p.own.gave else 'where to'}")
         rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
         if len(rows) != 1 or any(rows[0][k] != v for k, v in want.items()):
             raise Fail(f"the request that was sent: {str(rows)[:300]}, not {want}")
