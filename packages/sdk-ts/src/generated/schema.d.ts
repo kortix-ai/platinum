@@ -7696,8 +7696,10 @@ export interface operations {
                 content: {
                     "application/json": {
                         id: string;
-                        /** @description The request these are steps of is not here: it is not over, or its VM ended first. */
+                        /** @description Said of all the trace, also where not all of it is in the answer: steps of it came and no request of it did. That is not over, or its VM ended first. */
                         partial: boolean;
+                        /** @description Spans of the app were left out while this trace came in, as `sampled` or `capped` of the list says, and some can have been its own. */
+                        incomplete: boolean;
                         /** @description There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace. */
                         truncated: boolean;
                         spans: {
