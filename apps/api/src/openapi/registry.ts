@@ -3620,9 +3620,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     searched_to: { type: 'string', format: 'date-time' },
     tail: { type: ['string', 'null'], description: 'Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`.' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
-    capped: { type: ['object', 'null'], description: 'What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.', properties: {
+    capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
-    }, required: ['since', 'until', 'bytes'] },
+    }, required: ['since', 'until', 'bytes'] } },
   }, required: ['lines', 'older', 'searched_to', 'tail', 'kept_since', 'capped'] }, { type: 'object', description: 'With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
     tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
