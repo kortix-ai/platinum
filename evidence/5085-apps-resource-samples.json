@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-resource-samples",
   "pr": 5085,
-  "commit": "981a5207504dac6f4f814bff20c1beffff54de1b",
+  "commit": "33dff70204582e57ae00279005f0ef3ec8ca673d",
   "claim": "Each minute the CPU, memory and disk of a VM that serves an app go to the telemetry store, and /metrics gives them back: 2 of 2 minutes in the live check, 0 before.",
   "metrics": [
     {
@@ -31,7 +31,7 @@
       "command": "LOCAL: python3 verify/giga/giga.py run --target rig --match apps.metrics_sampled against a control plane and a telemetry process from this commit (bun src/server.ts, bun scripts/telemetry.ts, postgres:16, all migrations) beside a throwaway store container. A stand-in for a host boots the VM and reports what it uses every 10 s over the real heartbeat route. The check puts no row in",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with apps/monitor.ts of the parent commit the check fails: two minutes of the VM to be stored, not after 200 s (it waited 200 s in that run instead of 420; with the change it passed in 93 s)"
+      "without_change": "with apps/monitor.ts of the parent commit the check fails: two minutes of the VM to be stored, not after 200 s (it waited 200 s in that run instead of 420; with the change it passed in 93 s, and in 115 s on this commit)"
     },
     {
       "id": "apps/api/src/telemetry/samples.int.test.ts: a row a VM and minute under its release, null for what was not said, disk alone, stopped or quiet VMs, no store, one read a minute, numbers a column cannot hold, a minute handed over twice",
@@ -54,8 +54,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane, telemetry process and store on one build machine, with a stand-in for the host: two minutes of one VM, 96 of 512 MB and disk 700 of 2,000 MB as the host reported them, come back over /metrics for the last hour and for 6 hours, and agree with the app's own record.",
-      "source": "giga run 20261227T005535-9220d1, --target rig --match apps.metrics_sampled",
-      "commit": "981a5207504dac6f4f814bff20c1beffff54de1b"
+      "source": "giga run 20261227T022018-88f174, --target rig --match apps.metrics_sampled",
+      "commit": "33dff70204582e57ae00279005f0ef3ec8ca673d"
     }
   ],
   "not_measured": [
