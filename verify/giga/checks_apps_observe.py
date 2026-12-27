@@ -10,13 +10,13 @@ for an app that never ran. That leaves the reading of a VM's log unchecked, and 
 import base64
 import json
 import os
-import re
 import time
 import urllib.request
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlencode, urlsplit
 
+from app_trace_vm import GAVE, TraceVm
 from checks_apps import IMAGE, _name, _until, apps_on
 from core import Fail, Skip, check
 
@@ -94,29 +94,6 @@ class Printing:
 
 SPANS = "spans were put into the store by this check; no app sent them"
 
-# In an app's VM: send the batch in $3... (base64), with what the platform gave the app to send with. $1 wrong: with the
-# last digit of its token changed. $2 gzip: say that the batch is that. The token is named to no one but the address.
-SEND = r"""
-[ -n "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" ] || { echo none; exit 0; }
-H="$OTEL_EXPORTER_OTLP_TRACES_HEADERS" T="${OTEL_EXPORTER_OTLP_TRACES_HEADERS#*=}" WHO="$1" AS="$2"; shift 2
-[ "$WHO" != wrong ] || case "$T" in *0) T="${T%?}1" ;; *) T="${T%?}0" ;; esac
-printf %s "$@" | base64 -d | curl -sS -m 20 -w ' %{http_code} %{time_total}' -H 'content-type: application/json' ${AS:+-H "content-encoding: $AS"} -H "${H%%=*}: $T" --data-binary @- "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-"""
-
-
-def send_from_vm(apps, app, vm, body, encoding="", wrong=False):
-    """(status, answer, seconds) of a batch sent from inside an app's VM, as the app or with a wrong token. Skip where the VM is given nowhere to send."""
-    data = base64.b64encode(body).decode()
-    words = [data[i:i + 4096] for i in range(0, len(data), 4096)]  # the longest word that exec takes
-    r = apps.call("POST", f"/{app}/vms/{vm}/exec", {"cmd": ["sh", "-c", SEND, "sh", "wrong" if wrong else "own", encoding, *words], "timeout_ms": 30_000})
-    out = re.sub(r"pttr_\w+", "pttr_...", r["stdout"])
-    if out.strip() == "none":
-        raise Skip("this installation gives its apps nowhere to send traces yet")
-    if r["exit_code"] != 0 or not re.search(r" \d{3} [\d.]+$", out):
-        raise Fail(f"a batch sent from an app's VM: exit {r['exit_code']}: " + re.sub(r"pttr_\w+", "pttr_...", f"{out} {r['stderr']}")[:300])
-    answer, code, took = out.rsplit(" ", 2)
-    return int(code), answer, float(took)
-
 
 class Tracing:
     """An app that tells of the requests it serves. `app` has its id, `vm` the VM it runs in."""
@@ -127,9 +104,8 @@ class Tracing:
             self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
             self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
             return
-        self.app = apps.create({"kind": "image", "image": IMAGE})
-        apps.live(self.app["id"], self.app["deployment"]["id"])
-        self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+        self.own = TraceVm(ctx, apps)
+        self.app, self.vm = self.own.app, self.own.vm
 
     def request(self):
         """A request that took a second and was answered 503, with one step inside it. Its trace's id."""
@@ -146,19 +122,19 @@ class Tracing:
         _store(self.ctx, "app_spans", rows)  # an SDK that got no answer sends them again
 
     def _send(self, trace, t0, spans):
-        """From inside the VM (send_from_vm)."""
+        """From inside the VM."""
         ns = int(t0 * 1000) * 10**6
         batch = {"resourceSpans": [{"scopeSpans": [{"spans": [
             {"traceId": trace, "spanId": f"{i + 1:016x}", "parentSpanId": f"{1:016x}" if i else "", "name": name, "kind": kind, "startTimeUnixNano": str(ns + i * 10**6),
              "endTimeUnixNano": str(ns + 10**9 - i * 10**6), "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attributes.items()]}
             for i, (name, kind, attributes) in enumerate(spans)]}]}]}
-        code, answer, _ = send_from_vm(self.apps, self.app["id"], self.vm, json.dumps(batch).encode())
+        code, answer, _ = self.own.send(json.dumps(batch).encode())
         if code != 200 or "rejected" in answer:
             raise Fail(f"a trace sent from an app's VM -> HTTP {code}: {answer[:300]}")
 
     @property
     def how(self):
-        return SPANS if self.direct else "spans came from the app's own VM"
+        return SPANS if self.direct else "spans came from the app's own VM" + (f"; {GAVE}" if self.own.gave else "")
 
 
 @check("apps.traces_list", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -180,7 +156,7 @@ def traces_list(ctx):
         _until(f"trace {trace}", found, STORED_S, 1)
         ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
         want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False, "incomplete": False}
-        if not p.direct and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
+        if not p.direct and not p.own.gave and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
             raise Fail("the app sent a trace, and its list says that it cannot")
         rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
         if len(rows) != 1 or any(rows[0][k] != v for k, v in want.items()):

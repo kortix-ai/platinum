@@ -12,8 +12,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-from checks_apps import IMAGE, _until, apps_on
-from checks_apps_observe import STORED_S, _write_url, send_from_vm
+from app_trace_vm import GAVE, TraceVm, no_key
+from checks_apps import _until, apps_on
+from checks_apps_observe import STORED_S, _write_url
 from checks_telemetry import _telemetry
 from core import Fail, Skip, check
 
@@ -42,31 +43,28 @@ def _batch(n):
     return _body([{"traceId": uuid.uuid4().hex, "spanId": f"{i + 1:016x}", "name": "GET /giga", "kind": 2, "startTimeUnixNano": str(now - 10**6), "endTimeUnixNano": str(now)} for i in range(n)])
 
 
-class Sender:
-    """An app's VM: `app` and `vm`, and send(). It is one that the target gives, or one of the check's own, which is sent from inside."""
+class GivenVm:
+    """The VM a target without hosts gives (meta.app_trace_vm_file: its app, its id and its token): sent for from here."""
+    gave = False
 
-    def __init__(self, ctx, apps):
-        self.ctx, self.apps, self.token = ctx, apps, None
-        p = os.path.expanduser(ctx.t.meta.get("app_trace_vm_file") or "")
-        if p and os.path.exists(p):
-            given = json.load(open(p))
-            self.app, self.vm, self.token = given["app"], given["vm"], given["token"]
-            return
-        if _write_url(ctx):
-            raise Skip("this target has no hosts and gives no VM to send as (meta.app_trace_vm_file), so no trace was sent or read back")
-        made = apps.create({"kind": "image", "image": IMAGE})
-        apps.live(made["id"], made["deployment"]["id"])
-        self.app = made["id"]
-        self.vm = apps.call("GET", f"/{self.app}")["currentSandboxId"]
+    def __init__(self, ctx, given):
+        self.ctx, self.app, self.vm, self.token = ctx, {"id": given["app"]}, given["vm"], given["token"]
 
     def send(self, body, encoding="", wrong=False):
-        """(status, answer, seconds) of one batch, sent as this VM or with a token whose last digit is another."""
-        if not self.token:
-            return send_from_vm(self.apps, self.app, self.vm, body, encoding, wrong)
+        """As TraceVm.send."""
         token = self.token[:-1] + ("1" if self.token[-1] == "0" else "0") if wrong else self.token
         t0 = time.monotonic()
         code, _, b = _send(self.ctx, body, token, **({"content_encoding": encoding} if encoding else {}))
-        return code, b.decode("utf-8", "replace").replace(self.token, "pttr_..."), time.monotonic() - t0
+        return code, no_key(b.decode("utf-8", "replace")), time.monotonic() - t0
+
+
+def _vm(ctx, apps):
+    p = os.path.expanduser(ctx.t.meta.get("app_trace_vm_file") or "")
+    if p and os.path.exists(p):
+        return GivenVm(ctx, json.load(open(p)))
+    if _write_url(ctx):
+        raise Skip("this target has no hosts and gives no VM to send as (meta.app_trace_vm_file), so no trace was sent or read back")
+    return TraceVm(ctx, apps)
 
 
 def _needs_address(ctx):
@@ -98,7 +96,7 @@ def traces_ingest(ctx):
     spans = [{"traceId": trace, "spanId": f"{i + 1:016x}", "parentSpanId": f"{1:016x}" if i else "", "name": f"step {i}" if i else "GET", "kind": 3 if i else 2, "startTimeUnixNano": str(now - 10**9 + i * 10**6),
               "endTimeUnixNano": str(now), "attributes": [] if i else [{"key": "http.route", "value": {"stringValue": "/giga/:id"}}, {"key": "http.request.method", "value": {"stringValue": "GET"}}]} for i in range(100)]
     with apps_on(ctx) as apps:
-        of = Sender(ctx, apps)
+        of = _vm(ctx, apps)
         # Before the trace that is taken: once that one is read, this one would be there too.
         stranger = uuid.uuid4().hex
         code, b, _ = of.send(_body([{**s, "traceId": stranger} for s in spans[:1]]), wrong=True)
@@ -111,7 +109,7 @@ def traces_ingest(ctx):
             raise Fail(f"100 spans of an app's VM -> HTTP {code}: {b[:200]}, want all of them taken")
 
         def read(which=trace):
-            code, b, _ = ctx.req("GET", f"/v1/apps/{of.app}/traces/{which}", retry_503=False)
+            code, b, _ = ctx.req("GET", f"/v1/apps/{of.app['id']}/traces/{which}", retry_503=False)
             if code not in (200, 404):
                 raise Fail(f"GET the trace that was sent -> HTTP {code}: {str(b)[:200]}")
             return b if code == 200 else None
@@ -121,7 +119,7 @@ def traces_ingest(ctx):
         same = [(s["id"], s["name"], s["entry"], s["vm"]) for s in got["spans"]] == [(s["spanId"], s["name"], not i, of.vm) for i, s in enumerate(spans)]
         if not same or got["partial"] or got["truncated"]:
             raise Fail(f"the trace that was sent, read back: {len(got['spans'])} of 100 spans, partial {got['partial']}, truncated {got['truncated']}: {str(got['spans'][:2])[:300]}")
-        rows = [r for r in apps.call("GET", f"/{of.app}/traces")["traces"] if r["id"] in (trace, stranger)]
+        rows = [r for r in apps.call("GET", f"/{of.app['id']}/traces")["traces"] if r["id"] in (trace, stranger)]
         if len(rows) != 1 or (rows[0]["id"], rows[0]["route"], rows[0]["spans"], rows[0]["vm"]) != (trace, "GET /giga/:id", 100, of.vm):
             raise Fail(f"the request that was sent, in the list: {str(rows)[:300]}")
         if read(stranger):
@@ -130,4 +128,4 @@ def traces_ingest(ctx):
             code, b, _ = of.send(body, encoding)
             if code != want:
                 raise Fail(f"a batch that is {what} -> HTTP {code}: {b[:200]}, want {want}")
-    return "a VM's trace of 100 spans was read back whole; a wrong token, a broken batch and a bomb were refused"
+    return "a VM's trace of 100 spans was read back whole; a wrong token, a broken batch and a bomb were refused" + (f"; {GAVE}" if of.gave else "")
