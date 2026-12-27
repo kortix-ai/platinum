@@ -2,8 +2,9 @@
 
 No target has a GitHub account with an App installed, so a copy of the control plane (cp_copy.py) gets a GitHub App of
 its own and a stand-in for GitHub that knows one made-up repository. The repository's code cannot be fetched, so the
-releases it queues end failed at their build: this check is about which commit is queued for which app. That the commit
-is then built and served is apps.build_variables and githubFlow.int.test.ts, and against GitHub itself verify/apps_github_live.py.
+releases it queues end failed at their build: this check is about which commit is queued for which app, and that a build
+is started with a token as long as GitHub's own. That the commit is then built and served is apps.build_variables and
+githubFlow.int.test.ts, and against GitHub itself verify/apps_github_live.py.
 """
 from checks_apps import apps_on
 from core import Fail, Skip, check
@@ -12,10 +13,12 @@ from cp_copy import refuse_production, with_copy
 # The App's settings, one connection as an install leaves it, and GitHub's answers about the one repository. The git
 # server is dialled by address, so its name is in the Host header.
 STANDIN = r"""
-import { createVerify, generateKeyPairSync } from 'node:crypto';
+import { createVerify, generateKeyPairSync, randomBytes } from 'node:crypto';
 const G = process.env.GIGA_GITHUB_TOKEN!, REPO = `${G}/web`, INSTALL = 2_000_000_000, keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 Object.assign(process.env, { GITHUB_APP_ID: G, GITHUB_APP_SLUG: G, GITHUB_APP_CLIENT_ID: G, GITHUB_APP_CLIENT_SECRET: G, GITHUB_WEBHOOK_SECRET: G,
   GITHUB_APP_PRIVATE_KEY: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }) });
+// An installation token as GitHub mints them: ghs_<app id>_<JWT>, some 520 characters.
+const TOKEN = `ghs_4242_${[Buffer.from('{"alg":"RS256","typ":"JWT"}'), randomBytes(98), randomBytes(256)].map((b) => b.toString('base64url')).join('.')}`;
 const sql = new Bun.SQL(process.env.DATABASE_URL!, { max: 1 });
 await sql`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${'gc_' + G}, ${process.env.GIGA_ORG!}, 'github', 'github_app_installation', ${INSTALL})`;
 await sql.end();
@@ -34,8 +37,8 @@ globalThis.fetch = Object.assign(async (to: any, init?: any) => {
   if (u.pathname === '/app' && ours(sent)) return Response.json({ events: ['push'] });
   if (u.pathname === '/app/hook/config' && ours(sent)) return Response.json({ url: new URL('/v1/apps/github/webhook', process.env.PT_PUBLIC_API_URL ||= 'https://giga.test').href, content_type: 'json' });
   if (u.pathname === `/repos/${REPO}/installation` && ours(sent)) return Response.json({ id: INSTALL, suspended_at: null });
-  if (u.pathname === `/app/installations/${INSTALL}/access_tokens` && ours(sent)) return Response.json({ token: G, expires_at: new Date(Date.now() + 3600_000).toISOString() });
-  if (u.pathname.startsWith(`/repos/${REPO}/commits/`) && sent === G) return Response.json({ commit: { message: 'giga' }, author: { login: 'giga' } });
+  if (u.pathname === `/app/installations/${INSTALL}/access_tokens` && ours(sent)) return Response.json({ token: TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+  if (u.pathname.startsWith(`/repos/${REPO}/commits/`) && sent === TOKEN) return Response.json({ commit: { message: 'giga' }, author: { login: 'giga' } });
   return Response.json({ message: 'Not Found' }, { status: 404 });
 }, real);
 """
@@ -57,7 +60,13 @@ try:
     if seen['app']:
         code, b = call('POST', '/v1/apps', {'slug': 'giga-' + token[5:21], 'port': 80, 'source': {'kind': 'git', 'repo': 'https://github.com/' + repo, 'connection_id': 'gc_' + token}})
         if code not in (200, 201, 202): end('create answered %s %s' % (code, word(b)))
-        app = b['id']
+        app, first = b['id'], '/v1/apps/%s/deployments/%s' % (b['id'], b['deployment']['id'])
+        # A build that was let in has a template, however it ends. One refused for its token ends the release with none.
+        for _ in range(90):
+            made = call('GET', first)[1]
+            if made.get('templateId') or made['status'] in ('failed', 'cancelled'): break
+            time.sleep(.5)
+        seen['build'] = [bool(made.get('templateId')), made['status'], (made.get('error') or {}).get('code')]
         seen['by_app'] = call('GET', '/v1/apps/' + app)[1]['git_webhook'].get('via_github_app')
         seen['unsigned'] = deliver(secret='guessed')[0]
         seen['others'] = [deliver(full_name=token + '/other'), deliver(installation=1)]
@@ -72,7 +81,7 @@ finally:
 
 @check("apps.github_push", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_push(ctx):
-    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The app says that the GitHub App is set up to send its pushes."""
+    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The build is started with the App's token, as long as GitHub mints them. The app says that the GitHub App is set up to send its pushes."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -82,6 +91,9 @@ def github_push(ctx):
     ctx.metrics["said_by_app"] = int(seen["by_app"] is True)
     if seen["by_app"] is not True:
         raise Fail(f"the GitHub App is set up to send the pushes, and git_webhook.via_github_app is {seen['by_app']}")
+    ctx.metrics["build_started"] = int(seen["build"][0])
+    if not seen["build"][0]:
+        raise Fail(f"the first release started no build with the App's token: status and error code {seen['build'][1:]}")
     ctx.metrics.update(push_deployments=sum(t == "push" for t, _ in seen["deployments"]))
     if seen["push"] != [200, [[True, True]]] or seen["deployments"] != [["create", "1"], ["push", "2"]]:
         raise Fail(f"the push answered {seen['push']} and the app has {seen['deployments']}")
