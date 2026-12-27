@@ -10,6 +10,10 @@ let on = true;
 const realStore = { ...(await import('./store')) };
 mock.module('./store', () => ({ ...realStore, telemetryOn: () => on }));
 mock.module('./client', () => ({ offer: (kind: string, rows: any[]) => { if (kind === 'samples') offered.push(...rows); return rows.length; } }));
+let reads = 0;
+const realSandboxes = { ...(await import('../api/sandboxes')) };
+// The monitor asks this of each VM it read, so with one VM it counts the reads.
+mock.module('../api/sandboxes', () => ({ ...realSandboxes, liveUtil: (s: any) => { reads++; return realSandboxes.liveUtil(s); } }));
 const { storeTest, testStore } = await import('./testStore');
 const { Rig } = await import('../apps/testRig');
 const { offerSamples } = await import('./samples');
@@ -79,6 +83,22 @@ dbTest('nothing is said of a VM that is stopped or whose host went quiet, nor wi
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   expect((await aMinute(a.id)).rows).toEqual([]);
   expect((await pg`SELECT metrics FROM app_runtime WHERE app_id = ${a.id}`)[0]!.metrics).toMatchObject([{ cpu_pct: 1, mem_mb: 1, vms: 1 }]);
+  await rig.call('DELETE', `/${a.id}`);
+});
+
+dbTest('the VMs of an app are read once a minute, with a store as without one, whenever in the minute the last time was', async () => {
+  const a = await live(), vm = a.vms[0]!;
+  const threeMinutes = async () => {
+    const from = START + (minutes += 4) * 60_000;
+    await says(vm, { res: { cpuPct: 1, memCurrentBytes: MIB, memLimitBytes: 512 * MIB } });
+    await pg`UPDATE app_runtime SET metrics = ${pg.json([{ t: from / 1000 - 2, cpu_pct: 1, mem_mb: 1, vms: 1, mem_limit_mb: 512 }] as any)} WHERE app_id = ${a.id}`;
+    offered.length = reads = 0;
+    for (let s = 5; s < 180; s += 10) await monitorPass(new Date(from + s * 1000));
+    return { reads, stored: offered.filter((r) => r.app_id === a.id).map((r) => (Date.parse(r.minute) - from) / 60_000), kept: (await pg`SELECT metrics FROM app_runtime WHERE app_id = ${a.id}`)[0]!.metrics.slice(1).map((p: any) => p.t - from / 1000) };
+  };
+  expect(await threeMinutes()).toEqual({ reads: 3, stored: [0, 1, 2], kept: [5, 65, 125] });
+  on = false;
+  expect(await threeMinutes()).toEqual({ reads: 3, stored: [], kept: [5, 65, 125] });
   await rig.call('DELETE', `/${a.id}`);
 });
 

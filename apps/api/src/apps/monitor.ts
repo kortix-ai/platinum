@@ -414,18 +414,16 @@ export function metricPoints(points: AppMetricPoint[], range: '1h' | '24h', now:
   });
 }
 
-/** Keep the VMs' own latest usage samples, once a minute: their memory together, their CPU on average (they are all of one size). Nothing new is measured. Where telemetry is stored, each VM's go there as well. */
+/** Keep the VMs' own latest usage samples, in every minute once: their memory together, their CPU on average (they are all of one size). Nothing new is measured. Where telemetry is stored, each VM's go there as well. */
 async function sample(app: AppRow, d: DeploymentRow, vms: Vm[], now: Date, sampledAt: number | null): Promise<void> {
   // Asleep, none has anything to say.
   if (vms.every((v) => v.health === 'sleeping')) return;
   const t = Math.floor(now.getTime() / 1000);
-  const due = sampledAt === null || t - sampledAt >= MIN - 5, stored = sampleDue(app.id, now);
-  if (!due && !stored) return;
+  if (sampledAt !== null && Math.floor(t / MIN) <= Math.floor(sampledAt / MIN)) return;
   const { liveUtil } = await import('../api/sandboxes');
   const used = (await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes)
     .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb }] : []; });
-  if (stored && used.length) offerSamples(app, d.seq, now, used);
-  if (!due) return;
+  if (used.length && sampleDue(app.id, now)) offerSamples(app, d.seq, now, used);
   const [rt] = await db.select({ metrics: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   const points = rt?.metrics ?? [];
   const known = (of: (number | null)[]) => of.filter((n): n is number => typeof n === 'number');
