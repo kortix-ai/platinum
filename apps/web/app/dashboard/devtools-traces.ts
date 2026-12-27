@@ -4,9 +4,9 @@
 import { chance, KEPT, linesOf, MockReply, type Observed } from './devtools-observe';
 
 const iso = (t: number) => new Date(t).toISOString();
-type Req = { id: string; t: number; name: string; route: string; status: number; ms: number; error: boolean; spans: number; vm: string; release: number; partial: boolean };
+type Req = { id: string; span: string; t: number; name: string; route: string; status: number; ms: number; error: boolean; spans: number; vm: string; release: number; partial: boolean };
 
-/** Sends no traces: its page says how to begin. */
+/** Sends no traces, and cannot yet. */
 const SILENT = 'pricing';
 
 /** The requests of a time, oldest first. Every ninth or so runs one query for each row, which the log does not say. */
@@ -18,7 +18,7 @@ function* requests(o: Observed, from: number, to: number, now: number): Generato
       if (!l.trace || !path) continue;
       const route = `${method} ${path.replace(/\/\d+$/, '/:id')}`, many = status === '200' && route === 'GET /v1/projects' && chance(l.t) < 0.5, ms = many ? 1400 + Math.floor(chance(l.t + 1) * 1500) : Number(took);
       const partial = now - l.t < 15_000;
-      yield { id: l.trace, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', spans: many ? 43 : 5, vm: l.vm, release: l.release, partial };
+      yield { id: l.trace, span: `${l.trace.slice(0, 13)}00${partial ? 1 : 0}`, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', spans: many ? 43 : 5, vm: l.vm, release: l.release, partial };
     }
   }
 }
@@ -36,5 +36,6 @@ export function mockTraces(o: Observed, q: URLSearchParams, now: number): any {
   return {
     traces: found.slice(skip, skip + limit).map(shown), older: found.length > skip + limit ? btoa(JSON.stringify([since, until, skip + limit])) : null, kept_since: iso(now - KEPT),
     capped: o.saved === 'capped' ? { since: iso(now - 25 * 60_000), until: null } : null, routes: [...new Set(all.map((r) => r.route))].sort().slice(0, 100),
+    sends: o.slug !== SILENT,
   };
 }

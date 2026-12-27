@@ -20,7 +20,7 @@ MARKERS = (
     "Show new lines as they come in",
     "Lines over time",
     "Show only the logs",
-    "Add OpenTelemetry and deploy to see each request, step by step.",
+    "No traces received.",
 )
 
 

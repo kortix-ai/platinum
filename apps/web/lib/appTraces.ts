@@ -8,7 +8,7 @@ import { RANGES, type Range, type Span } from './appObserve';
 export type Trace = {
   /** One trace can hold two requests of the app: it called itself. */
   key: string;
-  id: string; t: number; title: string; status: number | null; ms: number | null; error: boolean; spans: number; vm: string; release: number | null;
+  id: string; /** The step this row is: the request itself, or of a partial one the first that arrived. */ span: string; t: number; title: string; status: number | null; ms: number | null; error: boolean; spans: number; vm: string; release: number | null;
   /** Its first step has not arrived, and may never. */
   partial: boolean;
 };
@@ -17,6 +17,10 @@ export const ANY_TRACE: TraceFilter = { show: 'all', route: '', sort: 'slow', vm
 export const tracesFiltered = (f: TraceFilter): boolean => f.show !== 'all' || !!f.route;
 /** A request that took this long is a slow one. */
 export const SLOW_MS = 1000;
+/** A trace this young may still be on its way: its steps come in batches. */
+export const ARRIVING = 120_000;
+/** What a list of requests was asked for. */
+export type TracesQuery = { filter: TraceFilter; range: Range; span: Span | null };
 
 export type TracePage = {
   traces: Trace[];
@@ -26,6 +30,8 @@ export type TracePage = {
   /** Over the daily limit only some are kept, from `since` on. `until` is null while that goes on. */
   capped: { since: number; until: number | null } | null;
   routes: string[];
+  /** What the app runs now was told where to send traces. */
+  sends: boolean;
 };
 
 const at = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
@@ -39,7 +45,7 @@ export const traceTitle = (name: unknown, route: unknown): string => {
 export function trace(r: any): Trace {
   const id = String(r.id);
   return {
-    key: `${id} ${r.t}`, id, t: at(r.t) ?? 0, title: traceTitle(r.name, r.route), status: num(r.status) || null, ms: num(r.ms), error: r.error === true, spans: num(r.spans) ?? 0, vm: r.vm || '', release: num(r.release) || null,
+    key: `${id} ${r.span || r.t}`, id, span: r.span || '', t: at(r.t) ?? 0, title: traceTitle(r.name, r.route), status: num(r.status) || null, ms: num(r.ms), error: r.error === true, spans: num(r.spans) ?? 0, vm: r.vm || '', release: num(r.release) || null,
     partial: r.partial === true,
   };
 }
@@ -51,6 +57,7 @@ export function tracePage(raw: any): TracePage | null {
     traces: raw.traces.map(trace), older: raw.older || null, keptSince: at(raw.kept_since),
     capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null },
     routes: Array.isArray(raw.routes) ? raw.routes.filter((x: unknown) => typeof x === 'string' && x) : [],
+    sends: raw.sends === true,
   };
 }
 /** The next page under what is shown. Only the first says what was left out, and which routes there are. */
@@ -60,9 +67,8 @@ export function withMoreTraces(shown: TracePage, next: TracePage | null): TraceP
   return { ...shown, older: next.older, traces: [...shown.traces, ...next.traces.filter((t) => !have.has(t.key))] };
 }
 
-/** Its address. A `cursor` holds its own range, so what is shown does not slide while someone goes on. The first page is
- *  short: the logs are under it. */
-export function tracesPath(app: string, f: TraceFilter, during: { span: Span | null; range: Range; now: number } | { cursor: string }, limit = 'cursor' in during ? 25 : 10): string {
+/** Its address. A `cursor` holds its own range, so what is shown does not slide while someone goes on. */
+export function tracesPath(app: string, f: TraceFilter, during: { span: Span | null; range: Range; now: number } | { cursor: string }): string {
   const p = new URLSearchParams();
   if ('cursor' in during) p.set('cursor', during.cursor);
   else {
@@ -74,7 +80,7 @@ export function tracesPath(app: string, f: TraceFilter, during: { span: Span | n
   if (f.route) p.set('route', f.route);
   if (f.vm) p.set('vm', f.vm);
   p.set('sort', f.sort);
-  p.set('limit', String(limit));
+  p.set('limit', '50');
   return `/v1/apps/${encodeURIComponent(app)}/traces?${p}`;
 }
 
