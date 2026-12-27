@@ -17,7 +17,11 @@ import {
 
 /* ── context, address, polling ────────────────────────────────────────────── */
 
-export type Ctx = { api: any; ui: { confirm: (o: any) => Promise<any>; toast: any; fmtDate: (d: any) => string; SearchInput: any } };
+export type Ctx = {
+  api: any; ui: { confirm: (o: any) => Promise<any>; toast: any; fmtDate: (d: any) => string; SearchInput: any };
+  /** me.features.appsTelemetry: this installation saves the output and the numbers of its apps. */
+  telemetry?: boolean;
+};
 const AppsCtx = createContext<Ctx>(null as unknown as Ctx);
 export const AppsProvider = AppsCtx.Provider;
 export const useApps = () => useContext(AppsCtx);
