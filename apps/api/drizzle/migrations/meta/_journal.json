@@ -1968,6 +1968,13 @@
       "when": 1798360121965,
       "tag": "0292_app_alert_ref_seq",
       "breakpoints": true
+    },
+    {
+      "idx": 293,
+      "version": "7",
+      "when": 1798388130807,
+      "tag": "0293_deletion_diagnostics_index",
+      "breakpoints": true
     }
   ]
 }

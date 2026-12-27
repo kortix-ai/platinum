@@ -1,0 +1,1 @@
+CREATE INDEX "sbx_del_recorded_idx" ON "sandbox_deletions" USING btree ("recorded_at" DESC NULLS LAST,"id" DESC NULLS LAST);

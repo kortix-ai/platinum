@@ -64,6 +64,7 @@ import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminDeletionDiagnosticsRoute } from './adminDeletionDiagnostics';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
@@ -468,6 +469,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .route('/', adminUserAgentsRoute)
+  .route('/', adminDeletionDiagnosticsRoute)
   .route('/', adminGrowthRoute)
   .route('/', adminRunnersRoute)
   .route('/', adminBrowsersRoute)

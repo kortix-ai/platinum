@@ -5529,6 +5529,7 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   query:          text('query'),
   recordedAt:     timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
+  recordedIdx: index('sbx_del_recorded_idx').on(t.recordedAt.desc(), t.id.desc()),
   sandboxIdx: index('sbx_del_sandbox_idx').on(t.sandboxId),
   txidIdx:    index('sbx_del_txid_idx').on(t.txid, t.statementStart),
 }));
