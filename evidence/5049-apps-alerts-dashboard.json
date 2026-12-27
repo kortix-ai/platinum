@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-alerts-dashboard",
   "pr": 5049,
-  "commit": "e96069cd8ae7618abbd081c9e659c46aafa8a312",
+  "commit": "fed8040815e617226101a420a33cec1b78b99be3",
   "claim": "The owner of an app can see and change its alerts in the dashboard: all 4 states of the API read as what they are, and one without data as neither fine nor down.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "after: a headless browser on a production build of this commit and a control plane of the alerts API at 5093e76ff, with alert rows written into its database: ok, firing, no_data and off, each compared with GET /v1/apps/:id/alerts; before: main has no Alerts tab"
+      "source": "after: a headless browser on a production build of e96069cd8 (the same tab, before main was merged in) and a control plane of the alerts API at 5093e76ff, with alert rows written into its database: ok, firing, no_data and off, each compared with GET /v1/apps/:id/alerts; before: main has no Alerts tab"
     },
     {
       "name": "switches turned in the dashboard and read back from the API",
@@ -45,9 +45,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "e96069cd8ae7618abbd081c9e659c46aafa8a312",
+      "commit": "fed8040815e617226101a420a33cec1b78b99be3",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit in 77.7 s, run 20261227T013439-9dcb72.",
+      "detail": "web.apps_pages passed on a production build of this commit in 46.6 s, run 20261227T013859-a61991.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
