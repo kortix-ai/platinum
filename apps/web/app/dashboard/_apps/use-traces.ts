@@ -85,7 +85,8 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
     return () => mine.abort();
   }, [key, turn]);
   const more = async () => {
-    if (!q || !s.page?.older || s.further || s.key !== key) return;
+    // What is being read again would no longer be the page that this one goes under.
+    if (!q || !s.page?.older || s.further || s.asking || s.waiting || s.key !== key) return;
     const { signal } = reads.current!;
     first.current = false;
     setS((v) => ({ ...v, further: true }));

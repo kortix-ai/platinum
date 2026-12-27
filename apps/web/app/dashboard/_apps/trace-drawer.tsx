@@ -46,18 +46,20 @@ function useTrace(app: string, t: Trace) {
   return { ...s, again: () => { setS((v) => ({ ...v, says: '', retry: false })); setTurn((n) => n + 1); } };
 }
 
-/** The search for the lines that carry the trace; null: not known yet. `failed` says why they never will be, until `again`. */
+/** The search for the lines that carry the trace; null: not known yet, for no other trace or time is spoken for.
+ *  `failed` says why they never will be, until `again`. */
 function useLines(app: string, id: string, [from, to]: Span): { found: LogPage | null; failed: string; again: () => void } {
   const { api } = useApps();
-  const [s, setS] = useState<{ found: LogPage | null; failed: string }>({ found: null, failed: '' });
+  const key = JSON.stringify([app, id, from, to]), none = { key, found: null, failed: '' };
+  const [s, setS] = useState<{ key: string; found: LogPage | null; failed: string }>(none);
   const [turn, setTurn] = useState(0);
   useEffect(() => {
     const stop = new AbortController(), { signal } = stop;
     readPatiently(api, searchPath(app, { ...NO_FILTER, trace: id }, { span: [from, to], range: '1h', now: to }), signal)
-      .then((r) => { if (!signal.aborted) setS({ found: logPage(r), failed: '' }); }, (e) => { if (!signal.aborted) setS({ found: null, failed: gaveUp(problemOf(e)) }); });
+      .then((r) => { if (!signal.aborted) setS({ key, found: logPage(r), failed: '' }); }, (e) => { if (!signal.aborted) setS({ key, found: null, failed: gaveUp(problemOf(e)) }); });
     return () => stop.abort();
-  }, [app, id, from, to, turn]);
-  return { ...s, again: () => { setS({ found: null, failed: '' }); setTurn((n) => n + 1); } };
+  }, [key, turn]);
+  return { ...(s.key === key ? s : none), again: () => { setS(none); setTurn((n) => n + 1); } };
 }
 
 /** What of the time since `from` the search did not see; empty: it saw all of it. */
