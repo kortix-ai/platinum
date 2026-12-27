@@ -183,6 +183,7 @@ for (const redirect of ['>', '>>'] as const) {
   });
 }
 
+// Alpine as it comes: a template made of it gets util-linux, whose `fallocate` can.
 vmTest('an image that cannot punch holes: its file stays as it is, and it is not asked again at every look', async () => {
   const vm = await Vm.live(ALPINE);
   await vm.boot('>');

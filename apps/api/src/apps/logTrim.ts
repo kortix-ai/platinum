@@ -12,10 +12,11 @@
 //
 // So the file is trimmed after the fact, not capped: until the next look it
 // grows by whatever the app prints, and an app that prints faster than its disk
-// has room for 10 s of it still fills it. An image whose `fallocate` cannot
-// punch holes (Alpine's), or that has none, is left alone. An app that moves or
-// deletes its log writes on to a file this does not follow. The hourly line
-// names both.
+// has room for 10 s of it still fills it. A VM without a `fallocate` that can
+// punch holes is left alone: Alpine and Fedora images get one with util-linux
+// when a template is made of them (infra/scripts/template-from-docker.sh), an
+// image without a shell has none. An app that moves or deletes its log writes on
+// to a file this does not follow. The hourly line names both.
 //
 // The VM is not trusted: it can hang, or say anything about its file. What it
 // says decides about its own file only, and one that hangs is asked less often.

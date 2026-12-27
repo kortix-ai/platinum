@@ -36,45 +36,42 @@ require('http').createServer((_, r) => r.end(JSON.stringify(said))).listen(80);
 @check("apps.log_file_bounded", "lifecycle", kind="correctness", cost="light", serial=True)
 def log_file_bounded(ctx):
     """An app that printed 200 MiB gets the disk back within minutes while it prints on, and its last lines are still
-    read. When it floods from one moment to the next it has at most 10 s of that on the disk, and no write fails. An
-    image whose tools cannot give the disk back (Alpine's) keeps its file whole."""
+    read. When it floods from one moment to the next it has at most 10 s of that on the disk, and no write fails. On
+    Debian and on Alpine, whose VMs get the tool for it with util-linux (infra/scripts/template-from-docker.sh)."""
     with apps_on(ctx) as apps:
         made = {base: apps.create(_folder(ctx, {"Dockerfile": f'FROM node:22-{base}\nCOPY app.js /app.js\nCMD ["node", "/app.js"]\n', "app.js": APP}))
                 for base in ("bookworm-slim", "alpine")}
         for a in made.values():
             apps.live(a["id"], a["deployment"]["id"])
+        for base, a in made.items():
+            _trimmed(ctx, apps, base, a["id"])
 
-        def file(base):
-            r = apps.call("POST", f"/{made[base]['id']}/exec", {"cmd": ["stat", "-c", "%s %b", "/var/log/pt-app.log"]})
-            size, blocks = map(int, r["stdout"].split())
-            return size, blocks * 512
 
-        def last(base, size):
-            r = apps.call("GET", f"/{made[base]['id']}/logs?lines=3")
-            lines = r["logs"].split("\n")
-            if r["truncated"] is not True:
-                raise Fail(f"{base}: 3 lines of {size // 100} were not said to be cut: {r['truncated']}")
-            if len(lines) != 4 or [int(x) for x in lines[:3]] != list(range(int(lines[0]), int(lines[0]) + 3)) or int(lines[2]) < size // 100 - 1:
-                raise Fail(f"{base}: the last 3 lines of {size // 100} are {[x[-12:] for x in lines]}")
+def _trimmed(ctx, apps, base, app):
+    run = lambda *cmd: apps.call("POST", f"/{app}/exec", {"cmd": list(cmd)})["stdout"]
 
-        def said():
-            r = apps.call("POST", f"/{made['bookworm-slim']['id']}/exec", {"cmd": ["node", "-e", "fetch('http://127.0.0.1').then(async (r) => console.log(await r.text()))"]})
-            return json.loads(r["stdout"])
+    def file():
+        size, blocks = map(int, run("stat", "-c", "%s %b", "/var/log/pt-app.log").split())
+        return size, blocks * 512
 
-        _until("the disk of 200 MiB of log lines to be given back, and the flood after it to end", lambda: said()["floods"], 240, 5)
-        flood = said()
-        peak = flood["peak"] / MIB
-        ctx.metric("app_log_flood_peak_mib", round(peak, 1))
-        # What a trim keeps, 10 s of the flood, and what is printed while one runs.
-        if flood["failed"] or peak > 32 + 10 * FLOOD_MIB_S + 32:
-            raise Fail(f"{FLOOD_MIB_S} MiB/s for {FLOOD_S} s: up to {peak:.0f} MiB of the disk used, {flood['failed']} writes failed")
-        _until("the disk of the flood to be given back", lambda: file("bookworm-slim")[1] < 64 * MIB, 30, 2)
-        size, disk = file("bookworm-slim")
-        ctx.metric("app_log_disk_mib", round(disk / MIB, 1))
-        if size < (200 + FLOOD_MIB_S * FLOOD_S) * MIB * 0.99 or disk < 31 * MIB:
-            raise Fail(f"the trimmed file has {size} bytes and {disk} on disk: want its length kept, and its last 32 MiB")
-        last("bookworm-slim", size)
-        size, disk = file("alpine")
-        if size < 200 * MIB or disk < size:
-            raise Fail(f"the Alpine app's file has {size} bytes and {disk} on disk: lines are gone")
-        last("alpine", size)
+    said = lambda: json.loads(run("node", "-e", "fetch('http://127.0.0.1').then(async (r) => console.log(await r.text()))"))
+    _until(f"{base}: the disk of 200 MiB of log lines to be given back, and the flood after it to end", lambda: said()["floods"], 240, 5)
+    flood = said()
+    peak = flood["peak"] / MIB
+    name = base.split("-")[0]
+    ctx.metric(f"app_log_flood_peak_mib_{name}", round(peak, 1))
+    ctx.metric(f"app_log_flood_failed_writes_{name}", flood["failed"])
+    # What a trim keeps, 10 s of the flood, and what is printed while one runs.
+    if flood["failed"] or peak > 32 + 10 * FLOOD_MIB_S + 32:
+        raise Fail(f"{base}: {FLOOD_MIB_S} MiB/s for {FLOOD_S} s: up to {peak:.0f} MiB of the disk used, {flood['failed']} writes failed")
+    _until(f"{base}: the disk of the flood to be given back", lambda: file()[1] < 64 * MIB, 30, 2)
+    size, disk = file()
+    ctx.metric(f"app_log_disk_mib_{name}", round(disk / MIB, 1))
+    if size < (200 + FLOOD_MIB_S * FLOOD_S) * MIB * 0.99 or disk < 31 * MIB:
+        raise Fail(f"{base}: the trimmed file has {size} bytes and {disk} on disk: want its length kept, and its last 32 MiB")
+    r = apps.call("GET", f"/{app}/logs?lines=3")
+    lines = r["logs"].split("\n")
+    if r["truncated"] is not True:
+        raise Fail(f"{base}: 3 lines of {size // 100} were not said to be cut: {r['truncated']}")
+    if len(lines) != 4 or [int(x) for x in lines[:3]] != list(range(int(lines[0]), int(lines[0]) + 3)) or int(lines[2]) < size // 100 - 1:
+        raise Fail(f"{base}: the last 3 lines of {size // 100} are {[x[-12:] for x in lines]}")
