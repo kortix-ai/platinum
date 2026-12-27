@@ -43,6 +43,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // domains, written through dbGlobal in api/apps.ts) and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'app_custom_domains', 'org_secrets', 'org_secret_versions',
+  // the pull requests an org's app previews are made for. Read and written through dbGlobal only (apps/schema.ts):
+  // no region reads a copy.
+  'app_pull_requests',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
   // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through

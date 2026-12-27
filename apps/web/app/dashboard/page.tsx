@@ -2168,6 +2168,22 @@ function Sandboxes({ api, me, authedAt }) {
       .catch(() => setVolumes([]));
   }, [api, volumesEnabled, spawnOpen]);
 
+  // The GPUs on offer and the org's limits, read on every open of the New-sandbox drawer. undefined = still loading: the
+  // form offers no GPU until both have answered. null = could not be read, and the server alone decides.
+  const [gpuCapacity, setGpuCapacity] = useState(undefined);
+  const [gpuQuota, setGpuQuota] = useState(undefined);
+  const platformAdmin = me?.role === 'admin';   // held to no per-sandbox cap
+  useEffect(() => {
+    if (!gpuEnabled || !spawnOpen) return;
+    let alive = true;
+    setGpuCapacity(undefined); setGpuQuota(undefined);
+    api.get('/v1/gpu/capacity', { quiet: true }).then(r => { if (alive) setGpuCapacity(r); }).catch(() => { if (alive) setGpuCapacity(null); });
+    api.get('/v1/auth/orgs/quota', { quiet: true })
+      .then(q => { if (alive) setGpuQuota({ gpus: q?.pool?.gpus ?? null, perSandbox: platformAdmin ? null : q?.perSandbox ?? null }); })
+      .catch(() => { if (alive) setGpuQuota(null); });
+    return () => { alive = false; };
+  }, [api, authedAt, gpuEnabled, spawnOpen, platformAdmin]);
+
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
   useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
@@ -2380,6 +2396,8 @@ function Sandboxes({ api, me, authedAt }) {
     runtimes,
     secrets,
     gpuEnabled,
+    gpuCapacity,
+    gpuQuota,
     residentialProxyEnabled,
     volumes: volumesEnabled ? volumes : [],
     volumesEnabled,

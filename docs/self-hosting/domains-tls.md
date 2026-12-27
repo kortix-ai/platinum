@@ -30,7 +30,7 @@ A preview hostname is `<port>-<sandbox>.sbx.example.com`. It is one label under 
 Pass the names to `setup.sh`, then restart the stack:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ./setup.sh --domain api.example.com --sbx-domain sbx.example.com
 docker compose up -d
 ```
@@ -70,7 +70,7 @@ Then set `DNS_API_TOKEN` in `.env`. In the `Caddyfile` preview block, replace `o
 On a private network, preview URLs can use plain HTTP and `nip.io`. Preview tokens then travel in clear text.
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ./setup.sh --sbx-domain http://10.0.0.5.nip.io
 docker compose up -d
 ```

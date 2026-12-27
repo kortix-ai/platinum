@@ -3,6 +3,7 @@
 import { DIR, SOCKET } from '../src/telemetry/client';
 import { flushSentry, initObservability } from '../src/observability';
 import { openTelemetry } from '../src/telemetry/process';
+import { takeTraces } from '../src/telemetry/traces';
 
 const writeUrl = process.env.PT_TELEMETRY_WRITE_URL;
 if (!writeUrl) process.exit(0);
@@ -11,6 +12,7 @@ initObservability({ release: process.env.PT_SOURCE_VERSION ?? 'telemetry' });
 
 const t = await openTelemetry({ writeUrl, dir: process.env.PT_TELEMETRY_DIR || DIR });
 // Whatever reads for telemetry registers here, before anyone can call.
+takeTraces(t);
 await t.listen(process.env.PT_TELEMETRY_SOCKET || SOCKET);
 console.log(`[telemetry] ready as ${t.writer}`);
 

@@ -1468,7 +1468,7 @@ export const adminUsageHourly = pgTable('admin_usage_hourly', {
   micros:    doublePrecision('micros').notNull(),
   /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
   qtyPrice:  doublePrecision('qty_price').notNull(),
-  /** Σ gpu_secs, priced or not (usageSource.ts). NULL: built before the column (0290), so not known. */
+  /** Σ gpu_secs, priced or not (usageSource.ts). NULL: built before the column (0291), so not known. */
   gpuSeconds: doublePrecision('gpu_seconds'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
@@ -5434,7 +5434,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState, appPullRequests } from '../apps/schema';
 export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.

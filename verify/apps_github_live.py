@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does a push to GitHub go live on an app, exactly once? Against a real GitHub App and a real deployment.
 
-It only reads, from Platinum alone. The person who runs it makes the push. Before it: install the App from the dashboard
+It only reads. The person who runs it makes the push. Before it: install the App from the dashboard
 (Apps, GitHub accounts, Connect GitHub), and create an app from a repository of that connection.
 
     export PT_API_KEY=...                                  # apps:read is enough
@@ -11,6 +11,10 @@ It only reads, from Platinum alone. The person who runs it makes the push. Befor
 
 Then redeliver that push from the App's settings on GitHub (Advanced, Recent Deliveries) and run the `push` line again:
 it still finds one deployment. `--shows` is text only the new revision serves, for proof from the URL itself.
+
+What GitHub shows on that commit, also while it is deployed or after a deploy that fails (GITHUB_TOKEN: for a private repository):
+
+    python3 verify/apps_github_live.py --api ... --app app_... status --sha "$(git rev-parse HEAD)"
 """
 import argparse
 import json
@@ -23,6 +27,8 @@ import urllib.parse
 import urllib.request
 
 PENDING = ("queued", "building", "booting", "checking")
+# What the commit of a deployment can show. One that was superseded has served, or not.
+SHOWS = {**dict.fromkeys(PENDING, ("pending",)), "live": ("success",), "superseded": ("success", "error"), "failed": ("failure", "error"), "cancelled": ("error",)}
 
 
 def die(why):
@@ -45,11 +51,14 @@ def main():
     push.add_argument("--arrive-s", type=int, default=60, help="how long GitHub has to deliver the push")
     push.add_argument("--live-s", type=int, default=900, help="how long the deploy has to end")
     push.add_argument("--quiet-s", type=int, default=30, help="how long to look for a second deployment")
+    status = sub.add_parser("status", help="what GitHub shows on a commit that was deployed")
+    status.add_argument("--sha", required=True)
+    status.add_argument("--wait-s", type=int, default=120, help="how long it may take to show it")
     a = p.parse_args()
     key = os.environ.get("PT_API_KEY") or die("set PT_API_KEY")
 
-    def get(path):
-        req = urllib.request.Request(a.api.rstrip("/") + path, headers={"authorization": f"Bearer {key}", "user-agent": "platinum-verify"})
+    def get(path, base=a.api.rstrip("/"), key=key):
+        req = urllib.request.Request(base + path, headers={"user-agent": "platinum-verify", **({"authorization": f"Bearer {key}"} if key else {})})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
@@ -60,6 +69,7 @@ def main():
     source = app["source"]
     if source.get("kind") != "git" or not source.get("connection_id"):
         die("the app is not built from a connected repository")
+    name = re.sub(r"^https://github\.com/|(\.git)?/*$", "", source["repo"])
 
     if a.step == "setup":
         listed = get("/v1/apps/connections")
@@ -70,7 +80,6 @@ def main():
         if not conn or conn["kind"] != "github_app_installation":
             die("the app's connection is gone, or is a token and not an install")
         ok(f"installed on {conn['account_login']} (installation {conn['installation_id']})")
-        name = re.sub(r"^https://github\.com/|(\.git)?/*$", "", source["repo"])
         found = get(f"/v1/apps/connections/{conn['id']}/repos?" + urllib.parse.urlencode({"q": name}))["repos"]
         if not any(r["full_name"].lower() == name.lower() for r in found):
             die(f"the installation was not given {name}")
@@ -84,6 +93,19 @@ def main():
 
     if not re.fullmatch(r"[0-9a-f]{40}", a.sha):
         die("--sha takes the whole commit id")
+
+    if a.step == "status":
+        context, until = f"platinum/{app['slug']}", time.monotonic() + a.wait_s
+        while True:
+            # A rollback says nothing: the commit it goes back to has said how its deploy went.
+            mine = [d for d in get(f"/v1/apps/{a.app}/deployments") if (d.get("commit") or {}).get("sha") == a.sha and d["trigger"] != "rollback" and d["started_at"]]
+            newest = max(mine, key=lambda d: d["seq"], default=None) or die(f"no deployment of {a.sha[:7]} has begun")
+            shown = next((s for s in get(f"/repos/{name}/commits/{a.sha}/status?per_page=100", "https://api.github.com", os.environ.get("GITHUB_TOKEN"))["statuses"] if s["context"] == context), None)
+            if shown and shown["state"] in SHOWS[newest["status"]]:
+                return ok(f"deployment #{newest['seq']} is {newest['status']}, and GitHub shows {context}: {shown['state']}, {shown['description']!r}, {shown['target_url']}")
+            if time.monotonic() > until:
+                die(f"deployment #{newest['seq']} is {newest['status']}, and after {a.wait_s} s GitHub shows {(shown or {}).get('state', 'nothing')} for {context}: may the App write commit statuses there?")
+            time.sleep(5)
 
     def of_push():
         return [d for d in get(f"/v1/apps/{a.app}/deployments") if (d.get("commit") or {}).get("sha") == a.sha and d["trigger"] == "push"]
