@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-summary",
   "pr": 5073,
-  "commit": "45f46d3aea17e761dcfbe91ccb797aea6f71f2c9",
+  "commit": "05c6fb36ead4be0f27960948ad9e3d9d13b9a46d",
   "claim": "The API counts an app's saved lines by level and names their VMs: 10,000,000 of 10,000,000 counted, a line read again later counts once; before, nothing counted them.",
   "metrics": [
     {
@@ -17,18 +17,18 @@
     {
       "name": "counts of the last hour, app with 10 million lines, median",
       "unit": "ms",
-      "after": 194,
+      "after": 212,
       "n": 5,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "counts of a whole week, same app, median",
       "unit": "ms",
-      "after": 951,
+      "after": 1234,
       "n": 5,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -42,10 +42,10 @@
     {
       "id": "apps/api/src/api/observe/logSummary.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logSummary.int.test.ts: 7 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logSummary.int.test.ts: 10 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed every call answers 404. With the queries of 1e8decac9 1 of 7 fails: 304 lines, stored again 25 and 45 minutes later, are counted more than once"
+      "without_change": "with the route removed every call answers 404. With the files of 0dd161cd4 4 of 10 fail: lines read again after days are counted otherwise than the search shows them, two losses hours apart are one time, more times than 100 are named, and a search by text is counted for an app that has secrets"
     },
     {
       "id": "apps/api/src/telemetry/walls.int.test.ts: each question of this route with the org filter gone, and with the store's own policy gone",
@@ -60,15 +60,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: with no filter, a text, a VM, a level and a release it counts as many lines as the search finds, at the same levels.",
-      "source": "giga run 20261227T022020-39804b, --target rig --match apps.logs_summary",
-      "commit": "45f46d3aea17e761dcfbe91ccb797aea6f71f2c9"
+      "source": "giga run 20261227T031024-8832ea, --target rig --match apps.logs_summary",
+      "commit": "05c6fb36ead4be0f27960948ad9e3d9d13b9a46d"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every count answered 200 on 10,000,000 lines: slowest 209 ms for the last hour, 964 ms for the week, 927 ms for a rare text over the week.",
+      "detail": "Every count answered 200 on 10,000,000 lines: slowest 244 ms for the last hour, 1276 ms for the week, 873 ms for a rare text over the week.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 counts",
-      "commit": "18221bf59957918b0ebe14e0c3a2b1d3a220bed1"
+      "commit": "4f29626fbdfc717bbb6bae1723aa8f0598eab2ce"
     }
   ],
   "not_measured": [
@@ -85,12 +85,8 @@
       "why": "not run by this change's author; without a store the check skips there and says so"
     },
     {
-      "what": "a line read again more than a day after it was first read",
-      "why": "the count looks one day back for the first copy; past that it counts once and the search shows it twice"
-    },
-    {
-      "what": "a line read again more than a day after it was first read",
-      "why": "the count looks one day back for the first copy; past that it counts once and the search shows it twice"
+      "what": "a line read again more than 24 hours after it was first read",
+      "why": "by design it is one more line, in the search and in the counts; the API text says so"
     }
   ],
   "rollback": "Revert the commit. There is no setting and no migration."
