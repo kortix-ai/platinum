@@ -149,6 +149,21 @@ test('more go on under the rest, and a failure keeps them', async () => {
   });
 });
 
+test('nothing goes on under a list that is being read again by hand, and the new one is shown', async () => {
+  const again = held(), down = held();
+  let n = 0;
+  await open((p) => (p.cursor ? page([req(2)]) : [() => page([req(1)], { older: 'c1' }), () => again.promise, () => down.promise, () => page([req(4)], { older: 'c1' })][n++]()), async ({ list, press, rows, asked, button, polls }) => {
+    await press(/^Refresh the requests$/); assert.equal(button(/^Show more$/).disabled, true);
+    await press(/^Show more$/); assert.equal(asked.length, 2);
+    await again.answer(page([req(3)], { older: 'c1' }));
+    assert.deepEqual([rows(), list().querySelector('.ap-rows').getAttribute('aria-busy')], [['GET /r3|200|300 ms'], 'false']);
+    await press(/^Refresh the requests$/); await down.fail(Object.assign(refused(503, 'telemetry_unavailable'), { retryAfter: 20 }));
+    await press(/^Show more$/); assert.equal(asked.length, 3, 'nor while a store that is down is asked again');
+    await act(async () => polls.splice(0).forEach((f) => f())); assert.deepEqual(rows(), ['GET /r4|200|400 ms']);
+    await press(/^Show more$/); assert.deepEqual(rows(), ['GET /r4|200|400 ms', 'GET /r2|200|200 ms']);
+  });
+});
+
 test('no traces: that and no more while the app cannot send any; how to begin once it can and never did', async () => {
   const none = (more: any) => () => page([], { routes: [], ...more }), young = { ...APP, createdAt: iso(NOW - 600_000) };
   for (const app of [APP, young]) await open(none({ sends: false }), async ({ list, asked }) => {

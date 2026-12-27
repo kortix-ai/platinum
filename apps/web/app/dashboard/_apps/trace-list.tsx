@@ -66,7 +66,7 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
         {tracesFiltered(filter) ? <Button size="sm" onClick={() => set({ show: 'all', route: '' })}>Clear filters</Button>
           : page.sends && (span || RANGES[all] > RANGES[range]) && <Button size="sm" onClick={() => onRange(all)}>Show everything kept</Button>}
       </div>)}
-      {(found.length > rows || (traces.length > 0 && page?.older)) && <Button size="sm" className="tr-more" loading={further} onClick={() => { setGrown({ key, rows: rows + MORE }); if (rows + MORE > found.length) more(); }}>Show more</Button>}
+      {(found.length > rows || (traces.length > 0 && page?.older)) && <Button size="sm" className="tr-more" loading={further} disabled={asking || waiting} onClick={() => { setGrown({ key, rows: rows + MORE }); if (rows + MORE > found.length) more(); }}>Show more</Button>}
       <TraceDrawer app={app} t={open} onClose={() => setOpen(null)} onLogs={onLogs} />
     </section>
   );
