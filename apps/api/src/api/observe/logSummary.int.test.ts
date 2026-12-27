@@ -148,9 +148,10 @@ storeTest('it counts what the search finds with the same filters, and names the 
 storeTest('of an app that has a secret a search by text is not counted, and that tells nothing of the text', async () => {
   const PIN = { secret: encrypt('hunterSEKRET42xyz') }, until = new Date().toISOString();
   const [app, short, unread, plain] = [await on.app(undefined, { PIN }), await on.app(undefined, { PIN: { secret: encrypt('7q') } }), await on.app(undefined, { PIN: { secret: 'no key opens this' } }), await on.app(undefined, { MODE: 'hunterSEKRET42xyz' })];
-  await put([app, short, unread, plain].flatMap((of) => [row(of, Date.now() - MIN, 0, { line: 'connecting with hunterSEKRET42xyz 7q' }), row(of, Date.now() - MIN, 1, { level: 'error', sandbox_id: VM[1] })]));
+  await put([app, short, unread, plain].flatMap((of) => [row(of, Date.now() - MIN, 0, { line: 'connecting with hunterSEKRET42xyz 7q' }), row(of, Date.now() - 30_000, 1, { level: 'error', sandbox_id: VM[1] })]));
   for (const of of [app, short, unread]) {
-    const said = await Promise.all(['hunterSE', 'hunterSQ', 'hunterSEKRET42xyz', '7q', 'line'].map((q) => summary(of, { q, until })));
+    const said: LogSummary[] = [];
+    for (const q of ['hunterSE', 'hunterSQ', 'hunterSEKRET42xyz', '7q', 'line']) said.push(await summary(of, { q, until }));
     expect(said[0]).toMatchObject({ not_counted: expect.stringContaining('secrets'), total: null, buckets: [], vms: [{ id: VM[1]! }, { id: VM[0]! }] });
     for (const s of said) expect(s).toEqual(said[0]!);
     const all = await summary(of, { until }), errors = await summary(of, { level: 'error', until });
