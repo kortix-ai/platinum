@@ -1929,13 +1929,12 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
 		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
-	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
-		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
-		"address a live VM answers on (duplicate guest IP: DNS resolves, TCP dies)", survivors, sandboxID, ip),
-		"ch-survived-sigkill", map[string]string{
-			"host": hostID, "sandbox": sandboxID, "where": where,
-			"survivors": strconv.Itoa(len(survivors)),
-		})
+	// Teardown and stale reap already register killed PIDs with the diagnostic
+	// watchdog. Force-kill uses a separate verifier; retain its direct alert.
+	if where == "force-kill" {
+		captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; guest IP %q remains held", survivors, sandboxID, ip),
+			"ch-survived-sigkill", map[string]string{"host": hostID, "sandbox": sandboxID, "where": where})
+	}
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
