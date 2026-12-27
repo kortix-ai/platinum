@@ -461,7 +461,7 @@ func TestPodmanBuildArgvRefusesBeforeAnythingRuns(t *testing.T) {
 		t.Setenv(buildRootlessEnv, rootless)
 		launcherDir(t)
 		chowned := recordChowns(t)
-		got, done, err := podmanBuildArgv("tpl_test", testCacheScope, work, df)
+		got, done, err := podmanBuildArgv("tpl_test", testCacheScope, work, df, nil)
 		done()
 		if got != nil || refusalOf(t, err).line != 2 {
 			t.Fatalf("rootless=%q: argv %q, err %v; want the refusal and no argv", rootless, got, err)
@@ -586,7 +586,7 @@ func TestBuildGuardEnforceRefuses(t *testing.T) {
 	for _, mode := range []string{"", "enforce", "Observe", "observe-ish"} {
 		t.Setenv(buildGuardEnv, mode)
 		buf := captureGuardLog(t)
-		got, done, err := podmanBuildArgv("tpl_enforce", testCacheScope, work, df)
+		got, done, err := podmanBuildArgv("tpl_enforce", testCacheScope, work, df, nil)
 		done()
 		if got != nil || refusalOf(t, err).line != 2 {
 			t.Fatalf("%s=%q: argv %q err %v; want the refusal", buildGuardEnv, mode, got, err)
@@ -607,7 +607,7 @@ func TestBuildGuardObserveBuildsAndLogsOneLine(t *testing.T) {
 	withBuildCacheDirs(t)
 	t.Setenv(buildGuardEnv, "observe")
 	buf := captureGuardLog(t)
-	got, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, df)
+	got, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, df, nil)
 	done()
 	if err != nil || len(got) < 2 || got[len(got)-2] != "-f" || got[len(got)-1] != scopedCopy(t, got, df, testCacheScope) {
 		t.Fatalf("observe: argv %q err %v; want the build to go ahead on %s", got, err, df)
@@ -622,7 +622,7 @@ func TestBuildGuardObserveBuildsAndLogsOneLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	if _, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, in); err != nil {
+	if _, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, in, nil); err != nil {
 		t.Fatalf("observe .in: %v", err)
 	} else {
 		done()
@@ -632,12 +632,12 @@ func TestBuildGuardObserveBuildsAndLogsOneLine(t *testing.T) {
 	}
 	// Observe never hides a file the guard could not read, and a clean file
 	// logs nothing.
-	if _, _, err := podmanBuildArgv("tpl_observe", testCacheScope, work, filepath.Join(work, "missing")); err == nil {
+	if _, _, err := podmanBuildArgv("tpl_observe", testCacheScope, work, filepath.Join(work, "missing"), nil); err == nil {
 		t.Fatal("observe: a missing Containerfile was let through")
 	}
 	clean := plainContainerfile(t)
 	buf.Reset()
-	if _, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, clean); err != nil || buf.Len() != 0 {
+	if _, done, err := podmanBuildArgv("tpl_observe", testCacheScope, work, clean, nil); err != nil || buf.Len() != 0 {
 		t.Fatalf("observe on a clean file: err %v, journal %q", err, buf.String())
 	} else {
 		done()
@@ -754,7 +754,7 @@ func TestBuildGuardObservesALocalImage(t *testing.T) {
 	withBuildCacheDirs(t)
 	t.Setenv(buildGuardEnv, "observe")
 	buf := captureGuardLog(t)
-	if _, done, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df); err != nil {
+	if _, done, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df, nil); err != nil {
 		t.Fatalf("observe: %v", err)
 	} else {
 		done()
@@ -763,7 +763,7 @@ func TestBuildGuardObservesALocalImage(t *testing.T) {
 		t.Fatalf("journal %q, want it to start %q", buf.String(), want)
 	}
 	t.Setenv(buildGuardEnv, "")
-	if _, _, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df); err == nil {
+	if _, _, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df, nil); err == nil {
 		t.Fatal("enforce let FROM aec-build/... through")
 	}
 }

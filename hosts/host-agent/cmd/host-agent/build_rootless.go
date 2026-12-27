@@ -128,11 +128,18 @@ func buildWorkDir(pattern string) (string, error) {
 // the links on its cache paths removed (sanitizeBuildCache,
 // build_cache_guard.go); done gives the claim back, so callers must call it
 // once podman has exited, on every path.
-func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv []string, done func(), err error) {
+//
+// A build with a store of its own (build_store.go) has caches that start empty and
+// that no other build has: it claims and clears nothing.
+func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string, store *buildStore) (argv []string, done func(), err error) {
 	done = func() {}
 	scan, err := guardContainerfile(templateID, containerfile)
 	if err != nil {
 		return nil, done, err
+	}
+	if store != nil {
+		argv, err = ownStoreBuildArgv(ctxDir, containerfile, store)
+		return argv, done, err
 	}
 	scope := resolveBuildCacheScope(cacheScope, templateID)
 	scoped, src, err := scopedContainerfile(ctxDir, containerfile, scope)
@@ -188,13 +195,33 @@ func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv
 	return argv, func() { leafDone(); release() }, nil
 }
 
+// ownStoreBuildArgv is podmanBuildArgv for a build with a store of its own. The
+// store's leaf goes with the store (buildStore.end).
+func ownStoreBuildArgv(ctxDir, containerfile string, store *buildStore) ([]string, error) {
+	launcher, err := rootlessLauncher()
+	if err != nil {
+		return nil, err
+	}
+	if err := chownForRootlessBuild(ctxDir); err != nil {
+		return nil, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+	}
+	argv := append([]string{"bash", launcher}, store.args()...)
+	return append(argv, "build", "--network=host", "-f", containerfile), nil
+}
+
 // builderRootlessArgs is what a template-from-docker.sh argv gains after a
-// rootless `podman build`: --rootless, so it exports from pt-builder's store.
-func builderRootlessArgs() []string {
+// rootless `podman build`: --rootless, so it exports from pt-builder's store, or
+// from the build's own. The template it writes is the one thing outside that store, and
+// must leave ownStoreKeep free.
+func builderRootlessArgs(store *buildStore) []string {
 	if !buildRootless() {
 		return nil
 	}
-	return []string{"--rootless"}
+	if store == nil {
+		return []string{"--rootless"}
+	}
+	_, total, _ := dataDiskStatfs()
+	return append(append([]string{"--rootless"}, store.args()...), "--keep-free-mb", fmt.Sprint(ownStoreKeep(total)>>20))
 }
 
 // rootlessPruneArgs prunes pt-builder's store the way podmanPruneArgs prunes

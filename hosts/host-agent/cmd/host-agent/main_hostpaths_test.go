@@ -50,6 +50,8 @@ func TestMain(m *testing.M) {
 	// prune), never real host dirs made or deleted.
 	rootfulBuildCacheBase = func() string { return "/proc/self/build-cache-must-be-redirected-in-tests" }
 	rootlessHome = "/proc/self/pt-builder-home-must-be-redirected-in-tests"
+	buildStoreMounts = "/proc/self/build-stores-must-be-redirected-in-tests"
+	ownStoreConf = os.DevNull // there, as on a host that is set up
 	legacyRootfulBuildCaches = func() []string { return []string{"/proc/self/legacy-build-cache-must-be-redirected-in-tests"} }
 	// No podman to ask about a base image (build_step_scope.go).
 	inspectBase = func([]string, string) bool { return true }
