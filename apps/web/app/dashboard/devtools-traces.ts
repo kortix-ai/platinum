@@ -35,7 +35,7 @@ export function mockTraces(o: Observed, q: URLSearchParams, now: number): any {
     .sort((a, b) => (slow ? b.ms - a.ms : b.t - a.t));
   return {
     traces: found.slice(skip, skip + limit).map(shown), older: found.length > skip + limit ? btoa(JSON.stringify([since, until, skip + limit])) : null, kept_since: iso(now - KEPT),
-    capped: o.saved === 'capped' ? { since: iso(now - 25 * 60_000), until: null } : null, routes: [...new Set(all.map((r) => r.route))].sort().slice(0, 100),
+    capped: o.saved === 'capped' ? [{ since: iso(now - 25 * 60_000), until: iso(now + 3_600_000) }] : [], routes: [...new Set(all.map((r) => r.route))].sort().slice(0, 100),
     sends: o.slug !== SILENT,
   };
 }

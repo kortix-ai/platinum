@@ -30,7 +30,7 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
 
   const now = Date.now(), from = span ? span[0] : now - RANGES[range], found = page?.traces ?? [], traces = found.slice(0, rows), longest = Math.max(1, ...traces.map((t) => t.ms ?? 0));
   const routes = [...new Set([...(known?.routes ?? []), filter.route])].filter(Boolean).sort();
-  const all = rangeBackTo(page?.keptSince ?? null, now);
+  const cut = page?.capped.at(-1), all = rangeBackTo(page?.keptSince ?? null, now);
   // Is all there can be in this time? Then none means that the app never sent one.
   const never = !!page && !span && !tracesFiltered(filter) && !vm && from <= Math.max(page.keptSince ?? 0, Date.parse(app.createdAt ?? '') || 0);
   const nothing = !!known && !known.sends && !known.traces.length && !tracesFiltered(filter);   // so nothing to pick from
@@ -51,8 +51,8 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
           <Button size="sm" icon aria-label="Refresh the requests" title="Refresh" onClick={refresh}><ArrowClockwise aria-hidden /></Button>
         </div>
       </div>
-      {(problem || page?.capped || (page?.keptSince != null && page.keptSince > from && traces.length > 0)) && <p className="tr-note tabular-nums" role="status">
-        {problem ? <span>{waiting ? problem.says : <>The requests could not be loaded: {gaveUp(problem)} <button type="button" className="ap-link hit-area-y-3" onClick={refresh}>Try again</button></>}</span> : page?.capped && <span>Only some requests are kept {page.capped.until == null ? `since ${fmtAt(page.capped.since, now)}` : `from ${fmtSpan([page.capped.since, page.capped.until], now)}`}</span>}
+      {(problem || cut || (page?.keptSince != null && page.keptSince > from && traces.length > 0)) && <p className="tr-note tabular-nums" role="status">
+        {problem ? <span>{waiting ? problem.says : <>The requests could not be loaded: {gaveUp(problem)} <button type="button" className="ap-link hit-area-y-3" onClick={refresh}>Try again</button></>}</span> : cut && <span>Only some requests are kept {page!.capped.length > 1 && `on ${page!.capped.length} days, the last `}{cut.until == null ? `since ${fmtAt(cut.since, now)}` : `from ${fmtSpan([cut.since, cut.until], now)}`}</span>}
         {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
       </p>}
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>

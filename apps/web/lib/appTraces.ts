@@ -27,8 +27,8 @@ export type TracePage = {
   /** Where to go on; null: that is all there is in the range. */
   older: string | null;
   keptSince: number | null;
-  /** Over the daily limit only some are kept, from `since` on. `until` is null while that goes on. */
-  capped: { since: number; until: number | null } | null;
+  /** Over the daily limit only some are kept: one for each such day, the last one last. `until` is null while that goes on. */
+  capped: { since: number; until: number | null }[];
   routes: string[];
   /** What the app runs now was told where to send traces. */
   sends: boolean;
@@ -52,10 +52,9 @@ export function trace(r: any): Trace {
 /** Null: not an answer about traces, so there are none to speak of here. */
 export function tracePage(raw: any): TracePage | null {
   if (!Array.isArray(raw?.traces)) return null;
-  const since = at(raw.capped?.since), until = at(raw.capped?.until);
   return {
     traces: raw.traces.map(trace), older: raw.older || null, keptSince: at(raw.kept_since),
-    capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null },
+    capped: (Array.isArray(raw.capped) ? raw.capped : []).flatMap((c: any) => { const since = at(c?.since), until = at(c?.until); return since == null ? [] : [{ since, until: until != null && until < Date.now() ? until : null }]; }),
     routes: Array.isArray(raw.routes) ? raw.routes.filter((x: unknown) => typeof x === 'string' && x) : [],
     sends: raw.sends === true,
   };
