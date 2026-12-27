@@ -44,5 +44,13 @@ try {
     console.log(JSON.stringify((await on.store.rows(`SELECT sum(rows) AS request_rows, round(sum(data_compressed_bytes) / 1048576) AS mib FROM system.parts WHERE active AND database = currentDatabase() AND table = 'app_requests'`))[0]));
     for (const range of ['1h', '24h', '7d', '30d']) await time(`requests of ${range}`, 'requests', { range });
   }
+  if (!only || only.startsWith('metrics')) {
+    // A month of an app with 10 VMs.
+    for (let day = 0; day < 30; day++) await on.store.owner(`INSERT INTO app_vm_samples (org_id, app_id, minute, sandbox_id, release, cpu_pct, mem_mb, mem_limit_mb, disk_used_mb, disk_total_mb)
+      SELECT '${org}', '${app}', toStartOfMinute(toDateTime(${Math.floor(now / 1000)} - ${day} * 86400 - intDiv(number, 10) * 60, 'UTC')), concat('sbx_', toString(number % 10)), 1, number % 100, 200, 512, 500 + number % 10, 2000 FROM numbers(14400)`);
+    console.log(JSON.stringify((await on.store.rows(`SELECT sum(rows) AS sample_rows, round(sum(data_compressed_bytes) / 1048576, 1) AS mib FROM system.parts WHERE active AND database = currentDatabase() AND table = 'app_vm_samples'`))[0]));
+    for (const range of ['1h', '6h', '24h', '7d', '30d']) await time(`metrics of ${range}`, 'metrics', { range });
+    await time('metrics of 30d, one VM', 'metrics', { range: '30d', vm: 'sbx_3' });
+  }
 } finally { await on.down(); await pg.end(); }
 process.exit(0);
