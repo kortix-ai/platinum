@@ -382,6 +382,7 @@ console_line="off (re-run with --console-domain app.example.com)"
 case "$CONSOLE" in http://*) console_line="$CONSOLE" ;; esac
 previews_line="off (re-run with --sbx-domain sbx.example.com)"
 [ -z "$SBX" ] || previews_line="https://<port>-<sandbox>.$SBX"
+[ -z "$(env_get "$ENV_FILE" PT_SBX_HTTP_SITE)" ] || previews_line="http://<port>-<sandbox>.$SBX"
 cat <<EOF
 
 ${G}${B}Platinum control plane $VERSION is running.${N}

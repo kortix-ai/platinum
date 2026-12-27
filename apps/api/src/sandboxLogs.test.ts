@@ -6,6 +6,7 @@ import { RUNTIMES } from './runtimes';
 import { requiredCapability } from './runtimeGate';
 import {
   LOG_SOURCES, DEFAULT_TAIL, MAX_TAIL, LOG_MISSING_EXIT,
+  appLogEnd, appTailArgv,
   logSourcesFor, resolveLogSource, parseTailQuery, tailArgv, parseLogTail,
 } from './sandboxLogs';
 
@@ -111,3 +112,82 @@ test('parseLogTail: keeps the LAST n lines, drops the trailing newline and CRs, 
   // a blank line INSIDE the log is content
   expect(parseLogTail('a\n\nb\n', 5)).toEqual({ lines: ['a', '', 'b'], truncated: false });
 });
+
+// ── an app's log ────────────────────────────────────────────────────────────
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const withDir = (fn: (dir: string) => void) => { const dir = mkdtempSync(join(tmpdir(), 'pt-applog-')); try { fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); } };
+const W = 1 << 20;
+const run = (file: string, n: number, env?: Record<string, string>) => {
+  const p = Bun.spawnSync(appTailArgv(file, n, W), { stdout: 'pipe', ...(env && { env }) });
+  return { exit_code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
+};
+const read = (file: string, n: number) => appLogEnd(run(file, n));
+
+test('an app log is its last lines, NULs the app printed included, and whether there is more', () => withDir((dir) => {
+  const file = join(dir, 'log');
+  writeFileSync(file, 'one\r\nt\0wo\nthr');
+  expect(read(file, 5)).toEqual({ text: 'one\r\nt\0wo\nthr', truncated: false });
+  expect(read(file, 3)).toEqual({ text: 'one\r\nt\0wo\nthr', truncated: false });
+  expect(read(file, 2)).toEqual({ text: 't\0wo\nthr', truncated: true });
+  // The lines before those asked for are not sent.
+  writeFileSync(file, `${'x'.repeat(W / 2)}\nready\n`);
+  expect(run(file, 1).stdout).toBe('ready\n');
+  expect(read(file, 1)).toEqual({ text: 'ready\n', truncated: true });
+  writeFileSync(file, '');
+  expect(read(file, 5)).toEqual({ text: '', truncated: false });
+  expect(read(join(dir, 'none'), 5)).toBeNull();
+}));
+
+// The guest is Linux; `truncate` makes a hole of whole blocks there.
+test('no more than the window is read, whatever is before it, and a line cut by it is not taken for whole', () => withDir((dir) => {
+  const file = join(dir, 'log');
+  const line = (i: number) => `line ${i} ${'x'.repeat(1000)}`;
+  const lines = Array.from({ length: 3000 }, (_, i) => line(i));
+  for (const holed of [true, false]) {
+    const put = (tail: string) => { writeFileSync(file, holed ? '' : 'earlier\n'); if (holed) truncateSync(file, 64 << 20); appendFileSync(file, tail); };
+    put(`${lines.join('\n')}\n`);
+    expect(read(file, 3)).toEqual({ text: `${lines.slice(-3).join('\n')}\n`, truncated: true });
+    const all = read(file, 2900)!, got = all.text.split('\n').slice(0, -1);
+    expect(all.truncated).toBe(true);
+    expect(got.length).toBeGreaterThan(1000);
+    expect(got).toEqual(lines.slice(-got.length));
+    // The window starts right where a line does: that line is whole. A byte later or earlier it is not.
+    const whole = `${'a'.repeat(W - 5)}\nend\n`;
+    put(`before\n${whole}`);
+    expect(read(file, 5)).toEqual({ text: whole, truncated: true });
+    put(`before\na${whole}`);
+    expect(read(file, 5)).toEqual({ text: 'end\n', truncated: true });
+    // One line longer than the window: its end, marked, from a whole word on, so that no half of a secret is left.
+    put('y'.repeat(2 * W));
+    expect(read(file, 5)).toEqual({ text: `…${'y'.repeat(W)}`, truncated: true });
+    put('s3cret '.repeat(W));
+    expect(read(file, 5)!.text).toMatch(/^…(s3cret )+$/);
+    expect(read(file, 1)!.text).toMatch(/^…(s3cret )+$/);
+  }
+  // A file just as long as what is read.
+  for (const more of [0, 1, 2]) {
+    const text = `${'b'.repeat(W - 1 + more)}\n`;
+    writeFileSync(file, text);
+    expect(read(file, 5)!.truncated).toBe(more > 1);
+    if (more < 2) expect(read(file, 5)!.text).toBe(text);
+  }
+}));
+
+test('an app log that cannot be read is an error, never an empty log', () => withDir((dir) => {
+  mkdirSync(join(dir, 'd')); writeFileSync(join(dir, 'd', 'other'), 'not the log\n'); symlinkSync('d', join(dir, 'link'));
+  for (const path of ['d', 'link']) expect(() => read(join(dir, path), 5), path).toThrow('not a regular file');
+  expect(() => appLogEnd({ exit_code: -1, error: 'killed: timeout' })).toThrow('killed: timeout');
+}));
+
+// Each step of the read, broken in turn.
+test.each(['tail -c', 'tail -n', 'tee'])('a read whose `%s` fails is an error', (broken) => withDir((dir) => {
+  const file = join(dir, 'log'), bin = join(dir, 'bin'), [tool, option] = broken.split(' ');
+  writeFileSync(file, 'last\n');
+  mkdirSync(bin);
+  writeFileSync(join(bin, tool!), `#!/bin/sh\n[ "\${1#${option ?? ''}}" != "$1" ] || [ -z "${option ?? ''}" ] && { echo "I/O error" >&2; exit 1; }\nPATH=/usr/bin:/bin exec ${tool} "$@"\n`, { mode: 0o755 });
+  const r = run(file, 5, { PATH: `${bin}:/usr/bin:/bin` });
+  expect(() => appLogEnd(r)).toThrow('I/O error');
+}));

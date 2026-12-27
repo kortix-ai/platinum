@@ -573,6 +573,19 @@ export async function execInvmLargeReply(
   }
 }
 
+/**
+ * One guest operation for the platform's own upkeep, which nobody asked for: it says nothing about whether the sandbox
+ * is used, so it is no exec in flight to the reaper (hasInFlightExec) and never activity, however long it takes. Asked
+ * once, answered within `deadlineMs` of now or not at all: finding the host counts, and one whose agent restarts is not
+ * waited for. A caller that has just read the host's row gives it: then nothing is looked up, and nothing stored for others.
+ */
+export async function upkeepInvm<T extends { ok: boolean }>(sandboxId: string, body: { op: string; [k: string]: unknown }, deadlineMs: number, host?: ReadinessProxyRow): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${body.op} ${sandboxId}: no answer in ${deadlineMs} ms`)), deadlineMs); });
+  try { return await Promise.race([rpcJSON<T>(sandboxId, body, deadlineMs, undefined, { until: Date.now() + deadlineMs, host }), late]); }
+  finally { clearTimeout(timer); }
+}
+
 // Tri-state ping. The reconciler must distinguish "guest is dead" from
 // "I can't reach the host-agent at all", because reaping a sandbox on the
 // basis of an unreachable host-agent is the wrong outcome — the guest could
@@ -2548,10 +2561,14 @@ function parseRpcFrame<T>(raw: Uint8Array): T {
   return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
 }
 
-async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
+/** upkeepInvm's: the call is made once, and not begun past `until`. */
+type Upkeep = { until: number; host?: ReadinessProxyRow };
+
+async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc, upkeep?: Upkeep): Promise<T> {
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
+  const proxyURL = upkeep?.host ? cacheProxyRow(sandboxId, upkeep.host, Date.now(), false) : await vsockProxyURLFor(sandboxId);
+  if (upkeep && (timeoutMs = upkeep.until - Date.now()) <= 0) throw new Error(`no time left to ask ${sandboxId}`);
   // Resolved ONCE, outside the retry, on purpose: the loop must be able to prove
   // that the ConnectionRefused it matches came from dialling the host agent. If
   // the DB lookup were inside it, a refused Postgres connection would wear the
@@ -2610,7 +2627,7 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
   // anything. Riding out the restart here would not improve either answer and
   // would cost the reconciler dearly: it pings in batches and AWAITS each batch,
   // so 12s per silent sandbox would stall the tick that keeps the fleet honest.
-  if (body?.op === 'ping') return await once();
+  if (body?.op === 'ping' || upkeep) return await once();
   return await retryWhileHostAgentRestarts(once, {
     what: `${body?.op ?? 'rpc'} ${sandboxId}`,
     hostHeartbeating: hostHeartbeating(sandboxId),
@@ -2778,8 +2795,8 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
   return false;                                // timeout / ECONNREFUSED / TLS / network — unreachable
 }
 
-async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
-  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
+async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc, upkeep?: Upkeep): Promise<T> {
+  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large, upkeep);
   let sess: Awaited<ReturnType<typeof openSession>>;
   try { sess = await openSession(sandboxId, timeoutMs); }
   catch (e) { throw markRpcError(e, REQUEST_NOT_SENT); }
