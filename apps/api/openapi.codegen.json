@@ -11557,25 +11557,25 @@
                       "description": "Nothing from before this is kept."
                     },
                     "capped": {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first.",
-                      "properties": {
-                        "since": {
-                          "type": "string",
-                          "format": "date-time"
+                      "type": "array",
+                      "description": "When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "since": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "until": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
                         },
-                        "until": {
-                          "type": "string",
-                          "format": "date-time"
-                        }
-                      },
-                      "required": [
-                        "since",
-                        "until"
-                      ]
+                        "required": [
+                          "since",
+                          "until"
+                        ]
+                      }
                     },
                     "routes": {
                       "type": "array",

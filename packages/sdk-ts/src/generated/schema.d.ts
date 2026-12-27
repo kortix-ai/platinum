@@ -7588,13 +7588,13 @@ export interface operations {
                          * @description Nothing from before this is kept.
                          */
                         kept_since: string;
-                        /** @description When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first. */
+                        /** @description When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first. */
                         capped: {
                             /** Format: date-time */
                             since: string;
                             /** Format: date-time */
                             until: string;
-                        } | null;
+                        }[];
                         /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
                         routes: string[];
                         /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */

@@ -52,27 +52,27 @@ LIMIT {limit:UInt32}`,
   },
   /**
    * What goes with a page of either list: how many spans its traces have and, with `first`, the routes with the most
-   * requests, and when spans were left out because the app, or its organization, had used up its day. One question, as an
-   * organization may ask only two at once.
+   * requests, and for each day that the app, or its organization, had used up, when spans began to be left out. One
+   * question, as an organization may ask only two at once.
    */
   traces_beside: {
     sql: `SELECT * FROM (
-  SELECT 'spans' AS what, trace_id AS of, uniqExact(span_id) AS n, 0 AS first_s, 0 AS last_s
+  SELECT 'spans' AS what, trace_id AS of, uniqExact(span_id) AS n, 0 AS first_s
   FROM app_spans FINAL
   WHERE org_id = {org:String} AND app_id = {app:String} AND received >= {page_from:DateTime('UTC')} AND received < {page_until:DateTime('UTC')} AND trace_id IN {ids:Array(String)}
   GROUP BY trace_id
   UNION ALL
-  SELECT 'route' AS what, route AS of, count() AS n, 0 AS first_s, 0 AS last_s
+  SELECT 'route' AS what, route AS of, count() AS n, 0 AS first_s
   FROM app_spans FINAL
   WHERE ${OF_APP} AND entry = true AND ${IN_RANGE} AND route != '' AND {first:UInt8} = 1
   GROUP BY route
   ORDER BY n DESC, of
   LIMIT 100
   UNION ALL
-  SELECT 'capped' AS what, '' AS of, count() AS n, toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s
+  SELECT 'capped' AS what, '' AS of, count() AS n, toUnixTimestamp(min(minute)) AS first_s
   FROM app_usage FINAL
   WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= toStartOfMinute({since:DateTime64(3, 'UTC')}) AND minute < {until:DateTime64(3, 'UTC')} AND signal = 'spans' AND reason IN ('app_day', 'org_day') AND {first:UInt8} = 1
-  HAVING n > 0
+  GROUP BY toDate(minute)
 )
 ORDER BY what, n DESC, of`,
     schema: 2,
