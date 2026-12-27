@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-settlement",
   "pr": 5076,
-  "commit": "3f32371ac65984e68c91bbbece9d86c49cb7e761",
+  "commit": "2bd3a223dd3a8cd0cb0743f880cd5bde1355f73a",
   "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and across a price change at each price to the second; with the shipped prices, all 0, the GPU cost is 0.",
   "metrics": [
     {
@@ -40,6 +40,15 @@
       "n": 3,
       "where": "local",
       "source": "Postgres 17, src/gpuBilling.int.test.ts, terminal flush, once per write mode; before = the same test with billingFinalize.ts, billingDeleteTail.ts and gpuPricing.ts of 62bea586b"
+    },
+    {
+      "name": "Compute charged for that interval when the second part fails once and is retried",
+      "unit": "s",
+      "before": 100000,
+      "after": 86400,
+      "n": 6,
+      "where": "local",
+      "source": "Postgres 17, src/gpuBilling.int.test.ts, stop and terminal flush, once per write mode, a trigger refusing the second part's watermark update once; before = the same test with the billing files of a3a55d7b: 50,000 s stay charged by the failed try and the retry adds 50,000"
     }
   ],
   "tests": [
@@ -49,7 +58,15 @@
       "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuBilling.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the three billing files of 62bea586b 5 tests fail: 100,000 s charged where the bound is 86,400 (3 modes), a DELETE under a slow clock free where 3 s are due, h100 at the default. One part out at a time: no gpu divisor in the readers, NaN; no split at a price change, 9 fail; price left out of the segment merge, 1 fails."
+      "without_change": "With the billing files of a3a55d7b 6 tests fail: the first part stays charged when the second fails (stop and delete, 3 modes). With those of 62bea586b 100,000 s are charged where the bound is 86,400. One part out at a time: no gpu divisor in the readers, NaN; no split at a price change, 9 fail; price left out of the segment merge, 1 fails."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.archive-claim.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/api/sandboxes.archive-claim.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the code of a3a55d7b 1 test fails: an archive whose transaction rolls back has already counted 13,600 s as written off, want 0."
     },
     {
       "id": "apps/api/src/gpuPricing.test.ts",
@@ -85,7 +102,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "3f32371ac65984e68c91bbbece9d86c49cb7e761",
+      "commit": "2bd3a223dd3a8cd0cb0743f880cd5bde1355f73a",
       "result": "pass",
       "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. The GPU line of the cost is there and is 0 for a sandbox without GPUs.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
