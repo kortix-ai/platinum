@@ -25,7 +25,7 @@ dbTest('the minute reaper finds deleted sandboxes in sandboxes_deleted_id_idx, n
     UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
       FROM sandboxes s
      WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
        AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`);
   expect(plan).toContain('sandboxes_deleted_id_idx');
@@ -42,7 +42,7 @@ dbTest('the minute reaper\'s usual pass reads recent deletes on their own, then 
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour'))
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM gone g
-       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'`);
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive`);
   // The deletes come from an index on deleted rows, in a CTE of their own:
   // prod's statistics pick sandboxes_deleted_at_idx for the range; on these
   // empty tables either deleted-row index costs the same.
