@@ -1,1 +1,4 @@
-CREATE INDEX "sbx_del_recorded_idx" ON "sandbox_deletions" USING btree ("recorded_at" DESC NULLS LAST,"id" DESC NULLS LAST);
+-- Snapshot-only. Intentionally no SQL.
+-- sbx_del_recorded_idx is declared in schema.ts and this snapshot, but built
+-- CONCURRENTLY by apps/api/migrations/2026-12-27-deletion-diagnostics-index.sql
+-- after db:migrate, outside this transaction, to avoid blocking ledger writes.
