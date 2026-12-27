@@ -52,6 +52,7 @@ class Resolution(Enum):
 
 class Channel(Enum):
     email = 'email'
+    webhook = 'webhook'
 
 
 class Of(Enum):
@@ -64,7 +65,7 @@ class Notice(BaseModel):
     of: Of
     at: AwareDatetime
     to: int = Field(..., description='How many it is for.')
-    sent: int = Field(..., description='How many of them it was sent to.')
+    sent: int = Field(..., description='How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.')
     skipped: str | None = Field(..., description='Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.')
 
 
