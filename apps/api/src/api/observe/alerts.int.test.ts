@@ -77,18 +77,34 @@ dbTest('two people changing two alerts, or two fields of one, both get theirs', 
     call('PUT', `/${id}/alerts/app_down`, { email: false }), call('PUT', `/${id}/alerts/app_down`, { for_minutes: 30 }),
     call('PUT', `/${id}/alerts/deploy_failed`, { webhook: false }),
   ]);
-  expect(await stored(id)).toEqual({ app_down: { email: false, for_minutes: 30 }, deploy_failed: { webhook: false } });
+  expect(await stored(id)).toEqual({ app_down: { email: false, for_minutes: 30, changed_at: expect.any(String) }, deploy_failed: { webhook: false } });
 });
 
 dbTest('turned back on, by a change or by a reset, it says since when; left on, it does not', async () => {
   const id = await app();
-  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off' });
+  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off', value: null });
   await call('DELETE', `/${id}/alerts/deploy_failed`);
   const since = Date.parse((await stored(id)).deploy_failed.on_since);
   expect(Math.abs(Date.now() - since)).toBeLessThan(60_000);
   expect(await alert(id, 'deploy_failed')).toMatchObject({ on: true, is_default: true });
   await call('PUT', `/${id}/alerts/app_down`, { on: true });
   expect((await stored(id)).app_down).toEqual({ on: true });
+  // On already, a reset is no new start: what it was to be counted from stays.
+  await call('DELETE', `/${id}/alerts/deploy_failed`);
+  expect(Date.parse((await stored(id)).deploy_failed.on_since)).toBe(since);
+});
+
+dbTest('another length of time is stamped, the same one is not', async () => {
+  const id = await app(), at = async () => (await stored(id)).app_down.changed_at;
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 2, email: false });
+  expect(await at()).toBeUndefined();
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 10 });
+  const first = await at();
+  expect(Math.abs(Date.now() - Date.parse(first))).toBeLessThan(60_000);
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 10, email: true });
+  expect(await at()).toBe(first);
+  await call('DELETE', `/${id}/alerts/app_down`);
+  expect(Date.parse(await at())).toBeGreaterThan(Date.parse(first));
 });
 
 dbTest('what is firing shows since when, and the last events come newest first', async () => {

@@ -464,17 +464,26 @@ export async function probeAppVm(sbxId: string, o: { port: number; path: string;
   if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
   const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
   const r = await askEdge(route, o.host, path, o.timeoutMs ?? 8000);
+  if (r.kind === 'refused') return { kind: saysOfVm(r.detail) ? 'no_answer' : 'unreachable', detail: r.detail };
   if (r.kind !== 'timeout') return r;
   // Nothing came back in time: a hung app, or a hung edge? A port it does not
   // expose is refused by the edge itself, without dialling the guest.
   const edge = await askEdge({ ...route, exposedPorts: [], exposures: {} }, o.host, '/', 3000);
-  return edge.kind === 'no_answer'
+  return edge.kind === 'refused'
     ? { kind: 'no_answer', detail: `no response within ${Math.round((o.timeoutMs ?? 8000) / 1000)} s` }
     : { kind: 'unreachable', detail: 'the VM\'s host did not answer' };
 }
 
-/** One GET through `route`'s host edge, told apart by who answered it. */
-async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'timeout' }> {
+/**
+ * Whether the edge's own refusal says that the app did not answer: it dialled the
+ * guest and got nothing it could use, or there is no VM that runs. Any other is
+ * about the edge itself (too busy, a route it could not check), whatever the app does.
+ */
+const saysOfVm = (verdict: string) => (verdict.startsWith('upstream-') && verdict !== 'upstream-not-guest')
+  || ['not-running', 'auto-resume-disabled', 'no-such-sandbox', 'sandbox-not-running'].includes(verdict);
+
+/** One GET through `route`'s host edge, told apart by who answered it. `refused`: the edge itself, with its verdict. */
+async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'refused'; detail: string } | { kind: 'timeout' }> {
   const leg = edgeLeg(route, EDGE_PORT);
   if (leg.scheme === 'refused') return { kind: 'unreachable', detail: leg.reason };
   const headers: Record<string, string> = {
@@ -501,7 +510,7 @@ async function askEdge(route: RouteRow, publicHost: string, path: string, timeou
     void res.body?.cancel().catch(() => {});
     if (guestAnswered) return { kind: 'answered', status: res.status };
     const verdict = res.headers.get(EDGE_VERDICT_HEADER);
-    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'no_answer', detail: verdict };
+    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'refused', detail: verdict };
     if (signal.aborted && timing.connectedAt !== undefined) return { kind: 'timeout' };
     return { kind: 'unreachable', detail: verdict ?? `the host answered ${res.status}` };
   } catch (e: any) {
