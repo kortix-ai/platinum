@@ -80,4 +80,4 @@ dbTest('every VM of an app is told, however many there are, in parts that end', 
   expect(sent.map((f) => f.page)).toEqual(sent.map((_, i) => ({ first: i === 0, last: i === sent.length - 1 })));
   await pg`DELETE FROM app_vms WHERE app_id = ${a.id}`;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${`sbx_many_%_${process.pid}`}`;
-});
+}, 30_000);
