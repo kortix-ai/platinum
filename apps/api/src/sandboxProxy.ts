@@ -142,7 +142,8 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 // ── EXPERIMENTAL on-demand apps (flags.apps_enabled) ────────────────────────
 // An app has a STABLE URL `<slug>.<apps domain>` (appDomain.ts) that resolves to whichever
 // sandboxes serve the app now (app_vms) — so a blue-green redeploy flips the
-// VMs without changing the URL. Of several, each request goes to one (apps/spread.ts). This is the ONLY
+// VMs without changing the URL. Of several, each request goes to one (apps/spread.ts).
+// A port beside its main one has `<slug>--<name>.<apps domain>`. This is the ONLY
 // net-new routing piece: we resolve slug → current sandbox, then reuse the
 // exact same buildRouteHint + forward/WS path below. The edge is UNCHANGED (it
 // just receives a valid signed hint). Fires only under the apps domain, so no
@@ -180,25 +181,43 @@ function edgeHostForApp(route: RouteRow): string {
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
 // A static release has no VM: its route carries `staticSite` and is served here
 // (apps/siteServe.ts), never sent to an edge.
-async function lookupAppRoute(slug: string, missKey?: string, not?: string): Promise<RouteRow | null> {
+//
+// `label` is a slug, or <slug>--<name> for another port of that app. An app's other port has no route of its own: it is
+// the app's, read and forgotten with it, so its visitors cost no query more and a change to the app reaches them too.
+async function lookupAppRoute(label: string, missKey?: string, not?: string): Promise<RouteRow | null> {
   // flags.apps_enabled (and the org's grant) gate routing too, not
   // only the /v1/apps API: an app created while the feature was on kept
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
   // host is a 404 without a database read.
   if (!cfgBool(K.APPS_ENABLED)) return null;
-  const key = appRouteKey(slug);
-  const c = routeCache.get(key);
-  const row: RouteRow | null = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
+  const at = label.lastIndexOf('--');
+  // Slugs could have a "--" once (api/apps.ts), and an app that has one keeps its address. Where this process has seen
+  // it, that is what is asked for, as for any other slug.
+  if (at > 0 && !routeCache.get(appRouteKey(label))?.row) {
+    const app = await appRoute(label.slice(0, at), missKey), name = label.slice(at + 2);
+    if (app?.ports && Object.hasOwn(app.ports, name)) {
+      if (!appsEnabled(app.orgId)) return null;
+      const port = app.ports[name]!;
+      return { ...oneOf(app, not, port), ...onPort(port), publicHost: appAuthority(label) };
+    }
+  }
+  const row = await appRoute(label, missKey);
   if (!row || !appsEnabled(row.orgId)) return null;
   return oneOf(row, not);
 }
 
-/** The VM of an app a request goes to: the only one, or one of several. */
-function oneOf(row: RouteRow, not?: string): RouteRow {
+function appRoute(slug: string, missKey?: string): Promise<RouteRow | null> | RouteRow | null {
+  const key = appRouteKey(slug);
+  const c = routeCache.get(key);
+  return c && c.until > Date.now() ? c.row : budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
+}
+
+/** The VM of an app a request goes to, on its main port or on `port`: the only one, or one of several. */
+function oneOf(row: RouteRow, not?: string, port = row.exposedPorts[0]!): RouteRow {
   if (!row.vms) return row;
   // Not the one this request could not reach, nor one this process just could not, while there is another.
   const others = row.vms.filter((v) => v.sbxId !== not);
-  const reached = others.filter((v) => !isShunned(v.sbxId));
+  const reached = others.filter((v) => !isShunned(v.sbxId, port));
   return pick(reached.length ? reached : others.length ? others : row.vms, openTo);
 }
 
@@ -278,7 +297,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
  * appRouteOf leaves that out: probeAppVm's health check is not a visitor.
  */
 const appVisitOf = (r: any) => ({
-  ...appRouteOf(r, Number(r.app_port)), release: Number(r.release ?? 0), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
+  ...appRouteOf(r, Number(r.app_port)), ...(r.app_ports ? { ports: r.app_ports } : {}), release: Number(r.release ?? 0), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
   ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.org_id, spa: r.spa === true } } : {}),
 });
 
@@ -288,6 +307,9 @@ function overVms(all: (RouteRow & { well: boolean })[]): RouteRow | null {
   const each = vms.length > 1 ? vms.map((v) => ({ ...v, among: vms.length })) : vms;
   return each.length > 1 ? { ...each[0]!, vms: each } : each[0] ?? null;
 }
+
+/** The one port of a VM its edge lets an app's visitor through to. */
+const onPort = (port: number) => ({ exposedPorts: [port], exposures: { [String(port)]: { public: true, has_token: false } } });
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
 // default). A visitor wakes it only while the app sleeps when idle and its owner
@@ -299,8 +321,7 @@ function appRouteOf(r: any, port: number): RouteRow {
     state: r.state,
     internalIp: r.internal_ip,
     orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
-    exposedPorts: [port],
-    exposures: { [String(port)]: { public: true, has_token: false } },
+    ...onPort(port),
     deleted: !!r.deleted_at,
     autoResume: r.app_sleep > 0 && r.app_stopped !== true,
     edgeTls: parseEdgeTlsPin(r.edge_tls),
@@ -553,6 +574,8 @@ type RouteRow = {
   publicHost?: string;
   /** App routes: who may open it (apps/access.ts), judged before anything is forwarded. */
   appAccess?: AppAccess;
+  /** App routes: its ports beside the one in exposedPorts, by name (ReleaseConfig.ports). */
+  ports?: Record<string, number>;
   /** App routes: the VMs one of which each request goes to, when there is more than one (lookupAppRoute). */
   vms?: RouteRow[];
   /** App routes: the number of the release that answers. */
@@ -2228,7 +2251,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     if (among && appId !== undefined && res.status !== 499 && (timing.connectedAt === undefined || gone)) {
       // Its host could not reach it, or this process not its host. The next requests go elsewhere, and this one too
       // if it may be sent again: the VM may have acted on it before its host knew.
-      shun(sbxId);
+      shun(sbxId, verdict === 'upstream-unreachable' ? route.exposedPorts[0] : undefined);
       if (gone && tried === undefined && repeatable(req)) {
         void res.body?.cancel().catch(() => {});
         reservation.release();

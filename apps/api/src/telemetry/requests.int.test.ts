@@ -65,7 +65,7 @@ dbTest('of two VMs, a visit the first did not take is one visit, of the one that
   rig.edgeSays.set(vms[0]!, 'not-running');
   // Until the one that is gone is picked first; then this process sends nobody there for a while.
   const { isShunned } = await import('../apps/spread');
-  await rig.until('a visit to the VM that is gone', async () => { await counted(); expect((await rig.visit(a.slug)).status).toBe(200); return isShunned(vms[0]!); });
+  await rig.until('a visit to the VM that is gone', async () => { await counted(); expect((await rig.visit(a.slug)).status).toBe(200); return isShunned(vms[0]!, 8080); });
   expect(await counted()).toMatchObject([{ app_id: a.id, sandbox_id: vms[1], status: 200, answered_by: 'app', requests: 1 }]);
   rig.edgeSays.clear();
   await rig.call('DELETE', `/${a.id}`);
