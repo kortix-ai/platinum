@@ -27,8 +27,9 @@ The override file `infra/compose/docker-compose.single-server.yml` holds every d
 | Address the server connects from | `PT_PRIVATE_IP` | Its container address, `172.31.250.10`. The host firewalls `:18048` and `:8080` to it. |
 | Postgres | Published on `PT_PRIVATE_IP` | Published on `127.0.0.1` only |
 | Bundled object store | Published on `PT_PRIVATE_IP` | Not published. The server and the host agent reach it at `172.31.250.9:9000`. |
+| Drive service | Published on `PT_PRIVATE_IP` | Not published. The host agent reaches it at `172.31.250.8:7600`. |
 
-When `172.31.250.0/24` is in use on your network, change the subnet and both addresses in the override file.
+When `172.31.250.0/24` is in use on your network, change the subnet and the addresses in the override file.
 
 ## Start the control plane
 
