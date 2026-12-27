@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sourceOf } from '../src/commands/app';
+import { sourceOf, traceLines } from '../src/commands/app';
 import { appVolumes, checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 import { toTable } from '../src/output';
@@ -21,6 +21,12 @@ let broken: string[] = [];
 let stopped = false;
 let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
 const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
+const TRACES = [
+  { id: 'abc1', t: '2026-12-27T08:05:00.123Z', name: 'GET /orders/:id', route: 'GET /orders/:id', status: 503, ms: 2041.4, error: true, spans: 4, vm: 'sbx_1', release: 2, partial: false },
+  { id: 'abc2', t: '2026-12-27T08:05:01Z', name: null, route: null, status: null, ms: null, error: false, spans: 2, vm: 'sbx_1', release: 2, partial: true },
+];
+const step = (id: string, parent: string | null, name: string, at: number, ms: number, more = {}) => ({ id, parent, name, kind: 'internal', start_ms: 1_766_822_700_000 + at, ms, error: false, message: null, attributes: {}, events: [], ...more });
+let traced: Record<string, unknown> = {};
 // As the API sends them: `value` is null unless it fires.
 const ALERTS = [
   { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'firing', since: '2026-12-27T08:05:00.123Z', value: null },
@@ -41,7 +47,14 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/traces/gone')) return Response.json({ error: 'this trace is not kept', code: 'trace_not_found' }, { status: 404 });
+    if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
+    if (u.pathname.endsWith('/traces') && u.searchParams.get('cursor') === 'c1') return Response.json({ traces: [{ ...TRACES[0], id: 'abc3' }], older: null, kept_since: null, capped: [], sampled: [], routes: [] });
+    if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
     if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname === '/v1/apps/app_pr/alerts') return Response.json({ alerts: [], events: [], channels });
+    if (u.pathname.startsWith('/v1/apps/app_pr/alerts/')) return Response.json({ error: 'this app is a preview of a pull request. It cannot be changed by itself', code: 'app_is_preview' }, { status: 409 });
     if (u.pathname.endsWith('/alerts/app_dwon')) return Response.json({ error: 'no such alert; there are app_down, deploy_failed, cpu, disk', code: 'not_found' }, { status: 404 });
     if (u.pathname.endsWith('/alerts')) return Response.json({ alerts: ALERTS, events: [
       { id: 'ale_3', kind: 'app_down', fired_at: '2026-12-27T08:05:00.123Z', resolved_at: null, resolution: null, notices: [] }, { id: 'ale_2', kind: 'disk', fired_at: '2026-12-26T08:05:00Z', resolved_at: '2026-12-26T09:05:00Z', resolution: 'asleep', notices: [] },
@@ -77,7 +90,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; traced = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -251,6 +264,103 @@ describe('pt app', () => {
     expect(last('POST').body).toEqual({ hostname: 'example.com..' });
   });
 
+  test('traces asks for what the flags say and lists what came; a partial one says so; -o json is the whole answer', async () => {
+    const { out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1');
+    expect(out).toMatch(/2026-12-27 08:05:00 +GET \/orders\/:id +503 +2\.04s +4 +abc1/);
+    expect(out).toMatch(/08:05:01 +- +partial +- +2 +abc2/);
+    expect(err).toContain('more: the same command with --cursor c1'); expect(err).not.toContain('kept');
+    const asked = () => Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams);
+    const { since, ...rest } = asked();
+    expect(rest).toEqual({ sort: 'new', limit: '50' });
+    expect(Math.abs(Date.now() - 3_600_000 - Date.parse(since))).toBeLessThan(60_000);
+    expect(JSON.parse((await pt('traces', 'app_1', '--since', '7d', '--slow', '250ms', '--errors', '--route', 'GET /orders/:id')).out)).toMatchObject({ traces: TRACES, older: 'c1' });
+    expect(asked()).toMatchObject({ min_ms: '250', errors: 'true', route: 'GET /orders/:id', sort: 'slow' });
+    traced = { traces: [], older: null };
+    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', '--errors')).err).toContain('no requests with traces in the last 1h match');
+    const day = { since: '2026-12-26T10:00:00.000000Z', until: '2026-12-27T00:00:00.000000Z' }, on = 'from 2026-12-26 10:00:00 to 2026-12-27 00:00:00';
+    const said = async (more: Record<string, unknown>) => { traced = more; return (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err; };
+    const limit = 'the daily limit was used up', gone = ': requests of that time can be missing';
+    expect(await said({ capped: [day] })).toContain(`${limit} ${on}${gone}`);
+    expect(await said({ capped: [day, { ...day, until: '2999-01-01T00:00:00Z' }] })).toContain(`${limit} ${on}, since 2026-12-26 10:00:00${gone}`);
+    // Left out on purpose is not the limit, and is said beside it.
+    const busy = await said({ capped: [day], sampled: [{ ...day, one_of: 4 }, { ...day, one_of: 7 }] });
+    expect(busy).toContain(`1 in 4 traces kept ${on}, 1 in 7 traces kept ${on}`); expect(busy).toContain(limit);
+    expect(await said({ sampled: Array(5).fill({ ...day, one_of: 2 }) })).toMatch(/00:00:00 and 2 more/);
+    expect(await said({ sampled: [{ ...day, one_of: 4 }] })).not.toContain(limit);
+    traced = { traces: [{ ...TRACES[0], incomplete: true }, TRACES[1]] };
+    const some = (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).out;
+    expect(some).toMatch(/2\.04s +4 or more +abc1/); expect(some).toMatch(/- +2 +abc2/);
+  }, 30_000);
+
+  test('traces goes on where the last page ended, with the filters and none of the time', async () => {
+    const seen: string[] = [], line = ['traces', 'app_1', '--since', '7d', '--slow', '1s', '--errors', '--route', 'GET /orders/:id'];
+    let next: string[] = [], err = '';
+    for (let n = 0; n < 2; n++) {
+      const r = await ptWith({ PLATINUM_OUTPUT: 'table' }, ...line, ...next);
+      seen.push(...r.out.match(/abc\d/g) ?? []); err = r.err;
+      next = /the same command with (--cursor) (\S+)/.exec(err)?.slice(1) ?? [];
+    }
+    expect([seen, next]).toEqual([['abc1', 'abc2', 'abc3'], []]); expect(err).not.toContain('more');
+    expect(Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams)).toEqual({ cursor: 'c1', min_ms: '1000', errors: 'true', route: 'GET /orders/:id', limit: '50' });
+    const { older } = JSON.parse((await pt('traces', 'app_1')).out);
+    expect(JSON.parse((await pt('traces', 'app_1', '--cursor', older)).out).traces[0].id).toBe('abc3');
+  }, 30_000);
+
+  test('traces says from when on requests are kept, where that is later than what was asked for', async () => {
+    const at = new Date(Date.now() - 7.5 * 86_400_000), kept = at.toISOString().slice(0, 19).replace('T', ' ');
+    const said = async (more: object, ...args: string[]) => { traced = { kept_since: at.toISOString(), ...more }; return (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', ...args)).err; };
+    expect(await said({}, '--since', '30d')).toContain(`kept since ${kept}`);
+    expect(await said({}, '--since', '7d')).not.toContain('kept');
+    expect(await said({ traces: [], older: null }, '--since', '30d')).toContain(`no requests with traces since ${kept}: older ones are not kept`);
+    expect(await said({ traces: [], older: null }, '--since', '30d', '--errors')).toContain(`no requests with traces since ${kept} match: older ones are not kept`);
+    expect(await said({ traces: [], older: null }, '--since', '7d')).toContain('no requests with traces in the last 7d');
+  }, 30_000);
+
+  test('trace shows the steps under each other, what failed and what has not arrived', async () => {
+    const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
+    expect(out).toMatch(/GET \/orders\/:id +0ms +2\.04s +failed *\n {2}pool\.acquire +3\.4ms +2\.00s +no connection free/);
+    // Each has words of its own.
+    const words = { partial: 'its first step has not arrived', incomplete: 'some of its steps may be missing', truncated: 'it has more steps than fit here, 2 are shown' };
+    for (const own of Object.keys(words)) { traced = { [own]: true }; const { err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1'); expect([own, ...Object.entries(words).filter(([, w]) => err.includes(w)).map(([k]) => k)]).toEqual([own, own]); }
+    const gone = await pt('trace', 'app_1', 'gone');
+    expect([gone.code, gone.err.includes('this trace is not kept')]).toEqual([1, true]);
+  }, 30_000);
+
+  test('traces refuses a time it cannot read before any call, and says when the server has none', async () => {
+    for (const flags of [['--since', 'yesterday'], ['--slow', '0s'], ['--slow', '5']]) expect([flags, (await pt('traces', 'app_1', ...flags)).err.includes('must be a time')]).toEqual([flags, true]);
+    // The API takes whole milliseconds, eight digits of them, and 31 days.
+    for (const [flag, v, why] of [['--slow', '0.5ms', 'whole milliseconds'], ['--slow', '1.5ms', 'whole milliseconds'], ['--slow', '0.0001ms', 'whole milliseconds'], ['--slow', '1000000.5ms', 'whole milliseconds'], ['--slow', `1.${'0'.repeat(30)}1s`, 'whole milliseconds'], ['--since', '604800.0001s', 'whole milliseconds'], ['--slow', '2d', 'under 28 hours'], ['--slow', `${'9'.repeat(400)}s`, 'under 28 hours'], ['--since', '31d', 'less than 31 days'], ['--since', '60d', 'less than 31 days']]) expect([v, (await pt('traces', 'app_1', flag, v)).err.includes(why)]).toEqual([v, true]);
+    expect(calls).toEqual([]);
+    for (const [v, ms] of [['1.001s', '1001'], ['0.29s', '290'], ['99999.999s', '99999999'], ['1.50000s', '1500']]) { await pt('traces', 'app_1', '--slow', v, '--since', '30d'); expect(new URL(last('GET').path, 'http://x').searchParams.get('min_ms')).toBe(ms); }
+    old = true;
+    for (const args of [['traces', 'app_1'], ['trace', 'app_1', 'abc1']]) { const r = await pt(...args); expect([r.code, r.err.includes('this server has no traces for apps yet')]).toEqual([1, true]); }
+  }, 30_000);
+
+  test('steps that ran again and again are one line, and none is lost when its parent is', () => {
+    const lines = traceLines([step('r', null, 'root', 0, 100), ...[1, 2, 3, 4].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 5)), step('in', 'q2', 'parse', 21, 1), step('o', 'gone', 'orphan', 50, 1), step('x', 'y', 'x', 60, 1), step('y', 'x', 'y', 61, 1)]);
+    expect(lines.map((l) => [l.step, l.at, l.ms])).toEqual([['root', 0, 100], ['  SELECT ×3', 10, 15], ['  SELECT', 20, 5], ['    parse', 21, 1], ['orphan', 50, 1], ['x', 60, 1], ['  y', 61, 1]]);
+  });
+
+  test('steps that ran at the same time took the time they cover, and requests are never one line', () => {
+    const said = (spans: any[]) => traceLines(spans).map((l) => [l.step, l.ms]);
+    expect(said([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 50))])).toEqual([['root', 100], ['  SELECT ×3', 70]]);
+    expect(said([1, 2, 3].map((n) => step(`r${n}`, null, 'GET /', n * 10, 5)))).toEqual([['GET /', 5], ['GET /', 5], ['GET /', 5]]);
+  });
+
+  test('requests one request made are lines of their own, beside steps of the same name that are not', () => {
+    const own = [1, 2, 3].map((n) => step(`r${n}`, 'r', 'GET /a', n * 10, 5, { entry: true, error: n === 2 })), plain = [4, 5, 6].map((n) => step(`s${n}`, 'r', 'GET /a', n * 10, 5));
+    expect(traceLines([step('r', null, 'root', 0, 100, { entry: true }), ...own, ...plain]).map((l) => [l.step, l.at, l.error])).toEqual([['root', 0, null], ['  GET /a', 10, null], ['  GET /a', 20, 'failed'], ['  GET /a', 30, null], ['  GET /a ×3', 40, null]]);
+  });
+
+  test('a chain as deep as an answer is long is printed whole, and no wider for it', async () => {
+    const chain = (n: number) => Array.from({ length: n }, (_, i) => step(`s${i}`, i ? `s${i - 1}` : null, `step ${i}`, i / 10, 1000 - i / 5)), deep = chain(2000);
+    expect(traceLines(chain(50_000))).toHaveLength(50_000);   // nowhere near where a stack ends
+    traced = { spans: deep };
+    const { code, out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1'), rows = out.trimEnd().split('\n').slice(-2000);
+    expect([code, rows[0].startsWith('step 0 '), rows[1].startsWith('  step 1 '), rows[1999].trimStart().split(/ {2,}/)[0]]).toEqual([0, true, true, 'step 1999']);
+    expect(Math.max(...rows.map((r) => r.length))).toBeLessThan(100);
+  }, 30_000);
+
   test('alert ls shows how each one stands, what it waits for and how it last ended; -o json is the whole answer', async () => {
     const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_1');
     expect(out).toMatch(/app_down +firing +2m +email, webhook +2026-12-27 08:05:00 +-/);
@@ -258,6 +368,14 @@ describe('pt app', () => {
     expect(out).toMatch(/cpu +off +above 90%, 10m +email +-/);
     expect(out).toMatch(/disk +no recent data +above 80%, 10m +email, webhook +2026-12-26 08:05:00 +app fell asleep/);
     expect(JSON.parse((await pt('alert', 'ls', 'app_1')).out)).toMatchObject({ alerts: ALERTS, channels: { email: true } });
+  });
+
+  test('an app without alerts, like a preview, says so; -o json is still the answer, and a change is refused in the server\'s words', async () => {
+    const { code, out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'alert', 'ls', 'app_pr');
+    expect([code, out, err.includes('this app has no alerts')]).toEqual([0, '', true]);
+    expect(JSON.parse((await pt('alert', 'ls', 'app_pr')).out)).toEqual({ alerts: [], events: [], channels: { email: true, webhook: true } });
+    const set = await pt('alert', 'set', 'app_pr', 'app_down', '--off');
+    expect([set.code, set.err.includes('this app is a preview of a pull request')]).toEqual([1, true]);
   });
 
   test('alert ls names only those that can be told: no mail set up and no webhook is nobody', async () => {

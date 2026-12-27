@@ -11,7 +11,7 @@ Object storage lets every sandbox host share templates, and keeps sandbox data o
 | Feature | Without object storage |
 |---|---|
 | More than one sandbox host | A template exists only on the host that built it, so all its sandboxes land there. |
-| Volumes | Every volume route answers `503` with `code: "unavailable"`. |
+| [Volumes](../volumes.md), both Drives and Disks | Every volume route answers `503` with `code: "unavailable"`. |
 | Dockerfile template builds | `POST /v1/templates/from-build/presign` answers `503` with `code: "unavailable"`. |
 | Archives, backups and restore on another host | Not available |
 
@@ -20,7 +20,7 @@ Object storage lets every sandbox host share templates, and keeps sandbox data o
 `setup.sh` runs a SeaweedFS store by default, as the `s3` profile, and generates its keys. It is published on `PT_PRIVATE_IP:9000`, where the control plane and every host reach it. The one-command install creates the bucket. After a by-hand install, create it once:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose exec s3 sh -c 'echo "s3.bucket.create -name platinum" | weed shell'
 ```
 
@@ -31,7 +31,7 @@ The bundled store speaks plain HTTP, and it keeps its data on the control plane'
 Run `setup.sh` with `--no-s3`, then set the store in `.env`:
 
 ```bash
-# in /opt/platinum/infra/compose/.env
+# in /opt/platinum-control-plane/infra/compose/.env
 PT_S3_ENDPOINT=https://s3.example.com
 PT_S3_REGION=us-east-1
 PT_S3_BUCKET=platinum
@@ -41,6 +41,19 @@ PT_S3_PREFIX=                 # optional key prefix
 ```
 
 `PT_S3_ENDPOINT` takes `host[:port]`, which means HTTPS, or a full `http(s)://host[:port]` URL. The control plane and every host must reach it. Apply it with `docker compose up -d`. Use a key that can reach this one bucket only.
+
+## Run Drives
+
+A [Drive](../volumes.md) is a volume that many sandboxes read and write at once. `setup.sh` turns Drives on when object storage is set. It adds the `drives` profile, which runs one more service, `metad`. File contents go to the bucket, and file names go to the control plane's Postgres.
+
+Each host connects to `metad` on `PT_PRIVATE_IP`, ports `7600` and `7601`. Open both to your hosts only.
+
+A host serves Drives when its installer found them on. To add Drives to an older installation:
+
+1. Run `setup.sh --version X.Y.Z` again, then `docker compose up -d`.
+2. [Reinstall each host](upgrades.md) with a fresh install command.
+
+Until a host serves Drives, a volume created without a `type` is a Disk. A create with `type: "sharedfs"` answers `503 sharedfs_unavailable`.
 
 ## Give each host the same values
 

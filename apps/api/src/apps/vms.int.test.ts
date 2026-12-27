@@ -296,7 +296,7 @@ describe('which VM a visitor reaches', () => {
     await Bun.sleep(150);
     await pg`UPDATE app_vms SET state = 'draining', drain_until = now() + interval '1 hour' WHERE app_id = ${a.id}`;
     await Bun.sleep(1050);
-    expect([(await rig.visit(a.slug)).status, rig.seen.length - n]).toEqual([404, 0]);
+    expect([(await rig.visit(a.slug)).status, rig.seen.length - n]).toEqual([503, 0]);
     const { refreshAppState } = await import('./state');
     expect([(await rig.app(a.id)).current_sandbox_id, await refreshAppState(a.id)]).toEqual([was, 'degraded']);
     await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE app_id = ${a.id}`;
@@ -461,7 +461,7 @@ describe('by a hostname of the customer\'s own', () => {
     expect(await customDomainTlsAllowed(host)).toBe(true);
     await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${second!}`;
     await fresh();
-    expect((await visit(host)).status).toBe(404);
+    expect((await visit(host)).status).toBe(503);
     expect(await customDomainTlsAllowed(host)).toBe(false);
     await pg`UPDATE sandboxes SET deleted_at = NULL WHERE id = ANY(${[first!, second!]})`;
 
@@ -583,17 +583,45 @@ describe('a VM given up for another', () => {
 });
 
 describe('many VMs to look at', () => {
-  dbTest('never more at once than the monitor looks at, over all the apps', async () => {
+  dbTest('all are asked at once, and few are at work in the database meanwhile', async () => {
     const { __setMonitorPlatformForTests } = await import('./monitor');
     const all = [await rig.create('web:1', 'a'), await rig.create('web:1', 'b'), await rig.create('web:1', 'c')];
     for (const a of all) { await rig.ended(a.d); await want(a.id, 5); }
     await monitorPass();
     await rig.until('fifteen', async () => (await pg`SELECT 1 FROM app_vms v JOIN apps a ON a.id = v.app_id WHERE a.org_id = ${rig.org} AND v.state = 'serving'`).length === 15);
-    let now = 0, most = 0; const seen = new Set<string>();
-    __setMonitorPlatformForTests({ probe: async (id: string) => { seen.add(id); most = Math.max(most, ++now); await Bun.sleep(30); now--; return { kind: 'answered', status: 200 } as any; } });
-    try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
-    expect([seen.size, most]).toEqual([15, HEALTH.width]);
+    const seen = new Set<string>(), asked = { now: 0, most: 0 }, atWork = { now: 0, most: 0 };
+    const during = async (n: typeof asked, ms: number) => { n.most = Math.max(n.most, ++n.now); await Bun.sleep(ms); n.now--; };
+    __setMonitorPlatformForTests({
+      vmState: async (id) => { await during(atWork, 10); return platform.vmState(id); },
+      probe: async (id) => { seen.add(id); await during(asked, 1000); return { kind: 'answered', status: 200 }; },
+    });
+    const was = HEALTH.width;
+    HEALTH.width = 2;
+    try { await monitorPass(); } finally { HEALTH.width = was; __setMonitorPlatformForTests(null); }
+    expect([seen.size, asked.most, atWork.most]).toEqual([15, 15, 2]);
     for (const a of all) { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); }
+  });
+
+  dbTest('the states of many apps are written together, each as it would be alone', async () => {
+    const { refreshAppState, refreshAppStates } = await import('./state');
+    const make = (release: string) => rig.create('web:1', release);
+    const made = await Promise.all([make('a'), make('b'), make('c'), make('d'), make('e')]), [well, one, short, stopped, gone] = made;
+    for (const a of made) expect((await rig.ended(a.d)).status).toBe('live');
+    for (const a of [well, short]) await want(a.id, 2);
+    await monitorPass();
+    for (const a of [well, short]) await rig.until('two', async () => (await serving(a.id)).length === 2);
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${(await serving(short.id))[0]!}`;
+    await pg`UPDATE apps SET stopped_at = now() WHERE id = ${stopped.id}`;
+    await rig.call('DELETE', `/${gone.id}`); await rig.settled(gone.id);
+    const all = [well, one, short, stopped, gone].map((a) => a.id), as = ['running', 'running', 'degraded', 'stopped', null];
+    const wrong = () => pg`UPDATE apps SET state = 'created' WHERE id IN ${pg(all)}`;
+    const kept = async () => Promise.all(all.slice(0, 4).map(async (id) => (await rig.app(id)).state));
+    await wrong();
+    const together = await refreshAppStates([...all, 'app_none']);
+    expect([all.map((id) => together.get(id) ?? null), together.size, await kept()]).toEqual([as, 4, as.slice(0, 4)]);
+    await wrong();
+    expect([await Promise.all(all.map(refreshAppState)), await kept()]).toEqual([as, as.slice(0, 4)]);
+    for (const id of all.slice(0, 4)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
   });
 });
 

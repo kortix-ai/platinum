@@ -13,11 +13,11 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
 export const DRAIN_MS = 60_000;
@@ -55,9 +55,9 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
- * volumes boots the template already built, and a release command runs on it.
- * None of either is no field, so a release from before apps had them still
- * equals the app it ran.
+ * volumes or of the start command boots the template already built, and a
+ * release command runs on it. None of one is no field, so a release from before
+ * apps had them still equals the app it ran.
  */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
@@ -65,6 +65,7 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   sleep_after_minutes: a.sleepAfterMinutes ?? null,
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
+  ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
 });
 
 /**
@@ -81,10 +82,10 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept and had no volumes and no release command: it is older
- * than all three.
+ * except that it never slept and had no volumes and no command of its own: it is older
+ * than all of them.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null }));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null, startCmd: null }));
 /**
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
@@ -111,6 +112,7 @@ export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
 };
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
+export class PreviewRefused extends Error { constructor(why = 'this app is a preview of a pull request. It follows the pull request and the app it was made from, and cannot be changed by itself') { super(why); } }
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
 
 /** A release that is not to be restored: why, and what to do instead. */
@@ -188,8 +190,11 @@ async function afterwards(appId: string): Promise<void> {
  * With the global database elsewhere the app's row commits there just before
  * its releases do here. What is lost between the two, the next edit or a retry
  * puts right: it compares the app with its newest release (shipEdit).
+ *
+ * A preview follows its pull request, so an action on one is refused, unless whoever asks says that it may be one
+ * (`preview`). An action that is written later is refused too, until somebody decides otherwise.
  */
-export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, make?: (g: Tx) => Promise<unknown>): Promise<T> {
+export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: { preview?: true; make?: (g: Tx) => Promise<unknown> } = {}): Promise<T> {
   let asked: { ref: unknown; commit: DeployCommit | null } | null = null;
   for (let asks = 0; ; asks++) {
     const wrote: AppRow[] = [];
@@ -197,10 +202,11 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
       const out = await db.transaction(async (tx) => {
         await lockApp(tx, appId);
         const onApp = async (g: Tx): Promise<T> => {
-          await make?.(g);
+          await o.make?.(g);
           // Not FOR UPDATE: a release row that names the app is written meanwhile.
           const [app] = await g.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).for('no key update').limit(1);
           if (!app) throw new AppGone();
+          if (app.previewOf && !o.preview) throw new PreviewRefused();
           const x: Acting = {
             app, tx,
             save: async (patch) => {
@@ -244,7 +250,7 @@ export async function createApp(row: typeof apps.$inferInsert, first: Pick<Queue
   const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
   if (!first) { await make(dbGlobal); return null; }
   const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
-  if (!GLOBAL_DB_IS_SEPARATE) return act(row.id, ship, make);
+  if (!GLOBAL_DB_IS_SEPARATE) return act(row.id, ship, { make });
   await make(dbGlobal);
   try { return await act(row.id, ship); }
   catch (e) {
@@ -256,7 +262,7 @@ export async function createApp(row: typeof apps.$inferInsert, first: Pick<Queue
 
 /** The app as its owner last wrote it, with no action on it half done; null = deleted. */
 export const asItIs = (appId: string): Promise<AppRow | null> =>
-  act(appId, async ({ app }) => app).catch((e) => { if (e instanceof AppGone) return null; throw e; });
+  act(appId, async ({ app }) => app, { preview: true }).catch((e) => { if (e instanceof AppGone) return null; throw e; });
 
 /**
  * Whether the VM of release `d` should be up or down now; null when it is not
@@ -278,7 +284,7 @@ export async function makeDue(deploymentId: string): Promise<void> {
 export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
   if (app.stoppedAt || app.currentDeploymentId !== d.id) return null;
   return await pendingRelease(appId, tx) ?? await queue({ by, trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
-});
+}, { preview: true });
 
 /**
  * A release of the app as it was edited. The same code as before: an edited
@@ -445,7 +451,9 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
       // Not only the step it was read at: the worker can have moved it on since, and then it would run on.
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
-  await db.delete(appRuntime).where(eq(appRuntime.appId, appId));
+  // A soft delete fires no cascade.
+  for (const t of [appRuntime, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  await (await import('./alertNotify')).endAlerts(appId);
   wake();
 }
 
@@ -482,9 +490,16 @@ const told = (d: DeploymentRow, message: string): string =>
   d.status === 'cancelled' && d.releaseSentAt ? `${message}; its release command had been sent, and may have run` : message;
 
 /** A failed release from before errors were structured still says what went wrong. */
-function errorOf(d: DeploymentRow): DeployError | null {
+export function errorOf(d: DeploymentRow): DeployError | null {
   if (d.error) return { ...d.error, message: told(d, d.error.message) };
   return d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null;
+}
+
+/** A release's commit without GitHub's number of its repository, which is no part of the API: `source` says which one it is. */
+function commitView(c: DeployCommit | null): Omit<DeployCommit, 'repo'> | null {
+  if (!c) return null;
+  const { repo: _repo, ...shown } = c;
+  return shown;
 }
 
 export function deploymentView(d: DeploymentRow) {
@@ -492,12 +507,12 @@ export function deploymentView(d: DeploymentRow) {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
-    trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
+    trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template, or its static site, is kept.
-    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
+    // One that served can be restored while its template, or its static site, is there.
+    can_rollback: d.status === 'superseded' && restorable(d),
   };
 }
 

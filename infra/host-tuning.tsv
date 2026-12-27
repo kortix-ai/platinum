@@ -16,6 +16,10 @@
 #   PT_NET_NOSPAWN                      0 | 1   TAPs, bridge joins, link deletes and the IP verify's neighbour
 #                                               read by netlink, no `ip` process; networkd-dispatcher stopped
 #                                               while chrony's is its only hook (net_nospawn.go)
+#   PT_PREFAULT_SCHED_IDLE              0 | 1   a restore's uffd-prefault threads at SCHED_IDLE
+#                                               (host-agent prefault_sched_idle.go)
+#   PT_SCOPE_BUS_PREWARM                0 | 1   the agent opens its PID 1 scope connection before it reports ready
+#                                               (chscope_native_warm.go; a restart's first burst no longer stalls 5 s)
 #   PT_GUEST_CMDLINE_EXTRA              one token per row: retbleed=off | spectre_v2=off | spectre_v2_user=off
 #                                               added to the host's own value, which keeps the fleet profile's
 #                                               tokens; only on a host whose own mitigations hold (see the script)
@@ -34,6 +38,7 @@
 23.29.127.142  PT_CH_ZERO_PUNCH                    1    # zero writes become holes, as on OVH
 23.29.127.142  PT_TEMPLATE_EVICT_AFTER_HOURS       168  # idle templates kept a week, as on OVH (default 72)
 23.29.127.142  net.ipv4.tcp_slow_start_after_idle  0    # no cwnd reset after idle, as on OVH and the CPs
+23.29.127.142  PT_TEARDOWN_IDLE_WEIGHT             1    # a dying VM's scope at cpu.weight 20, as on OVH (its host.env, read 12-27)
 
 # Development h3 (platinum-dev-h3, the host Dev's restore bursts land on: 105
 # of 110 on 2026-12-26): no helper process per TAP, measured there before any

@@ -51,6 +51,7 @@ type HostEventKind =
   | 'probation_blocked'      // a probation-cordoned host has no template it could boot (no chunked template, none resident on it) → stays cordoned until a template exists there or an operator uncordons
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
+  | 'gpu_org_limit'          // a recovery that ended because the org is at its GPU limit (maxTotalGpus)
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale

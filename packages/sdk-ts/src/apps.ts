@@ -10,6 +10,7 @@
 // stored secret it does not name as it is, removes a plain value it does not
 // name, and `null` removes either.
 
+import type { components } from './generated/schema.js';
 import type { Platinum, RequestOptions } from './index.js';
 import { PlatinumError, ValidationError } from './errors.js';
 import { resourceIdSegment } from './resource-id.js';
@@ -176,6 +177,8 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** For an app built from a repository on GitHub: what its connection allows there. */
+  github_access?: components['schemas']['AppGithubAccess'];
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */
@@ -317,13 +320,19 @@ export interface AppExecResult {
 }
 
 /** The tail of the app's own output. */
-export interface AppLogs { logs: string; exit_code?: number }
+/** `truncated`: the app printed more than this. Absent from an API older than it. */
+export interface AppLogs { logs: string; truncated?: boolean; exit_code?: number }
 
 /** One page of a release's build log: pass `cursor` back for what comes next; `done` once the release ended. */
 export interface AppDeploymentLogPage { text: string; cursor: number; done: boolean }
 
 export interface AppMetrics {
-  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null }>;
+  /** `disk_*`: of the VM whose disk was fullest; null when not known, absent from an older control plane. */
+  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null; disk_used_mb?: number | null; disk_limit_mb?: number | null }>;
+  /** Seconds between two points, while the app runs. */
+  step_s?: number;
+  /** How full the disks are could not be read just now. */
+  disk_unavailable?: boolean;
   mem_limit_mb: number | null;
 }
 
@@ -582,9 +591,12 @@ export class AppsClient {
     return this.read(`${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/logs`, { cursor: opts?.cursor });
   }
 
-  /** GET /v1/apps/:id/metrics — CPU and memory over the last hour (default) or day. */
-  async metrics(id: string, opts?: { range?: '1h' | '24h' }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range });
+  /**
+   * GET /v1/apps/:id/metrics — CPU, memory and disk over the last hour (default) or longer, of all VMs or of one.
+   * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
+   */
+  async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
+    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
   }
 
   /**

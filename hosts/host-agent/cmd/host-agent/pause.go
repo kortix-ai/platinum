@@ -1929,13 +1929,12 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
 		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
-	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
-		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
-		"address a live VM answers on (duplicate guest IP: DNS resolves, TCP dies)", survivors, sandboxID, ip),
-		"ch-survived-sigkill", map[string]string{
-			"host": hostID, "sandbox": sandboxID, "where": where,
-			"survivors": strconv.Itoa(len(survivors)),
-		})
+	// Teardown and stale reap already register killed PIDs with the diagnostic
+	// watchdog. Force-kill uses a separate verifier; retain its direct alert.
+	if where == "force-kill" {
+		captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; guest IP %q remains held", survivors, sandboxID, ip),
+			"ch-survived-sigkill", map[string]string{"host": hostID, "sandbox": sandboxID, "where": where})
+	}
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
@@ -2553,6 +2552,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	step("ch-spawned")
+	// The background prefault at SCHED_IDLE when this host asks (prefault_sched_idle.go).
+	// Never fails the resume.
+	startPrefaultSchedIdle(sandboxID, jailDir, cmd.Process.Pid, false)
 	// Persist restore provenance BEFORE the VM is confirmed healthy: this
 	// session's RAM is demand-paged, and pauseAndSave's snapshot-safety gate
 	// must see that even if the host-agent restarts in between. Writing
@@ -2696,16 +2698,26 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 // Cheap: one os.ReadFile of a small log per 200 ms, capped at the
 // caller's deadline. The log only grows on CH events so reads are
 // usually <2 KiB.
+//
+// The guest still runs during this wait, so a prefault at SCHED_IDLE
+// (prefault_sched_idle.go) behind busy vCPUs could run out the budget and
+// cost the guest its RAM: an unfinished prefault goes back to SCHED_OTHER
+// before the wait starts.
 func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 	chLog := filepath.Join(jailDir, "ch.log")
 	deadline := time.Now().Add(timeout)
 	tStart := time.Now()
+	raised := false
 	for {
 		if data, err := os.ReadFile(chLog); err == nil {
 			if strings.Contains(string(data), "UFFD handler: prefault done") {
 				log.Printf("[host-agent] UFFD prefault drained in %dms (jail=%s)", time.Since(tStart).Milliseconds(), jailDir)
 				return true
 			}
+		}
+		if !raised {
+			prefaultSchedNormalBeforeWait(jailDir, 0, "the stop's snapshot gate")
+			raised = true
 		}
 		if time.Now().After(deadline) {
 			log.Printf("[host-agent] UFFD prefault NOT confirmed after %s (jail=%s) — caller degrades to disk-only stop", timeout, jailDir)
