@@ -17,7 +17,7 @@ import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, 
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
 export const DRAIN_MS = 60_000;
@@ -488,17 +488,24 @@ function errorOf(d: DeploymentRow): DeployError | null {
   return d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null;
 }
 
+/** A release's commit without GitHub's number of its repository, which is no part of the API: `source` says which one it is. */
+function commitView(c: DeployCommit | null): Omit<DeployCommit, 'repo'> | null {
+  if (!c) return null;
+  const { repo: _repo, ...shown } = c;
+  return shown;
+}
+
 export function deploymentView(d: DeploymentRow) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
-    trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
+    trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template, or its static site, is kept.
-    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
+    // One that served can be restored while its template, or its static site, is there.
+    can_rollback: d.status === 'superseded' && restorable(d),
   };
 }
 

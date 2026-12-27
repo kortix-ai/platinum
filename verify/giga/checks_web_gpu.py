@@ -18,6 +18,7 @@ from core import check
 # Each GPU view and a rule only it has.
 VIEWS = (
     ("GPU column of the Sandboxes list", re.compile(r"\.gpu-tag\b")),
+    ("GPU limit of the Organization page", re.compile(r"\.gpu-pips\b")),
 )
 
 

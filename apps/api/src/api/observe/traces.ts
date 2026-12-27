@@ -7,7 +7,7 @@ import type { AppRow } from '../../apps/state';
 import { keptTo } from '../../telemetry/sampling';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { RANGE, asksForSecret, rangeOf, redactLines } from './logs';
+import { RANGE, holdsSecret, rangeOf, redactLines } from './logs';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, DAY = 24 * 60 * MIN;
@@ -92,7 +92,7 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
   const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept), ...keptIn(kept, now) };
   const [took, us, trace, span] = p.cursor?.p ?? [Number.MAX_SAFE_INTEGER, until * 1000 + 1, '', ''];
   let rows: Row[] = [], beside: Beside[] = [];
-  if (since < until && !asksForSecret(p.route ?? '', secrets)) {
+  if (since < until && !holdsSecret(p.route ?? '', secrets)) {
     rows = await query<Row>(app.orgId, sort === 'slow' ? 'traces_slow' : 'traces_new', {
       ...of, vm: p.vm ?? '', release: p.release ?? 0, route: p.route ?? '', min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
       at_us: us, at_trace: trace, at_span: span, limit: p.limit + 1,
