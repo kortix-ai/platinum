@@ -366,6 +366,21 @@ storeTest('live: a line that can be read late, stored at the moment of the oldes
   expect(texts((await search(app, { cursor: first.older! })).lines)).toEqual(['older']);
 });
 
+storeTest('live: of lines of one moment, each is on an older page or comes live, and none is both', async () => {
+  const app = await on.app(), t = Date.now() - 3_000, moment = came(2_000);
+  await put(Array.from({ length: 6 }, (_, i) => row(app, t, i * 10, `n${i}`, { sandbox_id: VM[i % 2], boot: i < 3 ? 'a' : 'b', ...moment })));
+  const order = texts((await search(app)).lines);
+  for (const limit of [1, 2, 4, 6]) {
+    const first = await search(app, { limit }), live = await follow(app, first.tail!), older = first.older ? (await search(app, { cursor: first.older })).lines : [];
+    expect([limit, texts(first.lines), texts(older), texts(live.lines)]).toEqual([limit, order.slice(0, limit), order.slice(limit), []]);
+    expect((await follow(app, live.tail)).lines).toEqual([]);
+  }
+  // Of the same moment as those, and readable only after the search: it comes live.
+  const first = await search(app, { limit: 1 });
+  await put([row(app, t, 90, 'late', { sandbox_id: VM[1], boot: 'b', ...moment }), row(app, t - 60_000, 95, 'later still', came(0))]);
+  expect(texts((await follow(app, first.tail!)).lines)).toEqual(['late', 'later still']);
+});
+
 storeTest('live: a store that is slow all along answers so in time, and one that says too much is asked for less', async () => {
   const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000;
   await put(Array.from({ length: 100 }, (_, i) => row(app, t, i, `n${i}`, came(1_000))));

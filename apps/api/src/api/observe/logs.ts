@@ -8,7 +8,7 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { TelemetryUnavailable, TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
+import { type Live, type Place, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -72,8 +72,6 @@ export type LogTail = {
 };
 
 type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot: string; place: string; event: string; release_seq: number; said_by: 'app' | 'platform'; tone: string; trace: string; body: string; cut: number };
-/** A place in the log: everything before it is older. */
-type Place = [ms: number, vm: string, boot: string, pos: string, event: string];
 
 const Ms = z.number().int().min(0).max(8.64e15);
 const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) })
@@ -226,7 +224,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   else at = before(since);
   return {
     lines, older: all() ? null : sealCursor({ s: since, u: until, p: at } satisfies z.infer<typeof Older>),
-    tail: p.cursor || p.until !== undefined ? null : sealLive(begin(read, all() ? null : at[0], now)),
+    tail: p.cursor || p.until !== undefined ? null : sealLive(begin(read, at, now)),
     searched_to: isoOf(Math.max(since, Math.min(at[0], until))), kept_since: isoOf(kept),
     capped,
   };
@@ -234,14 +232,14 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
 
 /** The lines still to come of a live view, as they arrived, up to `max` and what one answer may mask. `news`: those that are no copy. */
 async function arrived(app: AppRow, v: Live, max: number, filters: ReturnType<typeof filterParams>, now: number, time: AbortSignal, signal: AbortSignal): Promise<{ read: Row[]; news: Set<string>; more: boolean }> {
-  const read: Row[] = [], news = new Set<string>(), by = AbortSignal.any([signal, time]), older = v.older ?? { at: 0, ms: 0 };
+  const read: Row[] = [], news = new Set<string>(), by = AbortSignal.any([signal, time]), older = v.older ?? { at: 0, p: before(0) };
   for (let from = v.from, bytes = 0, page = CHUNK; ;) {
     const limit = Math.min(page, max - read.length);
     let rows: Row[], first: Set<Row>;
     try {
       rows = await query<Row>(app.orgId, 'logs_after', {
         app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + AHEAD_MS), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
-        seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ms: new Date(older.ms), limit, ...filters,
+        seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ts: new Date(older.p[0]), older_vm: older.p[1], older_boot: older.p[2], older_pos: older.p[3], older_event: older.p[4], limit, ...filters,
       }, { signal: by });
       first = new Set(await firsts(app, rows, keptSince('logs', now), by, 'arrived_ms'));
     } catch (e) {
