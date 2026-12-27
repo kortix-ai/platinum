@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-settlement",
   "pr": 5076,
-  "commit": "e0ec9ce605322f5b8f4bbf31c5b2ede1ba5bf07f",
+  "commit": "0201d25de270328d17a9757e0d0001a8293f49c1",
   "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and across a price change at each price to the second; with the shipped prices, all 0, the GPU cost is 0.",
   "metrics": [
     {
@@ -49,6 +49,15 @@
       "n": 12,
       "where": "local",
       "source": "Postgres 17, src/gpuBilling.int.test.ts, stop and terminal flush, per write mode, a trigger refusing the second part's watermark update, by an error or by updating no row; before = the same test with billingFinalize.ts of 07a0d81e (no row, 6 runs) or a3a55d7b (error): 50,000 s stay charged and the retry adds 50,000"
+    },
+    {
+      "name": "Compute charged to a deleted sandbox the billing fence had refused, once a compatible control plane settles",
+      "unit": "s",
+      "before": 0,
+      "after": 80000,
+      "n": 4,
+      "where": "local",
+      "source": "Postgres 17, src/gpuBilling.int.test.ts, events mode with the compact-read boundary set, the migration 0085 trigger, one and two price changes, own and caller's transaction; deleted 25 h ago, closeDeletedWatermarks() run in between; before = e0ec9ce60, where no fence row is left, so the sweep closes the interval unbilled"
     }
   ],
   "tests": [
@@ -58,7 +67,7 @@
       "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuBilling.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With billingFinalize.ts of 07a0d81e 6 tests fail: the first part stays charged when the second updates no row (stop and delete, 3 modes); with a3a55d7b's, also when it fails. With 62bea586b's files 100,000 s are charged where the bound is 86,400. Without the split at a price change 9 fail; without the gpu divisor in the readers, NaN."
+      "without_change": "With billingFinalize.ts of e0ec9ce60 2 tests fail: the fence's row is gone after the rollback. With 07a0d81e's 6 more: the first part stays charged when the second updates no row. With 62bea586b's files 100,000 s are charged where the bound is 86,400. Without the split at a price change 9 fail; without the gpu divisor in the readers, NaN."
     },
     {
       "id": "apps/api/src/api/sandboxes.archive-claim.int.test.ts",
@@ -102,7 +111,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "e0ec9ce605322f5b8f4bbf31c5b2ede1ba5bf07f",
+      "commit": "0201d25de270328d17a9757e0d0001a8293f49c1",
       "result": "pass",
       "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. The GPU line of the cost is there and is 0 for a sandbox without GPUs.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
