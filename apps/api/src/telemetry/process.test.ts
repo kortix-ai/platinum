@@ -2,24 +2,26 @@
 // bounded, and nobody waits. A stand-in plays the store, so it can be down, slow, forgetful or refuse at will;
 // process.int.test.ts asks a real one.
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { GiB, KiB, MiB, SPOOL } from './limits';
+import { Books } from './books';
+import { GiB, KiB, MiB, ORG_SHARE, SPOOL, STOP_MS } from './limits';
 import { type Options, type Telemetry, openTelemetry } from './process';
-import { Refused } from './spool';
+import { Refused, writeAll } from './spool';
 
 type Rows = Record<string, any>[];
-type Say = 'yes' | 'down' | 'took it and said nothing' | number;
+/** `one less`, `no number`: it has every row, and says so of one less, or of none. */
+type Say = 'yes' | 'down' | 'took it and said nothing' | 'one less' | 'no number' | number;
 const rmLater: string[] = [], stopLater: (() => unknown)[] = [];
 afterEach(async () => { for (const f of stopLater.splice(0).reverse()) await f(); for (const d of rmLater.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-/** A store that keeps rows by table, each token's rows once. */
+/** A store that keeps rows by table, each token's rows once. A row it cannot read ends an insert, or is passed over when it is told to. */
 function fakeStore(o: { used?: string } = {}) {
   const tables = new Map<string, Rows>(), tokens: string[] = [], seen = new Set<string>();
   const it = {
-    say: (() => 'yes') as (table: string, rows: Rows) => Say,
+    say: (() => 'yes') as (table: string, rows: Rows) => Say, unreadable: (_: Rows[number]) => false as boolean,
     asked: 0, tokens, rows: (t: string) => tables.get(t) ?? [], url: '',
     text: (t: string) => it.rows(t).map((r) => r.line),
   };
@@ -30,15 +32,15 @@ function fakeStore(o: { used?: string } = {}) {
       it.asked++;
       const table = /INSERT INTO (\w+)/.exec(q.get('query') ?? '')?.[1];
       if (!table) return it.say('', []) === 'down' ? new Response('', { status: 502 }) : new Response(o.used ?? '');
-      const rows = (req.headers.get('content-encoding') === 'gzip' ? gunzipSync(bytes) : bytes).toString().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-      const say = it.say(table, rows);
+      const all = (req.headers.get('content-encoding') === 'gzip' ? gunzipSync(bytes) : bytes).toString().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const rows = all.filter((x) => !it.unreadable(x)), say = rows.length < all.length && q.get('input_format_allow_errors_num') === '0' ? 27 : it.say(table, all);
       if (say === 'down') return new Response('gateway', { status: 502 });
       if (typeof say === 'number') return new Response(`Code: ${say}. DB::Exception: x. (NO)`, { status: 400, headers: { 'x-clickhouse-exception-code': String(say) } });
       const token = q.get('insert_deduplication_token');
       if (token) tokens.push(token);
       if (!token || !seen.has(token)) { if (token) seen.add(token); tables.set(table, [...it.rows(table), ...rows]); }
-      if (say !== 'yes') { await Bun.sleep(5); return new Response('', { status: 504 }); }
-      return new Response('', { headers: { 'x-clickhouse-summary': JSON.stringify({ written_rows: String(rows.length) }) } });
+      if (say === 'took it and said nothing') { await Bun.sleep(5); return new Response('', { status: 504 }); }
+      return new Response('', { headers: say === 'no number' ? {} : { 'x-clickhouse-summary': JSON.stringify({ written_rows: String(rows.length - (say === 'one less' ? 1 : 0)) }) } });
     },
   });
   it.url = `http://writer:pw@127.0.0.1:${server.port}/t`;
@@ -57,6 +59,7 @@ const accepting = (t: Telemetry) => until(() => t.status().accepting, 'accepting
 const line = (n: number, o: Record<string, any> = {}) => ({ org_id: 'org_1', app_id: 'app_1', ts: '2026-12-27T00:00:00Z', sandbox_id: 's', boot: 'b', pos: n, line: `line ${n}`, ...o });
 const noise = (bytes: number) => Buffer.from(crypto.getRandomValues(new Uint8Array(Math.min(65_536, Math.ceil(bytes * 0.75))))).toString('base64');
 const count = (n: number, org = 'org_1', app = 'app_1') => ({ org_id: org, app_id: app, minute: '2026-12-27T00:00:00Z', release: 1, sandbox_id: 's', kind: 'http' as const, answered_by: 'app' as const, status: 200, requests: n, bytes_in: 0, bytes_out: 0 });
+const span = (org = 'org_1') => ({ org_id: org, app_id: 'app_1', received: '2026-12-27T00:00:00Z', started: '2026-12-27T00:00:00Z', trace_id: 'a', span_id: 'b', name: 'n', kind: 'server' as const, duration_us: 1, sandbox_id: 's', release: 1 });
 const files = (dir: string, lane: string) => readdirSync(join(dir, 'spool', lane));
 const refusal = (p: Promise<unknown>) => p.then(() => 'taken', (e) => (e instanceof Refused ? e.reason : `${e}`));
 
@@ -105,7 +108,7 @@ test('an answer that never came: the same batch goes again under the same token'
   expect(store.rows('app_requests').map((r) => [r.requests, r.writer, r.flush, r.row])).toEqual([[7, t.writer, 1, 0], [9, t.writer, 1, 1]]);
 });
 
-test('kill -9 loses nothing that was called safe, and a restart sends it once', async () => {
+test('kill -9 while the store takes nothing: what was called safe is all there after a restart, once; and a stop ends in the time the unit gives it', async () => {
   const store = fakeStore(), dir = newDir(), socket = join(dir, 'socket');
   const env = { PATH: process.env.PATH!, PT_TELEMETRY_WRITE_URL: store.url, PT_TELEMETRY_DIR: dir, PT_TELEMETRY_SOCKET: socket };
   const run = async () => {
@@ -129,9 +132,9 @@ test('kill -9 loses nothing that was called safe, and a restart sends it once', 
   const again = await run();
   await until(() => store.rows('app_logs').length >= 30, 'their arrival', 10_000);
   expect(store.text('app_logs').sort()).toEqual(Array.from({ length: 30 }, (_, i) => `line ${i}`).sort());
-  // A stop in order ends within the unit's patience, with success.
+  const patience = 1_000 * Number(/^TimeoutStopSec=(\d+)$/m.exec(readFileSync(join(import.meta.dir, '../../../../infra/systemd/platinum-telemetry.service'), 'utf8'))![1]), t0 = Date.now();
   again.kill('SIGTERM');
-  expect(await again.exited).toBe(0);
+  expect([await again.exited, Date.now() - t0 < patience, STOP_MS + 2_000 < patience]).toEqual([0, true, true]);
 }, 40_000);
 
 test('without a store the process ends at once, with success, and touches nothing', async () => {
@@ -148,7 +151,7 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   await accepting(t);
   const size = (lane: string) => files(dir, lane).reduce((n, f) => n + statSync(join(dir, 'spool', lane, f)).size, 0);
   const fill = async (org: string) => { for (let i = 0; i < 100; i++) { const r = await refusal(t.ship('logs', [line(i, { org_id: org, line: noise(20 * KiB) })])); if (r !== 'taken') return r; } return 'no end'; };
-  expect(await fill('org_1')).toBe('spool_full');
+  expect(await fill('org_1')).toBe('org_full');
   // A quarter for one org, and one batch.
   expect(size('logs')).toBeLessThanOrEqual(130 * KiB);
   expect(await refusal(t.ship('logs', [line(0, { org_id: 'org_2' })]))).toBe('taken');
@@ -156,7 +159,7 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   expect(size('logs')).toBeLessThanOrEqual(400 * KiB);
   expect(t.status().lanes.logs.bytes).toBe(size('logs'));
   // Files are counted too.
-  const spans = []; for (let i = 0; i < 5; i++) spans.push(await refusal(t.ship('spans', [{ org_id: `org_${i}`, app_id: 'a' }])));
+  const spans = []; for (let i = 0; i < 5; i++) spans.push(await refusal(t.ship('spans', [span(`org_${i}`)])));
   expect(spans).toEqual(['taken', 'taken', 'taken', 'spool_full', 'spool_full']);
   // Counters: the newest stay, and what made room is counted for its app.
   for (let i = 0; i < 30; i++) expect(await t.ship('requests', [{ ...count(i), sandbox_id: noise(10 * KiB) }])).toBe(1);
@@ -174,7 +177,7 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   await t.stop();
   expect(readdirSync(dir)).toContain('spool');
   const told = (await readBooks(dir)).untold.concat(store.rows('app_usage').map((r) => [`${r.signal}\t${r.org_id}\t${r.app_id}\t${r.reason}`, r]));
-  expect(told.filter(([k]: any) => k === 'requests\torg_1\tapp_1\tspool_full').reduce((n: number, [, s]: any) => n + s.rows, 0)).toBe(dropped);
+  expect(told.filter(([k]: any) => k.startsWith('requests\torg_1\tapp_1\tspool_full')).reduce((n: number, [, s]: any) => n + s.rows, 0)).toBe(dropped);
 }, 40_000);
 const readBooks = async (dir: string) => JSON.parse(readFileSync(join(dir, 'state/books.json'), 'utf8'));
 
@@ -193,7 +196,7 @@ test('with little disk left no lane grows past 32 MiB, and counters still find a
 test('a day\'s limit holds for an app and an org, over a restart and over what other boxes stored', async () => {
   const dir = newDir(), gone = 2 * GiB - 5_000;
   // Another box stored most of app_1's logs today; app_9 of the same org used nothing.
-  const store = fakeStore({ used: `logs\torg_1\tapp_1\t10\t${gone}\n` });
+  const store = fakeStore({ used: `logs\torg_1\tapp_1\t10\t${gone}\t0\n` });
   let t = await start({ writeUrl: store.url, dir });
   await accepting(t); await t.listen(join(dir, 's'));
   const long = (n: number) => Array.from({ length: n }, (_, i) => line(i, { line: 'x'.repeat(900) }));
@@ -228,7 +231,7 @@ const post = (socket: string, id: string, kind: string, rows: object[], h: Recor
 
 test('old and new control planes at once, one that starts again, and a new process: one allowance for all of them', async () => {
   // All but 20 rows of the day are used, on other boxes.
-  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t2999980\t1000\n' }), dir = newDir(), socket = join(dir, 's');
+  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t2999980\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's');
   let t = await start({ writeUrl: store.url, dir });
   await accepting(t); await t.listen(socket);
   const send = async (id: string, times: number) => { let n = 0; for (let i = 0; i < times; i++) n += await post(socket, id, 'requests', [count(1), count(2), count(3)]) as number; return n; };
@@ -253,11 +256,11 @@ test('old and new control planes at once, one that starts again, and a new proce
   expect(store.rows('app_usage').filter((r) => r.app_id === 'app_1' && r.reason === 'app_day').reduce((n, r) => n + r.rows, 0)).toBe(24 - 20 + 6 + 3);
 }, 20_000);
 
-test('usage rows have their own daily limit; past it they are added up, and no visit that was left out goes untold', async () => {
-  const store = fakeStore({ used: 'usage\torg_1\tapp_1\t49990\t1000\nusage\torg_2\tapp_9\t250000\t1000\n' }), dir = newDir(), socket = join(dir, 's');
+test('usage rows have their own daily limit; past it they are added up by the minute, and no visit that was left out goes untold', async () => {
+  const store = fakeStore({ used: 'usage\torg_1\tapp_1\t49990\t1000\t0\nusage\torg_2\tapp_9\t250000\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's');
   const t = await start({ writeUrl: store.url, dir });
   await accepting(t); await t.listen(socket);
-  const left = (org: string, app: string, i: number) => ({ org_id: org, app_id: app, minute: `2026-12-27T00:${String(i).padStart(2, '0')}:00Z`, signal: 'requests', reason: i % 2 ? 'series' : 'behind', rows: 100, bytes: 0 });
+  const left = (org: string, app: string, i: number) => ({ org_id: org, app_id: app, minute: `2026-12-27T00:0${i % 3}:00Z`, signal: 'requests', reason: i % 2 ? 'series' : 'behind', rows: 100, bytes: 0 });
   // For all of it: the app's rest of the day is 10 rows. Org 2 has none left, and app_2 has its own.
   expect(await post(socket, 'blue', 'usage', Array.from({ length: 30 }, (_, i) => left('org_1', 'app_1', i)))).toBe(10);
   expect(await post(socket, 'green', 'usage', [left('org_1', 'app_1', 31), left('org_2', 'app_1', 1), left('org_1', 'app_2', 1)])).toBe(1);
@@ -266,8 +269,9 @@ test('usage rows have their own daily limit; past it they are added up, and no v
   await until(() => u.status().lanes.metrics.files === 0);
   const rows = store.rows('app_usage').filter((r) => r.reason !== 'stored'), sum = (org: string, app: string) => rows.filter((r) => r.org_id === org && r.app_id === app).reduce((n, r) => n + r.rows, 0);
   expect([sum('org_1', 'app_1'), sum('org_2', 'app_1'), sum('org_1', 'app_2')]).toEqual([3_100, 100, 100]);
-  // 10 as they came, and one a reason for the other 21.
-  expect(rows.filter((r) => r.org_id === 'org_1' && r.app_id === 'app_1')).toHaveLength(12);
+  // 10 as they came, and one for each minute and reason of the other 21.
+  const mine = rows.filter((r) => r.org_id === 'org_1' && r.app_id === 'app_1');
+  expect([mine.length, mine.filter((r) => r.minute === '2026-12-27T00:01:00Z').reduce((n, r) => n + r.rows, 0)]).toEqual([16, 1_100]);
   expect(Object.values(u.status().lost_at)).toEqual([null, null, null, null, null]);
 }, 20_000);
 
@@ -281,7 +285,7 @@ test('a loss is remembered over a restart, and told to the store with the first 
   expect(Date.parse(t.status().lost_at.requests!)).toBeGreaterThanOrEqual(t0);
   const at = t.status().lost_at.requests;
   await t.stop();
-  t = await start({ writeUrl: store.url, dir, tellMs: 20 });
+  t = await start({ writeUrl: store.url, dir, tellMs: 20, markMs: 20 });
   await accepting(t); await t.listen(socket);
   expect(t.status().lost_at).toMatchObject({ requests: at, logs: null, usage: null });
   await fetch('http://t/v1/status', { unix: socket, headers: { 'x-client': 'blue' } } as RequestInit);
@@ -307,7 +311,7 @@ setInterval(() => {}, 1000);`;
 const clientFiles = (dir: string) => readdirSync(join(dir, 'state/clients'));
 
 test('a control plane that stops in order loses nothing; one that is killed, or stops while nobody is there, is a marked loss', async () => {
-  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), o = { writeUrl: store.url, dir, tellMs: 20, goneMs: 700 };
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), o = { writeUrl: store.url, dir, tellMs: 20, markMs: 20, goneMs: 700 };
   let t = await start(o);
   await accepting(t); await t.listen(socket);
   const stored = () => store.rows('app_requests').map((r) => r.requests).sort();
@@ -373,23 +377,249 @@ test('a batch the store never takes does not hold up the others for good, and is
   expect(store.text('app_logs').slice(4)).toEqual(['line 5', 'line 6', 'line 7']);
 }, 20_000);
 
-test('a file cut by a crash or changed on the disk is dropped and counted, the rest goes on', async () => {
+test('a file that is not as it was written, in its head or its rows, is deleted, marked and told; the rest goes on', async () => {
   const store = fakeStore(), dir = newDir();
   let t = await start({ writeUrl: store.url, dir, lingerMs: 0 });
   store.say = (x) => (x ? 'down' : 'yes');
   await accepting(t);
-  for (let i = 0; i < 3; i++) await t.ship('logs', [line(i)]);
+  for (let i = 0; i < 6; i++) await t.ship('logs', [line(i, { app_id: `app_${i}` })]);
   await t.stop();
-  const [a, , c] = files(dir, 'logs').sort();
-  writeFileSync(join(dir, 'spool/logs', a!), 'xx');
-  writeFileSync(join(dir, 'spool/logs', `${c!}.tmp`), 'half a file');
+  const path = (f: string) => join(dir, 'spool/logs', f), [a, b, c, d, , f] = files(dir, 'logs').sort() as string[];
+  const flip = (file: string, at: number) => { const bytes = readFileSync(path(file)); bytes[at < 0 ? bytes.length + at : at]! ^= 1; writeFileSync(path(file), bytes); };
+  writeFileSync(path(a!), 'xx');
+  // Its head as it was, its rows cut short; one bit of the rows another; one bit of the head another.
+  writeFileSync(path(b!), readFileSync(path(b!)).subarray(0, -10));
+  flip(c!, -20); flip(d!, 40);
+  writeFileSync(path(`${f!}.tmp`), 'half a file');
   store.say = () => 'yes';
-  t = await start({ writeUrl: store.url, dir });
+  t = await start({ writeUrl: store.url, dir, tellMs: 50 });
   await t.listen(join(dir, 's'));
-  await until(() => store.rows('app_logs').length === 2);
-  expect([store.text('app_logs'), files(dir, 'logs').filter((f) => f.endsWith('.tmp'))]).toEqual([['line 1', 'line 2'], []]);
+  await until(() => store.rows('app_logs').length === 2 && !files(dir, 'logs').length);
+  expect([store.text('app_logs'), t.status().lanes.logs.files]).toEqual([['line 4', 'line 5'], 0]);
   expect(t.status().lost_at.logs).not.toBeNull();
+  // Whose rows they were is known while the head is whole.
+  await until(() => store.rows('app_usage').some((r) => r.reason === 'damaged'), 'word of it');
+  expect(store.rows('app_usage').filter((r) => r.reason === 'damaged').map((r) => [r.app_id, r.rows])).toEqual([['app_2', 1]]);
 });
+
+test('a write that takes only a part is gone on with', async () => {
+  const got: number[] = [], parts = [new Uint8Array([1, 2, 3, 4, 5, 6, 7]), new Uint8Array(), new Uint8Array([8, 9])];
+  await writeAll({ write: async (b, at) => { const part = b.subarray(at, at + 3); got.push(...part); return { bytesWritten: part.length }; } }, parts);
+  expect(got).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  await expect(writeAll({ write: async () => ({ bytesWritten: 0 }) }, parts)).rejects.toThrow('took nothing');
+});
+
+test('a note is given on only when the store confirmed every row: an answer with a smaller number, or none, is asked again', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir }), notes: number[] = [], says: Say[] = ['one less', 'no number', 'one less'];
+  t.onStored('logs', (n) => { notes.push(n); });
+  store.say = (table) => (table === 'app_logs' && says.length ? says.shift()! : 'yes');
+  await accepting(t); await t.listen(join(dir, 's'));
+  await t.ship('logs', [line(0), line(1)], 1);
+  await until(() => says.length === 1);
+  expect([notes, files(dir, 'logs').length, t.status().lanes.logs.failing_since !== null]).toEqual([[], 1, true]);
+  await until(() => notes.length > 0);
+  expect([notes, store.text('app_logs'), new Set(store.tokens).size, t.status().bad_rows]).toEqual([[1], ['line 0', 'line 1'], 1, 0]);
+});
+
+test('a row the store cannot read is found among the others: they are stored once, its app is told, and its note is not given on', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 100, tellMs: 50 }), notes: number[] = [];
+  t.onStored('logs', (n) => { notes.push(n); });
+  store.unreadable = (r) => /^bad/.test(r.line);
+  await accepting(t); await t.listen(join(dir, 's'));
+  const many = (from: number, n: number, org: string) => Array.from({ length: n }, (_, i) => line(from + i, { org_id: org }));
+  await Promise.all([t.ship('logs', many(0, 400, 'org_1'), 1), t.ship('logs', [...many(400, 100, 'org_2'), line(0, { org_id: 'org_2', app_id: 'app_x', line: 'bad' }), ...many(500, 100, 'org_2')], 2), t.ship('logs', many(600, 300, 'org_3'), 3)]);
+  await until(() => t.status().lanes.logs.files === 0);
+  expect(store.text('app_logs').sort()).toEqual(many(0, 900, '').map((r) => r.line).sort());
+  expect([notes, t.status().bad_rows, t.status().lost_at.logs]).toEqual([[1, 3], 1, null]);
+  await until(() => store.rows('app_usage').some((r) => r.reason === 'unreadable'), 'word of it');
+  expect(store.rows('app_usage').filter((r) => r.reason === 'unreadable').map((r) => [r.org_id, r.app_id, r.rows])).toEqual([['org_2', 'app_x', 1]]);
+  // And the disk each org has a share of is as empty as it is.
+  expect(t.status().lanes.logs.bytes).toBe(0);
+  // More of them than are worth finding: the others are stored all the same, in a bounded number of inserts.
+  const before = store.asked;
+  await Promise.all([t.ship('logs', Array.from({ length: 5_000 }, (_, i) => line(i, { line: `bad ${i}` })), 4), t.ship('logs', many(1_000, 500, 'org_3'), 5)]);
+  await until(() => t.status().lanes.logs.files === 0);
+  expect(store.text('app_logs')).toHaveLength(1_400);
+  expect([notes.includes(4), t.status().bad_rows, t.status().lost_at.logs !== null, store.asked - before < 200]).toEqual([false, 5_001, true, true]);
+}, 15_000);
+
+test('of one message, the rows of an org that has its share of the disk are left out and told; the others\' are taken once, and it does not come again', async () => {
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 0, tellMs: 50, limits: { ...SPOOL, logs: { bytes: 400 * KiB, files: 100, full: 'refuse' } } });
+  store.say = (table) => (table === 'app_logs' ? 'down' : 'yes');
+  await accepting(t); await t.listen(socket);
+  while (await refusal(t.ship('logs', [line(0, { line: noise(20 * KiB) })])) === 'taken');
+  const used = t.dayLeft('logs', 'org_2', 'app_1').rows;
+  expect(await post(socket, 'blue', 'logs', [line(1), line(2, { org_id: 'org_2' }), line(3)])).toBe(1);
+  // Alone it is not sent back either: the rows of others wait behind it in the control plane.
+  expect(await post(socket, 'blue', 'logs', [line(4)])).toBe(0);
+  expect(used - t.dayLeft('logs', 'org_2', 'app_1').rows).toBe(1);
+  await until(() => store.rows('app_usage').filter((r) => r.reason === 'spool_full').reduce((n, r) => n + r.rows, 0) === 3, 'word of what was left out');
+  store.say = () => 'yes';
+  await until(() => store.rows('app_logs').some((r) => r.org_id === 'org_2'));
+  expect(store.rows('app_logs').filter((r) => r.org_id === 'org_2').map((r) => r.line)).toEqual(['line 2']);
+});
+
+test('calls at once: an org gets its share of the disk and one batch, and the free part of the disk stays free', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (x) => (x ? 'down' : 'yes');
+  const size = (d: string) => files(d, 'logs').reduce((n, f) => n + (statSync(join(d, 'spool/logs', f), { throwIfNoEntry: false })?.size ?? 0), 0);
+  const some = (org: string) => Array.from({ length: 48 }, (_, i) => line(i, { org_id: org, line: noise(64 * KiB) }));
+  let t = await start({ writeUrl: store.url, dir, limits: { ...SPOOL, logs: { bytes: 40 * MiB, files: 100, full: 'refuse' } } });
+  await accepting(t);
+  const said = await Promise.all(Array.from({ length: 14 }, () => refusal(t.ship('logs', some('org_1')))));
+  expect(new Set(said)).toEqual(new Set(['taken', 'org_full']));
+  // A batch is at most 8 MiB of rows, and random text shrinks to three quarters.
+  expect(size(dir)).toBeLessThanOrEqual(40 * MiB * ORG_SHARE + 6.5 * MiB);
+  await t.stop();
+  // 40 MiB more than must stay free, and nothing else writes.
+  const other = newDir();
+  t = await start({ writeUrl: store.url, dir: other, lingerMs: 0, free: async () => 5 * GiB + 40 * MiB - size(other) });
+  await accepting(t);
+  let last = ''; for (let i = 0; i < 30 && last !== 'spool_full'; i++) last = await refusal(t.ship('logs', some(`org_${i}`)));
+  expect([last, size(other) <= 40 * MiB, size(other) > 32 * MiB]).toEqual(['spool_full', true, true]);
+}, 30_000);
+
+test('memory is taken before rows are written out, and for notes and long characters too', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 200 });
+  await accepting(t);
+  const chars = '漢'.repeat(10_000), rows = [line(1, { line: chars })], bytes = Buffer.byteLength(JSON.stringify(rows[0]));
+  const ships = Array.from({ length: 20 }, (_, i) => t.ship('logs', rows, 'x'.repeat(15_000)));
+  await Bun.sleep(50);
+  expect(t.status().memory.reserved_bytes).toBeGreaterThanOrEqual(20 * (bytes + 15_000));
+  await Promise.all(ships);
+  expect(t.status().memory.reserved_bytes).toBe(0);
+  const free = t.reserve(62 * MiB)!;
+  let written = 0;
+  const text = { toJSON: () => { written++; return 'x'.repeat(100 * KiB); } } as any;
+  expect(await refusal(t.ship('logs', Array.from({ length: 100 }, (_, i) => line(i, { line: text }))))).toBe('memory');
+  expect(written).toBeLessThan(15);
+  free();
+  expect(t.status().memory.reserved_bytes).toBe(0);
+});
+
+test('what was left out holds back the mark of its minute until the store has it: in the books, in a batch and on the disk', async () => {
+  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t3000000\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 100, tellMs: 300, markMs: 5 });
+  await accepting(t); await t.listen(socket);
+  const minute = `${new Date(Date.now() - 120_000).toISOString().slice(0, 16)}:00Z`, marks = () => store.rows('stored_until').filter((r) => r.signal === 'usage').map((r) => Date.parse(r.until));
+  store.say = (table) => (table === 'app_usage' ? 'down' : 'yes');
+  expect(await post(socket, 'blue', 'requests', [{ ...count(7), minute }])).toBe(0);
+  const from = marks().length;
+  await until(() => files(dir, 'metrics').length > 0, 'its batch');
+  const inBooks = marks().length;
+  await until(() => marks().length > inBooks + 10);
+  expect(inBooks - from).toBeGreaterThan(10);
+  // The first may have been on its way.
+  expect(marks().slice(from + 1).filter((x) => x > Date.parse(minute))).toEqual([]);
+  store.say = () => 'yes';
+  await until(() => marks().at(-1)! > Date.parse(minute), 'its end');
+  // The minute it happened in, not the one it was told in.
+  expect(store.rows('app_usage').map((r) => [r.minute, r.signal, r.reason, r.rows])).toEqual([[minute, 'requests', 'app_day', 1]]);
+});
+
+test('a row holds back the mark while its batch is still open', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 400, markMs: 5 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  // A control plane that holds nothing says so all the time.
+  const beats = setInterval(() => void fetch('http://t/v1/status', { unix: join(dir, 's'), headers: { 'x-client': 'blue' } } as RequestInit).catch(() => {}), 10);
+  stopLater.push(() => clearInterval(beats));
+  const marks = () => store.rows('stored_until').filter((r) => r.signal === 'samples').map((r) => Date.parse(r.until));
+  await until(() => marks().length > 0);
+  await Bun.sleep(50);
+  const t0 = Date.now(), safe = t.ship('samples', [{ org_id: 'org_1', app_id: 'app_1', minute: '2026-12-27T00:00:00Z', sandbox_id: 's', release: 1 }]), from = marks().length;
+  await safe;
+  expect([marks().length - from > 10, Math.max(...marks()) <= t0 + 5]).toEqual([true, true]);
+  await until(() => marks().at(-1)! > t0 + 400);
+});
+
+/** What a crash at this moment would leave. */
+const crashed = (dir: string) => { const to = newDir(); for (const d of ['spool', 'state']) cpSync(join(dir, d), join(to, d), { recursive: true }); return to; };
+
+test('a crash between a batch and the next save of the books: what was left out counts once, what was taken stays taken, and the time is marked', async () => {
+  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t3000000\t1000\t0\n' }), dir = newDir();
+  store.say = (table) => (table ? 'down' : 'yes');
+  let t = await start({ writeUrl: store.url, dir, saveMs: 60_000, tellMs: 200 });
+  await accepting(t);
+  await Promise.all([t.ship('requests', [count(1), count(2)]), t.ship('spans', [span(), span()])]);
+  await until(() => files(dir, 'metrics').some((f) => f.endsWith('.seg')), 'the batch that tells it');
+  const again = crashed(dir);
+  store.say = () => 'yes';
+  t = await start({ writeUrl: store.url, dir: again, tellMs: 50 });
+  await accepting(t); await t.listen(join(again, 's'));
+  const day = () => store.rows('app_usage').filter((r) => r.reason === 'app_day');
+  await until(() => day().length > 1, 'the batch, and the books telling it again');
+  await Bun.sleep(200);
+  const told = day();
+  // Sent by both, and one row to a table that keeps one for each identity.
+  expect([told.length, new Set(told.map((r) => [r.org_id, r.app_id, r.minute, r.writer, r.flush, r.row].join())).size, told[0]!.rows]).toEqual([2, 1, 2]);
+  expect([t.dayLeft('spans', 'org_1', 'app_1').rows, t.status().lost_at.usage !== null, t.status().lost_at.requests]).toEqual([1_000_000 - 2, true, null]);
+  await t.stop();
+  // One that stopped in order left nothing out.
+  const calm = newDir();
+  t = await start({ writeUrl: store.url, dir: calm });
+  await accepting(t); await t.stop();
+  t = await start({ writeUrl: store.url, dir: calm });
+  expect(t.status().lost_at.usage).toBeNull();
+});
+
+test('a clock that goes back gives nobody a second day, not over a restart either', async () => {
+  let now = Date.parse('2026-12-27T00:05:00Z');
+  const path = join(newDir(), 'books.json'), books = () => new Books(path, 'box', () => now);
+  let b = books(); b.known = true;
+  const left = () => b.left('spans', 'org_1', 'app_1').rows;
+  for (let i = 0; i < 10; i++) b.take('spans', 'org_1', 'app_1', 100);
+  now -= 10 * 60_000;
+  expect(left()).toBe(1_000_000 - 10);
+  b.take('spans', 'org_1', 'app_1', 100);
+  await b.save();
+  b = books();
+  expect(left()).toBe(1_000_000 - 11);
+  now += 10 * 60_000;
+  expect(left()).toBe(1_000_000 - 11);
+  now += 86_400_000;
+  expect(left()).toBe(1_000_000);
+});
+
+test('a stop is over in its time, whatever hangs', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 0 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  await t.ship('requests', [count(1)]);
+  await t.stop();
+  const other = newDir();
+  let hangs = false;
+  const u = await start({ writeUrl: store.url, dir: other, lingerMs: 0, free: () => (hangs ? new Promise(() => {}) : Promise.resolve(100 * GiB)) });
+  await accepting(u); await u.listen(join(other, 's'));
+  hangs = true;
+  void u.ship('requests', [count(1)]).catch(() => {});
+  const t0 = Date.now();
+  await u.stop(400);
+  expect(Date.now() - t0).toBeLessThan(900);
+});
+
+test('a full spool is read a file at a time when the process starts', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (x) => (x ? 'down' : 'yes');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 0 });
+  await accepting(t);
+  // A head of 1 MiB, as large as notes can make it. 400 files of it, which are one on the disk: each is read by itself.
+  await Promise.all(Array.from({ length: 64 }, (_, i) => t.ship('logs', [line(i)], 'n'.repeat(16_000))));
+  const [one] = files(dir, 'logs').map((f) => join(dir, 'spool/logs', f)).sort((a, b) => statSync(b).size - statSync(a).size);
+  expect(statSync(one!).size).toBeGreaterThan(MiB * 0.9);
+  await t.stop();
+  for (let i = 0; i < 400; i++) linkSync(one!, join(dir, 'spool/logs', `${String(1_000 + i).padStart(14, '0')}-copy.seg`));
+  const code = `import { openTelemetry } from ${JSON.stringify(join(import.meta.dir, 'process.ts'))};
+const t = await openTelemetry({ writeUrl: ${JSON.stringify(store.url)}, dir: ${JSON.stringify(dir)} });
+console.log(JSON.stringify([t.status().lanes.logs.files, process.resourceUsage().maxRSS]));
+process.exit(0);`;
+  const p = Bun.spawn([process.execPath, '-e', code], { env: { PATH: process.env.PATH! }, stdout: 'pipe', stderr: 'ignore' });
+  const [found, rss] = JSON.parse(await new Response(p.stdout).text()) as [number, number];
+  console.log(`# ${found} files, ${Math.round(rss / 1024)} MiB at most`);
+  expect(found).toBeGreaterThanOrEqual(400);
+  // All heads at once are 400 MiB, and twice that as they are read. Without a limit on the machine the runtime is in no
+  // hurry to free what is read; under the unit's 512 MiB it is (evidence).
+  expect(rss * 1024).toBeLessThan(550 * MiB);
+}, 30_000);
 
 test('a route gets the bytes as they were sent, never more than its limit, and only while there is memory', async () => {
   const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir });
@@ -445,7 +675,7 @@ test('two processes never share a socket; one left behind by a crash is taken ov
 });
 
 test('up to when it is all stored: held back by what waits here, in a control plane, or in a store that is down', async () => {
-  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir, tellMs: 20 });
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir, tellMs: 20, markMs: 20 });
   await accepting(t); await t.listen(socket);
   const beat = (id: string, h: Record<string, string> = {}) => fetch('http://t/v1/status', { unix: socket, headers: { 'x-client': id, ...h } } as RequestInit).then((r) => r.json() as any);
   const at = (kind = 'requests') => Date.parse((t.status().stored_until as any)[kind] ?? '');
@@ -461,6 +691,16 @@ test('up to when it is all stored: held back by what waits here, in a control pl
   await until(() => at() === holds, 'the hold');
   await beat('green', { 'x-leaving': '1' }); await beat('blue');
   await until(() => at() >= t0);
+  // Handed over, a row still counts from when the control plane had it: while it is in a batch, and on the disk.
+  store.say = (table) => (table === 'app_requests' ? 'down' : 'yes');
+  const had = Date.now() - 8_000;
+  await post(socket, 'blue', 'requests', [count(1)], { 'x-holds-since': String(had) });
+  await beat('blue');
+  const n = store.rows('stored_until').length;
+  await until(() => store.rows('stored_until').length > n + 15);
+  expect([at(), at('samples') > had]).toEqual([had, true]);
+  store.say = () => 'yes';
+  await until(() => at() > t0);
   // The store takes the marks and not the rows: the signal stands still, the others go on.
   store.say = (table) => (table === 'app_requests' ? 'down' : 'yes');
   const before = Date.now();

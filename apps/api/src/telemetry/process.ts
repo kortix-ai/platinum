@@ -12,16 +12,16 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { gzip as gzipCb } from 'node:zlib';
+import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
-import { BATCH_BYTES, HURRY_MS, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, TELL_MS, TELL_STORED_EVERY } from './limits';
+import { BATCH_BYTES, HURRY_MS, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE } from './selfTest';
-import { type Count, type Head, Refused, type Segment, Spool } from './spool';
+import { type Count, type Head, type Reason, Refused, type Segment, Spool } from './spool';
 
-const gzip = promisify(gzipCb);
+const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 const KINDS = Object.keys(TABLES) as Kind[];
 const LANES = Object.keys(SPOOL) as Lane[];
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -31,6 +31,10 @@ const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const REFUSED_MAX = 5;
 /** Refusals that say the store has no room or time now, and nothing about the batch. */
 const BUSY = new Set([159, 160, 202, 203, 209, 210, 225, 241, 242, 252, 319, 394, 999]);
+/** An answer that is about the batch itself, whatever the state of the store. */
+const refusal = (e: unknown): e is StoreError => e instanceof StoreError && e.code !== null && !BUSY.has(e.code);
+/** Inserts spent on finding the rows of one batch that the store cannot read: enough for two among 50,000. */
+const TRIES = 64;
 const WARN_AFTER_FAILURES = 3, PAGE_AFTER_MS = 10 * 60_000;
 /** A control plane says every 15 s that it is there; unheard for this long it is gone, and what it held with it. */
 const CLIENT_GONE_MS = 60_000;
@@ -48,8 +52,9 @@ export type Options = {
   paceMs?: number;
   backoffMs?: number;
   saveMs?: number;
-  /** How often usage and the progress marks are written. */
+  /** How often usage is written, and the progress marks. */
   tellMs?: number;
+  markMs?: number;
   /** After how long a control plane that says nothing is gone. */
   goneMs?: number;
   free?: () => Promise<number>;
@@ -73,7 +78,11 @@ export type ProcessStatus = {
 
 export type Telemetry = Awaited<ReturnType<typeof openTelemetry>>;
 
-type Open = { parts: Buffer[]; bytes: number; rows: number; counts: Map<string, Count>; notes: unknown[]; noteBytes: number; since: number; waiters: { ok: () => void; no: (e: Error) => void }[]; release: (() => void)[]; timer: Timer; hurried: boolean };
+/** The rows of one call: safe as a whole, or given back as a whole. */
+type Part = { org: string; data: Buffer; rows: number; counts: Count[]; note: unknown; since: number; ok: () => void; no: (e: Refused) => void };
+type Open = { parts: Part[]; bytes: number; noteBytes: number; timer: Timer; hurried: boolean };
+/** `rows` of a batch's rows [from, to) the store could not read; when it is one, whose it is. */
+type Unread = { from: number; to: number; rows: number; one: { org: string; app: string; bytes: number; at: number } | null };
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
 const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
 
@@ -81,8 +90,8 @@ export async function openTelemetry(o: Options) {
   const stateDir = join(o.dir, 'state');
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // This box, for as long as its disk lives, and this process on it.
-  const boxFile = Bun.file(join(stateDir, 'box'));
-  const box = (await boxFile.exists() ? (await boxFile.text()).trim() : '') || crypto.randomUUID().slice(0, 12).replace('-', '');
+  const boxFile = Bun.file(join(stateDir, 'box')), known = await boxFile.exists() ? (await boxFile.text()).trim() : '';
+  const box = known || crypto.randomUUID().slice(0, 12).replace('-', '');
   await Bun.write(boxFile, box);
   const writer = `${box}.${crypto.randomUUID().slice(0, 8)}`;
   const upSince = Date.now();
@@ -97,127 +106,141 @@ export async function openTelemetry(o: Options) {
     if (news) try { writeFileSync(`${lostFile}.tmp`, JSON.stringify(lostAt), { mode: 0o600 }); renameSync(`${lostFile}.tmp`, lostFile); } catch { /* a full disk: it is still told to the store */ }
   }
 
-  let books!: Books;
+  const books = new Books(join(stateDir, 'books.json'), box);
+  // A process that did not stop in order may have left rows out and not written it down.
+  if (known && !books.whole) lost('usage');
   const spool = new Spool({
-    dir: join(o.dir, 'spool'), limits: o.limits, free: o.free,
-    dropped(head, kind, why) {
-      lost(kind);
-      droppedRows += head?.rows ?? 0;
-      for (const c of head?.counts ?? []) say(head!.kind, c.org, c.app, why, c.rows, c.bytes);
-      if (why === 'damaged') console.warn('[telemetry] a file of the spool could not be read and was deleted');
-    },
+    dir: join(o.dir, 'spool'), limits: o.limits, free: o.free, found: (s, head) => books.found(s, head), dropped: (head, lane, why) => gone(head, lane, why),
   });
-  books = new Books(join(stateDir, 'books.json'), box, LANES.flatMap((l) => spool.waiting(l)).flatMap((segment) => { const head = spool.head(segment); return head ? [{ segment, head }] : []; }));
+  await books.save().catch(() => {});
 
-  /** Tells the usage table; when it has no room for that, the signal is marked instead. */
-  const say = (kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number) => { if (!books.tell(kind, org, app, reason, rows, bytes)) lost(kind); };
+  /** Tells the usage table what was stored or left out, by a reader in this process too, for the minute of `at`; when it has no room for that, the signal is marked instead. */
+  function say(kind: Kind, org: string, app: string, reason: string, rows: number, bytes: number, at = Date.now()): void { if (!books.tell(kind, org, app, reason, rows, bytes, at)) lost(kind); }
+
+  /** A batch will not be stored. Each app is told, for when its rows were handed over; `head` null: nobody knows whose they were. */
+  function gone(head: Head | null, lane: Lane, why: 'spool_full' | 'damaged' | 'refused', rows = head?.rows ?? 0): void {
+    for (const k of head ? [head.kind] : KINDS.filter((x) => LANE[x] === lane)) lost(k);
+    droppedRows += rows;
+    for (const c of head?.counts ?? []) say(head!.kind, c.org, c.app, why, c.rows, c.bytes, head!.since);
+    if (why === 'damaged') console.warn(`[telemetry] a file of the ${lane} spool is not as it was written and was deleted`);
+  }
 
   // ── memory ───────────────────────────────────────────────────────────────────────────────────────────────────────
   let reserved = 0;
-  /** Takes `bytes` of the process's memory before they are filled. null: there is no room now, so wait or say no. */
-  function reserve(bytes: number): (() => void) | null {
-    if (reserved + bytes > MEMORY_BYTES) return null;
-    reserved += bytes;
-    let held = true;
-    return () => { if (held) { held = false; reserved -= bytes; } };
+  /** Some of the process's memory, as much as was last asked for. False: there is no room for that now, and it stays as it was. */
+  function room(): (bytes: number) => boolean {
+    let mine = 0;
+    return (bytes) => { if (bytes > mine && reserved - mine + bytes > MEMORY_BYTES) return false; reserved += bytes - mine; mine = bytes; return true; };
   }
+  /** Takes `bytes` of it before they are filled. null: there is no room now, so wait or say no. */
+  function reserve(bytes: number): (() => void) | null { const r = room(); return r(bytes) ? () => void r(0) : null; }
 
   // ── rows in ──────────────────────────────────────────────────────────────────────────────────────────────────────
   const open = new Map<Kind, Open>();
-  let shipped = 0, lastId = 0;
+  /** Calls whose rows are not on the disk yet, or what was left out of them not in the books. */
+  const under = new Set<{ since: number }>();
+  let shipped = 0, lastId = Number(books.upto.split('-')[0]);
 
   /**
    * Takes rows to be stored. Resolves once they are safe on this box's disk, with how many were taken: the rest were over
    * the day's limit of their app or org, and are counted. Rejects with Refused when none was taken because there is no
-   * room; the caller still has them. `note` is given to onStored once the store has these rows.
+   * room; the caller still has them. `note` is given to onStored once the store has every one of these rows. `since`:
+   * when the caller had the first of them, in ms.
    *
    * Rows of logs and spans in one call belong to one org, so that no org waits for another's room.
    */
-  async function ship<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown): Promise<number> {
+  async function ship<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, since?: number): Promise<number> {
     if (ending) throw new Refused('stopping');
-    return take(kind, rows, note);
+    const { taken, safe } = await take(kind, rows, note, { since });
+    await safe;
+    return taken;
   }
 
   const linger = (lane: Lane) => (ending ? 0 : (o.lingerMs ?? LINGER_MS) * (failing(lane) ? LINGER_DOWN : 1));
 
-  /** `own`: rows this process makes itself. They are bounded by how often it does (tell()), not by a day's allowance. */
-  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, own = false): Promise<number> {
+  /** Puts rows in a batch. `safe` settles when that is on the disk, or is not kept. `own`: rows this process makes itself.
+   *  They are bounded by how often it does (tell()), not by a day's allowance. */
+  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, { own = false, since = Date.now() } = {}): Promise<{ taken: number; safe: Promise<void> }> {
     if (!books.known) throw new Refused('starting');
     if (rows.length > SHIP_ROWS) throw new RangeError(`ship: at most ${SHIP_ROWS} rows at once`);
-    const noteBytes = note === undefined ? 0 : JSON.stringify(note).length;
+    const noteBytes = note === undefined ? 0 : Buffer.byteLength(JSON.stringify(note));
     if (noteBytes > NOTE_BYTES) throw new RangeError(`ship: a note is at most ${NOTE_BYTES} bytes`);
     const lane = LANE[kind], org = rows[0]?.org_id ?? '';
     if (lane !== 'metrics' && rows.some((r) => r.org_id !== org)) throw new TypeError(`ship: ${kind} of one org at a time`);
-    if (await spool.full(lane, org)) throw new Refused('spool_full');
 
-    const flush = ++shipped, lines: string[] = [], counts = new Map<string, Count>();
-    const stamped = kind === 'requests' || kind === 'usage';
-    let bytes = 0;
-    const undo = () => books.giveBack(kind, [...counts.values()]);
-    /** What is over the day's limits: told once the rest is safe, because a caller who is refused brings it all again. */
-    const over = new Map<string, [Kind, string, string, string, number, number]>();
-    const tellOver = () => { for (const x of over.values()) say(...x); };
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!;
-      if (!ID.test(r.org_id) || !ID.test(r.app_id)) { badRows++; lost(kind); continue; }
-      const line = JSON.stringify(stamped && !(r as any).writer ? { ...r, writer, flush, row: i } : r);
-      const size = Buffer.byteLength(line) + 1;
-      lines.push(line); bytes += size;
-      if (own) continue;
-      const limit = books.take(kind, r.org_id, r.app_id, size);
-      if (limit) {
-        lines.pop(); bytes -= size;
-        // What says that rows were left out is not left out itself: it is added up, and told as of the minute it is told.
-        const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: 1, bytes: size };
-        const at = `${r.org_id}\t${r.app_id}\t${u.signal}\t${u.reason}`, was = over.get(at);
-        if (was) { was[4] += u.rows; was[5] += u.bytes; } else over.set(at, [u.signal, r.org_id, r.app_id, u.reason, u.rows, u.bytes]);
-        continue;
+    const call = { since }, memory = room(), counts = new Map<string, Count>();
+    const done = () => { memory(0); under.delete(call); };
+    under.add(call);
+    try {
+      if (spool.orgFull(lane, org)) throw new Refused('org_full');
+      if (await spool.full(lane)) throw new Refused('spool_full');
+      const flush = ++shipped, lines: string[] = [];
+      const stamped = kind === 'requests' || kind === 'usage';
+      let bytes = 0;
+      /** What is over the day's limits: told once the rest is safe, because a caller who is refused brings it all again. */
+      const over = new Map<string, Parameters<typeof say>>();
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i]!;
+        if (!ID.test(r.org_id) || !ID.test(r.app_id)) { badRows++; lost(kind); continue; }
+        // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
+        if (!memory(bytes + noteBytes + MiB)) throw new Refused('memory');
+        const line = JSON.stringify(stamped && !(r as any).writer ? { ...r, writer, flush, row: i } : r);
+        const size = Buffer.byteLength(line) + 1;
+        const limit = own ? null : books.take(kind, r.org_id, r.app_id, size);
+        if (limit) {
+          // What says that rows were left out is not left out itself: it is added up, by the minute it is about.
+          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: 1, bytes: size };
+          const minute = Date.parse((r as RowOf['requests']).minute) || since;
+          const key = `${r.org_id}\t${r.app_id}\t${u.signal}\t${u.reason}\t${minute}`, was = over.get(key);
+          if (was) { was[4] += u.rows; was[5] += u.bytes; } else over.set(key, [u.signal, r.org_id, r.app_id, u.reason, u.rows, u.bytes, minute]);
+          continue;
+        }
+        lines.push(line); bytes += size;
+        if (own) continue;
+        const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
+        if (c) { c.rows++; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: 1, bytes: size });
+        if (bytes > SHIP_BYTES) throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`);
       }
-      const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
-      if (c) { c.rows++; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: 1, bytes: size });
-      if (bytes > SHIP_BYTES) { undo(); throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`); }
-    }
-    if (!lines.length && note === undefined) { tellOver(); return 0; }
-    const release = reserve(bytes);
-    if (!release) { undo(); throw new Refused('memory'); }
+      const tellOver = () => { for (const x of over.values()) say(...x); };
+      if (!lines.length && note === undefined) { tellOver(); done(); return { taken: 0, safe: Promise.resolve() }; }
+      if (!memory(bytes + noteBytes)) throw new Refused('memory');
 
-    if ((open.get(kind)?.bytes ?? 0) + bytes > BATCH_BYTES) close(kind);
-    let b = open.get(kind);
-    if (!b) {
-      b = { parts: [], bytes: 0, rows: 0, counts: new Map(), notes: [], noteBytes: 0, since: Date.now(), waiters: [], release: [], timer: setTimeout(() => close(kind), linger(lane)), hurried: false };
-      open.set(kind, b);
-    }
-    if (lines.length) b.parts.push(Buffer.from(`${lines.join('\n')}\n`));
-    b.bytes += bytes; b.rows += lines.length; b.noteBytes += noteBytes; b.release.push(release);
-    if (note !== undefined) b.notes.push(note);
-    for (const [k, c] of counts) { const t = b.counts.get(k); if (t) { t.rows += c.rows; t.bytes += c.bytes; } else b.counts.set(k, { ...c }); }
-    const safe = new Promise<void>((ok, no) => b.waiters.push({ ok, no }));
-    if (b.bytes >= BATCH_BYTES || b.noteBytes >= MiB) close(kind);
-    await safe;
-    tellOver();
-    return lines.length;
+      if ((open.get(kind)?.bytes ?? 0) + bytes > BATCH_BYTES) close(kind);
+      let b = open.get(kind);
+      if (!b) open.set(kind, b = { parts: [], bytes: 0, noteBytes: 0, timer: setTimeout(() => close(kind), linger(lane)), hurried: false });
+      b.bytes += bytes; b.noteBytes += noteBytes;
+      const data = Buffer.from(lines.length ? `${lines.join('\n')}\n` : ''), { parts } = b;
+      const safe = new Promise<void>((ok, no) => parts.push({ org, data, rows: lines.length, counts: [...counts.values()], note, since, ok, no })).then(tellOver).finally(done);
+      if (b.bytes >= BATCH_BYTES || b.noteBytes >= MiB) close(kind);
+      return { taken: lines.length, safe };
+    } catch (e) { books.giveBack(kind, [...counts.values()]); done(); throw e; }
   }
 
   let writing: Promise<unknown> = Promise.resolve();
-  const inWriting = new Map<Open, Kind>();
   /** Ends a batch. One is packed and written at a time. */
   function close(kind: Kind): void {
     const b = open.get(kind);
     if (!b) return;
-    open.delete(kind); clearTimeout(b.timer); inWriting.set(b, kind);
+    open.delete(kind); clearTimeout(b.timer);
     writing = writing.then(async () => {
-      const counts = [...b.counts.values()];
+      const lane = LANE[kind], parts: Part[] = [], refuse = (p: Part, why: Reason) => { books.giveBack(kind, p.counts); p.no(new Refused(why)); };
+      for (const p of b.parts) if (spool.orgFull(lane, p.org)) refuse(p, 'org_full'); else parts.push(p);
+      if (!parts.length) return;
       try {
         const ms = lastId = Math.max(lastId + 1, Date.now()), id = `${String(ms).padStart(14, '0')}-${writer.slice(-8)}`;
-        const head: Head = { kind, token: `${box}-${id}`, since: b.since, rows: b.rows, counts, notes: b.notes };
-        await spool.add(id, head, b.rows ? await gzip(Buffer.concat(b.parts), { level: 3 }) : new Uint8Array());
+        const counts = new Map<string, Count>(), head: Head = { kind, token: `${box}-${id}`, since: ms, rows: 0, counts: [], notes: [] };
+        for (const p of parts) {
+          head.since = Math.min(head.since, p.since);
+          if (p.note !== undefined) head.notes.push({ note: p.note, from: head.rows, to: head.rows + p.rows });
+          head.rows += p.rows;
+          for (const c of p.counts) { const key = `${c.org}\t${c.app}`, t = counts.get(key); if (t) { t.rows += c.rows; t.bytes += c.bytes; } else counts.set(key, { ...c }); }
+        }
+        head.counts = [...counts.values()];
+        await spool.add(id, head, head.rows ? await gzip(Buffer.concat(parts.map((p) => p.data)), { level: 3 }) : new Uint8Array());
         books.written(id);
-        for (const w of b.waiters) w.ok();
-        wake(LANE[kind]);
-      } catch (e: any) {
-        books.giveBack(kind, counts);
-        for (const w of b.waiters) w.no(e instanceof Refused ? e : new Refused('disk'));
-      } finally { inWriting.delete(b); for (const r of b.release) r(); }
+        for (const p of parts) p.ok();
+        wake(lane);
+      } catch (e) { for (const p of parts) refuse(p, e instanceof Refused ? e.reason : 'disk'); }
     });
   }
 
@@ -232,8 +255,9 @@ export async function openTelemetry(o: Options) {
 
   // ── rows out ─────────────────────────────────────────────────────────────────────────────────────────────────────
   const listeners = new Map<Kind, ((note: any) => unknown)[]>();
-  /** Calls `f` with the note of every batch of this kind once the store has it: at least once each, also for batches
-   *  written before a restart. A batch whose `f` throws is sent again. Register before listen(). */
+  /** Calls `f` with the note of every ship() of this kind once the store has confirmed every row of it: at least once each,
+   *  also for batches written before a restart. Never for one with a row the store could not read, or one that was dropped.
+   *  A batch whose `f` throws is sent again. Register before listen(). */
   function onStored(kind: Kind, f: (note: any) => unknown): void { listeners.set(kind, [...listeners.get(kind) ?? [], f]); }
 
   type Out = { failures: number; since: number; error: string | null; said: 'nothing' | 'warning' | 'error'; idle: (() => void) | null; waits: (() => void) | null };
@@ -246,25 +270,62 @@ export async function openTelemetry(o: Options) {
     out[l][how] = end;
   });
 
+  /** Stores `rows` rows, once however often they are tried under one token. Returns how many of them could not be read:
+   *  none, unless `pass` lets the store pass over them. Throws as well when it does not confirm the others. */
+  async function put(kind: Kind, token: string, rows: number, body: Bun.BodyInit, o_: { gzip?: boolean; bytes: number; pass?: boolean }): Promise<number> {
+    const took = await insert(o.writeUrl, `INSERT INTO ${TABLES[kind]} FORMAT JSONEachRow`, {
+      // The wait allows for a slow line: 1 MiB a second.
+      body, gzip: o_.gzip, timeoutMs: 10_000 + Math.ceil(o_.bytes / 1024),
+      settings: {
+        insert_deduplication_token: token, async_insert: 0, date_time_input_format: 'best_effort', input_format_skip_unknown_fields: 1,
+        input_format_allow_errors_num: o_.pass ? rows : 0, input_format_json_throw_on_bad_escape_sequence: 0,
+      },
+    });
+    if (took === null || (took < rows && !o_.pass)) throw new StoreError(`the telemetry store confirmed ${took ?? 'no number'} of ${rows} rows`, null);
+    return Math.max(0, rows - took);
+  }
+
+  /** Stores a batch the store refused, but for the rows it cannot read: they are other orgs' rows. It finds them by halving.
+   *  Past TRIES what is left goes at once, and only how many of it could not be read is known. */
+  async function halve(s: Segment, token: string): Promise<Unread[]> {
+    const release = reserve(2 * SHIP_BYTES);
+    if (!release) throw new StoreError('there is no memory now to find the rows the telemetry store cannot read', null);
+    try {
+      const lines = (await gunzip(new Uint8Array(await spool.body(s).arrayBuffer()))).toString().split('\n'), unread: Unread[] = [];
+      let tries = TRIES;
+      const half = async (from: number, to: number): Promise<void> => {
+        const last = to - from === 1 || tries-- <= 0, body = lines.slice(from, to).join('\n');
+        try {
+          const rows = await put(s.kind, `${token}-${from}-${to}`, to - from, body, { bytes: body.length, pass: last });
+          if (!rows) return;
+          const r = to - from === 1 ? JSON.parse(body) : null;
+          unread.push({ from, to, rows, one: r && { org: r.org_id, app: r.app_id, bytes: Buffer.byteLength(body) + 1, at: Date.parse(r.minute) || s.since } });
+        } catch (e) {
+          if (last || !refusal(e)) throw e;
+          const mid = (from + to) >> 1;
+          await half(from, mid); await half(mid, to);
+        }
+      };
+      await half(0, s.rows);
+      return unread;
+    } finally { release(); }
+  }
+
   async function store(s: Segment): Promise<void> {
     const head = spool.head(s);
-    if (!head) { await spool.remove(s); lost(s.kind); droppedRows += s.rows; return; }
-    let took: number | null = head.rows;
-    if (head.rows) {
-      took = await insert(o.writeUrl, `INSERT INTO ${TABLES[s.kind]} FORMAT JSONEachRow`, {
-        // Read from the disk as it is sent. The wait allows for a slow line: 1 MiB a second.
-        body: spool.body(s), gzip: true, timeoutMs: 10_000 + Math.ceil(s.bytes / 1024),
-        settings: {
-          insert_deduplication_token: head.token, async_insert: 0, date_time_input_format: 'best_effort', input_format_skip_unknown_fields: 1,
-          // One row nobody can read must not take the others of its batch with it: they are other orgs' rows.
-          input_format_allow_errors_num: head.rows, input_format_json_throw_on_bad_escape_sequence: 0,
-        },
-      });
+    if (!head || !await spool.whole(s, head)) { gone(head, s.lane, 'damaged', s.rows); await spool.remove(s, head); return; }
+    let unread: Unread[] = [];
+    // Read from the disk as it is sent.
+    if (head.rows) try { await put(s.kind, head.token, head.rows, spool.body(s), { gzip: true, bytes: s.bytes }); } catch (e) { if (!refusal(e)) throw e; unread = await halve(s, head.token); }
+    for (const { note, from, to } of head.notes) if (!unread.some((u) => u.from < to && from < u.to)) for (const f of listeners.get(s.kind) ?? []) await f(note);
+    // What is left out is told before the file goes, what is stored after it: so a crash in between never tells too much.
+    for (const { rows, one } of unread) { badRows += rows; if (one) say(s.kind, one.org, one.app, 'unreadable', 1, one.bytes, one.at); else lost(s.kind); }
+    if (unread.length) console.warn(`[telemetry] the store could not read ${unread.reduce((n, u) => n + u.rows, 0)} of ${head.rows} ${s.kind} rows`);
+    await spool.remove(s, head);
+    for (const c of head.counts) {
+      const not = unread.flatMap(({ one }) => (one?.org === c.org && one.app === c.app ? [one.bytes] : []));
+      say(s.kind, c.org, c.app, 'stored', c.rows - not.length, c.bytes - not.reduce((a, b) => a + b, 0));
     }
-    for (const f of listeners.get(s.kind) ?? []) for (const note of head.notes) await f(note);
-    if (took !== null && took < head.rows) { badRows += head.rows - took; lost(s.kind); console.warn(`[telemetry] the store could not read ${head.rows - took} of ${head.rows} ${s.kind} rows`); }
-    for (const c of head.counts) say(s.kind, c.org, c.app, 'stored', c.rows, c.bytes);
-    await spool.remove(s);
   }
 
   let nextInsert = 0;
@@ -273,7 +334,7 @@ export async function openTelemetry(o: Options) {
     while (!stopping) {
       const list = spool.waiting(lane), s = list.find((x) => x.refused < REFUSED_MAX) ?? list[0];
       if (!s) { await pause(lane, 'idle', 60_000); continue; }
-      const now = Date.now(), at = Math.max(now, nextInsert);
+      const now = performance.now(), at = Math.max(now, nextInsert);
       nextInsert = at + (o.paceMs ?? 250);
       if (at > now) await Bun.sleep(at - now);
       if (stopping) return;
@@ -286,7 +347,7 @@ export async function openTelemetry(o: Options) {
       } catch (e: any) {
         s.sending = false;
         const why = e instanceof StoreError ? e.message : `what waits for it here failed (${e?.name ?? 'error'})`;
-        if (e instanceof StoreError && (e.code === null || BUSY.has(e.code))) s.last = false;
+        if (e instanceof StoreError && !refusal(e)) s.last = false;
         else if (++s.refused >= REFUSED_MAX && s.last) { await giveUp(s, why); continue; }
         me.failures++; me.since ||= Date.now(); me.error = why;
         report(lane);
@@ -297,9 +358,8 @@ export async function openTelemetry(o: Options) {
 
   async function giveUp(s: Segment, why: string): Promise<void> {
     const h = spool.head(s);
-    await spool.remove(s);
-    lost(s.kind); droppedRows += s.rows;
-    for (const c of h?.counts ?? []) say(s.kind, c.org, c.app, 'refused', c.rows, c.bytes);
+    gone(h, s.lane, 'refused', s.rows);
+    await spool.remove(s, h);
     capabilityLost('telemetry.batch', `one batch of ${s.kind} failed ${REFUSED_MAX} times, and again after another was stored; its ${s.rows} rows were dropped and counted. ${why}.`, {}, 'warning');
   }
 
@@ -316,8 +376,9 @@ export async function openTelemetry(o: Options) {
   /** Answers client.ts handOver(name, bytes). The bytes come as they were sent and are at most `maxBytes`; their memory
    *  is reserved before they are read. An object is answered as JSON. Register before listen(). */
   function route(name: string, maxBytes: number, f: Handler): void { routes.set(name, { maxBytes, f }); }
-  /** The control planes that may hold rows: when each was last heard, and since when it holds some. 0: it never said. */
-  const clients = new Map<string, { at: number; holds: number }>();
+  /** The control planes that may hold rows: when each was last heard (performance.now()), and since when it holds some (ms;
+   *  0: it never said). */
+  const clients = new Map<string, { heard: number; holds: number }>();
   /** Each has a file here from its start until it leaves with nothing in hand (client.ts), so that none goes unseen, not
    *  even one that ends while this process is down too. What is in the file: the kinds it could not hand over. */
   const clientDir = join(stateDir, 'clients');
@@ -328,18 +389,18 @@ export async function openTelemetry(o: Options) {
       if (kinds) {
         for (const k of KINDS) if (kinds.split(',').includes(k)) lost(k, statSync(path).mtimeMs);
         rmSync(path, { force: true }); clients.delete(id);
-      } else if (!clients.has(id)) clients.set(id, { at: Date.now(), holds: 0 });
+      } else if (!clients.has(id)) clients.set(id, { heard: performance.now(), holds: 0 });
     }
-    for (const [id, c] of clients) if (Date.now() - c.at > (o.goneMs ?? CLIENT_GONE_MS)) { lost(null); rmSync(join(clientDir, id), { force: true }); clients.delete(id); }
+    for (const [id, c] of clients) if (performance.now() - c.heard > (o.goneMs ?? CLIENT_GONE_MS)) { lost(null); rmSync(join(clientDir, id), { force: true }); clients.delete(id); }
   }
 
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url), said = (status: number, error: string) => Response.json({ error }, { status });
-    const client = req.headers.get('x-client') ?? '';
+    const client = req.headers.get('x-client') ?? '', holds = Number(req.headers.get('x-holds-since')) || Date.now();
     if (/^[\w-]{1,64}$/.test(client)) {
       for (const k of (req.headers.get('x-lost') ?? '').split(',')) if (KINDS.includes(k as Kind)) lost(k as Kind);
       if (req.headers.has('x-leaving')) { clients.delete(client); rmSync(join(clientDir, client), { force: true }); }
-      else clients.set(client, { at: Date.now(), holds: Number(req.headers.get('x-holds-since')) || Date.now() });
+      else clients.set(client, { heard: performance.now(), holds });
     }
     if (url.pathname === '/v1/status') return Response.json(status());
     const [, v, what, name = ''] = url.pathname.split('/');
@@ -358,8 +419,14 @@ export async function openTelemetry(o: Options) {
       try { rows = new TextDecoder().decode(bytes).split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return said(400, 'not_rows'); }
       // Logs and spans of several orgs go one org at a time.
       const byOrg = LANE[kind] === 'metrics' ? [rows] : [...Map.groupBy(rows, (x) => x.org_id).values()];
-      const taken = await Promise.all(byOrg.map((x) => ship(kind, x)));
-      return Response.json({ accepted: taken.reduce((a, b) => a + b, 0) });
+      const answers = await Promise.allSettled(byOrg.map((x) => ship(kind, x, undefined, holds)));
+      const no = answers.flatMap((a, i) => (a.status === 'rejected' ? [{ e: a.reason, rows: byOrg[i]! }] : []));
+      for (const { e } of no) if (!(e instanceof Refused)) throw e;
+      // The message comes again as it is, or not at all. Not once some of it is safe, or it would be stored and counted
+      // twice; and not for an org that has its share, or it would hold up the others. What is refused then is left out.
+      if (no.length && no.length === byOrg.length && no.some(({ e }) => e.reason !== 'org_full')) throw no[0]!.e;
+      for (const x of no) for (const r of x.rows) { droppedRows++; say(kind, r.org_id, r.app_id, 'spool_full', 1, Buffer.byteLength(JSON.stringify(r)) + 1, holds); }
+      return Response.json({ accepted: answers.reduce((n, a) => n + (a.status === 'fulfilled' ? a.value : 0), 0) });
     } catch (e: any) {
       if (e instanceof Refused) return said(503, e.reason);
       if (e instanceof RangeError || e instanceof TypeError) return said(400, 'not_rows');
@@ -369,15 +436,16 @@ export async function openTelemetry(o: Options) {
   }
 
   // ── what is kept and said on a clock ─────────────────────────────────────────────────────────────────────────────
-  /** Up to when everything given to this box is stored: now, unless something older still waits here or in a control plane. */
+  /** Up to when everything given to this box is stored, and what was left out of it told: now, unless something older still
+   *  waits here or in a control plane. What was left out of any signal is told in the usage table, so it holds back
+   *  `usage`, and with it every signal (store.ts storedUntil). */
   function storedUntil(kind: Kind): number {
-    let t = Date.now();
     if (!clients.size) return 0;
-    for (const c of clients.values()) t = Math.min(t, c.holds, c.at);
-    const s = spool.waiting(LANE[kind]).find((x) => x.kind === kind), b = open.get(kind);
-    if (s) t = Math.min(t, s.since);
-    if (b) t = Math.min(t, b.since);
-    for (const [w, k] of inWriting) if (k === kind) t = Math.min(t, w.since);
+    const now = Date.now();
+    let t = kind === 'usage' ? Math.min(now, books.oldest()) : now;
+    for (const c of clients.values()) t = Math.min(t, c.holds, now - (performance.now() - c.heard));
+    for (const c of under) t = Math.min(t, c.since);
+    for (const s of spool.waiting(LANE[kind])) if (s.kind === kind) t = Math.min(t, s.since);
     return t;
   }
 
@@ -395,13 +463,20 @@ export async function openTelemetry(o: Options) {
     for (const m of marks) told[m.signal] = m.until;
   }
 
-  let rounds = 0;
-  async function tell(): Promise<void> {
+  let rounds = 0, told_: Promise<void> = Promise.resolve();
+  /** One round after the other, also when the process stops during one. */
+  const tell = () => (told_ = told_.catch(() => {}).then(tellOnce));
+  async function tellOnce(): Promise<void> {
     if (!books.known) return;
-    const rows = books.drain(ending || ++rounds % TELL_STORED_EVERY === 0);
-    for (let i = 0; i < rows.length; i += SHIP_ROWS) {
-      const part = rows.slice(i, i + SHIP_ROWS);
-      try { await take('usage', part, undefined, true); } catch { for (const r of part) say(r.signal, r.org_id, r.app_id, r.reason, r.rows, r.bytes); }
+    const rows = books.seal(ending || ++rounds % TELL_STORED_EVERY === 0, writer, ++shipped);
+    if (!rows.length) return;
+    // Their identity is on the disk before they are, so a crash after that sends the same rows again, not others.
+    await books.save();
+    while (rows.length) {
+      const part = rows.slice(0, SHIP_ROWS);
+      // Refused: they stay on their way, for the next round.
+      await (await take('usage', part, undefined, { own: true, since: Math.min(Date.now(), books.oldest()) })).safe;
+      books.told(part.length);
     }
   }
 
@@ -425,8 +500,8 @@ export async function openTelemetry(o: Options) {
   every(5 * 60_000, others);
   every(5_000, async function firstUse() { if (!books.known) await others(); });
   every(o.saveMs ?? 5_000, async function save() { await books.save(); });
-  every(o.tellMs ?? TELL_MS, tell);
-  every(Math.min(o.tellMs ?? 15_000, 15_000), mark);
+  every(o.tellMs ?? TELL_MS, async function usage() { await tell(); });
+  every(o.markMs ?? 15_000, mark);
 
   let server: { stop(force?: boolean): Promise<void> | void } | null = null;
   let lanes: Promise<unknown> = Promise.resolve();
@@ -444,20 +519,28 @@ export async function openTelemetry(o: Options) {
     });
   }
 
-  /** Everything handed over is on the disk and in the books when this resolves. What waits is sent by the next process. */
-  async function stop(): Promise<void> {
+  /** Everything handed over is on the disk and in the books when this resolves; or `ms` are over, and nobody was told that
+   *  what is missing there is safe. What waits is sent by the next process. */
+  async function stop(ms = STOP_MS): Promise<void> {
     if (ending) return;
     ending = true;
     for (const t of timers) clearInterval(t);
-    for (const k of KINDS) close(k);
-    await tell().catch(() => {});
-    while (open.size || inWriting.size) { for (const k of KINDS) close(k); await writing; }
+    const inOrder = async () => {
+      for (const k of KINDS) close(k);
+      await tell().catch(() => {});
+      while (under.size) { for (const k of KINDS) close(k); await Bun.sleep(5); }
+      stopping = true;
+      for (const l of LANES) { out[l].idle?.(); out[l].waits?.(); }
+      // A store that is slow to answer is not waited for: the batch goes again, under the same token.
+      await Promise.race([lanes, Bun.sleep(ms / 2)]);
+      await books.save(true);
+      return true;
+    };
+    const done = await Promise.race([inOrder().catch(() => false), Bun.sleep(ms).then(() => false)]);
+    if (!done) console.warn('[telemetry] this process did not stop in order; the time is marked as not whole when it is back');
     stopping = true;
-    for (const l of LANES) { out[l].idle?.(); out[l].waits?.(); }
-    await Promise.race([lanes, Bun.sleep(5_000)]);
-    await server?.stop(true);
-    await books.save().catch(() => {});
+    await Promise.race([server?.stop(true), Bun.sleep(500)]);
   }
 
-  return { ship, hurry, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, hurry, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }
