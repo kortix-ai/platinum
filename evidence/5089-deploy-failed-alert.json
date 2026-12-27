@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "deploy-failed-alert",
  "pr": 5089,
- "commit": "9eac56505a34b5462fcfd3ad609927d15c723dc7",
+ "commit": "d32ce1a3d82109749b80469d5261568fbb4a2c75",
  "claim": "A deploy of an image that does not exist got one alert that names the release and why, 4.1 s after it failed, and the alert ended once a good release was live.",
  "metrics": [
   {
@@ -11,7 +11,7 @@
    "after": 4.1,
    "n": 1,
    "where": "local",
-   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy, metric alert_after_s; run 20261226T233923-2ba17e on a single-server install with real VMs. No before: there was no alert"
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy, metric alert_after_s; run 20261227T011014-cbdbe9 on a single-server install with real VMs. No before: there was no alert"
   },
   {
    "name": "alerts for one failed release, 65 s and one good release later",
@@ -38,15 +38,15 @@
    "command": "cd apps/api && bun test src/apps/alerts.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "the 3 tests of a failed deploy find no alert on the parent commit, whose evaluator has no such kind"
+   "without_change": "on this branch's source as it was before the review fixes \"two that failed between two looks are both told of\" and \"those not to be told of never keep another waiting\" (600 silenced apps) fail"
   }
  ],
  "eval": [
   {
    "kind": "giga",
-   "commit": "9eac56505a34b5462fcfd3ad609927d15c723dc7",
+   "commit": "d32ce1a3d82109749b80469d5261568fbb4a2c75",
    "result": "pass",
-   "detail": "apps.alert_deploy_failed passed in 199.8 s against a single-server install of this commit with real VMs (run 20261226T233923-2ba17e).",
+   "detail": "apps.alert_deploy_failed passed in 171.9 s against a single-server install of this commit with real VMs (run 20261227T011014-cbdbe9).",
    "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy"
   }
  ],
