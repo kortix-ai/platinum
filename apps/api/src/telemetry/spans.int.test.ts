@@ -1,6 +1,9 @@
 // The table of spans, asked of a real ClickHouse the two ways it is read.
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { SDK_BATCHES, SENT_AT } from '../apps/otlp.fixture';
+import { readTraces, unpack } from '../apps/otlp';
 import type { SpanRow } from './rows';
+import { spanRows } from './spans';
 import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 
 let store: TestStore;
@@ -34,4 +37,15 @@ storeTest('a trace is found by its id without reading the app\'s other spans', a
   const list = await store.owner(`EXPLAIN indexes = 1 SELECT count() FROM app_spans WHERE org_id = 'org_b' AND app_id = 'app_big' AND entry = true AND started > now() - 3600`);
   const [entries, all] = /PrimaryKey[\s\S]*?Granules: (\d+)\/(\d+)/.exec(list)!.slice(1).map(Number) as [number, number];
   expect(entries).toBeLessThan(all / 4);
+});
+storeTest('what stock SDKs send is stored as it was read', async () => {
+  const from = { orgId: 'org_c', appId: 'app_1', sandboxId: 'sbx_1', release: 3, secrets: [] };
+  let sent = 0;
+  for (const name of ['node', 'nodeJson', 'python', 'go'] as const) {
+    const { spans } = await readTraces(await unpack(Buffer.from(SDK_BATCHES[name], 'base64')), name === 'nodeJson' ? 'json' : 'protobuf', SENT_AT);
+    await store.insert('spans', await spanRows({ ...from, appId: name }, spans));
+    sent += spans.length;
+  }
+  expect((await store.rows(`SELECT count() AS n FROM app_spans FINAL WHERE org_id = 'org_c'`))[0].n).toBe(sent);
+  expect((await store.rows(`SELECT route, status, toUnixTimestamp64Micro(started) AS at FROM app_spans FINAL WHERE org_id = 'org_c' AND app_id = 'go' AND entry = true`))[0]).toMatchObject({ route: 'POST /pay', status: 502 });
 });

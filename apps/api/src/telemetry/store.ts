@@ -16,7 +16,7 @@ import { type ClientStatus, processStatus } from './client';
 import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
 import { QUERIES, type Query, type QueryName } from './queries';
 import type { Kind } from './rows';
-import { MY_POLICIES, ONE_ORG, STORED_TABLE, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
+import { MY_POLICIES, ONE_ORG, STORED_TABLE, STORE_ORG, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
 
 /** No answer to be had now: no store, a store that is down or slow, or one that failed its self-test. */
 export class TelemetryUnavailable extends Error {
@@ -37,6 +37,8 @@ export class TooMany extends Error {
 
 const PER_ORG = 2;
 const PER_PROCESS = 8;
+/** Of those, the last ones are only for an org that has none running: a few busy ones do not keep the others out. */
+const FOR_OTHERS = 2;
 /** A thousand lines, and one more that says there is a next page. */
 export const MAX_ROWS = 1_001;
 /** Of the answer as it arrives (http.ts); the store stops at the same number of its own bytes, which are fewer. */
@@ -163,7 +165,7 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
   o.signal?.throwIfAborted();
   const q: Query = QUERIES[name];
   const mine = running.get(orgId) ?? 0;
-  if (mine >= PER_ORG || runningAll >= PER_PROCESS) throw new TooMany();
+  if (mine >= PER_ORG || runningAll >= PER_PROCESS - (mine && FOR_OTHERS)) throw new TooMany();
   running.set(orgId, mine + 1); runningAll++;
   try {
     const { schema, tables } = await proven();
@@ -229,7 +231,7 @@ export async function storedUntil(kind: Kind): Promise<StoredUntil | null> {
 
 async function askMarks(url: string): Promise<Map<string, StoredUntil>> {
   const ms = (c: string) => `toUnixTimestamp64Milli(${c})`;
-  const text = await statement(url, `SELECT signal, ${ms('until')}, ${ms('lost_at')}, ${ms('at')}, ${ms('now64(3)')} FROM ${STORED_TABLE} FINAL FORMAT TSVRaw`, { settings: { readonly: 1, max_execution_time: STORE_SECONDS }, timeoutMs: WAIT_MS });
+  const text = await statement(url, `SELECT signal, ${ms('until')}, ${ms('lost_at')}, ${ms('at')}, ${ms('now64(3)')} FROM ${STORED_TABLE} FINAL FORMAT TSVRaw`, { settings: { SQL_org_id: STORE_ORG, readonly: 1, max_execution_time: STORE_SECONDS }, timeoutMs: WAIT_MS });
   const all = new Map<string, { until: number; lost: number }>();
   for (const l of text.split('\n').filter(Boolean)) {
     const [signal, ...rest] = l.split('\t'), [until, lost, at, now] = rest.map(Number) as [number, number, number, number];
