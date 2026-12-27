@@ -17,14 +17,15 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>((go, no) =>
   signal.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); }, { once: true });
 });
 
-/** One read, in its turn. An API that is busy or down is asked again, TRIES times in all; `onWait` hears why. */
-export async function readPatiently(api: any, path: string, signal: AbortSignal, onWait?: (p: Problem, n: number) => void): Promise<any> {
+/** One read, in its turn. A store that is down is asked again, TRIES times in all, and `onWait` hears why. A busy one
+ *  the page's queue has asked often enough by itself. */
+export async function readPatiently(api: any, path: string, signal: AbortSignal, onWait?: (p: Problem) => void): Promise<any> {
   for (let n = 1; ; n++) {
     while (document.hidden) await pause(1000, signal);
     try { return await readSaved(api, path, signal); } catch (e) {
       const p = problemOf(e);
-      if (signal.aborted || n >= TRIES || (p.kind !== 'busy' && p.kind !== 'down')) throw e;
-      onWait?.(p, n);
+      if (signal.aborted || n >= TRIES || p.kind !== 'down') throw e;
+      onWait?.(p);
       await pause(backOff(n, p.again!), signal);
     }
   }
@@ -53,9 +54,8 @@ export function useTraces(app: string, q: TracesQuery) {
   useEffect(() => {
     const mine = (reads.current = new AbortController()), { signal } = mine;
     first.current = true;
-    const read = async (f: TracesQuery['filter'], now: number) => tracePage(await readPatiently(api, tracesPath(app, f, { span: q.span, range: q.range, now }), signal, (problem, n) => {
-      // An organization has two searches at a time, and one that was just left can still be running.
-      if (n > 2 && first.current) setS((v) => ({ key, page: v.key === key ? v.page : undefined, problem, waiting: true, asking: false, further: false }));
+    const read = async (f: TracesQuery['filter'], now: number) => tracePage(await readPatiently(api, tracesPath(app, f, { span: q.span, range: q.range, now }), signal, (problem) => {
+      if (first.current) setS((v) => ({ key, page: v.key === key ? v.page : undefined, problem, waiting: true, asking: false, further: false }));
     })) ?? undefined;
     (async () => {
       try {

@@ -104,7 +104,7 @@ export const logLine = (l: any): LogLine => ({
 /** A time over a daily limit; `until` is null while it goes on. */
 export type Stretch = { since: number; until: number | null };
 /** An API says one, or a list of them; `of` reads what each left out. */
-const stretches = <T>(raw: any, now: number, of: (c: any) => T): Array<Stretch & T> => [raw ?? []].flat().flatMap((c: any) => {
+export const stretches = <T>(raw: any, now: number, of: (c: any) => T): Array<Stretch & T> => [raw ?? []].flat().flatMap((c: any) => {
   const since = ms(c?.since), until = ms(c?.until);
   return since == null ? [] : [{ since, until: until != null && until < now ? until : null, ...of(c) }];
 });

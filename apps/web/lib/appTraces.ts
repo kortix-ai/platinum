@@ -1,7 +1,7 @@
 // The logic of an app's traced requests: what the page asks the API and how it reads the answers. No React, no fetch
 // (test/app-traces.test.tsx). The page is app/dashboard/_apps/trace-*.tsx; time, reading and failures are appObserve.ts's.
 
-import { RANGES, type Range, type Span } from './appObserve';
+import { cappedAt, RANGES, stretches, type Range, type Span, type Stretch } from './appObserve';
 
 /* ── the list: GET /v1/apps/:id/traces ────────────────────────────────────── */
 
@@ -11,6 +11,8 @@ export type Trace = {
   id: string; /** The step this row is: the request itself, or of a partial one the first that arrived. */ span: string; t: number; title: string; status: number | null; ms: number | null; error: boolean; spans: number; vm: string; release: number | null;
   /** Its first step has not arrived, and may never. */
   partial: boolean;
+  /** Some of the app's steps were left out while it came in, and some of them can have been its own. */
+  incomplete: boolean;
 };
 export type TraceFilter = { show: 'all' | 'slow' | 'errors'; route: string; sort: 'slow' | 'new'; /** Picked for the whole page, not here. */ vm: string };
 export const ANY_TRACE: TraceFilter = { show: 'all', route: '', sort: 'slow', vm: '' };
@@ -27,8 +29,10 @@ export type TracePage = {
   /** Where to go on; null: that is all there is in the range. */
   older: string | null;
   keptSince: number | null;
-  /** Over the daily limit only some are kept: one for each such day, the last one last. `until` is null while that goes on. */
-  capped: { since: number; until: number | null }[];
+  /** When the daily limit was used up and what came after it was left out, one for each such day, the oldest first. `until` is null while that goes on. */
+  capped: Stretch[];
+  /** When the app was so busy that only one trace in `oneOf` was kept, but whole. That is on purpose, and no error. */
+  sampled: Array<Stretch & { oneOf: number }>;
   routes: string[];
   /** What the app runs now was told where to send traces. */
   sends: boolean;
@@ -46,7 +50,7 @@ export function trace(r: any): Trace {
   const id = String(r.id);
   return {
     key: `${id} ${r.span || r.t}`, id, span: r.span || '', t: at(r.t) ?? 0, title: traceTitle(r.name, r.route), status: num(r.status) || null, ms: num(r.ms), error: r.error === true, spans: num(r.spans) ?? 0, vm: r.vm || '', release: num(r.release) || null,
-    partial: r.partial === true,
+    partial: r.partial === true, incomplete: r.incomplete === true,
   };
 }
 /** Null: not an answer about traces, so there are none to speak of here. */
@@ -54,11 +58,14 @@ export function tracePage(raw: any): TracePage | null {
   if (!Array.isArray(raw?.traces)) return null;
   return {
     traces: raw.traces.map(trace), older: raw.older || null, keptSince: at(raw.kept_since),
-    capped: (Array.isArray(raw.capped) ? raw.capped : []).flatMap((c: any) => { const since = at(c?.since), until = at(c?.until); return since == null ? [] : [{ since, until: until != null && until < Date.now() ? until : null }]; }),
+    capped: stretches(raw.capped, Date.now(), () => ({})), sampled: stretches(raw.sampled, Date.now(), (s) => ({ oneOf: Math.round(Number(s.one_of)) || 0 })).filter((s) => s.oneOf > 1),
     routes: Array.isArray(raw.routes) ? raw.routes.filter((x: unknown) => typeof x === 'string' && x) : [],
     sends: raw.sends === true,
   };
 }
+/** `1 in 4 traces kept from 10:05 to 11:40, 1 in 8 since 14:00`: three times at most. */
+export const sampledAt = (all: TracePage['sampled'], now: number): string =>
+  all.slice(0, 3).map((s, i) => `1 in ${s.oneOf.toLocaleString()}${i ? '' : ' traces kept'} ${cappedAt([s], now)}`).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
 /** The next page under what is shown. Only the first says what was left out, and which routes there are. */
 export function withMoreTraces(shown: TracePage, next: TracePage | null): TracePage {
   if (!next) return { ...shown, older: null };

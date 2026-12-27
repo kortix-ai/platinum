@@ -160,11 +160,28 @@ test('no traces: that and no more while the app cannot send any; how to begin on
   });
 });
 
-test('some were left out, or fewer days are kept than asked for: both are said', async () => {
-  const today = { since: iso(NOW - 60_000), until: iso(NOW + 3_600_000) }, before = { since: iso(NOW - 3 * 86_400_000), until: iso(NOW - 2 * 86_400_000) };
-  for (const [capped, says] of [[[today], /^Only some requests are kept since .*Kept since /], [[before], /^Only some requests are kept from .*Kept since /], [[before, today], /^Only some requests are kept on 2 days, the last since .*Kept since /]] as [any, RegExp][])
-    await open(() => page([req(1)], { capped, kept_since: iso(NOW - 120_000) }), async ({ list }) => assert.match(list().querySelector('.tr-note').textContent, says));
-  await open(() => page([req(1)]), async ({ list }) => assert.equal(list().querySelector('.tr-note'), null));
+test('the daily limit, one in so many and fewer days than asked for are each said in words of their own', async () => {
+  const at = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000) }), notes = (list: any) => [...list.querySelectorAll('.tr-note')].map((n: any) => n.textContent.replace(/\b\d\d:\d\d(:\d\d)?/g, '00:00'));
+  const said = async (more: any, says: string[]) => open(() => page([req(1)], more), async ({ list }) => assert.deepEqual(notes(list()), says));
+  await said({ capped: [at(1, -60)] }, ['The daily limit was used up since 00:00. Requests of that time can be missing.']);
+  await said({ capped: [at(50, 40), at(30, 20)] }, ['The daily limit was used up from 00:00 to 00:00, from 00:00 to 00:00. Requests of that time can be missing.']);
+  await said({ sampled: [{ ...at(50, 40), one_of: 4 }] }, ['1 in 4 traces kept from 00:00 to 00:00']);
+  await said({ sampled: [50, 40, 30, 20].map((m, i) => ({ ...at(m, m - 5), one_of: 3 + i })) }, ['1 in 3 traces kept from 00:00 to 00:00, 1 in 4 from 00:00 to 00:00, 1 in 5 from 00:00 to 00:00 and 1 more']);
+  await said({ capped: [at(30, 20)], sampled: [{ ...at(50, 30), one_of: 8 }], kept_since: iso(NOW - 120_000) }, ['The daily limit was used up from 00:00 to 00:00. Requests of that time can be missing.', '1 in 8 traces kept from 00:00 to 00:00Kept since 00:00']);
+  // An API that does not say it, and one trace in one, which is all of them.
+  await said({ sampled: undefined }, []); await said({ sampled: [{ ...at(50, 40), one_of: 1 }] }, []);
+});
+
+test('what the first page said was left out stays when there is more of the list', async () => {
+  const sampled = [{ since: iso(NOW - 3_000_000), until: iso(NOW - 2_000_000), one_of: 4 }];
+  await open((p) => page([req(p.cursor ? 2 : 1)], p.cursor ? { sampled: [] } : { sampled, older: 'c1' }), async ({ list, press, rows }) => {
+    await press(/^Show more$/); assert.equal(rows().length, 2); assert.match(list().textContent, /1 in 4 traces kept/);
+  });
+});
+
+test('a trace that may have lost steps says so, and one that has not, does not', async () => {
+  await open(() => page([req(2, { incomplete: true }), req(1)]), async ({ node }) =>
+    assert.deepEqual([...node.querySelectorAll('.tr-title')].map((t: any) => [t.title, t.querySelector('svg title')?.textContent]), [['Some of its steps may be missing', 'Some of its steps may be missing'], ['', undefined]]));
 });
 
 test('no traces to speak of: a control plane without them, one that does not know the route, and an app of files', async () => {
@@ -173,15 +190,23 @@ test('no traces to speak of: a control plane without them, one that does not kno
   await open(() => page([req(1)]), async ({ list, asked }) => { assert.equal(list(), null); assert.equal(asked.length, 0); }, { ...APP, vms: [], source: { kind: 'static' } } as any);
 });
 
-test('too many searches at once is waited out a few times, said when it goes on, and then left to whoever wants it', async () => {
+test('a store that is down is asked again a few times, which is said at once, and then left to whoever wants it', async () => {
+  const down = () => { throw Object.assign(refused(503, 'telemetry_unavailable'), { retryAfter: 0.001 }); };
+  let n = 0, ok = false;
+  await open(() => { n++; return ok ? page([req(1)]) : down(); }, async ({ settle, list, press, rows, polls }) => {
+    assert.match(list().textContent, /Not available right now\. Trying again…/);
+    for (let i = 0; i < 20; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
+    assert.equal(n, 5); assert.match(list().textContent, /could not be loaded: Not available right now\. Try again/); assert.doesNotMatch(list().textContent, /Trying again/);
+    ok = true; await press(/^Try again$/); assert.deepEqual([n, rows().length], [6, 1]);
+  });
+});
+
+test('a busy API is asked again by the page\'s own queue, and by nobody after it', async () => {
   const full = () => { throw Object.assign(refused(429, 'rate_limited'), { retryAfter: 0.001 }); };
   let n = 0;
-  await open(() => (++n < 3 ? full() : page([req(1)])), async ({ settle, rows }) => { await settle(); await settle(); assert.equal(n, 3); assert.equal(rows().length, 1); });
-  n = 0; let ok = false;
-  await open(() => { n++; return ok ? page([req(1)]) : full(); }, async ({ settle, list, press, rows }) => {
-    for (let i = 0; i < 20; i++) await settle();
-    assert.equal(n, 5); assert.match(list().textContent, /could not be loaded: Too many searches at once\. Try again/); assert.doesNotMatch(list().textContent, /Trying again/);
-    ok = true; await press(/^Try again$/); assert.deepEqual([n, rows().length], [6, 1]);
+  await open(() => { n++; return full(); }, async ({ settle, list, polls }) => {
+    for (let i = 0; i < 40; i++) { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); }
+    assert.equal(n, 10); assert.match(list().textContent, /could not be loaded: Too many searches at once\. Try again/);
   });
 });
 
