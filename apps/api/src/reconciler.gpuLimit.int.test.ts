@@ -2,13 +2,14 @@
 // real Postgres. Within the limit each recovers its sandbox, whose own GPU never
 // counts against it. Past it the recovery ends on the first pass: the row says why,
 // nothing is booked, and no later pass takes it up, not even once a GPU is free.
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { K, __setConfigValueForTest } from './config';
 import { advanceRestart, restartOf } from './boxRestart';
 import { flushAudit } from './audit';
+import * as scheduler from './scheduler';
 import { reconcileFailedColdBoots, reconcileLostHostSandboxes, reconcileRestoringFailures, restoreLostStopSnap, restorePhantomReaped } from './reconciler';
 
 const POOL = `gpurecover${process.pid}`;
@@ -191,20 +192,21 @@ for (const { what, pass, make } of passes.slice(0, 3)) {
     // The other pass's verdict, and the GPUs that came free after it.
     await heldAtTheLock(pass, async () => {
       await pg`UPDATE sandboxes SET error_message = error_message || '; ended at the limit',
-                 metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', extract(epoch from stopped_at)::text) WHERE id = ${id}`;
+                 metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', COALESCE(extract(epoch from lifecycle_claimed_at)::text, '') || '/' || extract(epoch from stopped_at)::text) WHERE id = ${id}`;
       ended = await rowOf(id);
     });
     expect(await rowOf(id)).toEqual(ended);
     // Its mark alone is enough, the row otherwise as it was read.
     const same = await make();
     await heldAtTheLock(pass, async () => {
-      await pg`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', extract(epoch from stopped_at)::text) WHERE id = ${same}`;
+      await pg`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', COALESCE(extract(epoch from lifecycle_claimed_at)::text, '') || '/' || extract(epoch from stopped_at)::text) WHERE id = ${same}`;
     });
     expect([(await rowOf(same)).state, await booked(NEW)]).toEqual(['failed-start', 0]);
     expect((await pg`SELECT 1 FROM host_commands WHERE sandbox_id IN (${id}, ${same}) AND status = 'pending'`).length).toBe(0);
   });
 
   for (const [how, again] of [
+    ['by another start, its stopped_at and error the same', (id: string) => pg`UPDATE sandboxes SET lifecycle_claimed_at = now(), backup_s3_key = CASE WHEN backup_s3_key IS NULL THEN NULL ELSE 'b/new' END WHERE id = ${id}`],
     ['a microsecond later', (id: string) => pg`UPDATE sandboxes SET stopped_at = stopped_at + interval '1 microsecond' WHERE id = ${id}`],
     ['with another error', (id: string) => pg`UPDATE sandboxes SET error_message = 'out of disk' WHERE id = ${id}`],
     ['on another host', (id: string) => pg`UPDATE sandboxes SET host_id = ${NEW} WHERE id = ${id}`],
@@ -225,6 +227,46 @@ for (const { what, pass, make } of passes.slice(0, 3)) {
     });
   }
 }
+
+for (const { what, pass, make, back } of passes.slice(0, 3)) {
+  dbTest(`${what}: ended at the limit, then failed the same way after another start, it is recovered again`, async () => {
+    const others = [await gpuBox('running', { host_id: NEW }), await gpuBox('running', { host_id: NEW })];
+    const id = await make();
+    const { error_message: error } = await rowOf(id);
+    await pass();
+    expect(await limitEvents(id)).toEqual(['gpu_org_limit']);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id IN ${pg(others)}`;
+    await pg`UPDATE sandboxes SET lifecycle_claimed_at = now(), error_message = ${error} WHERE id = ${id}`;
+    await pass();
+    expect((await rowOf(id)).state).toBe(back);
+  });
+}
+
+for (const { what, pass, make } of passes.slice(0, 2)) {
+  dbTest(`${what}: its backup replaced, or too old by now, before it is restored: not that one`, async () => {
+    const id = await make();
+    await heldAtTheLock(pass, () => pg`UPDATE sandboxes SET backup_s3_key = 'b/new' WHERE id = ${id}`);
+    expect([(await rowOf(id)).state, await booked(NEW)]).toEqual(['failed-start', 0]);
+    await pass();
+    expect((await rowOf(id)).state).toBe('restoring');
+    expect((await pg`SELECT payload->>'s3Key' AS key FROM host_commands WHERE sandbox_id = ${id}`).map((c) => c.key)).toEqual(['b/new']);
+    await pg`UPDATE hosts SET gpu_allocated = 0 WHERE id = ${NEW}`;
+    const old = await make();
+    await heldAtTheLock(pass, () => pg`UPDATE sandboxes SET last_backup_at = ${ago(91)} WHERE id = ${old}`);
+    expect([(await rowOf(old)).state, await booked(NEW)]).toEqual(['failed-start', 0]);
+  });
+}
+
+dbTest('a restore its host failed: restored again on that host meanwhile, the retry of the old one is dropped', async () => {
+  const id = await passes[3]!.make();
+  const real = scheduler.schedule;
+  const slow = spyOn(scheduler, 'schedule').mockImplementation(async (req) => {
+    await pg`UPDATE sandboxes SET lifecycle_claimed_at = now(), backup_s3_key = 'b/new' WHERE id = ${id}`;
+    return real(req);
+  });
+  try { await reconcileRestoringFailures(); } finally { slow.mockRestore(); }
+  expect([await rowOf(id), await booked(NEW)]).toMatchObject([{ state: 'restoring', host_id: OLD }, 0]);
+});
 
 dbTest('a later failure of an ended sandbox is a new one: within the limit it is recovered', async () => {
   const others = [await gpuBox('running', { host_id: NEW }), await gpuBox('running', { host_id: NEW })];

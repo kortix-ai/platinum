@@ -11455,6 +11455,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           vsockCid: cid,
           internalIp: null,
           state: 'restoring',
+          lifecycleClaimedAt: sqlExpr`NOW()`,
           errorMessage: null,
           // The last restore's failed hosts and retry window are not this one's (reconcileRestoringFailures).
           metadata: sqlExpr`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`,

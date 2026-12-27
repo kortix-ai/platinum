@@ -82,8 +82,10 @@ function eligibilitySql(): string {
   const exclusive = src.slice(src.indexOf('const LIVE_EXCLUSIVE_MOUNT_SQL'));
   const exclusiveSql = exclusive.slice(exclusive.indexOf('sql`') + 4, exclusive.indexOf('`;'));
   const ended = src.slice(src.indexOf('const GPU_LIMIT_ENDED_SQL'));
+  const failure = src.slice(src.indexOf('const FAILURE_SQL'));
   return q
     .replace(/\$\{GPU_LIMIT_ENDED_SQL\}/g, ended.slice(ended.indexOf('sql`') + 4, ended.indexOf('`;')))
+    .replace(/\$\{FAILURE_SQL\}/g, failure.slice(failure.indexOf('sql`') + 4, failure.indexOf('`;')))
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
     .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
     .replace(/\$\{gpuBootAllowedSql\(\)\}/g, new PgDialect().sqlToQuery(gpuBootAllowedSql()).sql)
@@ -215,6 +217,6 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
   const claim = fn.slice(fn.indexOf('const moved ='), fn.indexOf("op: 'sandbox.restore_from_backup'"));
-  expect(claim).toContain('.where(sameFailure(row))');
+  expect(claim).toContain('.where(and(sameFailure(row), sameBackup(row, BACKUP_STALE_MULTIPLIER)))');
   expect(claim).toContain('if (!moved.length) return;');
 });
