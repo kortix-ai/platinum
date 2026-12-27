@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { gpuPriceFor, gpuPriceSpan, meterGpuMicros } from './billingMeter';
 import { __resetPolicyForTest, __setPolicyForTest, cfgJson, K } from './config';
 import { GPU_TYPE_NAMES, gpuModelsOf } from './gpuModels';
-import { gpuHourPrices, gpuPriceVersions } from './gpuPricing';
+import { gpuCapacityModels, gpuHourPrices, gpuPriceVersions } from './gpuPricing';
 
 const H100 = '10de:2330', H100_PCIE = '10de:2331', UNNAMED = '10de:ffff';
 const EPOCH = new Date(0).toISOString();
@@ -13,6 +13,7 @@ const priced = (table: Record<string, unknown>) => {
 afterEach(__resetPolicyForTest);
 
 describe('the shipped table', () => {
+  // The pull request that sets the first price changes this test, and docs/billing.md, which says GPUs are not charged.
   const tables = cfgJson<Array<{ from: string; default: number } & Record<string, number | string>>>(K.GPU_HOUR_PRICES);
 
   test('lists every named model and prices none', () => {
@@ -54,7 +55,7 @@ describe('the price of a model', () => {
   test('what is not a positive number of whole micros never reaches a bill', () => {
     const p = priced({ default: Number.NaN, h100: -5, a100: 'x', l4: 1.6 });
     expect(p.gpuHour).toEqual({ default: 0, '10de:27b8': 2 });
-    expect(gpuPriceFor(H100, { cpu: 1, ram: 1, storage: 1, requests: 0 })).toBe(0);
+    expect(gpuPriceFor(H100, {})).toBe(0);
   });
 });
 
@@ -109,4 +110,41 @@ test('micros are per GPU-hour', () => {
   expect(meterGpuMicros(3600, 2_000_000)).toBe(2_000_000);
   expect(meterGpuMicros(2 * 60, 3_000_000)).toBe(100_000);
   expect(meterGpuMicros(3600, 0)).toBe(0);
+});
+
+describe('the models of GET /v1/gpu/capacity', () => {
+  const host = (gpu_total: number, gpu_allocated: number, ...models: string[]) =>
+    ({ gpu_total, gpu_allocated, gpus: models.map((model, i) => ({ bdf: `0000:0${i}:00.0`, model, state: 'free' })) });
+
+  const MIXED = [H100, H100_PCIE, H100, H100_PCIE];
+  const costs = (hosts: ReturnType<typeof host>[]) =>
+    gpuCapacityModels(hosts).map((m) => [m.type, m.total, m.price_usd_hour, m.price_usd_hour_min, m.price_usd_hour_max]);
+
+  test('adds up the hosts of a type; its price is 0 while it is not charged', () => {
+    const hosts = [host(4, 1, H100, H100), host(2, 0, H100_PCIE), host(1, 2, UNNAMED)];
+    const free = { price_usd_hour: 0, price_usd_hour_min: 0, price_usd_hour_max: 0 };
+    expect(gpuCapacityModels(hosts)).toEqual([
+      { type: UNNAMED, total: 1, allocated: 2, free: 0, ...free },
+      { type: 'h100', total: 6, allocated: 1, free: 5, ...free }]);
+    priced({ default: 0, h100: 2_500_000 });
+    expect(costs(hosts)).toEqual([[UNNAMED, 1, 0, 0, 0], ['h100', 6, 2.5, 2.5, 2.5]]);
+  });
+
+  test('boards of one type at different prices are one row with the lowest and the highest, and no single price', () => {
+    priced({ default: 0, h100: 2_500_000, [H100_PCIE]: 2_000_000 });
+    for (const hosts of [[host(4, 0, H100), host(2, 0, H100_PCIE)], [host(2, 0, H100_PCIE), host(4, 0, H100)]]) {
+      expect(costs(hosts)).toEqual([['h100', 6, null, 2, 2.5]]);
+    }
+    expect(costs([host(2, 0, H100_PCIE)])).toEqual([['h100', 2, 2, 2, 2]]); // only what is there
+  });
+
+  test('a host with several boards of one type costs what the name does', () => {
+    priced({ default: 9_000_000, h100: 2_500_000, [H100_PCIE]: 2_000_000 });
+    expect(costs([host(4, 0, ...MIXED)])).toEqual([['h100', 4, 2.5, 2.5, 2.5]]);
+    expect(gpuPriceFor('h100', { gpuHour: gpuHourPrices() })).toBe(2_500_000);
+  });
+
+  test('a host of two types is left out, as no gpu_type is placed on it; so is one that lists none', () => {
+    expect(gpuCapacityModels([host(2, 0, H100, UNNAMED), host(2, 0), { gpu_total: 2, gpu_allocated: 0, gpus: null }])).toEqual([]);
+  });
 });
