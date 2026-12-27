@@ -66,10 +66,12 @@ GROUP BY sandbox_id
 ORDER BY last_ms DESC, vm
 LIMIT {limit:UInt32}`,
   },
-  /** Log text left out because the app, or its organization, had used up its day. */
+  /** Log text left out because the app, or its organization, had used up its day: a row for each day. */
   logs_capped: {
-    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, sum(bytes) AS left_out, count() AS seen
+    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, sum(bytes) AS left_out
 FROM app_usage FINAL
-WHERE ${OF_APP} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'logs' AND reason IN ('app_day', 'org_day')`,
+WHERE ${OF_APP} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'logs' AND reason IN ('app_day', 'org_day')
+GROUP BY toDate(minute)
+ORDER BY first_s`,
   },
 } satisfies Record<string, Query>;

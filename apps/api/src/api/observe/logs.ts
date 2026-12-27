@@ -45,6 +45,8 @@ export type LogLine = {
   /** Bytes left out at the end of a line that was too long to keep. */
   cut: number;
 };
+/** One time without a gap, as in every list of what was left out. */
+export type Capped = { since: string; until: string; bytes: number };
 export type LogSearch = {
   lines: LogLine[];
   /** Goes on where this answer stopped. Null: that is all. */
@@ -55,7 +57,7 @@ export type LogSearch = {
   tail: string | null;
   kept_since: string;
   /** Log text of the range asked for that was left out, over a daily limit: `until` is still ahead while that goes on. */
-  capped: { since: string; until: string; bytes: number } | null;
+  capped: Capped[];
 };
 
 export type LogTail = {
@@ -63,7 +65,7 @@ export type LogTail = {
   tail: string;
   /** There are others already: ask again at once. */
   more: boolean;
-  /** It was so far behind that it goes on from now: lines before these were left out. */
+  /** It was so far behind that lines before these were left out, or can have been. */
   skipped: boolean;
 };
 
@@ -123,10 +125,15 @@ export function redactLines(lines: string[], secrets: string[]): string[] {
   return out.length === lines.length ? out : lines.map((l) => redact(l, single));
 }
 
-async function cappedIn(app: AppRow, { since, until }: { since: number; until: number }, signal: AbortSignal): Promise<LogSearch['capped']> {
-  const [r] = await query<{ first_s: number; last_s: number; left_out: number; seen: number }>(app.orgId, 'logs_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
-  // What is over a day's limit is left out until the day ends.
-  return r?.seen ? { since: isoOf(Math.max(r.first_s * 1000, since)), until: isoOf(nextDay(r.last_s * 1000)), bytes: r.left_out } : null;
+async function cappedIn(app: AppRow, { since, until }: { since: number; until: number }, signal: AbortSignal): Promise<Capped[]> {
+  const days = await query<{ first_s: number; left_out: number }>(app.orgId, 'logs_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
+  const all: [from: number, to: number, bytes: number][] = [];
+  for (const d of days) {
+    // What is over a day's limit is left out until the day ends.
+    const from = Math.max(d.first_s * 1000, since), to = nextDay(d.first_s * 1000), last = all.at(-1);
+    if (last && from <= last[1]) { last[1] = to; last[2] += d.left_out; } else all.push([from, to, d.left_out]);
+  }
+  return all.map(([from, to, bytes]) => ({ since: isoOf(from), until: isoOf(to), bytes }));
 }
 
 async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSignal): Promise<LogSearch> {
@@ -138,7 +145,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
   const time = AbortSignal.timeout(LOOK_MS.max), by = AbortSignal.any([signal, time]);
-  const capped = p.cursor ? null : await inTime(time, signal, () => cappedIn(app, { since, until }, by));
+  const capped = p.cursor ? [] : await inTime(time, signal, () => cappedIn(app, { since, until }, by));
   let looked = false, span = SPAN, spanMax = DAY, page = CHUNK;
   if (!asksForSecret(filters.q, secrets)) while (!full && !all()) {
     const from = Math.max(since, at[0] - span), limit = Math.min(page, p.limit - lines.length);
@@ -198,7 +205,7 @@ async function arrived(app: AppRow, v: Live, max: number, filters: ReturnType<ty
     let rows: Row[], first: Set<Row>;
     try {
       rows = await query<Row>(app.orgId, 'logs_after', {
-        app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + DAY), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
+        app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + AHEAD_MS), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
         seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ms: new Date(older.ms), limit, ...filters,
       }, { signal: by });
       first = new Set(await firsts(app, rows, keptSince('logs', now), by, 'arrived_ms'));
@@ -224,7 +231,8 @@ async function follow(app: AppRow, p: z.infer<typeof Follow>, signal: AbortSigna
   const now = Date.now(), secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
   if (asksForSecret(filters.q, secrets)) return { lines: [], tail: sealLive(next(p.tail, [], false, now)), more: false, skipped: false };
   const time = AbortSignal.timeout(LOOK_MS.max);
-  let from = p.tail, skipped = false, { read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal);
+  // Away for longer than a live view goes back: lines from before that can be missing, and nobody looks whether any are.
+  let from = p.tail, skipped = from.from[0] < now - NEWS_MS, { read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal);
   if (more && read.at(-1)!.arrived_ms < now - BEHIND_MS) {
     from = fromNow(now); skipped = true;
     ({ read, news, more } = await arrived(app, from, p.limit, filters, now, time, signal));
