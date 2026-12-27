@@ -18,7 +18,7 @@ const APP: App = {
   currentDeploymentId: 'dpl_2', deployments: [{ id: 'dpl_2', seq: 2, status: 'live' }], vms: [{ id: VM, state: 'running' }],
 };
 const req = (n: number, more: any = {}) => ({ id: `t${n}`, span: `s${n}`, t: iso(NOW - 600_000 - n * 1000), name: `GET /r${n}`, route: `GET /r${n}`, status: 200, ms: 100 * n, error: false, spans: 3, vm: VM, release: 2, partial: false, ...more });
-const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: null, routes: ['GET /r1', 'GET /r2'], sends: true, ...more });
+const page = (traces: any[], more: any = {}) => ({ traces, older: null, kept_since: iso(NOW - 7 * 86_400_000), capped: [], routes: ['GET /r1', 'GET /r2'], sends: true, ...more });
 const refused = (status: number, code = '') => Object.assign(new Error(code), { status, body: { code, error: code } });
 const q = (p: string) => Object.fromEntries(new URL(p, 'http://x').searchParams);
 
@@ -164,9 +164,10 @@ test('no traces: that and no more while the app cannot send any; how to begin on
 });
 
 test('some were left out, or fewer days are kept than asked for: both are said', async () => {
-  await open(() => page([req(1)], { capped: { since: iso(NOW - 60_000), until: null }, kept_since: iso(NOW - 120_000) }), async ({ list }) => {
-    assert.match(list().querySelector('.tr-note').textContent, /Only some requests are kept since .*Kept since /);
-  });
+  const today = { since: iso(NOW - 60_000), until: iso(NOW + 3_600_000) }, before = { since: iso(NOW - 3 * 86_400_000), until: iso(NOW - 2 * 86_400_000) };
+  for (const [capped, says] of [[[today], /^Only some requests are kept since .*Kept since /], [[before], /^Only some requests are kept from .*Kept since /], [[before, today], /^Only some requests are kept on 2 days, the last since .*Kept since /]] as [any, RegExp][])
+    await open(() => page([req(1)], { capped, kept_since: iso(NOW - 120_000) }), async ({ list }) => assert.match(list().querySelector('.tr-note').textContent, says));
+  await open(() => page([req(1)]), async ({ list }) => assert.equal(list().querySelector('.tr-note'), null));
 });
 
 test('no traces to speak of: a control plane without them, one that does not know the route, and an app of files', async () => {
