@@ -82,7 +82,7 @@ dbTest('two people changing two alerts, or two fields of one, both get theirs', 
 
 dbTest('turned back on, by a change or by a reset, it says since when; left on, it does not', async () => {
   const id = await app();
-  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off' });
+  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off', value: null });
   await call('DELETE', `/${id}/alerts/deploy_failed`);
   const since = Date.parse((await stored(id)).deploy_failed.on_since);
   expect(Math.abs(Date.now() - since)).toBeLessThan(60_000);

@@ -43,7 +43,7 @@ async function alertsOf({ id: appId, alerts: settings, currentDeploymentId }: Ap
       kind, on, is_default: isDefault(settings, kind), threshold, unit: null, for_minutes, email, webhook,
       ...(!on ? { state: 'off', since: null } : fired ? { state: 'firing', since: fired.firedAt }
         : known ? { state: 'ok', since: seen?.state === 'ok' ? seen.since : null } : { state: 'no_data', since: null }),
-      value: (on && fired?.value) ?? null,
+      value: on ? fired?.value ?? null : null,
     };
   });
 }
