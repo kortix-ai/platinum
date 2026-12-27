@@ -779,12 +779,15 @@ async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelec
  * last session's final commit is still draining on the old host: its overlay
  * holds data the head does not have yet. Takes the volume row lock first, the
  * lock every commit takes: a commit of the old generation either lands before
- * this (and the boot reads it) or is fenced after it.
+ * this (and the boot reads it) or is fenced after it. FOR NO KEY UPDATE, as
+ * they take it: FOR UPDATE also waits for every mount row being inserted (its
+ * foreign key), and deadlocked with a create whose row was in and a delete of
+ * the volume, which held the lock that create asks for next.
  */
 export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string): Promise<void> {
   const pre = await sandboxRootMount(sandboxId, tx);
   if (!pre) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
-  const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('update');
+  const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('no key update');
   const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, pre.id)).limit(1).for('update');
   if (!row || row.unmountedAt) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
   const unsaved = unsavedRootRefusal(row);
@@ -819,7 +822,7 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
   // One lock order for every writer: volumes by id, then their mount rows.
   pre.sort((a: { volumeId: string }, b: { volumeId: string }) => (a.volumeId < b.volumeId ? -1 : a.volumeId > b.volumeId ? 1 : 0));
   for (const p of pre) {
-    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1).for('update');
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, p.volumeId)).limit(1).for('no key update');
     const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, p.id)).limit(1).for('update');
     if (!row || row.unmountedAt) continue;
     const extra = { mount_id: row.id, mount_path: row.mountPath, host_id: row.hostId };

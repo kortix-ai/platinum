@@ -7,7 +7,9 @@
 // locks mount rows by id and skips busy ones, so two overlapping beats never
 // deadlock. And the create of a single-writer mount takes the volume lock
 // itself, so a commit racing it still waits and is refused. A submit or merge
-// completion that does lose a deadlock is run again in-process.
+// completion that does lose a deadlock is run again in-process. The start of a
+// stopped sandbox re-points its root disk and its exclusive mounts under the
+// same FOR NO KEY UPDATE.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
@@ -226,3 +228,83 @@ dbTest('a gateway commit racing the create of an exclusive mount: the create hol
   expect(s).toMatchObject({ ok: false, code: 'volume_in_use' });
   expect(await pg`SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${v.id}`).toHaveLength(0);
 });
+
+// What a start does to the mount of a stopped sandbox, for both kinds (rootVolume.ts).
+for (const [kind, path, refusal] of [['root disk', '/', 'root_volume_in_use'], ['exclusive mount', '/work', 'volume_in_use']] as const) {
+  const stopped = async (v: { id: string; head: string }) => {
+    const m = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, exclusive, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${hostId}, ${path}, ${path !== '/'}, 1, ${v.head}, ${v.head}, 'parked')`;
+    return m;
+  };
+  const startOf = async (m: string) => {
+    const { repointExclusiveMounts, repointRootMount } = await import('./rootVolume');
+    const { db } = await import('../db/client');
+    return settle(db.transaction(async (tx: any) => void await (path === '/' ? repointRootMount : repointExclusiveMounts)(tx, 'sbx_' + m.slice(3), hostId)));
+  };
+  // How a start, a delete and a commit ask for the volume (pg_stat_activity cuts the statement before its FOR).
+  const LOCKS_VOLUME = /^select "id", "org_id", "name", "type", "driver", "kind", "host_id"/;
+  const waiting = async (n: number) => {
+    for (const until = Date.now() + 5000; Date.now() < until; await new Promise((r) => setTimeout(r, 10))) {
+      if ((await lockWaitersOn(LOCKS_VOLUME)).length >= n) return;
+    }
+    throw new Error(`never ${n} backends waiting for a volume`);
+  };
+
+  // FOR UPDATE in the start waited for the create's row (its foreign key), the
+  // delete queued behind the start, and the create waited for the lock the
+  // delete took first (rootVolume.ts assertSingleWriter).
+  dbTest(`a start that re-points its ${kind} does not deadlock with a create and a delete of the volume`, async () => {
+    const { insertMountRows, prepareMounts } = await import('./mounts');
+    const { assertSingleWriter } = await import('./rootVolume');
+    const { deleteVolume } = await import('./service');
+    const { db } = await import('../db/client');
+    const v = await volume();
+    // Prepared before the other sandbox had its row: a create refuses the volume otherwise.
+    const prepared = await prepareMounts(orgId, [{ mountPath: '/work', volume: v.id, readOnly: false, subdir: '', exclusive: true }],
+      { subimageWaitMs: 1000, mayCreateSubdirs: false });
+    const m = await stopped(v);
+    let inserted!: () => void, goOn!: () => void;
+    const rowIn = new Promise<void>((r) => { inserted = r; }), allQueued = new Promise<void>((r) => { goOn = r; });
+    const create = settle(db.transaction(async (tx: any) => {
+      await insertMountRows(tx, 'sbx_' + newMountId().slice(3), orgId, hostId, prepared);
+      inserted();
+      await allQueued;
+      await assertSingleWriter(tx, prepared);
+    }));
+    await rowIn;
+    let start!: ReturnType<typeof startOf>, del!: Promise<{ ok: boolean; code?: string }>;
+    // A commit has the volume when the start and then the delete ask for it.
+    await pg.begin(async (t) => {
+      await t`SELECT 1 FROM volumes WHERE id = ${v.id} FOR NO KEY UPDATE`;
+      start = startOf(m);
+      await waiting(1);
+      del = settle(deleteVolume({ id: v.id, orgId, name: v.name } as any));
+      await waiting(2);
+    });
+    goOn();
+    expect(await Promise.all([start, del, create])).toMatchObject([{ ok: true }, { ok: false, code: refusal }, { ok: false, code: refusal }]);
+    const [row] = await pg`SELECT generation, state, mounted_commit_id FROM volume_mounts WHERE id = ${m}`;
+    expect(row).toMatchObject({ generation: 2, state: 'pending', mounted_commit_id: v.head });
+  }, 15000);
+
+  dbTest(`a start that re-points its ${kind} waits for a commit that is moving the head, and opens what it saved`, async () => {
+    const v = await volume();
+    const m = await stopped(v);
+    const saved = newCommitId();
+    let start!: Promise<{ ok: boolean; code?: string }>;
+    await pg.begin(async (t) => {
+      const [{ pid }] = await t`SELECT pg_backend_pid() AS pid`;
+      // A commit's own order (commits.ts submitCommit): the volume, the version, the head.
+      await t`SELECT 1 FROM volumes WHERE id = ${v.id} FOR NO KEY UPDATE`;
+      start = startOf(m);
+      expect((await lockWaitersOn(LOCKS_VOLUME, 1500).catch(() => [])).some((w) => w.blockedBy.includes(Number(pid)))).toBe(true);
+      await t`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+              VALUES (${saved}, ${v.id}, ${orgId}, 2, true, 'fast', 'sandbox', ${sha('3')}, ${sha('4')}, 1073741824, true)`;
+      await t`UPDATE volumes SET head_commit_id = ${saved}, commit_seq = 2 WHERE id = ${v.id}`;
+    });
+    expect(await start).toMatchObject({ ok: true });
+    const [row] = await pg`SELECT generation, base_commit_id, mounted_commit_id FROM volume_mounts WHERE id = ${m}`;
+    expect(row).toMatchObject({ generation: 2, base_commit_id: saved, mounted_commit_id: saved });
+  });
+}
