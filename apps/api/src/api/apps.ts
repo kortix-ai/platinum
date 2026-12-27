@@ -1444,7 +1444,7 @@ async function appLogs(c: any, named?: string): Promise<Response> {
   const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
   const { readAppLog, AppLogUnreadable } = await import('../apps/appLog');
   try {
-    const { text, truncated } = await readAppLog(vm.id, lines, 15000);
+    const { text, truncated } = await readAppLog(vm.id, lines, 15000) ?? { text: '', truncated: false };
     return c.json({ logs: withoutSecrets(text, app, live), truncated, exit_code: 0, vm: vm.id, other_vms: others });
   } catch (e: any) {
     if (e instanceof AppLogUnreadable) return c.json({ error: e.message, code: 'guest_command_failed' }, 502);
