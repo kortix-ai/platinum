@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cli-traces",
   "pr": 5097,
-  "commit": "95340820a33ef5d34689b56d2c992432f26264a9",
+  "commit": "35bfb7afb9aa60e8e57fe0e33c520c9b7156dac5",
   "claim": "pt app traces and pt app trace show an app's requests and their steps: 2 of 2 stored steps are printed, where the CLI before has neither command.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 2,
       "n": 1,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces, on a control plane of branch apps/trace-read 852f7b427 with its store, the spans put in by the check; before: the same check with packages/cli/src of the base 86c111131"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces, on a control plane of branch apps/trace-read 92bea03d0 with its store, the spans put in by the check; before: the same check with packages/cli/src of the base 92bea03d0"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of the base 86c111131: unknown command \"traces\" for \"pt app\""
+      "without_change": "with packages/cli/src of the base 92bea03d0: unknown command \"traces\" for \"pt app\""
     },
     {
       "id": "packages/cli/test/app.test.ts",
@@ -35,9 +35,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "95340820a33ef5d34689b56d2c992432f26264a9",
+      "commit": "35bfb7afb9aa60e8e57fe0e33c520c9b7156dac5",
       "result": "pass",
-      "detail": "apps.cli_traces passed in 46.7 s with this commit's CLI against a running control plane with both trace routes and a real store.",
+      "detail": "apps.cli_traces passed in 47.5 s with this commit's CLI against a running control plane with both trace routes and a real store.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces"
     }
   ],
