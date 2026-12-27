@@ -58,15 +58,18 @@ test('the org is bound twice, the request is read-only, and the limits go with i
   expect([...q.values()].join()).not.toContain('p@ss');
 });
 
-test('two queries an org and eight in all; one more is told so at once, and a place is given back', async () => {
+test('two queries an org and eight in all, the last two for orgs that have none; one more is told so at once, and a place is given back', async () => {
   await proveStore();
   const go: (() => void)[] = [];
   use((_q, sql) => (isQuestion(sql) ? new Promise<Response>((r) => go.push(() => r(new Response('')))) : undefined));
   await proveStore();
   const two = [ask('org_1'), ask('org_1')];
   await expect(ask('org_1')).rejects.toThrow(TooMany);
-  const more = ['org_2', 'org_2', 'org_3', 'org_3', 'org_4', 'org_4'].map((o) => ask(o));
-  await expect(ask('org_5')).rejects.toThrow(TooMany);
+  const more = ['org_2', 'org_2', 'org_3', 'org_4'].map((o) => ask(o));
+  // Four busy orgs have six; what is left is for others.
+  for (const busy of ['org_3', 'org_4']) await expect(ask(busy)).rejects.toThrow(TooMany);
+  more.push(ask('org_5'), ask('org_6'));
+  await expect(ask('org_7')).rejects.toThrow(TooMany);
   while (go.length < 8) await Bun.sleep(5);
   go.forEach((f) => f());
   await Promise.all([...two, ...more]);

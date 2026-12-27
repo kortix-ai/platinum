@@ -1524,6 +1524,10 @@ if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
   exit 2
 fi
 sinstall 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
+# Its helper's name, which the agent itself links only once it is up (volhelper.go):
+# /sbin/pt-app may ask for it before that.
+_pt_bin=$(rfs_d /usr/local/bin)
+ln -sfn /usr/local/bin/invm-agent "$_pt_bin/pt-vol"
 
 # pt-ka — static RX-stall keepalive (see hosts/pt-ka). The host launches
 # it after every memory restore; before this binary the launcher needed
@@ -1664,6 +1668,12 @@ print(" ".join(shlex.quote(x) for x in a) if a else "")')
 # We inherit pt-init's environment: the image's Config.Env (base) with the
 # create-time /etc/pt-env vars layered on top (Docker precedence) — so PATH,
 # and everything else the image declared, is present here.
+#
+# An app's volumes come first (PT_APP_AFTER is a JSON list of them, hosts/invm-agent
+# volwait.go): what the program wrote before they are mounted would go to the VM's
+# own disk. An agent that cannot wait fails this, and then nothing is started.
+[ -z "\${PT_APP_AFTER:-}" ] || /usr/local/bin/pt-vol await "\$PT_APP_AFTER" || {
+  echo "[platinum] The program was not started: this VM cannot wait for its volumes, \$PT_APP_AFTER."; exit 1; }
 cd "$WORKDIR" 2>/dev/null || true
 
 # --- drop privilege to the image's Config.User (OCI USER) -------------------
