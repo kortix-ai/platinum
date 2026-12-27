@@ -66,7 +66,6 @@ import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { GPU_BOOT_OPS } from '../gpu';
-import { bootGivenUpSql } from '../hostCommandReaper';
 import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2306,8 +2305,9 @@ const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(
 // matched against sandboxes, so a row that was deleted or moved to another host
 // is still answered.
 //
-// Nor is a sandbox with GPUs that is down while the VM of a boot nobody waits for any more is up: its GPUs are not
-// counted (orgPool.ts orgGpusHeld). Such a sandbox never hot-pauses, so no VM of a stopped one is meant to be there.
+// Nor is one with GPUs that is down and has no boot or teardown left to run here: a VM it still has is that of a boot
+// nobody waits for any more, on GPUs nobody counts (orgPool.ts orgGpusHeld). A sandbox with GPUs never hot-pauses
+// (sandboxStopAdmission.ts), so none is meant to be there; without GPUs a stopped one may be hot-paused.
 async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   const arrLit = `{${owned.join(',')}}`;
   // failed-start is NOT live: the host already gave up on that VM (or the
@@ -2327,7 +2327,10 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
                           AND s.host_id = ${hostId}
                           AND s.deleted_at IS NULL
                           AND s.state NOT IN ('deleted', 'failed-start')
-                          AND NOT (s.gpus > 0 AND s.state IN ('stopped', 'archiving', 'archived') AND ${bootGivenUpSql(hostId)}))
+                          AND NOT (s.gpus > 0 AND s.state IN ('stopped', 'archiving', 'archived') AND NOT EXISTS (
+                            SELECT 1 FROM ${hostCommands} hc
+                             WHERE hc.sandbox_id = s.id AND hc.host_id = ${hostId} AND hc.finished_at IS NULL
+                               AND hc.op IN ${STALE_DEFER_OPS_SQL})))
   `) as any[];
   const booting = rows.filter(r => r.booting === true).map(r => String(r.id));
   if (booting.length) {

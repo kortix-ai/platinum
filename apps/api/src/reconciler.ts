@@ -37,11 +37,11 @@ import { dbGlobal } from './db/global';
 import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
-import { BOOT_AWAITS_LOST_HOST_SQL, endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
+import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
-import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
+import { sql, eq, and, inArray, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -2368,7 +2368,6 @@ async function cycle(): Promise<void> {
       DELETE FROM ${hostCommands}
        WHERE status IN ('done', 'failed')
          AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
-         AND NOT COALESCE(${BOOT_AWAITS_LOST_HOST_SQL}, false)
        RETURNING id
     `);
     if ((reapedCmds as any[]).length > 100) {
@@ -7042,7 +7041,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- a backup: the image holds the volume as it was then, and the one
            -- writer may not go back in time. It takes the no-backup branch.
            s.gpus, s.gpu_type, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min,
+           s.last_backup_at, s.backup_interval_min, extract(epoch from s.lifecycle_claimed_at)::text AS claim,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime
       FROM ${sandboxes} s
@@ -7057,6 +7056,11 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   for (const row of (lostSbx as any[])) {
     const sbxId = row.id as string;
     const hasBackup = !!row.backup_s3_key;
+    // The selection is stale by the time a branch writes: a DELETE, a stop, a move to another host or a later start
+    // in between owns the row.
+    const asSelected = and(eq(sandboxes.id, sbxId), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, row.host_id),
+      inArray(sandboxes.state, ['running', 'starting', 'resuming']),
+      sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text IS NOT DISTINCT FROM ${row.claim}`);
     // THE METER STOPS HERE, ON EVERY BRANCH BELOW.
     //
     // A lost host's sandboxes were still in a compute state when this pass found
@@ -7105,9 +7109,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
              SET state = 'failed-start',
                  error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
                  stopped_at = NOW()
-           WHERE id = ${sbxId}
-             AND state IN ('running', 'starting', 'resuming')
-             AND deleted_at IS NULL
+           WHERE ${asSelected}
              AND (
                last_backup_at IS NULL
                OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
@@ -7175,13 +7177,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       let claimed = false;
       try {
         claimed = (await takeOffLostHost(row, async (tx) => {
-          const [locked] = await tx.select({
-            hostId: sandboxes.hostId,
-            state: sandboxes.state,
-            deletedAt: sandboxes.deletedAt,
-          })
-            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
-          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return [];
+          const [locked] = await tx.select({ state: sandboxes.state }).from(sandboxes).where(asSelected).limit(1).for('update');
+          if (!locked) return [];
           await tx.update(sandboxes).set({
             prevHostId: row.host_id,
             hostId: sched.hostId,
@@ -7264,12 +7261,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
                error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
                  : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
-         WHERE id = ${sbxId}
-           -- The selection above is stale by now: a DELETE, a stop or a move
-           -- in between owns the row, as in the stale-backup branch.
-           AND state IN ('running', 'starting', 'resuming')
-           AND deleted_at IS NULL
-           AND host_id = ${row.host_id}
+         WHERE ${asSelected}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
       `)))[0];
       if (!lost) continue;

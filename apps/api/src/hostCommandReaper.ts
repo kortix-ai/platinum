@@ -79,22 +79,6 @@ export async function reapBootsOnLostHosts(lost: SQL): Promise<string[]> {
   });
 }
 
-/**
- * The newest boot of sandbox `s` on this host is one the control plane ended without the host's answer (above, at its
- * visibility timeout, or at the agent's restart). The VM may be up all the same, and a late report of it is ignored.
- * Any later boot, answered or not, makes the VM that boot's.
- */
-export const bootGivenUpSql = (hostId: string) => sql`COALESCE((
-  SELECT c.status = 'failed' AND c.error_message LIKE '%[reconcile: %' FROM ${hostCommands} c
-   WHERE c.sandbox_id = s.id AND c.host_id = ${hostId}
-     AND c.op IN (${gpuBootOps}, 'sandbox.restore', 'sandbox.restore_clone', 'sandbox.clone')
-   ORDER BY c.created_at DESC, c.id DESC LIMIT 1), false)`;
-
-/** A command past its retention still needed by bootGivenUpSql: its host is still lost, and its VM may come back with it. */
-export const BOOT_AWAITS_LOST_HOST_SQL = sql`(${hostCommands.errorMessage} = ${BOOT_ON_LOST_HOST} AND EXISTS (
-  SELECT 1 FROM sandboxes s JOIN hosts h ON h.id = s.host_id
-   WHERE s.id = ${hostCommands.sandboxId} AND h.id = ${hostCommands.hostId} AND h.state = 'lost' AND s.deleted_at IS NULL))`;
-
 /** Give back the commands a host's PREVIOUS agent process held, now instead of at
  * their visibility timeout (40 min for a create, hostCommandPolicy.ts).
  *

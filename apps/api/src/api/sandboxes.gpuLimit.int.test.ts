@@ -3,19 +3,17 @@
 // one, a refusal changes nothing, and a sandbox without GPUs never meets it. The
 // hosts are a pool of their own with GPUs to spare, so only the limit refuses.
 import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
-import { sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeTemplate } from '../test/factories';
 import { invalidateSbx, sandboxesRoute } from './sandboxes';
 import { K, __setConfigValueForTest } from '../config';
 import { hostsRoute, oneTripCompletionCounts } from './hosts';
 import { orgGpusHeld, orgGpuViolation, resetRegionSupplyCache } from '../orgPool';
 import { db } from '../db/client';
-import { hostCommands } from '../db/schema';
-import { BOOT_AWAITS_LOST_HOST_SQL } from '../hostCommandReaper';
+import { reapExpiredHostCommands, releasePreviousAgentClaims } from '../hostCommandReaper';
 import * as billing from '../billingFinalize';
 import * as scheduler from '../scheduler';
 import * as rootVolume from '../vol/rootVolume';
@@ -412,33 +410,84 @@ async function beat(owned: string[]): Promise<string[]> {
   return ((await r.json()) as any).stale;
 }
 
-dbTest('a lost host comes back with the VM of a boot given up on: it is told to kill it, and no later or ordinary one', async () => {
+/** How the control plane ends a boot its host never answered. */
+const givesUp: Record<string, (id: string, cmd: string) => Promise<unknown>> = {
+  'its host is lost': async (id) => { await lose(); await reconcileLostHostSandboxes(id); await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`; },
+  'its visibility timeout': async (_, cmd) => { await pg`UPDATE host_commands SET picked_at = now() - interval '1 day', max_attempts = 1 WHERE id = ${cmd}`; await reapExpiredHostCommands(); },
+  'its agent restarts': async (_, cmd) => { await pg`UPDATE host_commands SET picked_at = now() - interval '1 minute', max_attempts = 1 WHERE id = ${cmd}`; await releasePreviousAgentClaims(HOST); },
+  // Past the commands' retention: nothing is left to tell by.
+  'its host is lost, over a week ago': async (id, cmd) => { await givesUp['its host is lost']!(id, cmd); await pg`DELETE FROM host_commands WHERE id = ${cmd}`; },
+};
+for (const [how, giveUp] of Object.entries(givesUp)) {
+  dbTest(`the VM of a boot given up on is killed when its host reports it, and a later start's is not: ${how}`, async () => {
+    const [id] = await made(1);
+    const cmd = await boot(id!);
+    await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${cmd}`;
+    await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id!}`;
+    expect(await beat([id!])).toEqual([]); // the boot is still running
+    await giveUp(id!, cmd);
+    expect(await held()).toBe(0);
+    await answer(id!, cmd, true);
+    expect([await stateOf(id!), await beat([id!])]).toEqual(['stopped', [id!]]);
+    invalidateSbx(id!);
+    expect((await post(`/${id}/start`)).status).toBeLessThan(300);
+    expect(await beat([id!])).toEqual([]);
+    await answer(id!, await boot(id!), true);
+    expect([await stateOf(id!), await beat([id!])]).toEqual(['running', []]);
+  });
+}
+
+dbTest('a stopped sandbox with GPUs is left to a boot or teardown its host has yet to finish; one without GPUs may be hot-paused', async () => {
   const [id] = await made(1);
-  const cmd = await boot(id!);
-  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${cmd}`;
-  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id!}`;
-  await lose();
-  await reconcileLostHostSandboxes(id!);
-  expect([await ended(cmd), await held()]).toEqual([true, 0]);
-  await answer(id!, cmd, true);
-  // Kept past the commands' retention for as long as the host is lost.
-  const kept = async () => (await db.execute(sql`SELECT id FROM ${hostCommands} WHERE ${BOOT_AWAITS_LOST_HOST_SQL}`) as any[]).map((c) => c.id);
-  expect(await kept()).toEqual([cmd]);
-  await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`;
-  expect(await kept()).toEqual([]);
-  const [plain] = await made(1);
-  await answer(plain!, await boot(plain!), true);
-  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${plain!}`;
-  expect(await beat([id!, plain!])).toEqual([id!]);
-  // Started again since: that VM is the new boot's, while it runs and once it is stopped.
-  invalidateSbx(id!);
-  expect((await post(`/${id}/start`)).status).toBeLessThan(300);
-  expect(await beat([id!])).toEqual([]);
-  await answer(id!, await boot(id!), true);
-  expect([await stateOf(id!), await beat([id!])]).toEqual(['running', []]);
-  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id!}`;
-  expect(await beat([id!])).toEqual([]);
+  await pg`DELETE FROM host_commands WHERE sandbox_id = ${id!}`;
+  const cpu = (await create({ gpus: 0 })).body.id as string;
+  await pg`DELETE FROM host_commands WHERE sandbox_id = ${cpu}`;
+  for (const state of ['stopped', 'archiving', 'archived']) {
+    await pg`UPDATE sandboxes SET state = ${state} WHERE id IN (${id!}, ${cpu})`;
+    expect(await beat([id!, cpu]), state).toEqual([id!]);
+  }
+  for (const op of ['sandbox.stop', 'sandbox.archive', 'sandbox.start']) for (const status of ['pending', 'in_progress']) {
+    const cmd = await makeHostCommand(pg, { hostId: HOST, sandboxId: id! }, { op, status });
+    expect(await beat([id!, cpu]), `${op} ${status}`).toEqual([]);
+    await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
+    expect(await beat([id!, cpu]), op).toEqual([id!]);
+  }
 });
+
+/** Run the lost-host pass for a sandbox, and `meanwhile` once it has read the row and waits for the boot's command. */
+async function whileThePassWaits(id: string, cmd: string, meanwhile: () => Promise<unknown>) {
+  let pass: Promise<unknown> = Promise.resolve();
+  await pg.begin(async (tx) => {
+    await tx`SELECT 1 FROM host_commands WHERE id = ${cmd} FOR UPDATE`; // the host's report, being written
+    const [me] = await tx`SELECT pg_backend_pid() AS pid`;
+    pass = reconcileLostHostSandboxes(id);
+    for (let i = 0; !(await pg`SELECT 1 FROM pg_stat_activity WHERE ${me!.pid} = ANY(pg_blocking_pids(pid))`).length; i++) {
+      if (i > 200) throw new Error('the pass never waited for the command');
+      await Bun.sleep(10);
+    }
+    await meanwhile();
+  });
+  await pass;
+}
+
+for (const [backup, at] of [['too old', new Date(0)], ['fresh', new Date()], ['missing', null]] as const) {
+  dbTest(`a sandbox that left its lost host, or was started again, while the pass waited is not touched: backup ${backup}`, async () => {
+    for (const moved of [true, false]) {
+      const [id, cmd] = await startingOnLostHost(at);
+      if (backup === 'missing') await pg`UPDATE sandboxes SET backup_s3_key = NULL WHERE id = ${id}`;
+      await lose();
+      const schedule = spyOn(scheduler, 'schedule').mockImplementation(async () => ({ hostId: OTHER, vsockCid: 4242 }) as any);
+      try {
+        await whileThePassWaits(id, cmd, () => moved
+          ? pg`UPDATE sandboxes SET host_id = ${OTHER}, state = 'running' WHERE id = ${id}`
+          : pg`UPDATE sandboxes SET lifecycle_claimed_at = now() WHERE id = ${id}`);
+      } finally { schedule.mockRestore(); }
+      expect((await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}`)[0]).toMatchObject(moved ? { state: 'running', host_id: OTHER } : { state: 'starting', host_id: HOST });
+      expect(await ended(cmd)).toBe(false);
+      await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`;
+    }
+  });
+}
 
 for (const state of ['provisioning', 'starting', 'running']) {
   dbTest(`a lost host that is back before a ${state} sandbox's boot could be ended keeps it`, async () => {
@@ -446,18 +495,7 @@ for (const state of ['provisioning', 'starting', 'running']) {
     const cmd = await boot(id!);
     await pg`UPDATE sandboxes SET state = ${state}, started_at = now() - interval '3 days' WHERE id = ${id!}`;
     await lose();
-    let pass: Promise<unknown> = Promise.resolve();
-    await pg.begin(async (tx) => {
-      await tx`SELECT 1 FROM host_commands WHERE id = ${cmd} FOR UPDATE`; // the host's report, being written
-      const [me] = await tx`SELECT pg_backend_pid() AS pid`;
-      pass = reconcileLostHostSandboxes(id!);
-      for (let i = 0; !(await pg`SELECT 1 FROM pg_stat_activity WHERE ${me!.pid} = ANY(pg_blocking_pids(pid))`).length; i++) {
-        if (i > 200) throw new Error('the pass never waited for the command');
-        await Bun.sleep(10);
-      }
-      await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`;
-    });
-    await pass;
+    await whileThePassWaits(id!, cmd, () => pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${HOST}`);
     expect([await stateOf(id!), await ended(cmd), await held()]).toEqual([state, false, 1]);
     await answer(id!, cmd, true);
     expect(await stateOf(id!)).toBe('running');
