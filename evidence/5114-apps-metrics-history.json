@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-metrics-history",
   "pr": 5114,
-  "commit": "9fe5f04a43ed11ca83ed1b28cedb447639f755fd",
+  "commit": "8223b354f9105f76cf479ccfcbba98bc383fcade",
   "claim": "The API gives an app's CPU, memory and disk over 6 hours, 7 days and 30 days, and of one VM; before, 24 hours was the most and disk was not told. 30 days of 10 VMs take 66 ms at the median.",
   "metrics": [
     {
@@ -67,8 +67,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: two VMs at 10 and 30 % CPU, 100 and 200 MB, disks 400 and 700 of 1,000 MB full, each row put in twice, are told as 20 %, 300 MB and 700 MB; one VM alone over 30 days is told alone.",
-      "source": "giga run 20261227T005142-e6a7e8, --target rig --match apps.metrics_history",
-      "commit": "9fe5f04a43ed11ca83ed1b28cedb447639f755fd"
+      "source": "giga run 20261227T022132-f5c155, --target rig --match apps.metrics_history",
+      "commit": "8223b354f9105f76cf479ccfcbba98bc383fcade"
     },
     {
       "kind": "bench",
