@@ -247,11 +247,14 @@ export const notifyPass = (now = new Date()): Promise<void> => (passing ??= (asy
 /** Whether a webhook of the organization would get an alert now. */
 export const canCall = (orgId: string): Promise<boolean> => webhookSubscribed(orgId, 'app.alert_fired');
 
-/** An app is deleted: what a webhook heard of is over, and is told so. The rest goes with the app; those go as old ones do (apps/alerts.ts). */
+/** An app is deleted: a webhook that was to hear of an alert, and has not been given its end, is given that yet. The rest goes with the app; those go as old ones do (apps/alerts.ts). */
 export async function endAlerts(appId: string): Promise<void> {
-  const now = new Date(), heard = sql`jsonb_array_length(coalesce(${E.notices} #> '{webhook,fired,to}', '[]'::jsonb)) > 0 AND ${E.notices} #> '{webhook,resolved,at}' IS NULL`;
-  await db.update(E).set({ resolvedAt: sql`coalesce(${E.resolvedAt}, ${now.toISOString()}::timestamptz)`, resolution: sql`coalesce(${E.resolution}, 'deleted')`, notifyAt: now }).where(and(eq(E.appId, appId), heard));
-  await db.delete(E).where(and(eq(E.appId, appId), sql`NOT (${heard})`));
+  const now = new Date(), end = sql`${E.notices} #> '{webhook,resolved}'`;
+  const some = (of: ReturnType<typeof sql>) => sql`jsonb_array_length(coalesce(${of}, '[]'::jsonb)) > 0`;
+  // Chosen but not handed over (`to` without `sent`) is not given.
+  const owed = sql`${some(sql`${E.notices} #> '{webhook,fired,to}'`)} AND ${end} -> 'skipped' IS NULL AND NOT ${some(sql`${end} -> 'sent'`)}`;
+  await db.update(E).set({ resolvedAt: sql`coalesce(${E.resolvedAt}, ${now.toISOString()}::timestamptz)`, resolution: sql`coalesce(${E.resolution}, 'deleted')`, notifyAt: now }).where(and(eq(E.appId, appId), owed));
+  await db.delete(E).where(and(eq(E.appId, appId), sql`NOT (${owed})`));
 }
 
 /** What was told of an alert, and to how many. Never to whom. */
