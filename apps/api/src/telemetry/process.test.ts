@@ -2,17 +2,19 @@
 // bounded, and nobody waits. A stand-in plays the store, so it can be down, slow, forgetful or refuse at will;
 // process.int.test.ts asks a real one.
 import { afterEach, expect, test } from 'bun:test';
-import { cpSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { Books } from './books';
+import { offer, processStatus, startTelemetryClient, stopTelemetryClient } from './client';
 import { GiB, KiB, MiB, ORG_SHARE, SPOOL, STOP_MS } from './limits';
 import { type Options, type Telemetry, openTelemetry } from './process';
-import { Refused, writeAll } from './spool';
+import { HEAD_MAX, Refused, Spool, writeAll } from './spool';
 
 type Rows = Record<string, any>[];
-/** `one less`, `no number`: it has every row, and says so of one less, or of none. */
+/** `one less`: it has all rows but the last, says so, and takes them all under the same token later. `no number`: it has every row, and does not say how many. */
 type Say = 'yes' | 'down' | 'took it and said nothing' | 'one less' | 'no number' | number;
 const rmLater: string[] = [], stopLater: (() => unknown)[] = [];
 afterEach(async () => { for (const f of stopLater.splice(0).reverse()) await f(); for (const d of rmLater.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -22,7 +24,7 @@ function fakeStore(o: { used?: string } = {}) {
   const tables = new Map<string, Rows>(), tokens: string[] = [], seen = new Set<string>();
   const it = {
     say: (() => 'yes') as (table: string, rows: Rows) => Say, unreadable: (_: Rows[number]) => false as boolean,
-    asked: 0, tokens, rows: (t: string) => tables.get(t) ?? [], url: '',
+    asked: 0, short: [] as Rows, tokens, rows: (t: string) => tables.get(t) ?? [], url: '',
     text: (t: string) => it.rows(t).map((r) => r.line),
   };
   const server = Bun.serve({
@@ -38,9 +40,10 @@ function fakeStore(o: { used?: string } = {}) {
       if (typeof say === 'number') return new Response(`Code: ${say}. DB::Exception: x. (NO)`, { status: 400, headers: { 'x-clickhouse-exception-code': String(say) } });
       const token = q.get('insert_deduplication_token');
       if (token) tokens.push(token);
+      if (say === 'one less') { it.short = rows.slice(0, -1); return new Response('', { headers: { 'x-clickhouse-summary': JSON.stringify({ written_rows: String(rows.length - 1) }) } }); }
       if (!token || !seen.has(token)) { if (token) seen.add(token); tables.set(table, [...it.rows(table), ...rows]); }
       if (say === 'took it and said nothing') { await Bun.sleep(5); return new Response('', { status: 504 }); }
-      return new Response('', { headers: say === 'no number' ? {} : { 'x-clickhouse-summary': JSON.stringify({ written_rows: String(rows.length - (say === 'one less' ? 1 : 0)) }) } });
+      return new Response('', { headers: say === 'no number' ? {} : { 'x-clickhouse-summary': JSON.stringify({ written_rows: String(rows.length) }) } });
     },
   });
   it.url = `http://writer:pw@127.0.0.1:${server.port}/t`;
@@ -74,7 +77,7 @@ test('a store that is down: rows wait on the disk, and each arrives once when it
   expect([store.rows('app_logs').length, notes.length]).toEqual([0, 0]);
   expect(files(dir, 'logs').length).toBeGreaterThan(0);
   store.say = () => 'yes';
-  await until(() => !files(dir, 'logs').length && !t.status().lanes.logs.failing_since, 'an empty spool', 20_000);
+  await until(() => !t.status().lanes.logs.files && !t.status().lanes.logs.failing_since, 'an empty spool', 20_000);
   expect(store.text('app_logs')).toEqual(Array.from({ length: 80 }, (_, i) => `line ${i}`));
   expect(notes).toEqual(Array.from({ length: 40 }, (_, i) => i));
   expect([files(dir, 'logs'), t.status().lanes.logs]).toMatchObject([[], { bytes: 0, failing_since: null, error: null }]);
@@ -106,8 +109,7 @@ test('kill -9 while the store takes nothing: what was called safe is all there a
   // The store's row says it has them all; from here it takes nothing.
   store.say = (table) => (table === 'app_logs' ? 'down' : 'yes');
   const sent = await Promise.all(Array.from({ length: 30 }, async (_, i) => {
-    const r = await fetch('http://t/v1/rows/logs', { unix: socket, method: 'POST', body: JSON.stringify(line(i)) } as RequestInit);
-    return r.ok && (await r.json() as any).accepted === 1;
+    return await post(socket, `plane-${i}`, 'logs', [line(i)]) === 1;
   }));
   expect(sent.every(Boolean)).toBe(true);
   p.kill(9); await p.exited;
@@ -209,9 +211,10 @@ test('a day\'s limit holds for an app and an org, over a restart and over what o
   expect([sum('app_1', 'stored'), sum('app_9', 'stored')]).toEqual([first, 10]);
 });
 
-/** Rows as a control plane sends them; `id` is the control plane. */
+let messages = 0;
+/** Rows as a control plane sends them; `id` is the control plane. Another message each time, unless `h` says which. */
 const post = (socket: string, id: string, kind: string, rows: object[], h: Record<string, string> = {}) =>
-  fetch(`http://t/v1/rows/${kind}`, { unix: socket, method: 'POST', body: rows.map((r) => JSON.stringify(r)).join('\n'), headers: { 'x-client': id, ...h } } as RequestInit).then(async (r) => (r.ok ? (await r.json() as any).accepted as number : `${r.status}`));
+  fetch(`http://t/v1/rows/${kind}`, { unix: socket, method: 'POST', body: rows.map((r) => JSON.stringify(r)).join('\n'), headers: { 'x-client': id, 'x-message': `${++messages}`, ...h } } as RequestInit).then(async (r) => (r.ok ? (await r.json() as any).accepted as number : `${r.status}`));
 
 test('old and new control planes at once, one that starts again, and a new process: one allowance for all of them', async () => {
   // All but 20 rows of the day are used, on other boxes.
@@ -399,11 +402,193 @@ test('a note is given on only when the store confirmed every row: an answer with
   store.say = (table) => (table === 'app_logs' && says.length ? says.shift()! : 'yes');
   await accepting(t); await t.listen(join(dir, 's'));
   await t.ship('logs', [line(0), line(1)], 1);
-  await until(() => says.length === 1);
-  expect([notes, files(dir, 'logs').length, t.status().lanes.logs.failing_since !== null]).toEqual([[], 1, true]);
+  // Short, without a number, short again. The store has less than it was sent, and the file is still there each time.
+  for (const left of [2, 1, 0]) { await until(() => says.length === left); expect([notes, files(dir, 'logs').length]).toEqual([[], 1]); }
+  expect([store.short.map((r) => r.line), t.status().lanes.logs.failing_since !== null]).toEqual([['line 0'], true]);
   await until(() => notes.length > 0);
   expect([notes, store.text('app_logs'), new Set(store.tokens).size, t.status().bad_rows]).toEqual([[1], ['line 0', 'line 1'], 1, 0]);
+  await until(() => !files(dir, 'logs').length);
+  await t.stop();
+  // Told once, however often it was sent.
+  await drain({ writeUrl: store.url, dir });
+  expect(sums(store.rows('app_usage'))).toEqual({ 'logs org_1 app_1 stored': 2 });
 });
+
+/** A socket in front of `to`. It passes everything on, but where the answer to rows should come back it cuts the line, `cuts` times. */
+function cutter(dir: string, to: string, cuts: number) {
+  const at = join(dir, 'cut'), it = { at, left: cuts };
+  const server = createServer((c) => {
+    const up = connect(to); let rows = false;
+    c.on('data', (d) => { rows = d.includes('POST /v1/rows/') || (rows && !d.includes('GET /v1/')); up.write(d); });
+    up.on('data', (d) => { if (rows && it.left > 0) { it.left--; c.destroy(); up.destroy(); } else c.write(d); });
+    for (const [a, b] of [[c, up], [up, c]] as const) { a.on('error', () => b.destroy()); a.on('close', () => b.destroy()); }
+  }).listen(at);
+  stopLater.push(() => server.close());
+  return it;
+}
+/** Starts and stops the process until nothing of its directory is left to store or to tell. */
+async function drain(o: { writeUrl: string; dir: string }): Promise<void> {
+  const all = () => ['logs', 'spans', 'metrics'].flatMap((l) => files(o.dir, l));
+  for (let left = true; left;) {
+    const t = await start(o); await accepting(t); await t.listen(join(o.dir, 's'));
+    await until(() => !all().length, 'an empty spool');
+    await t.stop();
+    const b = await readBooks(o.dir);
+    left = all().length + b.untold.length + b.telling.length > 0;
+  }
+}
+const sums = (rows: Rows) => { const m: Record<string, number> = {}; for (const r of rows) m[`${r.signal} ${r.org_id} ${r.app_id} ${r.reason}`] = (m[`${r.signal} ${r.org_id} ${r.app_id} ${r.reason}`] ?? 0) + r.rows; return m; };
+
+test('an answer that is lost on its way: the control plane sends the message again, and it is stored, charged and told once', async () => {
+  // Five rows are left of app_1's day.
+  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t2999995\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's');
+  const t = await start({ writeUrl: store.url, dir }); await accepting(t); await t.listen(socket);
+  const cut = cutter(dir, socket, 4), env = { PT_TELEMETRY_WRITE_URL: store.url, PT_TELEMETRY_DIR: dir, PT_TELEMETRY_SOCKET: cut.at };
+  Object.assign(process.env, env);
+  stopLater.push(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+  startTelemetryClient();
+  expect(offer('requests', [...Array.from({ length: 8 }, (_, i) => count(i)), ...Array.from({ length: 3 }, (_, i) => count(i, 'org_1', 'app_2'))])).toBe(11);
+  expect(offer('logs', [line(1), line(2, { org_id: 'org_2' })])).toBe(2);
+  // A control plane that ends tries again at once, until it has an answer.
+  await stopTelemetryClient(5_000);
+  expect([cut.left, processStatus()!.waiting_bytes]).toEqual([0, 0]);
+  expect([t.dayLeft('requests', 'org_1', 'app_1').rows, t.dayLeft('requests', 'org_1', 'app_2').rows, t.dayLeft('logs', 'org_2', 'app_1').rows]).toEqual([0, 3_000_000 - 3, 20_000_000 - 1]);
+  await t.stop();
+  await drain({ writeUrl: store.url, dir });
+  expect([store.rows('app_requests').length, store.text('app_logs')]).toEqual([8, ['line 1', 'line 2']]);
+  expect(sums(store.rows('app_usage'))).toEqual({ 'requests org_1 app_1 stored': 5, 'requests org_1 app_1 app_day': 3, 'requests org_1 app_2 stored': 3, 'logs org_1 app_1 stored': 1, 'logs org_2 app_1 stored': 1 });
+}, 20_000);
+
+test('what became of a message is known while it is being written, after a crash, and until its control plane is gone', async () => {
+  const store = fakeStore(), dir = newDir(), rows = [count(1), count(2)], o = { writeUrl: store.url, saveMs: 60_000, lingerMs: 100, markMs: 20, goneMs: 1_000 };
+  store.say = (x) => (x ? 'down' : 'yes');
+  let t = await start({ ...o, dir }); await accepting(t); await t.listen(join(dir, 's'));
+  const left = () => 3_000_000 - t.dayLeft('requests', 'org_1', 'app_1').rows, send = (d: string, n: number, id = 'blue') => post(join(d, 's'), id, 'requests', rows, { 'x-message': `${n}` });
+  // It asks again before the first is on the disk, and after.
+  expect(await Promise.all([send(dir, 1), Bun.sleep(30).then(() => send(dir, 1))])).toEqual([2, 2]);
+  expect([await send(dir, 1), left()]).toEqual([2, 2]);
+  // A crash before anybody heard of it, and before the books were saved.
+  const again = crashed(dir);
+  t = await start({ ...o, dir: again }); await accepting(t); await t.listen(join(again, 's'));
+  expect([await send(again, 1), left()]).toEqual([2, 2]);
+  // Another message, and the first of another control plane, are not it.
+  expect([await send(again, 2), await send(again, 1, 'green'), left()]).toEqual([2, 2, 6]);
+  store.say = () => 'yes';
+  await until(() => !files(again, 'metrics').length);
+  expect(store.rows('app_requests')).toHaveLength(6);
+  // One for each control plane and kind, and none for one that is gone.
+  for (let n = 3; n < 6; n++) await send(again, n);
+  await send(again, 1, 'green');
+  const kept = () => t.status().memory.answers;
+  expect(kept()).toBe(2);
+  await fetch('http://t/v1/status', { unix: join(again, 's'), headers: { 'x-client': 'blue', 'x-leaving': '1' } } as RequestInit);
+  await until(() => kept() === 1);
+  await until(() => kept() === 0);
+}, 15_000);
+
+test('the books count a batch once, also when they were saved while it was written and the process crashed after', async () => {
+  const path = join(newDir(), 'books.json'), books = () => new Books(path, 'box'), counts = [{ org: 'org_1', app: 'app_1', rows: 2, bytes: 200 }];
+  const left = (b: Books) => { const { rows, bytes } = b.left('spans', 'org_1', 'app_1'); return [1_000_000 - rows, 256 * MiB - bytes]; };
+  const b = books(); b.known = true;
+  const use = () => { for (let i = 0; i < 2; i++) b.take('spans', 'org_1', 'app_1', 100); };
+  use(); b.written('00000000000001-a', 'spans', counts, []);
+  use();
+  // Of an app that has nothing on the disk, and never gets it there.
+  b.take('spans', 'org_2', 'app_2', 100);
+  await b.save();
+  b.written('00000000000002-a', 'spans', counts, []);
+  expect(left(b)).toEqual([4, 400]);
+  const again = books();
+  again.found({ id: '00000000000002-a', at: Date.now() } as any, { kind: 'spans', counts, answers: [] } as any);
+  expect([left(again), again.left('spans', 'org_2', 'app_2').rows]).toEqual([[4, 400], 1_000_000]);
+  // One that was not kept leaves nothing behind.
+  again.take('spans', 'org_1', 'app_1', 100); again.giveBack('spans', [{ ...counts[0]!, rows: 1, bytes: 100 }]);
+  expect(left(again)).toEqual([4, 400]);
+});
+
+test('a call of which a row was left out has no note, whatever the reason; the caller hears of it at once', async () => {
+  const store = fakeStore({ used: 'logs\torg_1\tapp_1\t19999997\t1000\t0\n' }), dir = newDir(), t = await start({ writeUrl: store.url, dir }), notes: string[] = [];
+  t.onStored('logs', (n) => { notes.push(n); });
+  await accepting(t); await t.listen(join(dir, 's'));
+  expect(await t.ship('logs', [line(1), line(2, { app_id: 'app\t' })], 'an id')).toBe(1);
+  expect(await t.ship('logs', [line(3), line(4), line(5)], 'the day')).toBe(2);
+  expect(await t.ship('logs', [line(6)], 'nothing of it')).toBe(0);
+  expect(await t.ship('logs', [], 'no rows')).toBe(0);
+  expect(await t.ship('logs', [line(7, { app_id: 'app_2' })], 'all of it')).toBe(1);
+  await until(() => notes.length > 0 && !files(dir, 'logs').length);
+  expect([notes, store.text('app_logs')]).toEqual([['all of it'], ['line 1', 'line 3', 'line 4', 'line 7']]);
+});
+
+test('a batch of very many apps or long notes is never one its reader calls damaged: it is parted, or refused before anyone is told yes', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (x) => (x ? 'down' : 'yes');
+  let t = await start({ writeUrl: store.url, dir, lingerMs: 200 }); await accepting(t);
+  const apps = (from: number, n: number) => Array.from({ length: n }, (_, i) => count(1, 'org_1', `app_${from + i}_`.padEnd(128, 'x')));
+  await expect(t.ship('requests', apps(0, 30_000))).rejects.toThrow('at most');
+  // As many as one message of a control plane may bring, six at once.
+  expect(await Promise.all(Array.from({ length: 6 }, (_, i) => t.ship('requests', apps(i * 5_000, 5_000))))).toEqual(Array(6).fill(5_000));
+  // And the longest notes, more than one head has room for.
+  expect(await Promise.all(Array.from({ length: 600 }, (_, i) => t.ship('logs', [line(i)], `${i} ${'n'.repeat(16_000)}`)))).toEqual(Array(600).fill(1));
+  await t.stop();
+  const notes = new Set<string>();
+  store.say = () => 'yes';
+  t = await start({ writeUrl: store.url, dir }); t.onStored('logs', (n) => { notes.add(n); }); await accepting(t); await t.listen(join(dir, 's'));
+  await until(() => !files(dir, 'metrics').length && !files(dir, 'logs').length, 'an empty spool', 20_000);
+  expect([store.rows('app_requests').length, store.rows('app_logs').length, notes.size, t.status().lost_at.requests, t.status().lost_at.logs]).toEqual([30_000, 600, 600, null, null]);
+  // The writer has the reader's own limit.
+  const spool = new Spool({ dir: newDir(), dropped: () => {}, free: async () => 100 * GiB });
+  await expect(spool.add('00000000000001-a', { kind: 'logs', token: 'x'.repeat(HEAD_MAX), since: 1, rows: 0, counts: [], notes: [], answers: [] }, new Uint8Array())).rejects.toThrow('at most');
+  expect(spool.waiting('logs')).toEqual([]);
+}, 40_000);
+
+test('a file that cannot be deleted stays in the count and is tried again; its rows are stored and told once, and the others go on', async () => {
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir, lingerMs: 0, tellMs: 50 }), notes: number[] = [];
+  t.onStored('logs', (n) => { notes.push(n); });
+  let stuck = '';
+  // A directory in its place cannot be deleted as a file, not even by root.
+  store.say = (table) => { if (table === 'app_logs' && !stuck) { stuck = join(dir, 'spool/logs', files(dir, 'logs').sort()[0]!); rmSync(stuck); mkdirSync(stuck); } return 'yes'; };
+  await accepting(t); await t.listen(socket);
+  await t.ship('logs', [line(1)], 1);
+  await until(() => notes.length > 0);
+  const size = t.status().lanes.logs.bytes;
+  await t.ship('logs', [line(2)], 2);
+  await until(() => notes.includes(2) && t.status().lanes.logs.files === 1);
+  await Bun.sleep(100);
+  expect([t.status().lanes.logs.files, t.status().lanes.logs.bytes === size && size > 0, notes, store.text('app_logs'), t.status().dropped_rows]).toEqual([1, true, [1, 2], ['line 1', 'line 2'], 0]);
+  rmdirSync(stuck);
+  await until(() => t.status().lanes.logs.files === 0, 'its end', 12_000);
+  expect([t.status().lanes.logs.bytes, notes, t.status().lost_at.logs]).toEqual([0, [1, 2], null]);
+  await t.stop();
+  await drain({ writeUrl: store.url, dir });
+  expect(sums(store.rows('app_usage'))).toEqual({ 'logs org_1 app_1 stored': 2 });
+}, 20_000);
+
+test('room is made only by a file that is gone', async () => {
+  const dir = newDir(), dropped: string[] = [], limits: typeof SPOOL = { ...SPOOL, metrics: { bytes: 10 * MiB, files: 2, full: 'drop_oldest' } };
+  const spool = new Spool({ dir, limits, dropped: (_, lane, why) => { dropped.push(`${lane} ${why}`); }, free: async () => 100 * GiB });
+  const add = (n: number) => spool.add(`0000000000000${n}-a`, { kind: 'requests', token: `${n}`, since: 1, rows: 1, counts: [], notes: [], answers: [] }, new Uint8Array(100));
+  await add(1); await add(2);
+  const oldest = spool.path(spool.waiting('metrics')[0]!), used = spool.used('metrics');
+  rmSync(oldest); mkdirSync(oldest);
+  expect(await refusal(add(3))).toBe('disk');
+  expect([spool.used('metrics'), dropped]).toEqual([used, []]);
+  rmdirSync(oldest);
+  await add(4);
+  expect([spool.used('metrics').files, dropped, readdirSync(join(dir, 'metrics')).sort()]).toEqual([2, ['metrics spool_full'], ['00000000000002-a.seg', '00000000000004-a.seg']]);
+});
+
+test('an org\'s share of the disk counts what its notes and names take there, and not what another\'s do', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (x) => (x ? 'down' : 'yes');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 30, limits: { ...SPOOL, logs: { bytes: 800 * KiB, files: 100, full: 'refuse' } } });
+  await accepting(t);
+  // One org sends next to nothing with long notes, the other long lines that shrink to next to nothing.
+  const said: string[][] = [];
+  for (let i = 0; i < 20; i++) said.push(await Promise.all([refusal(t.ship('logs', [line(i)], 'n'.repeat(16_000))), refusal(t.ship('logs', [line(i, { org_id: 'org_2', line: 'x'.repeat(200 * KiB) })]))]));
+  // A quarter is 200 KiB: 12 or 13 notes.
+  const first = said.findIndex(([a]) => a === 'org_full');
+  expect([first >= 11, first <= 14, new Set(said.map(([, b]) => b))]).toEqual([true, true, new Set(['taken'])]);
+}, 15_000);
 
 test('a row the store cannot read is found among the others: they are stored once, its app is told, and its note is not given on', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 100, tellMs: 50 }), notes: number[] = [];
@@ -482,25 +667,42 @@ test('memory is taken before rows are written out, and for notes and long charac
   expect(t.status().memory.reserved_bytes).toBe(0);
 });
 
-test('what was left out holds back the mark of its minute until the store has it: in the books, in a batch and on the disk', async () => {
-  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t3000000\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's');
-  const t = await start({ writeUrl: store.url, dir, lingerMs: 100, tellMs: 300, markMs: 5 });
-  await accepting(t); await t.listen(socket);
-  const minute = `${new Date(Date.now() - 120_000).toISOString().slice(0, 16)}:00Z`, marks = () => store.rows('stored_until').filter((r) => r.signal === 'usage').map((r) => Date.parse(r.until));
-  store.say = (table) => (table === 'app_usage' ? 'down' : 'yes');
-  expect(await post(socket, 'blue', 'requests', [{ ...count(7), minute }])).toBe(0);
-  const from = marks().length;
-  await until(() => files(dir, 'metrics').length > 0, 'its batch');
-  const inBooks = marks().length;
-  await until(() => marks().length > inBooks + 10);
-  expect(inBooks - from).toBeGreaterThan(10);
-  // The first may have been on its way.
-  expect(marks().slice(from + 1).filter((x) => x > Date.parse(minute))).toEqual([]);
-  store.say = () => 'yes';
-  await until(() => marks().at(-1)! > Date.parse(minute), 'its end');
-  // The minute it happened in, not the one it was told in.
-  expect(store.rows('app_usage').map((r) => [r.minute, r.signal, r.reason, r.rows])).toEqual([[minute, 'requests', 'app_day', 1]]);
-});
+test('what was left out holds back the mark of its minute until the store has it: in the books, in a batch, on the disk, and over a restart', async () => {
+  const store = fakeStore({ used: 'requests\torg_1\tapp_1\t3000000\t1000\t0\n' }), dir = newDir(), socket = join(dir, 's'), o = { writeUrl: store.url, dir, lingerMs: 300, tellMs: 300, markMs: 5 };
+  const minute = `${new Date(Date.now() - 120_000).toISOString().slice(0, 16)}:00Z`, told = { org_id: 'org_1', app_id: 'app_2', minute, signal: 'requests', reason: 'behind', rows: 3, bytes: 0 };
+  const marks = () => store.rows('stored_until').filter((r) => r.signal === 'usage').map((r) => Date.parse(r.until));
+  // One by the process, over the day's limit; one by a control plane, of a minute that is long over.
+  for (const [kind, row, taken, places] of [['requests', { ...count(7), minute }, 0, ['books', 'batch', 'disk']], ['usage', told, 1, ['batch', 'disk']]] as const) {
+    store.say = (table) => (table === 'app_usage' ? 'down' : 'yes');
+    let t = await start(o); await accepting(t); await t.listen(socket);
+    const beats = setInterval(() => void fetch('http://t/v1/status', { unix: socket, headers: { 'x-client': 'blue' } } as RequestInit).catch(() => {}), 10);
+    const had = store.rows('app_usage').length;
+    await until(() => (marks().at(-1) ?? 0) > Date.parse(minute));
+    const answer = post(socket, 'blue', kind, [row]);
+    const seen: Record<string, number[]> = { books: [], batch: [], disk: [] };
+    // Where it is now, and what the marks say meanwhile. The first may have been on its way.
+    await until(() => t.status().memory.reserved_bytes > 0 || files(dir, 'metrics').length > 0 || kind === 'requests');
+    let n = marks().length + 2, disk = 0;
+    await until(() => {
+      const at = files(dir, 'metrics').length ? 'disk' : t.status().memory.reserved_bytes > 0 ? 'batch' : 'books';
+      seen[at]!.push(...marks().slice(n)); n = Math.max(n, marks().length);
+      return at === 'disk' && ++disk > 20;
+    }, 'every place');
+    expect(await answer).toBe(taken);
+    for (const at of places) expect([kind, at, seen[at]!.length > 3, seen[at]!.filter((x) => x > Date.parse(minute))]).toEqual([kind, at, true, []]);
+    await t.stop();
+    t = await start(o); await accepting(t); await t.listen(socket);
+    const from = marks().length;
+    await until(() => marks().length > from + 5);
+    expect(marks().slice(from).filter((x) => x > Date.parse(minute))).toEqual([]);
+    store.say = () => 'yes';
+    await until(() => marks().at(-1)! > Date.parse(minute), 'its end');
+    // The minute it happened in, not the one it was told in.
+    expect(store.rows('app_usage').slice(had).filter((r) => r.reason !== 'stored').map((r) => [r.minute, r.signal, r.reason, r.rows])).toEqual([[minute, 'requests', kind === 'usage' ? 'behind' : 'app_day', kind === 'usage' ? 3 : 1]]);
+    clearInterval(beats);
+    await t.stop();
+  }
+}, 20_000);
 
 test('a row holds back the mark while its batch is still open', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 400, markMs: 5 });
@@ -552,10 +754,11 @@ test('a clock that goes back gives nobody a second day, not over a restart eithe
   const path = join(newDir(), 'books.json'), books = () => new Books(path, 'box', () => now);
   let b = books(); b.known = true;
   const left = () => b.left('spans', 'org_1', 'app_1').rows;
-  for (let i = 0; i < 10; i++) b.take('spans', 'org_1', 'app_1', 100);
+  const use = (n: number) => { for (let i = 0; i < n; i++) b.take('spans', 'org_1', 'app_1', 100); b.written('1', 'spans', [{ org: 'org_1', app: 'app_1', rows: n, bytes: 100 * n }], []); };
+  use(10);
   now -= 10 * 60_000;
   expect(left()).toBe(1_000_000 - 10);
-  b.take('spans', 'org_1', 'app_1', 100);
+  use(1);
   await b.save();
   b = books();
   expect(left()).toBe(1_000_000 - 11);
@@ -638,11 +841,16 @@ test('what it is given is checked: ids, sizes, one org at a time, and bytes that
   await expect(t.ship('logs', [line(1)], 'x'.repeat(17 * KiB))).rejects.toThrow('note');
   expect(await t.ship('logs', [line(1, { org_id: 'org\t1' })])).toBe(0);
   expect(t.status().bad_rows).toBe(1);
-  // From the socket, rows of several orgs are parted here.
-  const post = (body: string) => fetch('http://t/v1/rows/logs', { unix: socket, method: 'POST', body } as RequestInit);
-  expect(await (await post([line(1), line(2, { org_id: 'org_2' })].map((x) => JSON.stringify(x)).join('\n'))).json()).toEqual({ accepted: 2 });
-  expect((await post('{"org_id": ')).status).toBe(400);
-  expect((await post('5')).status).toBe(400);
+  // From the socket, rows of several orgs may come together.
+  const raw = (body: string, headers: Record<string, string> = { 'x-client': 'blue', 'x-message': `${++messages}` }) => fetch('http://t/v1/rows/logs', { unix: socket, method: 'POST', body, headers } as RequestInit);
+  const two = [line(1), line(2, { org_id: 'org_2' })].map((x) => JSON.stringify(x)).join('\n');
+  expect(await (await raw(two)).json()).toEqual({ accepted: 2 });
+  expect((await raw('{"org_id": ')).status).toBe(400);
+  expect((await raw('null')).status).toBe(400);
+  // Something without an app is no row.
+  expect(await (await raw('5\n{"org_id":"org_1"}')).json()).toEqual({ accepted: 0 });
+  // Rows nobody could send again without doubling them are not taken.
+  expect([(await raw(two, {})).status, (await raw(two, { 'x-client': 'blue' })).status]).toEqual([400, 400]);
   // A line that spells out another org's row stays a line.
   const forged = '"}\n{"org_id":"org_2","app_id":"app_1","line":"forged"}\n';
   await t.ship('logs', [line(3, { line: forged })]);
@@ -650,13 +858,22 @@ test('what it is given is checked: ids, sizes, one org at a time, and bytes that
   expect(store.rows('app_logs').filter((r) => r.org_id === 'org_2').map((r) => r.line)).toEqual(['line 2']);
 });
 
-test('two processes never share a socket; one left behind by a crash is taken over', async () => {
-  const store = fakeStore(), dir = newDir(), socket = join(dir, 's');
-  const a = await start({ writeUrl: store.url, dir }), b = await start({ writeUrl: store.url, dir: newDir() });
+test('a second process on the same directory and socket ends before it touches either; a socket left behind by a crash is taken over', async () => {
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir });
+  store.say = (x) => (x ? 'down' : 'yes');
   writeFileSync(socket, '');
-  await a.listen(socket);
-  await expect(b.listen(socket)).rejects.toThrow('another telemetry process');
-});
+  await accepting(t); await t.listen(socket);
+  await t.ship('requests', [count(1)]);
+  // As a batch is being written.
+  writeFileSync(join(dir, 'spool/logs/00000000000001-x.seg.tmp'), 'half');
+  await until(() => { try { return /"upto":"\d/.test(readFileSync(join(dir, 'state/books.json'), 'utf8')); } catch { return false; } }, 'the save');
+  const state = () => ['books.json', 'box'].map((f) => readFileSync(join(dir, 'state', f), 'utf8')), before = state();
+  const p = Bun.spawn([process.execPath, 'scripts/telemetry.ts'], { cwd: join(import.meta.dir, '../..'), env: { PATH: process.env.PATH!, PT_TELEMETRY_WRITE_URL: store.url, PT_TELEMETRY_DIR: dir, PT_TELEMETRY_SOCKET: socket }, stdout: 'ignore', stderr: 'pipe' });
+  expect([await p.exited, (await new Response(p.stderr).text()).includes('another telemetry process')]).toEqual([1, true]);
+  expect([files(dir, 'logs'), files(dir, 'metrics').length]).toEqual([['00000000000001-x.seg.tmp'], 1]);
+  expect(state()).toEqual(before);
+  expect(await t.ship('requests', [count(2)])).toBe(1);
+}, 15_000);
 
 test('up to when it is all stored: held back by what waits here, in a control plane, or in a store that is down', async () => {
   const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), t = await start({ writeUrl: store.url, dir, tellMs: 20, markMs: 20 });
