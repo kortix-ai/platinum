@@ -205,7 +205,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.status < 400 ? null : refusal(r, d);
-    }, 'restart', answer.kind === 'answered' ? answer.status : 'no_answer', d.seq);
+    }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', d.seq);
     return;
   }
   const now = clock();

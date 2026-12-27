@@ -64,7 +64,7 @@ dbTest('asleep, awake and restarted are said as they happen, of the VM they are 
   expect((await rig.visit(a.slug)).status).toBe(200);
   for (let i = 0; i < 3; i++) await monitorPass();
   await until(a.id, /awake again/);
-  __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'no response within 8 s' }) });
+  __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'no response within 8 s' }), vmAnswers: async () => true });
   try {
     await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
     expect(await until(a.id, /restart/)).toMatchObject({ sandbox_id: a.vm, level: 'error', line: 'platinum: the app did not answer its health check; a restart of its VM was requested (try 1 of 5)' });
@@ -78,6 +78,17 @@ dbTest('asleep, awake and restarted are said as they happen, of the VM they are 
   await Bun.sleep(1_200);
   expect(said(a.id).map((r) => r.event_key!.split(':')[0])).toEqual(['release_live', 'asleep', 'awake', 'recovery', 'recovered']);
   expect(said(a.id).at(-1)).toMatchObject({ sandbox_id: a.vm, level: 'info', line: 'platinum: the health check passes again' });
+  await rig.call('DELETE', `/${a.id}`);
+});
+
+dbTest('silence of the app and of its VM is not said to be the app\'s', async () => {
+  const { __setMonitorPlatformForTests } = await import('./monitor');
+  const a = await live();
+  __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'no response within 8 s' }), vmAnswers: async () => false });
+  try {
+    await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
+    expect((await until(a.id, /restart/)).line).toBe('platinum: neither the app nor its VM answered the health check; a restart of its VM was requested (try 1 of 5)');
+  } finally { __setMonitorPlatformForTests(null); }
   await rig.call('DELETE', `/${a.id}`);
 });
 
@@ -107,9 +118,9 @@ dbTest('what a host, a build or our own code said of a failure is in our logs, a
     __setAppsPlatformForTests(null);
     expect([lines(a.id), lines(b.id)]).toEqual([['release 1 failed: its VM did not start, or did not stay up'], ['release 1 failed: something went wrong on our side']]);
 
-    // An app that does not answer, and a VM that cannot be stopped.
+    // An app that does not answer, in a VM that does and cannot be stopped.
     const c = await live();
-    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: RAW }), stopVm: async () => ({ status: 502, body: { error: RAW }, retryAfterS: null }) });
+    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: RAW }), vmAnswers: async () => true, stopVm: async () => ({ status: 502, body: { error: RAW }, retryAfterS: null }) });
     await monitorPass(); await monitorPass(new Date(Date.now() + 61_000));
     await until(c.id, /restart/);
     expect(lines(c.id).at(-1)).toBe('the app did not answer its health check, and its VM could not be restarted now (try 1 of 5)');

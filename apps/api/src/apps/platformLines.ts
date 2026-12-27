@@ -23,9 +23,10 @@ const WHY: Record<Why, string> = {
 /** A code that is not on the list, as another release of ours can write one, says no more than that. */
 const because = (why: Why): string => (Object.hasOwn(WHY, why) ? WHY[why] : WHY.internal);
 
-/** What was wrong with a VM that serves: what its health check was answered with, or why there was no answer. */
-export type Wrong = number | 'no_answer' | 'gone' | 'down';
-const WRONG = { no_answer: 'the app did not answer its health check', gone: 'the VM no longer exists', down: 'the VM was down' };
+/** What was wrong with a VM that serves: what its health check was answered with, or why there was no answer. `silent`: its
+ *  VM does not answer either, which may as well be the network, so it is not said to be the app's. */
+export type Wrong = number | 'no_answer' | 'silent' | 'gone' | 'down';
+const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', gone: 'the VM no longer exists', down: 'the VM was down' };
 const ASKED = { restart: 'a restart of its VM was requested', start: 'a start was requested', boot: 'a new one was requested' };
 const REFUSED = { restart: 'its VM could not be restarted now', start: 'it could not be started now', boot: 'a new one could not be made now' };
 
