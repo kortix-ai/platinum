@@ -63,7 +63,7 @@
       "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts: 24 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 14 of the first 15 tests fail: every search answers 404. With logs.ts and its queries as of f9c744ded 2 of 21 fail: `capped` is one interval over two separate days, and has another shape. With the files of 19427ab5e the 3 tests written since fail: a line read again within a day shows on two pages; a page of a text search ends by lines it does not show; and a line is found by the words that stand for what was taken out"
+      "without_change": "with the route removed every search answers 404. With the files of 19427ab5e the 3 tests written since fail: a line read again within a day shows on two pages; a page of a text search ends by lines it does not show; and a line is found by the words that stand for what was taken out"
     },
     {
       "id": "apps/api/src/telemetry/walls.int.test.ts: each question of this route with the org filter gone, and with the store's own policy gone",
