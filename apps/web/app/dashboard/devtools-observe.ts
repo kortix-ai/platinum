@@ -59,17 +59,25 @@ function* matching(o: Observed, q: URLSearchParams, from: number, to: number, no
 const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
 const shown = (l: Line) => ({ ...l, t: iso(l.t), cut: 0 });
 
+/** An app over its daily limit has been so for this long. */
+const CAPPED = 25 * MIN;
+const leftOut = (o: Observed, now: number) => (o.saved === 'capped' ? [{ since: iso(now - CAPPED), until: iso(now) }] : []);
+
+/** Seconds a bucket can last. */
+const STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 14_400, 21_600, 43_200, 86_400];
 export function logSummary(o: Observed, q: URLSearchParams, now: number): any {
   if (o.saved === 'down') return down();
-  const since = Date.parse(q.get('since')!), until = Date.parse(q.get('until') ?? iso(now)), step = Math.max(1, Math.ceil((until - since) / 48 / S)) * S;
+  const until = Math.min(now, Date.parse(q.get('until') ?? iso(now))), since = Math.max(Date.parse(q.get('since')!), Math.floor(now / DAY - 7) * DAY);
+  const first = (step: number) => Math.floor(since / step) * step, step = STEPS.map((s) => s * S).find((s) => (until - first(s)) / s < 48)!;
   const buckets = new Map<number, any>(), vms = new Map<string, any>();
+  for (let t = first(step); t <= until; t += step) buckets.set(t, { t: iso(t), info: 0, warn: 0, error: 0 });
   let total = 0;
   for (const l of matching(o, q, since, until, now)) {
-    const t = Math.floor(l.t / step) * step, b = buckets.get(t) ?? { t: iso(t), info: 0, warn: 0, error: 0 };
-    b[l.level]++; total++; buckets.set(t, b);
+    if (o.saved === 'capped' && l.t > now - CAPPED) continue;
+    buckets.get(Math.floor(l.t / step) * step)[l.level]++; total++;
     vms.set(l.vm, { id: l.vm, release: l.release, last_at: iso(l.t) });
   }
-  return { step_s: step / S, buckets: [...buckets].sort((a, b) => a[0] - b[0]).map(([, b]) => b), total, vms: [...vms.values()].slice(-50) };
+  return { step_s: step / S, buckets: [...buckets.values()], total, missing: leftOut(o, now), vms: [...vms.values()].slice(-50) };
 }
 
 const STEP: Record<string, [span: number, step: number]> = { '1h': [HOUR, MIN], '6h': [6 * HOUR, 5 * MIN], '24h': [DAY, 15 * MIN], '7d': [7 * DAY, HOUR], '30d': [30 * DAY, 6 * HOUR] };
@@ -81,7 +89,7 @@ export function requestCounts(o: Observed, q: URLSearchParams, now: number): any
   let slow = 0;
   for (let t = from; t < to; t += step) {
     const up = vm ? t >= vm.from && t < (vm.to ?? Infinity) : t + step > born, n = Math.floor(t / step), part = Math.min(1, (to - t) / step);
-    const busy = 1 + 0.6 * Math.sin((t / DAY) * 2 * Math.PI - 2) + 0.25 * (chance(n) - 0.5), awake = t < (o.asleepSince ?? Infinity);
+    const busy = 1 + 0.6 * Math.sin((t / DAY) * 2 * Math.PI - 2) + 0.25 * (chance(n) - 0.5), awake = t < (o.asleepSince ?? Infinity) && !(o.saved === 'capped' && t > now - CAPPED);
     const requests = up && awake ? Math.round((busy * part * 42 * step) / MIN / (vm ? o.vms.filter((v) => !v.to).length || 1 : 1)) : 0;
     const worst = Array.from({ length: 5 }, (_, i) => bad(o, t + (i * step) / 5, now)).filter(Boolean).length / 5, failed = Math.round(requests * worst * 0.07), no = Math.round(failed * 0.2);
     const p95 = requests ? Math.round(160 + 60 * chance(n * 3) + 2100 * worst) : null;
@@ -89,7 +97,7 @@ export function requestCounts(o: Observed, q: URLSearchParams, now: number): any
     total.requests += requests; total.errors += failed; slow += requests * (p95 ?? 0);
   }
   if (total.requests) total.p95_ms = Math.round(slow / total.requests);
-  return { from: iso(from), to: iso(to), step_s: step / S, points, total, releases: o.releases.filter((r) => r.at > from).map((r) => ({ ...r, at: iso(r.at) })), capped: null };
+  return { from: iso(from), to: iso(to), step_s: step / S, points, total, releases: o.releases.filter((r) => r.at > from).map((r) => ({ ...r, at: iso(r.at) })), missing: leftOut(o, now), capped: o.saved === 'capped' ? { since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), requests: 4210 } : null };
 }
 
 /** It looks back a day at a time, so a search for something rare stops on the way, as the real one does. */
@@ -108,6 +116,6 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
     searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
-    capped: o.saved === 'capped' ? { since: iso(now - 25 * MIN), until: null, bytes: 3_412_000_000 } : null,
+    capped: o.saved === 'capped' ? { since: iso(now - CAPPED), until: null, bytes: 3_412_000_000 } : null,
   };
 }

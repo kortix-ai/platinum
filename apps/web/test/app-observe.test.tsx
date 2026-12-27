@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { AT_ONCE, axisTop, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withNewer, withOlder } from '../lib/appObserve';
+import { AT_ONCE, axisTop, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
 import type { App, AppTab } from '../lib/apps';
 import { held, mount, type Page } from './apps-rig';
 
@@ -286,6 +286,10 @@ test('new lines go on top once, a late one where its time is, and past the most 
   assert.deepEqual([now.lines.map((l) => l.id), now.cutAt, now.older], [['l1', 'l3', 'l5', 'l7', 'l9'], undefined, 'c']);
   const cut = withNewer(p, fresh, 3);
   assert.deepEqual([cut.lines.map((l) => l.id), cut.cutAt], [['l1', 'l3', 'l5'], cut.lines[2].t]);
+  const out = withNewer({ ...p, from: NOW - 4000 }, fresh, 3);
+  assert.deepEqual([out.cutAt, out.older], [undefined, null], 'what went is from before the time that was asked for');
+  const wait = withWaiting(fresh, newLines({ lines: [line(6), line(0)] }, fresh), 4);
+  assert.deepEqual([wait.fresh.map((l) => l.id), wait.over], [['l0', 'l1', 'l3', 'l6'], true]); assert.equal(withWaiting(fresh, [], 3).over, false);
 });
 
 test('Live starts with a new search, adds what comes in, and waits while a line is open; Pause stops asking', async () => {
@@ -339,22 +343,68 @@ test('picking a moment stops Live, and an API that cannot follow does not offer 
   await observe(() => page([line(1)]), async ({ node }) => assert.ok(![...node.querySelectorAll('button')].some((b: any) => b.textContent === 'Live')));
 });
 
-const bucket = (n: number, info: number, warn = 0, error = 0) => ({ t: iso(Math.floor(NOW / 60_000) * 60_000 - n * 60_000), info, warn, error });
-const summary = { step_s: 60, buckets: [bucket(9, 300, 2, 1), bucket(3, 40, 5, 10)], total: 358, vms: [{ id: VM, release: 2, last_at: iso(NOW) }, { id: OLD, release: 1, last_at: iso(NOW - 1e6) }] };
+test('more lines than it holds came in behind an open one: it says so, and they are read from where they went, in the time first asked for', async () => {
+  let n = 0;
+  const search = (q: URLSearchParams) => (q.get('tail') ? { lines: Array.from({ length: n < 2500 ? 500 : 0 }, () => ({ ...line(0), id: `x${++n}`, t: iso(NOW + n), text: `new ${n}` })), tail: `t${n}`, more: n < 2500, skipped: false }
+    : page([line(1)], { tail: q.get('until') ? null : 'a' }));
+  await observe(search, async ({ node, asked, press, text, button }) => {
+    await press(/^Live$/); await act(async () => node.querySelector('.ob-line button').click());
+    await wait(3400);
+    assert.equal(n, 2500); assert.match(text(), /2,000 new/); assert.match(text(), /skipped to now/); assert.deepEqual(texts(node), ['line 1'], 'the open line stays');
+    const began = searches(asked)[1].get('since');
+    await act(async () => button(/^2,000 new$/).click()); await press(/^Pause$/); await press(/^Show earlier lines$/);
+    const back = searches(asked).at(-1)!;
+    assert.deepEqual([back.get('since'), back.get('until')], [began, iso(NOW + 501)]);
+  });
+});
 
-test('the count is over every level, and has a bar for a step that says nothing', () => {
+test('behind the VM\'s own log nothing is followed, and what was looked for is still there after it', async () => {
+  await observe((q) => (q.get('tail') ? { lines: [], tail: 'b', more: false } : page([line(1)], { tail: 'a' })), async ({ asked, press, text, button }) => {
+    await press(/^Errors$/); await press(/^Live$/); await press(/^The VM’s own log$/);
+    assert.match(text(), /from inside the VM/);
+    const was = searches(asked).length; await wait(2300); assert.equal(searches(asked).length, was);
+    await press(/^Saved logs$/); button(/^Pause$/); assert.equal(searches(asked).at(-1)!.get('level'), 'error');
+  });
+});
+
+const bucket = (n: number, info = 0, warn = 0, error = 0, step = 60_000) => ({ t: iso((Math.floor(NOW / step) - n) * step), info, warn, error });
+/** As the API answers: every bucket of the time, whether or not a line is in it. */
+const summary = { step_s: 60, buckets: Array.from({ length: 48 }, (_, i) => (i === 38 ? bucket(9, 300, 2, 1) : i === 44 ? bucket(3, 40, 5, 10) : bucket(47 - i))), total: 358, vms: [{ id: VM, release: 2, last_at: iso(NOW) }, { id: OLD, release: 1, last_at: iso(NOW - 1e6) }] };
+
+test('the count is over every level, and its bars are those the API answers with', () => {
   const q = Object.fromEntries(new URL(countsPath('app_1', { q: 'x', level: 'error', vm: VM, trace: '' }, { span: null, range: '1h', now: NOW }), 'http://x').searchParams);
   assert.deepEqual(q, { since: iso(NOW - 3_600_000), q: 'x', vm: VM }, 'and no limit, which it does not know');
-  const c = logCounts(summary, [NOW - 3_600_000, NOW]);
-  assert.ok(c.bars.length >= 60 && c.bars[0].t <= NOW - 3_600_000 && c.bars.at(-1)!.t <= NOW); assert.equal(c.bars.filter((b) => linesIn([b], '')).length, 2);
+  const c = logCounts(summary);
+  assert.deepEqual([c.bars.length, c.step, c.bars.map((b) => iso(b.t))], [48, 60_000, summary.buckets.map((b) => b.t)]);
   assert.deepEqual([linesIn(c.bars, ''), linesIn(c.bars, 'warn'), linesIn(c.bars, 'error')], [358, 18, 11]);
-  assert.deepEqual(logCounts({ step_s: 60, buckets: [] }, [0, 1e6]).bars, []);
+  assert.deepEqual(logCounts({}).bars, []);
+  const some = logCounts({ ...summary, missing: [{ since: summary.buckets[10].t, until: summary.buckets[12].t }] });
+  assert.deepEqual(some.bars.flatMap((b, i) => (b.part ? [i] : [])), [10, 11], 'a time that was left out is not a quiet one');
+});
+
+test('30 days show the days that are kept: yesterday\'s lines are in a bar, and the bar picks its own time', async () => {
+  const H6 = 21_600_000, days = { ...summary, step_s: H6 / 1000, buckets: Array.from({ length: 31 }, (_, i) => bucket(30 - i, i === 26 ? 70 : 0, 0, 0, H6)) };
+  await observe(() => page([line(1)], { older: 'c' }), async ({ node, text, press, asked }) => {
+    await press(/^30d$/); await wait(20); assert.match(text(), /70 lines/);
+    const bars = [...node.querySelectorAll('.ob-bars button')] as any[]; assert.equal(bars.length, 31);
+    await act(async () => bars[26].click());
+    const t = Date.parse(days.buckets[26].t); assert.deepEqual([searches(asked).at(-1)!.get('since'), searches(asked).at(-1)!.get('until')], [iso(t), iso(t + H6 - 1)]);
+  }, { summary: () => days });
+});
+
+test('counts that could not be read again say of when they are, and are no total any more', async () => {
+  let counted = 0;
+  await observe((q) => (q.get('tail') ? { lines: [], tail: 'b' } : page([line(1), line(2)], { older: 'c', tail: 'a' })), async ({ node, text, press }) => {
+    await wait(20); assert.match(text(), /358 lines, newest first/);
+    await press(/^Live$/); await wait(20);
+    assert.match(text(), /Newest 2 lines/); assert.match(text(), /Counted at \d\d:\d\d/); assert.doesNotMatch(text(), /358 lines/); assert.ok(node.querySelector('.ob-bars[data-stale]'));
+  }, { summary: () => { if (counted++) throw refused(503); return summary; } });
 });
 
 test('the bars say how many lines match, by level, without asking again; one of them picks its time', async () => {
   let counted = 0;
   await observe(() => page([line(1)], { older: 'c', tail: 'a' }), async ({ node, text, press, asked, button }) => {
-    assert.match(text(), /358 lines|1 line/); await wait(20); assert.match(text(), /358 lines/);
+    await wait(20); assert.match(text(), /358 lines/);
     await press(/^Errors$/); assert.match(text(), /11 lines/); assert.equal(counted, 1);
     await press(/^Live$/); assert.equal(counted, 2, 'following, the count is kept up');
     const bars = [...node.querySelectorAll('.ob-bars button')] as any[], bar = bars.find((b) => /15 warnings|55 lines/.test(b.getAttribute('aria-label')))!;
@@ -391,7 +441,9 @@ test('visits: what failed is the app\'s 5xx and what its VM did not answer; no v
   const v = visits(counted([step(2, { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null }), step(1)], { capped: { since: iso(NOW - 9), until: iso(NOW - 5), requests: 7 } }));
   assert.deepEqual(v.points.map((p) => [p.requests, p.errors, p.p95]), [[100, 4, 200], [0, 0, null]]);
   assert.deepEqual([v.step, v.releases, v.capped], [60_000, [{ number: 47, t: NOW - 1_800_000 }], { since: NOW - 9, until: NOW - 5, requests: 7 }]);
-  assert.deepEqual(visits(null), { from: 0, to: 0, step: 0, points: [], total: { requests: 0, errors: 0, p95: null }, releases: [], capped: null });
+  assert.deepEqual(visits(null), { from: 0, to: 0, step: 0, points: [], total: { requests: 0, errors: 0, p95: null }, releases: [], missing: [], capped: null });
+  const lost = (step_s: number) => visits(counted([step(1), step(2), step(3)], { step_s, missing: [{ since: step(2).t, until: step(3).t }] })).points.map((p) => p.short);
+  assert.deepEqual([lost(60), lost(21_600)], [[false, true, false], [false, false, false]], 'a minute is nothing in 6 hours');
   assert.equal(requestsPath('app_1', '7d', VM), `/v1/apps/app_1/requests?range=7d&vm=${VM}`);
   assert.deepEqual([[230, 100], [0, 100], [2900, 100], [1000, 10], [0.4, 5]].map(([v, least]) => axisTop(v, least)), [250, 100, 3000, 1000, 5]);
   assert.deepEqual([38, 999.6, 2900, 12_400].map(fmtMs), ['38 ms', '1 s', '2.9 s', '12 s']);
@@ -470,4 +522,43 @@ test('a store that is down says so for the charts, and they come back by themsel
     assert.equal(captions(node).length, 4, 'what is shown stays'); assert.match(text(), /Not available right now/);
   }, { requests: () => { if (down) throw refused(503, '', { retryAfter: 20 }); return counted([step(1)]); } });
   await observe(() => page([line(1)]), async ({ node, text }) => { assert.deepEqual([texts(node), node.querySelector('.ap-plot')], [['line 1'], null]); assert.doesNotMatch(text(), /not available/i); });
+});
+
+test('a time that was not counted breaks the line and is marked; it is no drop to zero', async () => {
+  const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 };
+  const lines = (node: any) => [...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.querySelector('path').getAttribute('d').match(/M/g)?.length ?? 0);
+  const points = [step(0), step(1), step(2, none), step(3), step(4)];
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual([lines(node), node.querySelector('.ap-missing')], [[2, 1, 2, 1], null], 'no visitors are a zero'); }, { requests: () => counted(points) });
+  await observe(() => page([]), async ({ node }) => {
+    assert.deepEqual([lines(node), node.querySelectorAll('.ap-missing').length], [[2, 2, 2, 2], 4]);
+    const plot = node.querySelectorAll('.ap-plot')[1];
+    await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' }); assert.match(captions(node)[1], /^RequestsNo sample/);
+  }, { requests: () => counted(points, { missing: [{ since: step(2).t, until: step(3).t }] }) });
+});
+
+test('another VM or range shows that it loads, never the numbers of the last one; what was left out is of the whole app', async () => {
+  const late = held(); let n = 0;
+  await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, text }) => {
+    assert.match(text(), /1,200 requests were not counted/);
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.deepEqual([captions(node), !!node.querySelector('[aria-label="Requests"][aria-busy]')], [[], true]);
+    await late.answer(counted([step(1)], { capped })); assert.match(text(), /1,200 requests of the whole app were not counted/);
+  }, { requests: () => (n++ ? late.promise : counted([step(1)], { capped })) });
+});
+const capped = { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 };
+
+test('over 30 days the moment read out has its day, the last one too', async () => {
+  await observe(() => page([]), async ({ node }) => {
+    await send(node.querySelectorAll('.ap-plot')[1], 'keydown', { key: 'End' });
+    assert.match(node.querySelector('.ap-chart-t').textContent, /^[A-Z][a-z]{2} \d+ \d\d:\d\d$/);
+  }, { requests: () => counted([step(1), step(2)], { from: iso(NOW - 30 * 86_400_000) }) });
+});
+
+test('a static site says when its visitors cannot be read, and asks again', async () => {
+  const site = { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App; let old = true;
+  await observe(() => assert.fail('it prints nothing'), async ({ node, text, polls }) => {
+    assert.match(text(), /Not available right now\. Trying again/);
+    old = false; await act(async () => polls.pop()!()); assert.equal(captions(node).length, 4);
+  }, { app: site, requests: () => { if (old) throw refused(404, 'not_found'); return counted([step(1)]); } });
 });
