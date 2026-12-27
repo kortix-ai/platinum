@@ -62,6 +62,7 @@ export class Rig {
     this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
     const { appsRoute } = await import('../api/apps');
+    const { appAlertsRoute } = await import('../api/observe/alerts');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     this.org = await makeOrg(this.pg);
@@ -75,6 +76,7 @@ export class Rig {
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
     this.api.route('/', appsRoute);
+    this.api.route('/', appAlertsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
