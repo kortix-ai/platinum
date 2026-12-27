@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-scrub-vm",
   "pr": 5075,
-  "commit": "67fdff6dc852c4933ebac9d1c8fb3f4445b14b23",
+  "commit": "03bd06e44068061c169add94ce437a6813f798e9",
   "claim": "After a reset, a GPU's memory is overwritten and read back in a VM of the host's own before the GPU is free again; a GPU not proven clear is quarantined. Proven with emulated devices, not a real GPU.",
   "metrics": [
     {
@@ -20,7 +20,7 @@
       "after": 4,
       "n_after": 4,
       "where": "local",
-      "source": "the host agent's own GPU code at 67fdff6dc on a KVM VM (systemd 255, Cloud Hypervisor, four emulated PCI devices on vfio-pci), all four at once; scrub program real, libcuda a stand-in over host memory: 'memory cleared: 70 of 70 MiB written and read back' then 'reset, free', for each"
+      "source": "the host agent's own GPU code at 03bd06e44 on a KVM VM (systemd 255, Cloud Hypervisor, four emulated PCI devices on vfio-pci), all four at once; scrub program real, libcuda a stand-in over host memory that gives each device a UUID of its own: 'memory cleared: 70 of 70 MiB written and read back' then 'reset, free', for each"
     },
     {
       "name": "devices without an NVIDIA GPU behind them that the real scrub image let through as free",
@@ -28,7 +28,7 @@
       "after": 0,
       "n_after": 4,
       "where": "local",
-      "source": "same rig with the pinned image built there by infra/gpu-scrub/build-image.sh (podman): all four 'quarantined: memory scrub: /modules/nvidia.ko did not load: No such device'"
+      "source": "same rig at 67fdff6dc (the image is unchanged since) with the pinned image built there by infra/gpu-scrub/build-image.sh (podman): all four 'quarantined: memory scrub: /modules/nvidia.ko did not load: No such device'"
     },
     {
       "name": "time until a device is free after its agent was killed mid-scrub and started again",
@@ -36,15 +36,31 @@
       "after": 19,
       "n_after": 1,
       "where": "local",
-      "source": "same rig at 0ec35c1e5 (this path is unchanged since), kill -9 of the agent 4 s into a scrub: the next agent logs 'ending an earlier agent's scrub VM' at 23:45:27 and 'reset, free' at 23:45:46"
+      "source": "same rig at 0ec35c1e5 (ending the old VM is unchanged since), kill -9 of the agent 4 s into a scrub: the next agent logs 'ending an earlier agent's scrub VM' at 23:45:27 and 'reset, free' at 23:45:46"
     },
     {
       "name": "peak memory of a scrub VM's scope, of the 2560 MiB it may use and the host keeps for it",
       "unit": "MiB",
       "after": 2088,
-      "n_after": 8,
+      "n_after": 16,
       "where": "local",
-      "source": "memory.peak of each pt-gpu-scrub scope on that rig, highest of 8 VMs in two runs of four at once (2066 to 2088), oom_kill 0; the real image got as far as loading the driver"
+      "source": "memory.peak of each pt-gpu-scrub scope on that rig, highest of 16 VMs in four runs of four at once (2066 to 2088), oom_kill 0: 8 at 03bd06e44 (highest 2085), 8 at 67fdff6dc, where four had the real image and got as far as loading the driver"
+    },
+    {
+      "name": "devices let go of when four devices answer with one card's UUID",
+      "unit": "devices",
+      "after": 1,
+      "n_after": 4,
+      "where": "local",
+      "source": "same rig at 03bd06e44, the stand-in libcuda giving one UUID to all: one 'reset, free', three 'quarantined: memory scrub: the receipt is for GPU-abababab-abab-abab-abab-abababababab, which is 0000:02:00.0'"
+    },
+    {
+      "name": "scrub VMs started on a host whose pt-vms.slice is masked",
+      "unit": "VMs",
+      "after": 0,
+      "n_after": 4,
+      "where": "local",
+      "source": "same rig at 03bd06e44, systemctl mask pt-vms.slice: all four 'quarantined: memory scrub: no scrub VM without a scope to limit its memory and time: pt-vms.slice not loaded' within 2 s, no VM process"
     }
   ],
   "tests": [
@@ -62,7 +78,7 @@
       "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'GPU|CHPerVM|CHUID|Scope|LaunchCH|RateLimits': pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the scrub call taken out of the reset TestGPUIsScrubbedInAVMBeforeItIsFree fails, the device is already state:free; with scrubs four at a time TestEightGPUsAreHandedOverInOneClaim fails: 'gpu_unavailable: 8 GPU(s) requested, 4 of this host's 8 usable ones are free'"
+      "without_change": "with the scrub call taken out of the reset TestGPUIsScrubbedInAVMBeforeItIsFree fails, the device is already state:free; with scrubs four at a time TestEightGPUsAreHandedOverInOneClaim fails: 'gpu_unavailable: 8 GPU(s) requested, 4 of this host's 8 usable ones are free'; with the scrub VM's code of 67fdff6dc TestGPUIsNotScrubbedWithoutAScope fails (the device is free after a VM without limits), TestGPUScrubReceiptIsForThisCard fails (another card's receipt frees the device) and TestGPUScrubReceipt fails (no uuid, no ms and no end of line all pass)"
     },
     {
       "id": "infra/test/deploy-hosts-gpu-scrub.test.sh",
@@ -94,6 +110,10 @@
     {
       "what": "a scrub of a real NVIDIA GPU: the driver starting in the scrub VM, the share of a card's memory CUDA hands out, and the time for 24 to 180 GB",
       "why": "no host with an NVIDIA GPU was available for this work; a card that leaves out over 1 GiB of what CUDA counts, or takes over 60 s, is quarantined"
+    },
+    {
+      "what": "the first receipt of a device after an agent start, against the card's UUID from another source",
+      "why": "without NVIDIA's driver a host has no source for it; that receipt is tied to its card by VFIO alone, as the VM is given one device"
     },
     {
       "what": "a card left in MIG mode, and eight real GPUs let go of at once on a host with little free memory",
