@@ -63,8 +63,11 @@ async function deliver(path: string, secret: string, payload: object): Promise<a
 }
 /** The commit of the release a push made: signed by GitHub for the App, or with the app's own secret. */
 const byApp = async (a: { id: string }, payload: object) => (await rig.ended((await deliver('/app', SECRET, payload)).apps.find((x: any) => x.app === a.id).deployment.id)).commit;
-const byHook = async (a: { id: string }, payload: object) =>
-  (await rig.ended((await deliver(`/own/${a.id}`, (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret, payload)).deployment.id)).commit;
+const byHook = async (a: { id: string }, payload: object) => {
+  const { secret } = (await rig.call('GET', `/${a.id}`)).body.git_webhook;
+  asked.length = 0; // Reading an app asks what its connection allows.
+  return (await rig.ended((await deliver(`/own/${a.id}`, secret, payload)).deployment.id)).commit;
+};
 const byHand = async (a: { id: string }) => rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
 const gone = async (a: { id: string }) => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); };
 const at = (repositoryId: number) => ({ repositoryId, installationId: INSTALLATION });
