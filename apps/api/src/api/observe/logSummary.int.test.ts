@@ -55,6 +55,32 @@ storeTest('each line counts once, at its level and in its time, however often it
   expect(r.vms).toEqual([{ id: VM[1]!, release: 2, last_at: new Date(at + 10 * MIN).toISOString() }, { id: VM[0]!, release: 1, last_at: new Date(at).toISOString() }]);
 });
 
+storeTest('a line read again later counts once, when it was first read, as the search shows it', async () => {
+  const app = await on.app(), now = Date.now(), at = now - 50 * MIN, levels = ['info', 'warn', 'error'] as const;
+  const rows = Array.from({ length: 300 }, (_, i) => row(app, at + Math.floor(i / 100) * 10 * MIN, i * 80, { level: levels[i % 3] }));
+  // What the platform says has no place in a file: each is told by its key.
+  const said = Array.from({ length: 4 }, (_, i) => row(app, at, 0, { event_key: `e${i}`, source: 'platform', sandbox_id: '' }));
+  await put([...rows, ...said]);
+  // Another reader takes over: once from the start, 25 minutes later, and once more from the middle.
+  await put([...rows, ...said].map((r, i) => ({ ...r, ts: new Date(at + 25 * MIN + i).toISOString() })));
+  await put(rows.slice(150).map((r, i) => ({ ...r, ts: new Date(at + 45 * MIN + i).toISOString() })));
+  // First read before the time asked for, and again in it: it is not of that time.
+  await put([-20 * HOUR, 5 * MIN].map((ms) => row(app, at + ms, 90_000)));
+  const lines = [], since = new Date(at - MIN).toISOString();
+  for (let p: Record<string, string | number> = { since, limit: 1000 }; ;) { const r = (await on.get(`${app}/logs/search`, p)).body; lines.push(...r.lines); if (!r.older) break; p = { limit: 1000, cursor: r.older }; }
+  expect(lines).toHaveLength(304);
+  const r = await summary(app, { since });
+  expect([r.total, sums(r)]).toEqual([304, [104, 100, 100]]);
+  for (const [i, b] of r.buckets.entries()) {
+    const to = r.buckets[i + 1]?.t ?? '9', shown = lines.filter((l: any) => l.t >= b.t && l.t < to);
+    expect([b.t, b.info, b.warn, b.error]).toEqual([b.t, ...levels.map((v) => shown.filter((l: any) => l.level === v).length)]);
+  }
+  for (const f of [{ level: 'error' }, { vm: VM[0]! }, { q: 'line 80' }]) {
+    const n = await summary(app, { since, ...f });
+    expect([f, n.total]).toEqual([f, (await on.get(`${app}/logs/search`, { since, limit: 1000, ...f })).body.lines.length]);
+  }
+});
+
 storeTest('a time in which lines were left out is named, so that its empty buckets are not read as quiet', async () => {
   const app = await on.app(), other = await on.app(), minute = Math.floor((Date.now() - 50 * MIN) / MIN) * MIN, iso = (ms: number) => new Date(ms).toISOString();
   const lost = (of: string, ms: number, row: number, x: object = {}) => ({ org_id: on.orgs[0]!, app_id: of, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 3, bytes: 90, writer: 'w', flush: 1, row, ...x });

@@ -9,7 +9,7 @@ import type { AppRow } from '../../apps/state';
 import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
-import { FILTERS, RANGE, SPAN_MAX, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { AGAIN_MS, FILTERS, RANGE, SPAN_MAX, asksForSecret, filterParams, rangeOf } from './logFilters';
 import { cursorZ, isoOf, keptSince, nextDay, sealCursor } from './params';
 import { inTime, late, observe } from './read';
 
@@ -23,8 +23,6 @@ export const LOOK_MS = { max: 4_000 };
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
-/** A line read again after this long shows twice. */
-const AGAIN_MS = DAY;
 /** A live view leaves out what was read longer ago than this: it is no news. */
 const NEWS_MS = 15 * MIN;
 
