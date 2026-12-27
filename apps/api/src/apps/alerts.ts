@@ -83,7 +83,7 @@ const over = async (ids: string[], resolution: AppAlertResolution, now: Date) =>
 
 /** The last round, `held`: the last one that told nobody, `blind`: since when many apps could not be judged. As times. */
 type Round = { at: number; held: number; blind: number | null };
-const ROUND = 'app_alerts:round';
+const ROUND = 'app_alerts:app_down:round';
 async function lastRound(): Promise<Round | null> {
   return ((await db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, ROUND)).limit(1))[0]?.value as Round | undefined) ?? null;
 }
