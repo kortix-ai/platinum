@@ -413,8 +413,8 @@ export const appAlertState = pgTable('app_alert_state', {
 // Global, and read and written through dbGlobal only, so a preview and its row here are made in one transaction. No
 // foreign key, as for a preview (above).
 //
-// At most 1,000 rows an organization and 20,000 in all (previews.ts PREVIEWS). What will write `apps` holds it to 8 KiB
-// each, and what will do the work deletes a row at most a day after its pull request has closed.
+// At most 1,000 rows an organization and 20,000 in all, of 8 KiB of JSON each, and one that has nothing left to do goes
+// a day after its last message: previews.ts says the numbers (PREVIEWS) and holds to them.
 export const appPullRequests = pgTable('app_pull_requests', {
   // The code host's own numbers: a repository can be renamed, and its address given to another.
   repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),

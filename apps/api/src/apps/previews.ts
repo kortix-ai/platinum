@@ -1,28 +1,43 @@
 // Previews: an app of its own for each pull request of another app's repository. The app says that it is one
 // (apps.preview_of), and app_pull_requests what there is to do for a pull request (schema.ts). Nothing makes one yet:
-// here is what is written down of GitHub's messages, when a preview is to go, and how one is deleted.
+// here is what is written down of GitHub's messages, what a preview has of that app, how many there may be, when one is
+// to go, and how one is deleted.
 //
 // Who holds more than one of these takes them in this order: the preview's app lock, its row, the row of the app it is
 // of, the admission lock, the pull request's row, a release's row, app_vms. Whoever holds the row of an app asks for
 // none of its previews.
-import { and, count, eq, isNull, sql } from 'drizzle-orm';
+import { and, count, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { appAuthority, appScheme } from '../appDomain';
 import { auditRaw } from '../audit';
 import { appsEnabled } from '../config';
 import { isHomeRegion } from '../cpRegion';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { AppGone, PreviewRefused, newestRelease, type Acting, type Tx } from './deploys';
+import { effectiveOrgPool, regionSupply } from '../orgPool';
+import { AppGone, PreviewRefused, configOf, newestRelease, type Acting, type Tx } from './deploys';
 import type { AppRepo } from './github';
+import { previewSlug } from './previewName';
 import { deleteApp } from './remove';
-import { appPullRequests, apps, gitConnections } from './schema';
+import { appDeployments, appPullRequests, apps, gitConnections } from './schema';
+import { vmSize } from './size';
 import { PENDING, type AppRow, type DeploymentRow } from './state';
 
+const HOUR = 3_600_000;
+/** What is called `all…` is of every organization together, the rest of one of them, unless it says otherwise. */
 export const PREVIEWS = {
-  /** A preview goes when nothing was deployed to it for so long. */
-  keepMs: 14 * 24 * 3_600_000,
-  /** The most pull requests that have a row, of one organization and of all of them together. */
-  rows: 1_000, allRows: 20_000,
+  /** A preview goes when nothing was deployed to it for so long, and sleeps after so many idle minutes at the latest. */
+  keepMs: 14 * 24 * HOUR, sleepMinutes: 15,
+  /** The most pull requests that have a row. And of one row: the most apps it speaks of, the most JSON in it, and how long it stays after its last message. */
+  rows: 1_000, allRows: 20_000, rowApps: 20, rowBytes: 8 * 1024, rowKeepMs: 24 * HOUR,
+  /** The most previews that are there, also of one app. And with those that were deleted, which are counted until their rows go. */
+  appLive: 10, live: 20, allLive: 500, made: 300, allMade: 10_000,
+  /** The most deploys at work. One that has ended still is, until its build and its VM are given back. */
+  atWork: 1, allAtWork: 20,
+  /** In 24 hours: the most deploys, and how long their builds may have taken when another starts. Each build is ended after `buildMaxMs`. */
+  dayDeploys: 100, dayBuildMs: 4 * HOUR, buildMaxMs: HOUR / 2,
+  /** How much of the organization's pool (orgPool.ts) its previews may take together, with two VMs each. */
+  poolShare: 1 / 2,
 };
 
 export type PullRequest = typeof appPullRequests.$inferSelect;
@@ -90,6 +105,120 @@ async function newRows(repo: AppRepo, number: number, had: string[]): Promise<nu
 
 /** One at a time on the whole platform, for what has a limit on the whole platform. Held for milliseconds, until the transaction ends. */
 const admission = (tx: Tx) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('app-previews'))`);
+
+/** Write what a pull request's row, which `tx` holds, is to say now. More than a row may hold is not written: it ends the transaction. */
+export async function record(tx: Tx, pr: PullRequest, now: Partial<Pick<PullRequest, 'said' | 'saidAt' | 'apps' | 'comment'>>): Promise<void> {
+  const { said, apps: of, comment } = { ...pr, ...now }, bytes = Buffer.byteLength(JSON.stringify([said, of, comment])), n = Object.keys(of).length;
+  if (n > PREVIEWS.rowApps || bytes > PREVIEWS.rowBytes) throw new Error(`the row of pull request ${pr.number} of repository ${pr.repositoryId} would speak of ${n} apps in ${bytes} bytes`);
+  await tx.update(appPullRequests).set(now).where(at(pr));
+}
+
+/**
+ * Delete the rows that no message has come for in a day (PREVIEWS.rowKeepMs): the next one makes another. Never a row
+ * that names a preview, which is there or still to be deleted. Nor one that holds a commit back, while the pull request
+ * is open and the app has previews on, or the next message would start it again. Returns how many went.
+ */
+export async function dropPullRequests(): Promise<number> {
+  if (!previewsHere()) return 0;
+  // One that somebody has just now is left for the next time: this waits for nobody.
+  return (await dbGlobal.execute(sql`
+    DELETE FROM app_pull_requests WHERE ctid = ANY (ARRAY(
+      SELECT p.ctid FROM app_pull_requests p
+       WHERE COALESCE(p.event_at, p.created_at) < now() - ${`${PREVIEWS.rowKeepMs} milliseconds`}::interval AND NOT jsonb_path_exists(p.apps, '$.*.preview')
+         AND (p.gone OR NOT COALESCE((p.said->>'open')::boolean, true) OR NOT EXISTS (
+           SELECT 1 FROM jsonb_each(p.apps) e JOIN apps a ON a.id = e.key
+            WHERE e.value ? 'held' AND a.deleted_at IS NULL AND a.previews->>'on_since' IS NOT NULL))
+         FOR UPDATE OF p SKIP LOCKED)) RETURNING 1`) as any[]).length;
+}
+
+// ── what a preview is, and how many there may be ────────────────────────────
+
+/**
+ * What a preview has of the app it is of, as that is now. It is given this again at each deploy, and nothing else: of
+ * variables only those that were chosen for previews, never the app's own, and no volume, release command or token.
+ */
+export function given(of: AppRow, number: number) {
+  const { previews: on, source } = of;
+  if (!on || source.kind !== 'git') throw new Error(`app ${of.id} has no previews`);
+  const about = { PT_PREVIEW_PR: { value: String(number) }, PT_PREVIEW_URL: { value: `${appScheme()}://${appAuthority(previewSlug(of, number))}` } };
+  return {
+    // Which commit is said by each release, so no branch is named here.
+    source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile },
+    // One that was chosen under the same name wins, as with PORT.
+    runtimeEnv: { ...about, ...on.runtime_env }, buildEnv: { ...about, ...on.build_env },
+    port: of.port, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd,
+    cpu: of.cpu, ramMb: of.ramMb, diskGb: of.diskGb, region: of.region, accessMode: of.accessMode, accessSecretEnc: of.accessSecretEnc,
+    sleepAfterMinutes: Math.min(of.sleepAfterMinutes || PREVIEWS.sleepMinutes, PREVIEWS.sleepMinutes),
+    replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null,
+  };
+}
+
+/** The row of a new preview. A column that is added to apps does not compile here until somebody says what a preview has of it. */
+export const previewRow = (of: AppRow, pr: Pick<PullRequest, 'repositoryId' | 'number'>, id: string): Required<typeof apps.$inferInsert> => ({
+  ...given(of, pr.number),
+  id, orgId: of.orgId, slug: previewSlug(of, pr.number), name: null, createdBy: of.previews!.on_by,
+  previewOf: of.id, previewRepository: pr.repositoryId, previewNumber: pr.number, previews: null, alerts: {},
+  state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, createdAt: new Date(), updatedAt: new Date(), deletedAt: null,
+});
+
+/**
+ * What a preview waits for before it is deployed: a limit (PREVIEWS) of its app, its organization or all of them that is
+ * reached, or `old_vm`: a VM it had is still to go.
+ */
+export type NoRoom = 'app_live' | 'live' | 'all_live' | 'made' | 'all_made' | 'day_deploys' | 'day_builds' | 'pool' | 'old_vm' | 'at_work' | 'all_at_work';
+
+/** How long a release has been building. The build of one that was cancelled ended with it. */
+function builtMs({ steps, finishedAt }: Pick<DeploymentRow, 'steps' | 'finishedAt'>): number {
+  const b = steps.find((s) => s.name === 'build');
+  return b?.started_at ? (b.finished_at ? Date.parse(b.finished_at) : finishedAt?.getTime() ?? Date.now()) - Date.parse(b.started_at) : 0;
+}
+
+/**
+ * What preview `id` of app `of` has to wait for before it is deployed, whether it is there yet or not; null = nothing.
+ * Asked in the transaction that queues its release, before it does: no other can start until that one ends, so of two at
+ * once the second counts the first. Nothing is counted for this alone: releases and VMs have their rows anyway.
+ *
+ * Only a deploy waits. A preview that wakes, or is given another VM for one it lost, does not: each counts with two VMs
+ * from its first deploy until it is deleted, awake or not, and with more while it has more.
+ */
+export async function noRoom(tx: Tx, of: AppRow, id: string): Promise<NoRoom | null> {
+  await admission(tx);
+  // One that was deleted has its row until nothing is left of it.
+  const made = await tx.select({
+    id: apps.id, of: apps.previewOf, deletedAt: apps.deletedAt, cpu: apps.cpu, ram_mb: apps.ramMb, disk_gb: apps.diskGb,
+    vms: sql<number>`(SELECT count(*) FROM app_vms v WHERE v.app_id = apps.id)::int`,
+  }).from(apps).where(and(eq(apps.orgId, of.orgId), isNotNull(apps.previewOf)));
+  // One that began is kept for a day after its end (worker.ts), whatever became of its preview.
+  const { appId, status, config, steps, finishedAt, vmRetiredAt } = appDeployments, today = sql<boolean>`${appDeployments.createdAt} > now() - interval '24 hours'`;
+  const releases = !made.length ? [] : await tx.select({ appId, status, config, steps, finishedAt, vmRetiredAt, today }).from(appDeployments)
+    .where(and(inArray(appId, made.map((p) => p.id)), or(isNull(vmRetiredAt), today)));
+
+  const others = made.filter((p) => p.id !== id), own = made.find((p) => p.id === id), live = others.filter((p) => !p.deletedAt);
+  if (live.filter((p) => p.of === of.id).length >= PREVIEWS.appLive) return 'app_live';
+  if (live.length >= PREVIEWS.live) return 'live';
+  if (others.length >= PREVIEWS.made) return 'made';
+
+  const day = releases.filter((d) => d.today);
+  if (day.length >= PREVIEWS.dayDeploys) return 'day_deploys';
+  if (day.reduce((ms, d) => ms + builtMs(d), 0) >= PREVIEWS.dayBuildMs) return 'day_builds';
+
+  // Each takes two VMs, or as many as it has, of the largest size that one of them can have.
+  const kept = releases.filter((d) => !d.vmRetiredAt), its = (p?: { id: string }) => kept.filter((d) => d.appId === p?.id);
+  const takes = [{ vms: Math.max(2, own?.vms ?? 0), sizes: [configOf(of), ...its(own).map((d) => d.config)] },
+    ...others.map((p) => ({ vms: Math.max(!p.deletedAt && its(p).length ? 2 : 0, p.vms), sizes: [p, ...its(p).map((d) => d.config)] }))];
+  const all = (f: 'cpu' | 'ram_mb' | 'disk_gb') => takes.reduce((sum, t) => sum + t.vms * Math.max(...t.sizes.map((s) => vmSize(s ?? {})[f])), 0);
+  const pool = effectiveOrgPool(of.orgId, await regionSupply(tx)), share = PREVIEWS.poolShare;
+  if (all('cpu') > pool.maxTotalCpu * share || all('ram_mb') > pool.maxTotalRamMb * share || all('disk_gb') > pool.maxTotalDiskGb * share) return 'pool';
+
+  if ((own?.vms ?? 0) > 1) return 'old_vm';
+  if (kept.filter((d) => d.status !== 'live' || made.find((p) => p.id === d.appId)!.deletedAt).length >= PREVIEWS.atWork) return 'at_work';
+  // Of every organization. Whatever is at work is due (worker.ts), and few releases are.
+  const [every] = await tx.execute(sql`SELECT count(*)::int AS made, count(*) FILTER (WHERE deleted_at IS NULL)::int AS live, (
+      SELECT count(*) FROM app_deployments d JOIN apps a ON a.id = d.app_id
+       WHERE d.run_at IS NOT NULL AND a.preview_of IS NOT NULL AND d.vm_retired_at IS NULL AND NOT (a.deleted_at IS NULL AND d.status = 'live'))::int AS at_work
+    FROM apps WHERE preview_of IS NOT NULL AND id <> ${id}`) as any[];
+  return every.live >= PREVIEWS.allLive ? 'all_live' : every.made >= PREVIEWS.allMade ? 'all_made' : every.at_work >= PREVIEWS.allAtWork ? 'all_at_work' : null;
+}
 
 // ── when a preview goes, and how ────────────────────────────────────────────
 
