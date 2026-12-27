@@ -32,11 +32,12 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
   const all = rangeBackTo(page?.keptSince ?? null, now);
   // Is all there can be in this time? Then none means that the app never sent one.
   const never = !!page && !span && !tracesFiltered(filter) && !vm && from <= Math.max(page.keptSince ?? 0, Date.parse(app.createdAt ?? '') || 0);
+  const nothing = !!page && !page.sends && !found.length && !tracesFiltered(filter);   // so nothing to pick from
   return (
     <section className="tr">
       <div className="ap-hrow tr-head"><h2 className="ap-h">Requests</h2>
         <div className="tr-tools">
-          <Segmented name="traces-show" label="Show requests" value={filter.show} onChange={(v) => set({ show: v as TraceFilter['show'] })}
+          {!nothing && <><Segmented name="traces-show" label="Show requests" value={filter.show} onChange={(v) => set({ show: v as TraceFilter['show'] })}
             options={[{ value: 'all', label: 'All' }, { value: 'slow', label: `Over ${SLOW_MS / 1000} s` }, { value: 'errors', label: 'Errors' }]} />
           {routes.length > 0 && <NativeSelect aria-label="Route" value={filter.route} onChange={(e) => set({ route: e.target.value })}>
             <option value="">All routes</option>
@@ -45,7 +46,7 @@ export function Traces({ app, range, span, vm, onRange, onLogs }: { app: App; ra
           <NativeSelect aria-label="Sort requests" value={filter.sort} onChange={(e) => set({ sort: e.target.value as TraceFilter['sort'] })}>
             <option value="slow">Slowest first</option>
             <option value="new">Newest first</option>
-          </NativeSelect>
+          </NativeSelect></>}
           <Button size="sm" icon aria-label="Refresh the requests" title="Refresh" onClick={refresh}><ArrowClockwise aria-hidden /></Button>
         </div>
       </div>
