@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "telemetry-process",
   "pr": 5111,
-  "commit": "72698405acdfa4ae1f01491b16b7a23c637be759",
+  "commit": "e581b17f32f05a368ac96e55a8c1267b6ac745f3",
   "claim": "A box with a telemetry store gets one process that spools rows to disk: of 808,000 log rows sent across a 25 s outage the store has 808,000; without a store nothing runs.",
   "metrics": [
     {
@@ -11,14 +11,24 @@
       "after": 808000,
       "n": 808000,
       "where": "local",
-      "source": "SELECT count(), uniqExact(org_id, app_id, boot, pos) FROM app_logs after 15.7 s with the store up, 24.6 s with its container paused and 5.3 s after it was back: 808000 and 808000, 0 refused; 36.6 MB in 22 files had waited on the disk and were gone 6.4 s after the store was back; the process in a container with the unit's limits (512 MiB, no swap, one core), on a 16-CPU Linux build machine with other work running, 2026-12-27 00:55Z"
+      "source": "SELECT count(), uniqExact(org_id, app_id, boot, pos) FROM app_logs after 15.7 s with the store up, 24.6 s with its container paused and 5.3 s after it was back: 808000 and 808000, 0 refused; 36.6 MB in 22 files had waited on the disk and were gone 6.4 s after the store was back; the process in a container with the unit's limits (512 MiB, no swap, one core), on a 16-CPU Linux build machine with other work running, 2026-12-27 01:43Z"
+    },
+    {
+      "name": "request rows charged to an app's day for 1,000 sent, when three answers to the control plane are lost",
+      "unit": "rows",
+      "before": 4000,
+      "after": 1000,
+      "n_before": 1000,
+      "n_after": 1000,
+      "where": "local",
+      "source": "state/books.json and sum(rows) FROM app_usage FINAL WHERE reason = 'stored' agree: 4000 on 68e826b9b, 1000 on this commit; app_requests FINAL has 1000 on both. client.ts through a socket that cuts the line three times where the answer comes back, bun scripts/telemetry.ts, a store container (26.3), one database for each commit; on a 16-CPU Linux build machine with other work running, 2026-12-27 01:41Z and 01:47Z"
     },
     {
       "name": "HTTP visits the store has, of 700 sent through control planes that count them, a store configured",
       "unit": "visits",
       "after": 700,
       "where": "local",
-      "source": "sum(requests) FROM app_requests FINAL. Before: #5062 alone (db1545ad8), bun src/server.ts, 660 answered 200 and 40 answered 500, asked after a flush and a stop: 0 rows. After: #5060 and #5062 (321a7adf5) merged with this commit: 660 and 40, while one of two control planes was stopped and the process restarted; also 1 visit that woke the app and 2 WebSockets with 6 messages, as sent, lost_at empty. Stand-ins for the host edge and the app behind it, postgres:16, a store container, a 16-CPU Linux build machine, 2026-12-27 00:58Z",
+      "source": "sum(requests) FROM app_requests FINAL. Before: #5062 alone (db1545ad8), bun src/server.ts, 660 answered 200 and 40 answered 500, asked after a flush and a stop: 0 rows. After: #5060 and #5062 (321a7adf5) merged with this commit: 660 and 40, while one of two control planes was stopped and the process restarted; also 1 visit that woke the app and 2 WebSockets with 6 messages, as sent, lost_at empty. Stand-ins for the host edge and the app behind it, postgres:16, a store container, a 16-CPU Linux build machine, 2026-12-27 01:47Z",
       "before": 0,
       "n_before": 700,
       "n_after": 700
@@ -26,60 +36,60 @@
     {
       "name": "time from kill -9 of a control plane to the mark that its rows can be missing",
       "unit": "s",
-      "after": 75.3,
+      "after": 75.4,
       "n": 1,
       "where": "local",
-      "source": "storedUntil('requests').lost_at polled after the kill; this commit with the request counts of #5060 and #5062 merged in, not part of this PR: two bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container (26.3), stand-ins for the host edge and the app behind it, on a 16-CPU Linux build machine with other work running, 2026-12-27 00:58Z"
+      "source": "storedUntil('requests').lost_at polled after the kill; this commit with the request counts of #5060 and #5062 merged in, not part of this PR: two bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container (26.3), stand-ins for the host edge and the app behind it, on a 16-CPU Linux build machine with other work running, 2026-12-27 01:47Z"
     },
     {
-      "name": "most memory the process used while it took 3.83 MiB/s of log text",
+      "name": "most memory the process used while it took 3.84 MiB/s of log text",
       "unit": "MiB",
-      "after": 171,
+      "after": 168,
       "n": 340000,
       "where": "local",
-      "source": "memory.rss_bytes of /v1/status every 500 ms, 340,000 rows in 15.7 s, 25% of one core; in a container with the unit's limits (512 MiB, no swap, one core), whose memory.peak with the file cache was 210 MiB over the whole run, 0 kills; on a 16-CPU Linux build machine with other work running"
+      "source": "memory.rss_bytes of /v1/status every 500 ms, 340,000 rows in 15.7 s, 19% of one core; 186 MiB while the store was paused; in a container with the unit's limits (512 MiB, no swap, one core), whose memory.peak with the file cache was 213 MiB over the whole run, 0 kills; on a 16-CPU Linux build machine with other work running, 2026-12-27 01:43Z"
     },
     {
       "name": "p99 of the answer to 2,000 log rows, which says they are on the disk, store up",
       "unit": "ms",
-      "after": 1225,
+      "after": 1120,
       "n": 170,
       "where": "local",
-      "source": "170 calls of 2,000 rows over the socket: p50 746 ms, p99 1,225 ms, a batch waits 1 s for more rows; with the store paused p50 704 ms, p99 4,902 ms over 226 calls, a batch then waits 5 s; in a container with the unit's limits (512 MiB, no swap, one core), on a 16-CPU Linux build machine with other work running"
+      "source": "170 calls of 2,000 rows over the socket: p50 653 ms, p99 1,120 ms, a batch waits 1 s for more rows; with the store paused p50 645 ms, p99 4,888 ms over 226 calls, a batch then waits 5 s; in a container with the unit's limits (512 MiB, no swap, one core), on a 16-CPU Linux build machine with other work running, 2026-12-27 01:43Z"
     },
     {
       "name": "most memory of its own the process held as it started on a full spool of 2,026 files with heads of 1 MiB",
       "unit": "MiB",
-      "after": 117,
+      "after": 119,
       "n": 2,
       "where": "local",
-      "source": "VmHWM of the process in a container with the unit's limits (512 MiB, no swap, one core), no store answering: 117 and 113 MiB, 0 kills; 152 and 144 MiB with 59,700 files of 35 KiB. The files, 2 GiB in all, are made by a script in the format of spool.ts. The same start with every head kept in memory, the only change: ended by the kernel (oom, exit 137) after 2.7 s; on a 16-CPU Linux build machine with other work running, 2026-12-27 01:12Z"
+      "source": "VmHWM of the process in a container with the unit's limits (512 MiB, no swap, one core), no store answering: 115 and 119 MiB, 0 kills; 163 and 152 MiB with 59,700 files of 35 KiB. The files, 2 GiB in all, are made by a script in the format of spool.ts. The same start with every head kept in memory, measured on 72698405a, the only change: ended by the kernel (oom, exit 137) after 2.7 s; on a 16-CPU Linux build machine with other work running, 2026-12-27 01:51Z"
     },
     {
       "name": "longest time until the process answered when it started on a full spool of 59,700 files",
       "unit": "s",
-      "after": 36.3,
+      "after": 11.0,
       "n": 2,
       "where": "local",
-      "source": "from docker run to the first answer of /v1/status, in a container with the unit's limits (512 MiB, no swap, one core): 36.3 and 23.8 s; with 2,026 files of 1 MiB 17.0 and 10.2 s; files read from the disk, not from memory. Control planes hold their rows meanwhile, 8 MiB each at most; on a 16-CPU Linux build machine with other work running"
+      "source": "from docker run to the first answer of /v1/status, in a container with the unit's limits (512 MiB, no swap, one core): 10.7 and 11.0 s; with 2,026 files of 1 MiB 3.7 and 4.0 s; the files dropped from the file cache before each start. On 72698405a, with more work on the machine: 36.3 and 23.8 s, 17.0 and 10.2 s. Control planes hold their rows meanwhile, 8 MiB each at most; on a 16-CPU Linux build machine with other work running"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/telemetry/process.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/telemetry/process.test.ts: 31 pass, and 6 of 6 runs side by side. The store is a stand-in that is down, slow, refuses, answers with a smaller number, or cannot read a row",
+      "command": "cd apps/api && bun test src/telemetry/process.test.ts: 39 pass, and 3 of 3 runs side by side with 12 of client.test.ts. The store is a stand-in that is down, slow, refuses, answers with a smaller number, or cannot read a row; the socket can lose an answer",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with one thing switched off at a time a test fails, among them: what is left out holds back the mark, the count the store confirms, the search for the unreadable row, the answer for each org, reading heads one at a time, each checksum, the saved identity of usage rows, the org's share as a batch is written, the end of a stop, the day that never goes back"
+      "without_change": "on 68e826b9b 11 of the 39 fail. With one thing switched off at a time a test fails, among them: the outcome kept in memory, in the file and in the books, the note only for a whole call, the limit on a head, the count that waits for the deletion, the minute a usage row is about, the org's names and notes, the check for a second process"
     },
     {
       "id": "apps/api/src/telemetry/client.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/telemetry/client.test.ts: 14 pass, and 6 of 6 runs side by side",
+      "command": "cd apps/api && bun test src/telemetry/client.test.ts: 17 pass, and 12 of 12 runs side by side",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the file at the end of a stop, the second try during a stop, the numbering of losses, the count of encoded bytes, or the catch around the goodbye switched off, one at a time, a test fails"
+      "without_change": "on 68e826b9b 4 of the 17 fail. With the number of a message, the turn of each kind, the earliest minute, the file at the end of a stop, the second try during a stop, the end of the tries once a stop is over, the numbering of losses or the count of encoded bytes switched off, one at a time, a test fails"
     },
     {
       "id": "apps/api/src/telemetry/process.int.test.ts",
@@ -92,10 +102,10 @@
     {
       "id": "verify/giga/checks_telemetry.py::telemetry.process_current",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target tele --match telemetry. against bun src/server.ts and bun scripts/telemetry.ts beside a store container, on a 16-CPU Linux build machine with other work running, 2026-12-27 00:58Z: PASS",
+      "command": "python3 verify/giga/giga.py run --target tele --match telemetry. against bun src/server.ts and bun scripts/telemetry.ts beside a store container, on a 16-CPU Linux build machine with other work running, 2026-12-27 01:47Z: PASS",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the process killed: the telemetry process: it does not answer (last at 2026-12-27T00:58:10.885Z)"
+      "without_change": "with the process killed: the telemetry process: it does not answer (last at 2026-12-27T01:47:55.286Z)"
     },
     {
       "id": "infra/test/deploy-bundle-telemetry.test.sh",
@@ -116,10 +126,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "72698405acdfa4ae1f01491b16b7a23c637be759",
+      "commit": "e581b17f32f05a368ac96e55a8c1267b6ac745f3",
       "result": "pass",
       "detail": "Live control plane on this commit. With a store and the process: store_ready and process_current pass. Without a store: off_without_store passes, the others skip. apps/api tsc --noEmit exits 0; store, schema, migrate, isolation and walls suites pass (11, 5, 13, 24, 3); bun test infra/ci 144 pass.",
-      "source": "python3 verify/giga/giga.py run --target tele --match telemetry. against bun src/server.ts, postgres:16, all migrations, on a 16-CPU Linux build machine with other work running, 2026-12-27 00:58Z"
+      "source": "python3 verify/giga/giga.py run --target tele --match telemetry. against bun src/server.ts, postgres:16, all migrations, on a 16-CPU Linux build machine with other work running, 2026-12-27 01:47Z"
     }
   ],
   "not_measured": [
