@@ -163,6 +163,16 @@ describe('health after going live', () => {
     await remove(a.id);
   });
 
+  dbTest('a check is stamped when it is made, not when the pass over every app began', async () => {
+    const a = await live('x');
+    const { __setMonitorPlatformForTests } = await import('./monitor');
+    let asked = 0;
+    __setMonitorPlatformForTests({ probe: async () => { await Bun.sleep(700); asked = Date.now(); return { kind: 'answered', status: 200 }; } });
+    try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
+    expect((await runtime(a.id)).checked_at.getTime()).toBeGreaterThanOrEqual(asked);
+    await remove(a.id);
+  });
+
   dbTest('a VM deleted behind the app\'s back is booted again by itself', async () => {
     const a = await live('x');
     await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.vm}`;

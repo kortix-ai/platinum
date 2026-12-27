@@ -11,14 +11,16 @@
 // webhook is handed over once: which ones is written down before, and its own
 // loop retries it from then on (webhookEmitter.ts).
 //
-// Whom a mail goes to is asked again right before it, and so is whether the app
-// still is to be told of: in the database that owns both, never in a copy.
+// Whom a mail goes to is asked again right before it, in the database that owns
+// that, never in a copy. So is whether the app still is to be told of, the alert
+// goes on, and this process still holds the row.
 //
 // An alert that ended, was switched off, or whose app is gone before it was told
 // of is not told any more: old news helps nobody. And nobody is told an app is up
 // again who was not told it was down. A webhook that heard of an alert always
 // hears of its end, and why: a machine that waits for it cannot know. People are
-// mailed only that the app is up again; the rest they did themselves.
+// mailed only that the app is up again; the rest they did themselves. A day after
+// it fired or ended it is done with, told or not (tell).
 import { and, desc, eq, gt, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
@@ -39,7 +41,9 @@ export const NOTIFY = {
   /** Rows looked at in one pass, and how many at once. */
   atOnce: 100, lanes: 5,
   leaseMs: 2 * MIN,
-  /** After this long it is not tried any more. */
+  /** A mail is sent only with this much of the lease left: more than the providers' timeouts together. */
+  sendMs: 30_000,
+  /** This long after it fired, or after it ended, nothing of an alert is tried any more. */
   giveUpMs: DAY,
 };
 let mail = { enabled: emailEnabled, send: sendEmail };
@@ -77,20 +81,21 @@ async function note(e: Event, channel: Channel, step: Step, n: AppAlertNotice, o
 }
 
 /** Why this step is not to be told (any more), if it is not. */
-function moot(e: Event, channel: Channel, step: Step, app: AppRow | null, now: Date): string | null {
+function moot(e: Event, channel: Channel, step: Step, app: AppRow | null): string | null {
   if (!app || app.deletedAt) return 'deleted';
   const rule = ruleOf(app.alerts, e.kind);
   if (!rule.on || !rule[channel]) return 'off';
   if (app.stoppedAt) return 'stopped';
   if (step === 'fired' && e.resolvedAt) return 'over';
-  if (now.getTime() - (step === 'fired' ? e.firedAt : e.resolvedAt!).getTime() > NOTIFY.giveUpMs) return 'late';
   return channel === 'webhook' || mail.enabled() ? null : 'no_mail';
 }
 
+/** A deploy that failed goes by the number of its release: the times are from two clocks. */
+const byNumber = (e: Event) => e.refSeq !== null;
 /** The later alerts of the same app and kind. */
 async function laterThan(e: Event) {
   const later = await db.select({ over: E.resolvedAt, notices: E.notices }).from(E)
-    .where(and(eq(E.appId, e.appId), eq(E.kind, e.kind), gt(E.firedAt, e.firedAt))).orderBy(desc(E.firedAt)).limit(50);
+    .where(and(eq(E.appId, e.appId), eq(E.kind, e.kind), byNumber(e) ? gt(E.refSeq, e.refSeq!) : gt(E.firedAt, e.firedAt))).orderBy(desc(E.firedAt)).limit(50);
   return { told: later.some((x) => x.notices.email?.fired?.sent?.length), open: later.some((x) => !x.over) };
 }
 
@@ -111,17 +116,24 @@ const take = (e: Event, step: Step, people: string[], now: Date): Promise<AppAle
   if (used!.mails + people.length > NOTIFY.mailsADay) return new Date(now.getTime() + NOTIFY.mailGapMs);
   // How many like it nobody was told of. Kept, so that a mail sent twice reads the same.
   const [untold] = step === 'resolved' ? [] : await tx.select({ n: sql<number>`count(*)::int` }).from(E)
-    .where(and(eq(E.appId, e.appId), eq(E.kind, e.kind), lt(E.firedAt, e.firedAt), gt(E.firedAt, since), eq(E.mails, 0)));
+    .where(and(eq(E.appId, e.appId), eq(E.kind, e.kind), byNumber(e) ? lt(E.refSeq, e.refSeq!) : lt(E.firedAt, e.firedAt), gt(E.firedAt, since), eq(E.mails, 0)));
   const n: AppAlertNotice = people.length ? { at: now.toISOString(), to: people, sent: [], ...(untold?.n && { untold: untold.n }) } : { at: now.toISOString(), skipped: 'nobody' };
   await note(e, 'email', step, n, tx, people.length ? { mailedAt: now, mails: sql`${E.mails} + ${people.length}` } : {});
   return n;
 });
 
-async function sendAll(e: Event, step: Step, now: Date, stopAt: number): Promise<void> {
+/** How the row is now, if it is still held for long enough to send one more: by the clock that decides who may take it. */
+async function held(e: Event): Promise<Event | null> {
+  const [row] = await db.select().from(E).where(and(eq(E.id, e.id), eq(E.leaseUntil, e.leaseUntil!), sql`${E.leaseUntil} > now() + ${NOTIFY.sendMs} * interval '1 millisecond'`)).limit(1);
+  return row ?? null;
+}
+
+async function sendAll(e: Event, step: Step): Promise<void> {
   let n = e.notices.email![step]!;
   for (const id of n.to!.filter((x) => !n.sent!.includes(x))) {
-    if (Date.now() > stopAt) return; // a slow provider: the rest after another claim
-    const is = await askAgain(e, id), app = is?.app ?? null, skip = moot(e, 'email', step, app, now);
+    const is = await askAgain(e, id), app = is?.app ?? null, as = await held(e);
+    if (!as) return; // taken over, or a slow provider: the rest after another claim
+    const skip = moot(as, 'email', step, app);
     if (skip) { await note(e, 'email', step, { ...n, to: n.sent, ...(!n.sent!.length && { skipped: skip }) }); return; }
     if (!is!.email) {
       n = { ...n, to: n.to!.filter((x) => x !== id) };
@@ -133,7 +145,7 @@ async function sendAll(e: Event, step: Step, now: Date, stopAt: number): Promise
       url: `${appBaseUrl()}/dashboard#apps/${e.appId}${e.ref ? `/deployments/${e.ref}` : ''}`, recipientEmail: is!.email,
     });
     const r = await mail.send({ to: is!.email, ...m, category: 'app-alert', idempotencyKey: `app-alert/${e.id}/${step}/${id}`, provider: n.via?.[id] });
-    // It may have gone out: only the provider that has it can tell, by the key, so it is asked first the next time.
+    // It may have gone out: only the provider that has it can tell, by the key, so no other one is ever asked.
     if (r.sent) n = { ...n, sent: [...n.sent!, id] };
     else if (r.unclear && r.provider && r.provider !== n.via?.[id]) n = { ...n, via: { ...n.via, [id]: r.provider } };
     else continue;
@@ -141,22 +153,22 @@ async function sendAll(e: Event, step: Step, now: Date, stopAt: number): Promise
   }
 }
 
+const hookSteps = (e: Event): Step[] => (e.resolvedAt ? ['fired', 'resolved'] : ['fired']);
 /** Every alert goes to the webhooks that take them, and its end to those that had it. */
 async function toWebhooks(e: Event, app: AppRow | null, now: Date): Promise<null> {
-  const steps: Step[] = e.resolvedAt ? ['fired', 'resolved'] : ['fired'], late = now.getTime() - NOTIFY.giveUpMs;
-  for (const step of steps) {
+  for (const step of hookSteps(e)) {
     let n = e.notices.webhook?.[step];
     if (done(n)) continue;
-    const event = `app.alert_${step}` as const, heard = e.notices.webhook?.fired?.sent ?? [];
+    const event = `app.alert_${step}` as const, heard = e.notices.webhook?.fired?.to ?? [];
     if (!n) {
-      const skip = step === 'fired' ? moot(e, 'webhook', step, app, now) : !heard.length ? 'untold' : e.resolvedAt!.getTime() < late ? 'late' : null;
+      const skip = step === 'fired' ? moot(e, 'webhook', step, app) : !heard.length ? 'untold' : null;
       const to = skip ? [] : (await subscribersOf(e.orgId, event)).filter((id) => step === 'fired' || heard.includes(id));
       n = { at: now.toISOString(), ...(to.length ? { to, sent: [] } : { skipped: skip ?? 'nobody' }) };
       if (!await note(e, 'webhook', step, n)) return null;
       if (!to.length) continue;
     }
     // From here it is theirs, whatever becomes of the alert: one that has it already is not given it again.
-    const sent = Date.parse(n.at) < late ? [] : await deliverOnce(n.to!, e.orgId, event, {
+    const sent = await deliverOnce(n.to!, e.orgId, event, {
       app_id: e.appId, app_name: app && (app.name ?? app.slug), alert_id: e.id, kind: e.kind, ref: e.ref, value: e.value, limit: e.threshold, detail: e.detail,
       fired_at: e.firedAt, resolved_at: step === 'resolved' ? e.resolvedAt : null, resolution: step === 'resolved' ? e.resolution : null,
     }, `${e.id}/${step}`, step === 'fired' ? e.firedAt : e.resolvedAt!);
@@ -165,14 +177,15 @@ async function toWebhooks(e: Event, app: AppRow | null, now: Date): Promise<null
   return null;
 }
 
+/** Both ends of a deploy that failed are not worth a mail: whoever fixed it knows. */
+const mailSteps = (e: Event): Step[] => (e.resolution === 'recovered' && !e.ref ? ['fired', 'resolved'] : ['fired']);
+
 /** Mail what is due of one event. When to look at it again, or null for never. */
-async function mailOf(e: Event, app: AppRow | null, now: Date, stopAt: number): Promise<Date | null> {
-  // Both ends of a deploy that failed are not worth a mail: whoever fixed it knows.
-  const steps: Step[] = e.resolution === 'recovered' && !e.ref ? ['fired', 'resolved'] : ['fired'];
-  for (const step of steps) {
+async function mailOf(e: Event, app: AppRow | null, now: Date): Promise<Date | null> {
+  for (const step of mailSteps(e)) {
     if (done(e.notices.email?.[step])) continue;
     const later = await laterThan(e), told = e.notices.email?.fired?.sent?.length;
-    const skip = moot(e, 'email', step, app, now) ?? (step === 'fired' ? later.open && 'newer' : !told ? 'untold' : later.told && 'newer');
+    const skip = moot(e, 'email', step, app) ?? (step === 'fired' ? later.open && 'newer' : !told ? 'untold' : later.told && 'newer');
     if (skip) { await note(e, 'email', step, { ...e.notices.email?.[step], at: now.toISOString(), skipped: skip }); continue; }
     // It went down again: that is what there is to say, once its mail has gone.
     if (step === 'resolved' && later.open) return new Date(now.getTime() + MIN);
@@ -181,31 +194,43 @@ async function mailOf(e: Event, app: AppRow | null, now: Date, stopAt: number): 
       if (taken instanceof Date) return taken;
       if (taken.skipped) continue;
     }
-    await sendAll(e, step, now, stopAt);
+    await sendAll(e, step);
     // Waits as long as it has tried, a minute at least and an hour at most.
     if (!done(e.notices.email?.[step])) return new Date(now.getTime() + Math.min(60 * MIN, Math.max(MIN, now.getTime() - Date.parse(e.notices.email![step]!.at))));
   }
   return null;
 }
 
-/** One row that is due, held by nobody else. A kind this version does not know is left to the newer one that wrote it. */
+/** One row that is due, held by nobody else. A kind this version does not know is left to the newer one that wrote it, until it is too late for that one too. */
 async function claim(now: Date): Promise<Event | undefined> {
-  const [row] = await db.update(E).set({ leaseUntil: new Date(Date.now() + NOTIFY.leaseMs) })
-    .where(sql`${E.id} = (SELECT id FROM ${E} WHERE ${inArray(E.kind, ALERT_KINDS)} AND notify_at <= ${now.toISOString()}::timestamptz AND (lease_until IS NULL OR lease_until < now()) ORDER BY notify_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
+  const [row] = await db.update(E).set({ leaseUntil: sql`date_trunc('milliseconds', now()) + ${NOTIFY.leaseMs} * interval '1 millisecond'` })
+    .where(sql`${E.id} = (SELECT id FROM ${E} WHERE (${inArray(E.kind, ALERT_KINDS)} OR coalesce(resolved_at, fired_at) < ${new Date(now.getTime() - NOTIFY.giveUpMs).toISOString()}::timestamptz)
+      AND notify_at <= ${now.toISOString()}::timestamptz AND (lease_until IS NULL OR lease_until < now()) ORDER BY notify_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
     .returning();
   return row;
 }
 
+/** Tell what is still to be told of one event. When to look at it again, or null for never. */
+async function tell(e: Event, now: Date): Promise<Date | null> {
+  // By this row alone: whatever keeps it from being told, it is not tried for ever.
+  if (now.getTime() - (e.resolvedAt ?? e.firedAt).getTime() > NOTIFY.giveUpMs) {
+    for (const [channel, steps] of [['webhook', hookSteps(e)], ['email', mailSteps(e)]] as const) for (const step of steps) {
+      const n = e.notices[channel]?.[step];
+      if (!done(n)) await note(e, channel, step, { ...n, at: now.toISOString(), skipped: 'late' });
+    }
+    return null;
+  }
+  // Neither channel waits for the other, or fails with it.
+  const app = (await askAgain(e))?.app ?? null;
+  const due = [await toWebhooks(e, app, now).catch(again(e, now)), await mailOf(e, app, now).catch(again(e, now))].filter((d) => d !== null);
+  return due.length ? new Date(Math.min(...due.map(Number))) : null;
+}
+const again = (e: Event, now: Date) => (err: any) => { console.warn(`[apps] telling of ${e.id}: ${err?.message ?? err}`); return new Date(now.getTime() + MIN); };
+
 async function tellOne(now: Date): Promise<boolean> {
   const e = await claim(now);
   if (!e) return false;
-  const again = (err: any) => { console.warn(`[apps] telling of ${e.id}: ${err?.message ?? err}`); return new Date(now.getTime() + MIN); };
-  // Neither channel waits for the other, or fails with it.
-  const next = await askAgain(e).then(async (is) => {
-    const app = is?.app ?? null;
-    const due = [await toWebhooks(e, app, now).catch(again), await mailOf(e, app, now, e.leaseUntil!.getTime() - 30_000).catch(again)].filter((d) => d !== null);
-    return due.length ? new Date(Math.min(...due.map(Number))) : null;
-  }, again);
+  const next = await tell(e, now).catch(again(e, now));
   // It ended while it was told of: then there is that to tell too.
   await db.update(E).set({ leaseUntil: null, notifyAt: e.resolvedAt ? next : sql`CASE WHEN ${E.resolvedAt} IS NOT NULL THEN ${now.toISOString()}::timestamptz ELSE ${next?.toISOString() ?? null}::timestamptz END` })
     .where(and(eq(E.id, e.id), eq(E.leaseUntil, e.leaseUntil!)));

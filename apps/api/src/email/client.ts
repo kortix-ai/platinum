@@ -100,7 +100,7 @@ export type SendArgs = {
    * So a mail with a key goes to another provider only when this one clearly refused it (`unclear` is anything else).
    */
   idempotencyKey?: string;
-  /** Ask this provider first: the one an earlier try of this mail was `unclear` with. */
+  /** Ask this provider and no other: an earlier try of this mail was `unclear` with it, so it may have sent it, whatever it says now. */
   provider?: string;
 };
 
@@ -113,13 +113,13 @@ const refused = (status: number) => status >= 400 && status < 500 && ![408, 409,
 // callers can degrade gracefully instead of failing the surrounding request.
 // On total failure the result describes the LAST provider tried.
 export async function sendEmail(args: SendArgs): Promise<SendResult> {
-  const all = providers(), chain = [...all.filter((p) => p.name === args.provider), ...all.filter((p) => p.name !== args.provider)];
-  if (chain.length === 0) {
+  const all = providers(), chain = all.filter((p) => !args.provider || p.name === args.provider);
+  if (all.length === 0) {
     console.warn(`[email] no provider configured (RESEND_API_KEY / MAILTRAP_API_TOKEN) — skipping "${args.subject}" to ${args.to}`);
     return { sent: false, skipped: true };
   }
   const from = emailFrom();
-  let last: SendResult = { sent: false, error: 'send_failed' };
+  let last: SendResult = { sent: false, error: 'send_failed', provider: args.provider };
   for (const p of chain) {
     try {
       const res = await p.send(args, from);
