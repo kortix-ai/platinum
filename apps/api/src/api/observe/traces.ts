@@ -7,7 +7,8 @@ import type { AppRow } from '../../apps/state';
 import { keptTo } from '../../telemetry/sampling';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { RANGE, holdsSecret, rangeOf, redactLines } from './logs';
+import { RANGE, rangeOf } from './logFilters';
+import { holdsSecret, redactLines } from './logs';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, DAY = 24 * 60 * MIN;

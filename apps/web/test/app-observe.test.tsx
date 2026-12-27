@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { AT_ONCE, barSpan, countsPath, fmtBytes, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, searchPath, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
+import { AT_ONCE, axisTop, barSpan, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
 import type { App, AppTab } from '../lib/apps';
 import { held, mount, type Page } from './apps-rig';
 
@@ -22,7 +22,7 @@ const refused = (status: number, code = '', more = {}) => Object.assign(new Erro
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
 const at = (tab: AppTab) => <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>;
 /** Mounts it over `search`, which gets each search's parameters. Everything asked for is in `asked`. */
-async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); } } = {}) {
+async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); } } = {}) {
   const asked: string[] = [];
   const get = async (path: string) => {
     asked.push(path);
@@ -30,6 +30,7 @@ async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { as
     if (u.pathname === '/v1/apps/app_1') return app;
     if (u.pathname.endsWith('/logs/search')) return search(u.searchParams);
     if (u.pathname.endsWith('/logs/summary')) return summary(u.searchParams);
+    if (u.pathname.endsWith('/requests')) return requests(u.searchParams);
     return u.pathname.endsWith('/logs') ? { logs: 'from inside the VM' } : [];
   };
   await mount({ get }, at(tab), (p) => run({ ...p, asked }));
@@ -62,6 +63,8 @@ test('a page of lines: no colour codes, no repeats, and only what the API said',
 });
 
 test('names, sizes and times', () => {
+  const night = new Date(2026, 11, 26, 2, 13).getTime(), next = new Date(2026, 11, 27, 0, 1).getTime();
+  assert.deepEqual([fmtSpan([night, next], next), fmtSpan([next - 480_000, next], next), fmtSpan([night, night + 300_000], next)], ['Dec 26 02:13 to Dec 27 00:01', '23:53 to Dec 27 00:01', 'Dec 26 02:13 to 02:18']);
   assert.deepEqual([0, 999, 1234, 250_400, 3_412_000_000].map(fmtBytes), ['0 B', '999 B', '1.2 KB', '250 KB', '3.4 GB']);
   assert.equal(vmName(VM), 'AAAAA1');
   assert.deepEqual([rangeBackTo(NOW - 5 * 86_400_000, NOW), rangeBackTo(NOW - 1000, NOW), rangeBackTo(null, NOW)], ['7d', '1h', '30d']);
@@ -211,12 +214,6 @@ test('a search that is too broad says so and is not repeated by itself', async (
     assert.match(text(), /Pick a shorter time/); await wait(20);
     assert.deepEqual([polls.length, searches(asked).length], [0, 1]);
   });
-});
-
-test('a static site has nothing to search', async () => {
-  await observe(() => page([]), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Settings']); assert.deepEqual(searches(asked), []);
-  }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, deployments: [], vms: [] } });
 });
 
 test('two reads at once, and the others wait; one that is given up leaves its place', async () => {
@@ -664,4 +661,172 @@ test('counts that may be too low say so, quietly: the bars and the total stay', 
 
 test('without a count the lines are there all the same', async () => {
   await observe(() => page([line(1)]), async ({ node, text }) => { await wait(20); assert.deepEqual(texts(node), ['line 1']); assert.match(text(), /1 line/); assert.equal(node.querySelector('.ob-bars'), null); });
+});
+
+const step = (i: number, more: any = {}) => ({ t: iso(NOW - (4 - i) * 60_000), requests: 100, s2: 96, s3: 0, s4: 0, s5: 3, no_answer: 1, wakes: 0, p50_ms: 40, p95_ms: 200, p99_ms: 900, bytes_in: 1000, bytes_out: 50_000, ...more });
+const counted = (points: any[], more: any = {}) => ({ from: iso(NOW - 3_600_000), to: iso(NOW), step_s: 60, points, total: { requests: 300, errors: 12, p95_ms: 230 }, releases: [{ number: 47, id: 'dpl_2', at: iso(NOW - 1_800_000) }], capped: null, ...more });
+const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
+const captions = (node: any) => [...node.querySelectorAll('.ob-requests figcaption')].map((f: any) => f.textContent);
+
+test('visits: what failed is the app\'s 5xx and what its VM did not answer; no visit has no latency', () => {
+  const v = visits(counted([step(2, { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null }), step(1)], { capped: { since: iso(NOW - 9), until: iso(NOW - 5), requests: 7 } }));
+  assert.deepEqual(v.points.map((p) => [p.requests, p.errors, p.p95]), [[100, 4, 200], [0, 0, null]]);
+  assert.deepEqual([v.step, v.releases, v.capped], [60_000, [{ number: 47, t: NOW - 1_800_000 }], [{ since: NOW - 9, until: NOW - 5, requests: 7 }]]);
+  assert.deepEqual(visits(null), { from: 0, to: 0, step: 0, points: [], total: { requests: 0, errors: 0, p95: null }, releases: [], missing: [], unsure: null, capped: [] });
+  const lost = (step_s: number, requests = 100) => visits(counted([step(1), step(2, { requests }), step(3)], { step_s, missing: [{ since: step(2).t, until: step(3).t }] })).points.map((p) => p.short);
+  assert.deepEqual([lost(60), lost(21_600)], [[false, true, false], [false, false, false]], 'a minute is nothing in 6 hours');
+  assert.deepEqual(lost(21_600, 0), [false, true, false], 'but where none were counted it may have had them all');
+  assert.equal(requestsPath('app_1', '7d', VM), `/v1/apps/app_1/requests?range=7d&vm=${VM}`);
+  assert.deepEqual([[230, 100], [0, 100], [2900, 100], [1000, 10], [0.4, 5]].map(([v, least]) => axisTop(v, least)), [250, 100, 3000, 1000, 5]);
+  assert.deepEqual([38, 999.6, 2900, 12_400].map(fmtMs), ['38 ms', '1 s', '2.9 s', '12 s']);
+});
+
+test('the charts say what the range comes to, and at one moment what each of them was then', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    assert.deepEqual(captions(node), ['Latencyp95 230 msp50 p99 ', 'Requests300', 'Error rate4% 12 errors', 'Trafficout 200 KBin 4 KB']);
+    assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-mark')].map((m: any) => m.textContent), ['#47', '', '', ''], 'a release is on each, and named once');
+    const plot = node.querySelectorAll('.ap-plot')[1];
+    assert.deepEqual([...node.querySelectorAll('.ap-plot')].map((p: any) => p.getAttribute('aria-valuemax')), ['3', '2', '3', '2'], 'the minute that is still running is no drop');
+    await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' });
+    assert.match(captions(node)[0], /^Latencyp95 200 msp50 40 msp99 900 ms/); assert.match(captions(node)[1], /^Requests100 in 1 min, 2 woke the app/);
+    assert.equal(asked.filter((p) => p.includes('/requests')).join(), '/v1/apps/app_1/requests?range=1h');
+  }, { requests: () => counted([step(1), step(2, { wakes: 2 }), step(3), { ...step(4), requests: 1 }]) });
+});
+
+test('a drag over a chart, or Enter, picks the time of the log; the charts keep their range', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked, press }) => {
+    const plot = node.querySelector('.ap-plot');
+    plot.getBoundingClientRect = () => ({ left: 0, width: 600 });
+    await send(plot, 'pointerdown', { clientX: 300, pointerType: 'mouse' }); await send(plot, 'pointermove', { clientX: 303, pointerType: 'mouse' }); await send(plot, 'pointerup', { clientX: 303, pointerType: 'mouse' });
+    assert.equal(node.querySelector('.ap-picked'), null, 'a click picks nothing');
+    await send(plot, 'pointerdown', { clientX: 400, pointerType: 'mouse' }); await send(plot, 'pointermove', { clientX: 300, pointerType: 'mouse' }); await send(plot, 'pointerup', { clientX: 300, pointerType: 'mouse' });
+    const last = () => searches(asked).at(-1)!;
+    assert.deepEqual([last().get('since'), last().get('until')], [iso(NOW - 1_800_000), iso(NOW - 1_200_000)]);
+    assert.equal(node.querySelectorAll('.ap-picked').length, 4); assert.equal(asked.filter((p) => p.includes('/requests')).length, 1);
+    await press(/Clear the picked time/);
+    assert.equal(node.querySelector('.ap-picked'), null);
+    await send(plot, 'pointerdown', { clientX: 400, pointerType: 'touch' }); await send(plot, 'pointermove', { clientX: 300, pointerType: 'touch' }); await send(plot, 'pointerup', { clientX: 300, pointerType: 'touch' });
+    assert.equal(node.querySelector('.ap-picked'), null, 'a finger reads it');
+    await send(plot, 'keydown', { key: 'Home' }); await send(plot, 'keydown', { key: 'Enter' });
+    assert.deepEqual([last().get('since'), last().get('until')], [iso(NOW - 180_000), iso(NOW - 120_001)]);
+  }, { requests: () => counted([step(1), step(2), step(3)]) });
+});
+
+test('Enter on the last step picks that step to its end, and nothing of the one that is still counting', async () => {
+  const t = (ago: number) => ({ t: iso(NOW - ago * 1000) });
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    const pick = async (chart: number, key: string) => {
+      const plot = node.querySelectorAll('.ap-plot')[chart];
+      await send(plot, 'keydown', { key }); await send(plot, 'keydown', { key: 'Enter' }); const q = searches(asked).at(-1)!; return [q.get('since'), q.get('until')];
+    };
+    assert.deepEqual(await pick(1, 'End'), [iso(NOW - 80_000), iso(NOW - 20_001)], 'the requests, drawn without it');
+    assert.deepEqual(await pick(0, 'End'), [iso(NOW - 20_000), iso(NOW - 1)], 'the latency, drawn with it: up to now');
+    assert.deepEqual(await pick(1, 'Home'), [iso(NOW - 440_000), iso(NOW - 380_001)], 'nor what is missing after one');
+  }, { requests: () => counted([step(1, t(440)), step(2, t(140)), step(3, t(80)), step(4, t(20))]) });
+});
+
+test('the VM picked for the log is the charts\' too, and is let go from the top of the page', async () => {
+  await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, asked, press }) => {
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.equal(asked.filter((p) => p.includes('/requests')).at(-1), `/v1/apps/app_1/requests?range=1h&vm=${OLD}`);
+    await press(/Show every VM/); assert.equal(node.querySelector('.ob-chip'), null);
+  }, { requests: () => counted([step(1)]) });
+});
+
+test('only the logs: no chart is asked for, and the way back is there', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    assert.deepEqual([texts(node), node.querySelector('.ob-requests'), asked.some((p) => p.includes('/requests'))], [['line 1'], null, false]);
+    assert.equal(node.querySelector('[aria-label="Show the charts too"]').getAttribute('href'), '#apps/app_1/observability');
+  }, { tab: 'logs' });
+});
+
+test('a static site has its visitors, and no log', async () => {
+  await observe(() => assert.fail('it prints nothing'), async ({ node, asked }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Settings']);
+    assert.equal(captions(node).length, 4); assert.deepEqual(asked.filter((p) => /logs|requests|metrics/.test(p)), ['/v1/apps/app_1/requests?range=24h']);
+  }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App, requests: () => counted([step(1)]) });
+});
+
+test('no visits yet: empty charts and no error; what was not counted is said', async () => {
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual(captions(node).slice(0, 3), ['LatencyNo sample', 'Requests0', 'Error rateNo sample']); assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.getAttribute('aria-label')), ['Latency, last hour', 'Requests, last hour', 'Error rate, last hour', 'Traffic, last hour'], 'none has a peak'); },
+    { requests: () => counted([], { total: { requests: 0, errors: 0, p95_ms: null }, releases: [] }) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to \d\d:\d\d\./); },
+    { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 } }) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted since \d\d:\d\d\./); },
+    { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW + 3_600_000), requests: 1200 } }) });
+});
+
+test('a store that is down says so for the charts, and they come back by themselves; an API without them shows the log', async () => {
+  let down = true;
+  await observe(() => page([line(1)]), async ({ node, polls, text, press }) => {
+    assert.match(text(), /Requests are not available right now\. Trying again/); assert.deepEqual(texts(node), ['line 1'], 'the log goes on');
+    down = false; await press(/^Try again$/);
+    assert.equal(captions(node).length, 4);
+    down = true; await act(async () => polls.pop()!());
+    assert.equal(captions(node).length, 4, 'what is shown stays'); assert.match(text(), /Not available right now/);
+  }, { requests: () => { if (down) throw refused(503, '', { retryAfter: 20 }); return counted([step(1)]); } });
+  await observe(() => page([line(1)]), async ({ node, text }) => { assert.deepEqual([texts(node), node.querySelector('.ap-plot')], [['line 1'], null]); assert.doesNotMatch(text(), /not available/i); });
+});
+
+test('visits left out at several times are said together, with each time', async () => {
+  const of = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000), requests: 600 });
+  await observe(() => page([]), async ({ text }) => assert.match(text(), /1,800 requests were not counted from .+ to .+, from .+ to .+, since [^,]*\d\d:\d\d\./), { requests: () => counted([step(1)], { capped: [of(50, 40), of(30, 20), of(10, -600)] }) });
+  await observe(() => page([]), async ({ text }) => assert.doesNotMatch(text(), /not counted/), { requests: () => counted([step(1)], { capped: [] }) });
+});
+
+test('a time that was not counted breaks the line and is marked; it is no drop to zero', async () => {
+  const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 };
+  const lines = (node: any) => [...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.querySelector('path').getAttribute('d').match(/M/g)?.length ?? 0);
+  const points = [step(0), step(1), step(2, none), step(3), step(4)];
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual([lines(node), node.querySelector('.ap-missing')], [[2, 1, 2, 1], null], 'no visitors are a zero'); }, { requests: () => counted(points) });
+  await observe(() => page([]), async ({ node }) => {
+    assert.deepEqual([lines(node), node.querySelectorAll('.ap-missing').length], [[2, 2, 2, 2], 4]);
+    const plot = node.querySelectorAll('.ap-plot')[1];
+    await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' }); assert.match(captions(node)[1], /^RequestsNo sample/);
+  }, { requests: () => counted(points, { missing: [{ since: step(2).t, until: step(3).t }] }) });
+});
+
+test('6 hours with none counted and one minute lost are not known, and a range with nothing else says so; others beside them are drawn, and hatched', async () => {
+  const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 }, H6 = 21_600_000;
+  const at6 = (i: number, more: any = {}) => step(4, { t: iso(NOW - (i + 1) * H6), ...more }), of = (points: any[], total: any = {}) => counted(points, { from: iso(NOW - 30 * 86_400_000), step_s: 21_600, missing: [{ since: iso(NOW - 2 * H6), until: iso(NOW - 2 * H6 + 60_000) }], total: { requests: 300, errors: 12, p95_ms: 230, ...total } });
+  const second = async (node: any) => { const plot = node.querySelectorAll('.ap-plot')[1]; await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' }); return [captions(node)[1].replace(/[A-Z][a-z]{2} \d.*/, ''), node.querySelectorAll('.ap-missing').length]; };
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(await second(node), ['RequestsNo sample', 4]), { requests: () => of([at6(2), at6(1, none), at6(0)]) });
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(await second(node), ['Requests100 in 6 h', 4]), { requests: () => of([at6(2), at6(1), at6(0)]) });
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(captions(node), ['LatencyNo sample', 'RequestsNo sample', 'Error rateNo sample', 'TrafficNo sample']), { requests: () => of([at6(1, none)], { requests: 0, errors: 0, p95_ms: null }) });
+});
+
+test('another VM or range shows that it loads, never the numbers of the last one; what was left out is of the whole app', async () => {
+  const late = held(); let n = 0;
+  await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, text }) => {
+    assert.match(text(), /1,200 requests were not counted/);
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.deepEqual([captions(node), !!node.querySelector('[aria-label="Requests"][aria-busy]')], [[], true]);
+    await late.answer(counted([step(1)], { capped })); assert.match(text(), /1,200 requests of the whole app were not counted/);
+  }, { requests: () => (n++ ? late.promise : counted([step(1)], { capped })) });
+});
+const capped = { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 };
+
+test('visits that may be too few are said once on the page, and still drawn; the lines are asked for first, then the visits', async () => {
+  const low = { uncertain_before: iso(NOW - 1_200_000) };
+  await observe(() => page([line(1)]), async ({ node, text, asked }) => {
+    await wait(20); assert.deepEqual([text().match(/Counts before \d\d:\d\d may be too low/g)?.length, captions(node)[1], node.querySelectorAll('.ob-bars button').length], [1, 'Requests300', 48]);
+    assert.deepEqual(asked.flatMap((p) => p.match(/logs\/\w+|\/requests/) ?? []), ['logs/search', '/requests', 'logs/summary']);
+  }, { requests: () => counted([step(1), step(2)], low), summary: () => ({ ...summary, ...low }) });
+});
+
+test('over 30 days the moment read out has its day, the last one too', async () => {
+  await observe(() => page([]), async ({ node }) => {
+    await send(node.querySelectorAll('.ap-plot')[1], 'keydown', { key: 'End' });
+    assert.match(node.querySelector('.ap-chart-t').textContent, /^[A-Z][a-z]{2} \d+ \d\d:\d\d$/);
+  }, { requests: () => counted([step(1), step(2)], { from: iso(NOW - 30 * 86_400_000) }) });
+});
+
+test('a static site says when its visitors cannot be read, and asks again', async () => {
+  const site = { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App; let old = true;
+  await observe(() => assert.fail('it prints nothing'), async ({ node, text, polls }) => {
+    assert.match(text(), /Not available right now\. Trying again/);
+    old = false; await act(async () => polls.pop()!()); assert.equal(captions(node).length, 4);
+  }, { app: site, requests: () => { if (old) throw refused(404, 'not_found'); return counted([step(1)]); } });
 });
