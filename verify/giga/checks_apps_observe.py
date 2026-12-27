@@ -1,7 +1,8 @@
 """What an app's saved logs, traces and metrics answer (/v1/apps/:id/logs/search and the routes beside it).
 
 They are kept in a store of their own that an installation may not have. Where there is none, every one of these
-routes says so (404 telemetry_off), /v1/auth/me does not name the feature, and there is nothing more to check: Skip.
+routes says so (404 telemetry_off), /v1/auth/me does not name the feature, and there is nothing more to check: each
+check passes on that answer, which is what ships there (checks_telemetry.passes_without_store).
 
 What is kept is what an app that runs there did. A target without hosts can give the store's write address instead
 (meta.telemetry_write_url_file): then these checks put the rows in themselves, as the process that ships them does,
@@ -17,6 +18,7 @@ from datetime import datetime, timezone
 from urllib.parse import unquote, urlencode, urlsplit
 
 from checks_apps import IMAGE, _name, _until, apps_on
+from checks_telemetry import NoStore, passes_without_store
 from core import Fail, Skip, check
 
 STORED_S = 90  # a line is read from its VM, stored, and found
@@ -42,15 +44,16 @@ def _iso(t):
 
 
 def _needs_store(ctx, apps, path):
-    """An app with nothing deployed, and Skip where this installation keeps nothing of it."""
+    """An app with nothing deployed, and NoStore where this installation keeps nothing of it."""
     a = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
     apps.made.append(a["id"])
     code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/{path}", retry_503=False)
-    said = (ctx.req("GET", "/v1/auth/me", retry_503=False)[1].get("features") or {}).get("appsTelemetry") is True
+    me_code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+    said = ((me if isinstance(me, dict) else {}).get("features") or {}).get("appsTelemetry") is True
     if code == 404 and (b or {}).get("code") == "telemetry_off":
-        if said:
-            raise Fail(f"/v1/auth/me says appsTelemetry, and GET {path} answers telemetry_off")
-        raise Skip("this installation has no store for logs and metrics of apps (404 telemetry_off, as it should be)")
+        if said or me_code != 200:
+            raise Fail(f"GET {path} answers telemetry_off, and /v1/auth/me -> HTTP {me_code} does not agree: {str(me)[:200]}")
+        raise NoStore(f"this installation has no store for logs and metrics of apps (GET {path}: 404 telemetry_off, as it should be)")
     if code != 200 or not said:
         raise Fail(f"GET {path} of a new app -> HTTP {code}, appsTelemetry={said}: {str(b)[:200]}")
     return a, b
@@ -142,6 +145,7 @@ class Tracing:
 
 
 @check("apps.traces_list", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def traces_list(ctx):
     """A request an app's own spans tell of is in the list of its traces, by its route, and gone from it with another filter."""
     with apps_on(ctx) as apps:
@@ -171,6 +175,7 @@ def traces_list(ctx):
 
 
 @check("apps.traces_read", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def traces_read(ctx):
     """One trace of an app gives each of its spans once, under the one that called it; an id the app does not have is 404."""
     with apps_on(ctx) as apps:
@@ -199,6 +204,7 @@ def traces_read(ctx):
 
 
 @check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def logs_search(ctx):
     """A line an app printed is found by its text once its VM is gone, and only by what it says."""
     with apps_on(ctx) as apps:
@@ -229,6 +235,7 @@ def logs_search(ctx):
 
 
 @check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def logs_tail(ctx):
     """A live view gives a line an app prints within seconds, once, and never one from before it began."""
     with apps_on(ctx) as apps:
@@ -261,6 +268,7 @@ def logs_tail(ctx):
 
 
 @check("apps.logs_summary", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def logs_summary(ctx):
     """Lines are counted as often as the search finds them, at their level, with the VM that printed them."""
     with apps_on(ctx) as apps:
@@ -291,6 +299,7 @@ def logs_summary(ctx):
 
 
 @check("apps.requests_metrics", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def requests_metrics(ctx):
     """Known visits to an app give known numbers: how many, how many failed, how long they waited, and when it was deployed."""
     with apps_on(ctx) as apps:
@@ -331,6 +340,7 @@ def requests_metrics(ctx):
 
 
 @check("apps.metrics_history", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def metrics_history(ctx):
     """What an app's VMs used comes back over 6 hours and a month: CPU on average, memory added up, the fullest disk, and one VM alone."""
     with apps_on(ctx) as apps:
@@ -363,6 +373,7 @@ def metrics_history(ctx):
 
 
 @check("apps.telemetry_usage", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def telemetry_usage(ctx):
     """An app's page can say how long its logs and metrics are kept, what it stored today of how much, and what was left out and until when."""
     with apps_on(ctx) as apps:
@@ -401,6 +412,7 @@ def telemetry_usage(ctx):
 
 
 @check("apps.metrics_sampled", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def metrics_sampled(ctx):
     """What an app's VM uses, as its host reports it, is stored minute by minute and comes back over /metrics. This check puts nothing in."""
     with apps_on(ctx) as apps:

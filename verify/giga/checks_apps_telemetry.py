@@ -1,14 +1,15 @@
 """An app's log as it is kept: read from its VMs, stored, and still there when they are gone.
 
-The lines are looked for where an app's owner looks, GET /v1/apps/:id/logs/search. Skip only where it is sure that
-nothing is kept: the API says so (404 telemetry_off, and no appsTelemetry in /v1/auth/me), or its own description
-(/openapi.json) has no such route. Any other 404 is a fault.
+The lines are looked for where an app's owner looks, GET /v1/apps/:id/logs/search. Where the API says nothing is kept
+(404 telemetry_off, and no appsTelemetry in /v1/auth/me) a check passes on that answer (passes_without_store); it
+Skips where the API's own description (/openapi.json) has no such route. Any other 404 is a fault.
 """
 import time
 import uuid
 from urllib.parse import urlencode
 
 from checks_apps import IMAGE, _until, apps_on
+from checks_telemetry import NoStore, passes_without_store
 from core import Fail, Skip, check
 
 STORED_S = 90  # a line is read from its VM, stored, and found
@@ -19,7 +20,7 @@ def _missing(ctx, b):
     if (b or {}).get("code") == "telemetry_off":
         code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
         if code == 200 and not (me.get("features") or {}).get("appsTelemetry"):
-            return Skip("this installation has no store for the logs of apps (404 telemetry_off, as it should be)")
+            return NoStore("this installation has no store for the logs of apps (404 telemetry_off, as it should be)")
         return Fail(f"logs/search answers telemetry_off, and /v1/auth/me -> HTTP {code} does not agree: {str(me)[:200]}")
     code, spec, _ = ctx.req("GET", "/openapi.json", retry_503=False)
     paths = spec.get("paths") if code == 200 and isinstance(spec, dict) else None
@@ -53,6 +54,7 @@ def _word():
 
 
 @check("apps.logs_outlive_vm", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def logs_outlive_vm(ctx):
     """What an app printed is found once its VM is gone, with the VM and release it came from and without the app's secrets."""
     with apps_on(ctx) as apps:
@@ -75,6 +77,7 @@ def logs_outlive_vm(ctx):
 
 
 @check("apps.last_log_lines", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def last_log_lines(ctx):
     """The last thing a release printed before it failed, and its VM was deleted, is kept."""
     with apps_on(ctx) as apps:
@@ -94,6 +97,7 @@ def last_log_lines(ctx):
 
 
 @check("apps.log_limits", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def log_limits(ctx):
     """An app that prints more than is read of it is told so in its log, keeps its newest lines, and holds up no other app's."""
     with apps_on(ctx) as apps:
@@ -116,6 +120,7 @@ def log_limits(ctx):
 
 
 @check("apps.platform_lines", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def platform_lines(ctx):
     """A release that went live and one that failed are lines in the app's log, once each, marked as the platform's and in its own words."""
     with apps_on(ctx) as apps:

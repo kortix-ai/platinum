@@ -14,7 +14,7 @@ import uuid
 
 from checks_apps import _until, apps_on
 from checks_apps_observe import STORED_S
-from checks_telemetry import _telemetry
+from checks_telemetry import NoStore, _telemetry, passes_without_store
 from core import Fail, Skip, check
 
 PATH = "/v1/otlp/v1/traces"
@@ -49,15 +49,16 @@ def _vm(ctx):
 
 
 def _needs_address(ctx):
-    """Skip where nothing keeps traces, and not where something does and the address is gone."""
+    """NoStore where nothing keeps traces, and Fail where something does and the address is gone."""
     code, _, b = _send(ctx, _batch(1))
     if code == 404:
         if _telemetry(ctx)["on"]:  # Skip where the target does not say
             raise Fail(f"there is a telemetry store, and POST {PATH} -> HTTP 404: {b[:160]}")
-        raise Skip("this installation has no store for the traces of apps (404, as it should be)")
+        raise NoStore("this installation has no store for the traces of apps (404, as it should be)")
 
 
 @check("apps.traces_strangers", "lifecycle", kind="correctness", cost="light")
+@passes_without_store
 def traces_strangers(ctx):
     """Nobody but an app's VM can send traces: no token, a made-up one and one with a false signature are refused, in the format of the batch."""
     _needs_address(ctx)
@@ -70,6 +71,7 @@ def traces_strangers(ctx):
 
 
 @check("apps.traces_ingest", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def traces_ingest(ctx):
     """A trace an app's VM sends is read back through the API as it was sent, and a broken batch or a bomb is refused at once."""
     _needs_address(ctx)

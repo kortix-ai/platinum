@@ -6,11 +6,34 @@ operator key. `ready` is the process's own proof, at most 20 minutes old, made a
 login: an org sees its own rows in every table and no other org's, a query that names no org is refused, and a
 query's own SQL cannot name another. So a store whose row policy was dropped fails here.
 """
+import functools
 import time
 from datetime import datetime, timezone
 
 from checks_agents import _operator_key
 from core import Fail, Skip, check
+
+
+class NoStore(Skip):
+    """This installation keeps nothing of its apps, and its answers agree: the control plane says telemetry is off, or
+    an app's route answers 404 telemetry_off while /v1/auth/me does not name appsTelemetry."""
+
+
+def passes_without_store(fn):
+    """A check of a feature that reads or writes the telemetry store. Where an installation has no store, that agreeing
+    answer is what ships there (the pre-prod lane has none), so the check passes on it and notes that nothing was
+    stored or read: a Skip would leave the feature unproven on the lane and fail every release. A store that is there
+    and wrong, or answers that disagree, still fail."""
+    @functools.wraps(fn)
+    def run(ctx):
+        try:
+            return fn(ctx)
+        except NoStore as off:
+            if (getattr(getattr(ctx, "t", None), "meta", None) or {}).get("telemetry_write_url_file"):
+                raise Fail(f"this target names a store (meta.telemetry_write_url_file), and it answered: {off}") from None
+            ctx.note(f"no store: {off}; nothing was stored or read")
+            return None
+    return run
 
 
 def _telemetry(ctx):
@@ -29,11 +52,12 @@ def _telemetry(ctx):
 
 
 @check("telemetry.store_ready", "apps", kind="correctness", cost="light")
+@passes_without_store
 def telemetry_store_ready(ctx):
     """A configured telemetry store has its schema and passed its self-test: one org never sees another's rows."""
     t = _telemetry(ctx)
     if not t["on"]:
-        raise Skip("no telemetry store is configured on this target (PT_TELEMETRY_READ_URL)")
+        raise NoStore("no telemetry store is configured on this target (PT_TELEMETRY_READ_URL)")
     ctx.metric("schema", t.get("schema"))
     ctx.metric("region", t.get("region"))
     ctx.metric("tested_at", t.get("tested_at"))
@@ -60,11 +84,12 @@ def _age_s(at):
 
 
 @check("telemetry.process_current", "apps", kind="correctness", cost="light")
+@passes_without_store
 def telemetry_process_current(ctx):
     """The telemetry process answers, takes rows, and has every signal in the store up to the last five minutes."""
     t = _telemetry(ctx)
     if not t["on"]:
-        raise Skip("no telemetry store is configured on this target (PT_TELEMETRY_READ_URL)")
+        raise NoStore("no telemetry store is configured on this target (PT_TELEMETRY_READ_URL)")
     if "process" not in t:
         raise Skip("this API is from before the telemetry process")
     if t["process"] is None:

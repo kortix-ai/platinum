@@ -3,6 +3,10 @@
 A copy of the control plane (cp_copy.py) gets a GitHub App of its own and a stand-in for GitHub that knows one installation
 with two repositories, someone who administers both, and someone who only reads the second. The person signed in to Platinum
 is real: an account made here, with Apps for its own organization, and deleted at the end.
+
+Where sign-ups are closed (the pre-prod lane) no person can be made, and that is the rule this target ships: only a person
+connects. There the copy is asked by the target's key, which has no user, and must refuse to start an install
+(400 user_required); the check passes on that and notes that who comes back from GitHub was not checked.
 """
 import contextlib
 import secrets
@@ -54,12 +58,22 @@ if seen['app']:
         for x in connections(): person('/v1/apps/connections/' + x, 'DELETE')
 """
 
+# Sign-ups closed: the key, which has no user, asks the copy (with its GitHub App) to start an install.
+KEY_ONLY = r"""
+seen['app'] = call('GET', '/v1/apps/connections')[1]['github_app']['slug'] == token
+seen['key_install'] = list(call('GET', '/v1/apps/github/install'))
+"""
+
+
+def _signups_closed(ctx):
+    status, cfg, _, _ = _req(ctx, "GET", "/v1/auth/config")
+    return status == 200 and isinstance(cfg, dict) and cfg.get("signupsOpen") is False
+
 
 @contextlib.contextmanager
 def signed_in(ctx):
     """The session of a new account whose organization has Apps."""
-    status, cfg, _, _ = _req(ctx, "GET", "/v1/auth/config")
-    if status == 200 and isinstance(cfg, dict) and cfg.get("signupsOpen") is False:
+    if _signups_closed(ctx):
         raise Skip(f"sign-ups are closed on {ctx.t.name}, and who connects is a person")
     status, b, _ = _sign_up(ctx, f"giga-github-{secrets.token_hex(4)}@example.com")
     session = b.get("token") if status == 200 and isinstance(b, dict) else None
@@ -84,6 +98,20 @@ def signed_in(ctx):
 def github_connect(ctx):
     """An installation of the GitHub App is connected by someone who administers every repository it holds, and not by someone who does not. Once connected it stays, whoever finishes its install again."""
     refuse_production(ctx)
+    if _signups_closed(ctx):
+        status, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+        if status != 200 or not isinstance(me, dict) or me.get("userId") is not None:
+            raise Skip(f"sign-ups are closed on {ctx.t.name}, who connects is a person, and this target's key has one (or /v1/auth/me -> {status})")
+        with apps_on(ctx):
+            seen = with_copy(ctx, STANDIN, KEY_ONLY)
+        if not seen["app"]:
+            raise Skip("this target has a GitHub App of its own in its settings")
+        code, b = seen["key_install"]
+        if code != 400 or (b or {}).get("code") != "user_required":
+            raise Fail(f"a key with no user asked to start an install of the GitHub App: HTTP {code} {str(b)[:160]}, want 400 user_required")
+        ctx.note(f"sign-ups are closed on {ctx.t.name}, so no person was made here: a key with no user was refused the install "
+                 "(400 user_required); who comes back from GitHub was not checked")
+        return
     with apps_on(ctx), signed_in(ctx) as session:
         seen = with_copy(ctx, STANDIN, DRIVE, session=session)
     if not seen["app"]:

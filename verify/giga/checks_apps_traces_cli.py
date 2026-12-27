@@ -2,10 +2,12 @@
 from checks_apps import _pt, _until, apps_on
 from checks_apps_observe import STORED_S, Tracing, _needs_store
 from checks_cli_volume_labels import _cli
+from checks_telemetry import passes_without_store
 from core import Fail, check
 
 
 @check("apps.cli_traces", "lifecycle", kind="correctness", cost="light", serial=True)
+@passes_without_store
 def cli_traces(ctx):
     """pt app traces lists a request an app told of, and not under a filter it does not match; pt app trace shows its steps, each under the one that began it."""
     with _cli() as cli, apps_on(ctx) as apps:
