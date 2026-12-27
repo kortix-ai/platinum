@@ -119,3 +119,35 @@ def logs_search(ctx):
         if code != 400:
             raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
         return p.how
+
+
+@check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_tail(ctx):
+    """A live view gives a line an app prints within seconds, once, and never one from before it began."""
+    with apps_on(ctx) as apps:
+        p = Printing(ctx, apps, _needs_store(ctx, apps, "logs/search")[0])
+        before, word = (f"giga-{uuid.uuid4().hex[:12]}" for _ in range(2))
+        search = f"/{p.app['id']}/logs/search"
+        p.say(before)
+        _until(f"a line with {before}", lambda: apps.call("GET", f"{search}?q={before}")["lines"], STORED_S, 2)
+        tail, got = apps.call("GET", search)["tail"], []
+
+        def news():
+            nonlocal tail
+            r = apps.call("GET", f"{search}?tail={tail}")
+            tail = r["tail"]
+            got.extend(r["lines"])
+            return any(word in l["text"] for l in got)
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"{word} to come in", news, STORED_S, 1)
+        ctx.metric("apps_log_line_live_s", round(time.monotonic() - t0, 1))
+        for _ in range(6):  # what it looks at again must not come again
+            time.sleep(2)
+            news()
+        ids = [l["id"] for l in got]
+        if len(ids) != len(set(ids)):
+            raise Fail(f"{len(ids) - len(set(ids))} of {len(ids)} lines came twice")
+        if any(before in l["text"] for l in got):
+            raise Fail("a line from before the view began came in")
+        return p.how
