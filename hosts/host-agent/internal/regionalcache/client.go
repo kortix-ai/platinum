@@ -295,6 +295,11 @@ type endpointState struct {
 	// pins paces this host's pinned writes to the node (pinpace.go). They
 	// do not share writes with the best-effort fills.
 	pins *pinGate
+	// pinSilentAt is when a pinned write to a node that has answered no
+	// write since last went without an answer; pinDownUntil is the stand-down
+	// the next one opens (notePinSilent). Any answer to a write clears both.
+	pinSilentAt  time.Time
+	pinDownUntil time.Time
 	// fillFailures counts consecutive transport- and slow-class fill failures,
 	// so a healthy node is not stood down by one unlucky reset or one slow
 	// chunk — the same rule the foreground read circuit has always used. The
@@ -1528,14 +1533,19 @@ func (c *Client) send(parent, ctx context.Context, ep *endpointState, fill fillR
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))
+	sent := time.Now()
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
+		if now := time.Now(); fill.pinUntil > 0 && errors.Is(err, context.DeadlineExceeded) && now.Sub(sent) >= pinSilentAfter {
+			ep.notePinSilent(sent, now, c.window)
+		}
 		if class, blame := classifyFillRequestErr(parent, err); blame {
 			ep.fillFailure(time.Now(), class, c.openAfter, c.window)
 		}
 		return err
 	}
 	defer resp.Body.Close()
+	ep.noteWriteAnswered()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if fill.pinUntil > 0 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
 		ep.notePinCaps(resp.Header)

@@ -9,7 +9,7 @@ import { Button, Segmented } from '@/components/ui/button';
 import { Alert } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 import {
-  cappedAt, DOWNLOAD, filtered, fmtAt, fmtBytes, logPage, logText, newLines, nextIn, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, withWaiting, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
+  cappedAt, DOWNLOAD, filtered, fmtAt, fmtBytes, logPage, logText, newLines, nextIn, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, rowOf, searchPath, vmName, vmRuns, withNewer, withOlder, withWaiting, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
 } from '@/lib/appObserve';
 import { appsHref, errText, isAsleep, type App } from '@/lib/apps';
 import { useApps } from './parts';
@@ -32,7 +32,7 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
   const key = JSON.stringify([app, filter, range, span]);
   const [s, setS] = useState<Found>({ key, n: 0, fresh: [], skipped: false, problem: null, asking: true, further: false });
   const [again, setAgain] = useState(0);
-  const reads = useRef<AbortController>(null), failures = useRef(0);
+  const reads = useRef<AbortController>(null), failures = useRef(0), renewed = useRef(false);
   useEffect(() => {
     // A new question ends the reads of the last one, so that they do not take its place at the API.
     const mine = (reads.current = new AbortController()), { signal } = mine;
@@ -70,7 +70,7 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
       try {
         const r = await readSaved(api, searchPath(app, filter, { tail: at }), signal);
         if (signal.aborted) return;
-        failures.current = 0;
+        failures.current = 0; renewed.current = false;
         // A new search in place of a hole in the log: what was skipped is then further back, where it can be read.
         if (r?.skipped) { setS((v) => ({ ...v, skipped: true })); setAgain((n) => n + 1); return; }
         at = r?.tail || at;
@@ -79,7 +79,10 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
         setS((v) => { const { fresh, over } = withWaiting(v.fresh, newLines(r, [...v.fresh, ...(v.page?.lines ?? [])])); return { ...v, problem: null, fresh, skipped: v.skipped || over }; });
       } catch (e) {
         if (signal.aborted) return;
-        const problem = problemOf(e), later = nextIn(problem, ++failures.current);
+        const problem = problemOf(e);
+        // The API does not take that place any more: a new search gives another, and one is enough to know.
+        if (problem.kind === 'failed' && (e as any)?.status === 400 && !renewed.current) { renewed.current = true; setAgain((n) => n + 1); return; }
+        const later = nextIn(problem, ++failures.current);
         setS((v) => ({ ...v, problem }));
         if (later == null) return;
         wait = later;
@@ -178,15 +181,15 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
           )}
         </div>
         {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div className="ob-count tabular-nums" role="status">
-          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : asking ? 'Searching…' : page ? `${count(lines.length)}${lines.length > 1 ? ', newest first' : ''}` : ''}</span>
+          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : asking ? 'Searching…' : page && (lines.length || !page.older) ? `${count(lines.length)}${lines.length > 1 ? ', newest first' : ''}` : ''}</span>
           {search.skipped && <span className="ob-skipped">Fell behind and skipped to now. The lines between are further back.</span>}
           {fresh.length > 0 && <button type="button" className="ap-link" onClick={() => { setOpen(''); box.current?.scrollTo(0, 0); take(); }}>{fresh.length.toLocaleString()} new</button>}
           {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
         </div>}
         {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div ref={box} className="ap-log-box ob-box" onScroll={catchUp} tabIndex={0} role="log" aria-live="off" aria-label="Saved logs" aria-busy={asking} data-empty={!lines.length || undefined} data-days={now - from > 20 * 3_600_000 || undefined}>
           {lines.map((l) => (
-            <Line key={l.id} l={l} q={filter.q.trim().toLowerCase()} now={now} open={open === l.id} onToggle={setOpen}>
-              {open === l.id && (
+            <Line key={rowOf(l)} l={l} q={filter.q.trim().toLowerCase()} now={now} open={open === rowOf(l)} onToggle={setOpen}>
+              {open === rowOf(l) && (
                 <div className="ob-detail">
                   <dl>
                     <div><dt>Time</dt><dd className="tabular-nums">{fmtAt(l.t, 0, true)}.{String(l.t % 1000).padStart(3, '0')}</dd></div>
@@ -235,13 +238,13 @@ function Nothing({ app, filter, range, span, search: { page, problem, further, m
   return app.createdAt && Date.parse(app.createdAt) < from ? say('No output in this time.', wider) : say('No output yet.', vm);
 }
 
-const Line = memo(function Line({ l, q, now, open, onToggle, children }: { l: LogLine; q: string; now: number; open: boolean; onToggle: (id: string) => void; children: ReactNode }) {
+const Line = memo(function Line({ l, q, now, open, onToggle, children }: { l: LogLine; q: string; now: number; open: boolean; onToggle: (row: string) => void; children: ReactNode }) {
   // The whole row opens it, except to who is selecting its text; the time is the button that says so.
-  const press = () => { if (!window.getSelection()?.toString()) onToggle(open ? '' : l.id); };
+  const press = () => { if (!window.getSelection()?.toString()) onToggle(open ? '' : rowOf(l)); };
   return (
     <>
       <div className="ob-line" data-level={l.level} data-platform={l.platform || undefined} data-open={open || undefined} onClick={press}>
-        <button type="button" className="tabular-nums" aria-expanded={open} onClick={(e) => { e.stopPropagation(); onToggle(open ? '' : l.id); }}>{fmtAt(l.t, now, true)}</button>
+        <button type="button" className="tabular-nums" aria-expanded={open} onClick={(e) => { e.stopPropagation(); onToggle(open ? '' : rowOf(l)); }}>{fmtAt(l.t, now, true)}</button>
         <span className="ob-level">{l.level}</span>
         <span className="ob-line-vm" title={l.vm}>{l.vm ? vmName(l.vm) : ''}</span>
         <span className="ob-text">{marked(l.text, q)}{l.cut > 0 && <small> … {fmtBytes(l.cut)} cut</small>}</span>

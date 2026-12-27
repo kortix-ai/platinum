@@ -139,7 +139,7 @@ function Refused({ repo, refusal }: { repo: string; refusal: PlanRefusal }) {
       {refusal.issues?.length ? (
         <ul className="pt-dp-issues">{refusal.issues.map((i) => <li key={i.path + i.message}><code>{i.path}</code>: {i.message}</li>)}</ul>
       ) : null}
-      <p className="pt-dp-help"><a href="/deploy">What a platinum.json holds</a></p>
+      <p className="pt-dp-help"><a href="/docs/deploy-button">What a platinum.json holds</a></p>
     </div>
   );
 }
@@ -152,7 +152,7 @@ function About() {
       <p className="pt-dp-lead">A button for a repository&apos;s README. A visitor clicks it, signs in, adds their keys, and the app runs in their own Platinum account.</p>
       <p><img src="/button.svg" alt="Deploy to Platinum" width={184} height={32} /></p>
       <pre className="pt-dp-code"><code>{'[![Deploy to Platinum](https://platinum.dev/button.svg)](https://platinum.dev/deploy?repo=OWNER/NAME)'}</code></pre>
-      <p className="pt-dp-help">The repository needs a <code>platinum.json</code> at its root (or in a folder, with <code>&amp;dir=</code>). The image is pinned to a tag or digest; each key names the only hosts it is sent to.</p>
+      <p className="pt-dp-help">The repository needs a <code>platinum.json</code> at its root (or in a folder, with <code>&amp;dir=</code>). The image is pinned to a tag or digest; each key names the only hosts it is sent to. <a href="/docs/deploy-button">The full guide</a>.</p>
       <pre className="pt-dp-code"><code>{`{
   "name": "kap",
   "image": "ghcr.io/kubet/kap:0.10.1",

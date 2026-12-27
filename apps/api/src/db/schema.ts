@@ -2977,8 +2977,8 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
-  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
-  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  // The GPU-seconds of a GPU sandbox's interval: on its cpu row while they have no price, else on
+  // their own gpu row (billingMeter.ts meterGpu). Null everywhere else.
   gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
@@ -4869,7 +4869,7 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
   // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
-  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
+  // GPU-seconds (billingMeter.ts meterGpu).
   gpus:           integer('gpus').notNull().default(0),
   // Their model, and the price of one of them for an hour, frozen as the prices above are. NULL price = not priced.
   gpuModel:       text('gpu_model'),

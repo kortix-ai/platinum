@@ -16,7 +16,7 @@ const refusal = (c: any, status: 400 | 404 | 429 | 503, code: string, error: str
 };
 
 /** Answer with what `read` makes of the caller's own app. */
-export async function observe(c: any, read: (app: AppRow, signal: AbortSignal) => Promise<object>): Promise<Response> {
+export async function observe<T extends object>(c: any, read: (app: AppRow, signal: AbortSignal) => Promise<T>): Promise<Response> {
   const g = gate(c); if (g) return g;
   const { app } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
