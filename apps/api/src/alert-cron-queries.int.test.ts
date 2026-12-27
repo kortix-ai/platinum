@@ -14,6 +14,7 @@
 // `failed`. That is only meaningful against a real database.
 
 import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
@@ -343,7 +344,7 @@ async function countedWith(error: string, printed = ''): Promise<number> {
   const before = await count();
   const id = await makeTemplate(pg!, { state: 'failed' });
   try {
-    await pg!`UPDATE templates SET build_logs = ${buildLogsForCompletion(false, printed, error)} WHERE id = ${id}`;
+    await pg!`UPDATE templates SET build_logs = ${buildLogsForCompletion(false, printed, error)}, build_phase = 'Building image' WHERE id = ${id}`;
     return await count() - before;
   } finally {
     await pg!`DELETE FROM templates WHERE id = ${id}`;
@@ -370,6 +371,31 @@ dbTest('Railpack failing for a reason of ours still pages', async () => {
     expect(isTenantBuildFault(ours, null), ours).toBe(false);
     expect(await countedWith(ours, '#9 RUN npm run build\n'), ours).toBe(1);
   }
+});
+
+dbTest('a build that was cancelled does not page', async () => {
+  // By the route itself: nothing else writes what the alert goes by.
+  const { templatesRoute } = await import('./api/templates');
+  const org = await makeOrg(pg!);
+  const id = await makeTemplate(pg!, { state: 'building' });
+  const api = new Hono<{ Variables: { auth: any } }>()
+    .use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org }); await next(); })
+    .route('/', templatesRoute);
+  const count = async () => (await gather(pg!, readConfig({}))).metrics.failedBuilds;
+  try {
+    await pg!`UPDATE templates SET org_id = ${org}, build_phase = 'Building image' WHERE id = ${id}`;
+    const before = await count();
+    expect(await (await api.request(`/${id}/cancel`, { method: 'POST' })).json()).toMatchObject({ state: 'failed', cancelled: true });
+    expect(await count()).toBe(before);
+  } finally {
+    await pg!`DELETE FROM templates WHERE id = ${id}`;
+    await cleanupOrg(pg!, org);
+  }
+});
+
+dbTest('a build that printed the note of a cancel and then failed for a reason of ours still pages', async () => {
+  const note = '[cancel] build cancelled by user — process killed on the host; template is now deletable.';
+  expect(await countedWith('podman build: exit status 125', note)).toBe(1);
 });
 
 dbTest('THE 14:01 INCIDENT: three failed builds page once, not every tick', async () => {

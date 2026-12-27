@@ -20,7 +20,7 @@ import { StoreError, insert } from './http';
 import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE, STORE_ORG } from './selfTest';
-import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool } from './spool';
+import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool, passes } from './spool';
 
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 const KINDS = Object.keys(TABLES) as Kind[];
@@ -90,6 +90,15 @@ type Open = { parts: Part[]; bytes: number; head: number; timer: Timer; hurried:
 type Unread = { from: number; to: number; rows: number; one: { org: string; app: string; bytes: number; at: number } | null };
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
 const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
+
+/** Which rows of a call are taken out of the day's allowance as one, by their places: of spans those of one trace, as a
+ *  request without its steps, or steps without their request, would say something else than what happened. */
+function* together(kind: Kind, rows: readonly RowOf[Kind][]): Iterable<number[]> {
+  if (kind !== 'spans') { for (let i = 0; i < rows.length; i++) yield [i]; return; }
+  const traces = new Map<string, number[]>();
+  (rows as readonly RowOf['spans'][]).forEach((r, i) => { const key = `${r.app_id}\t${r.trace_id}`, t = traces.get(key); if (t) t.push(i); else traces.set(key, [i]); });
+  yield* traces.values();
+}
 
 /** Takes a directory for this process alone, until what it returns is called or the process ends, however it does: the
  *  kernel keeps the lock, not a file. Throws when another has it. */
@@ -172,6 +181,26 @@ export async function openTelemetry(o: Options) {
     return taken;
   }
 
+  /**
+   * As ship(), for rows of one app and a caller that has someone waiting: resolves as soon as they are in a batch, before
+   * that is on the disk. A crash in that second loses them. The caller keeps nothing, so what there is no room for on the
+   * disk, now or then, is counted here as gone. While the process starts or stops, or has no memory for them at the
+   * moment, they are not taken and still the caller's, to bring again.
+   */
+  async function accept<K extends Kind>(kind: K, rows: readonly RowOf[K][]): Promise<number> {
+    if (ending) throw new Refused('stopping');
+    const none = (e: unknown) => {
+      if (!(e instanceof Refused)) return;
+      lost(kind); droppedRows += rows.length;
+      say(kind, rows[0]!.org_id, rows[0]!.app_id, 'refused', rows.length, 0);
+    };
+    try {
+      const { taken, safe } = await take(kind, rows);
+      safe.catch(none);
+      return taken;
+    } catch (e) { if (!passes(e)) none(e); throw e; }
+  }
+
   const linger = (lane: Lane) => (ending ? 0 : (o.lingerMs ?? LINGER_MS) * (failing(lane) ? LINGER_DOWN : 1));
 
   /** Puts rows in a batch. `safe` settles when that is on the disk, or is not kept. `own`: rows this process makes itself.
@@ -198,26 +227,32 @@ export async function openTelemetry(o: Options) {
       let bytes = 0;
       /** What is left out: told once the rest is safe, because a caller who is refused brings it all again. */
       const over = new Map<string, Parameters<typeof say>>();
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i]!;
-        if (!isId(r.org_id) || !isId(r.app_id)) { badRows++; lost(kind); continue; }
-        // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
-        if (!memory(bytes + noteBytes + MiB)) throw new Refused('memory');
-        const line = JSON.stringify(stamped && !(r as any).writer ? { ...r, writer, flush, row: i } : r);
-        const size = Buffer.byteLength(line) + 1;
-        const limit = own ? null : message && spool.orgFull(lane, r.org_id) ? 'spool_full' : books.take(kind, r.org_id, r.app_id, size);
+      for (const of of together(kind, rows)) {
+        const made: string[] = [], r = rows[of[0]!]!;
+        let size = 0;
+        for (const i of of) {
+          const row = rows[i]!;
+          if (!isId(row.org_id) || !isId(row.app_id)) { badRows++; lost(kind); continue; }
+          // Room for the next row before it is written out. Only this loop holds more than it asked for, one row's worth.
+          if (!memory(bytes + size + noteBytes + MiB)) throw new Refused('memory');
+          const line = JSON.stringify(stamped && !(row as any).writer ? { ...row, writer, flush, row: i } : row);
+          made.push(line); size += Buffer.byteLength(line) + 1;
+        }
+        if (!made.length) continue;
+        const limit = own ? null : message && spool.orgFull(lane, r.org_id) ? 'spool_full' : books.take(kind, r.org_id, r.app_id, size, made.length);
         if (limit) {
           // What says that rows were left out is not left out itself: it is added up, by the minute it is about.
-          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: 1, bytes: size };
+          const u = kind === 'usage' ? r as RowOf['usage'] : { signal: kind, reason: limit, rows: made.length, bytes: size };
           const minute = Date.parse((r as RowOf['requests']).minute) || since;
           const key = `${r.org_id}\t${r.app_id}\t${u.signal}\t${u.reason}\t${minute}`, was = over.get(key);
           if (was) { was[4] += u.rows; was[5] += u.bytes; } else over.set(key, [u.signal, r.org_id, r.app_id, u.reason, u.rows, u.bytes, minute]);
           continue;
         }
-        lines.push(line); bytes += size;
+        for (const line of made) lines.push(line);
+        bytes += size;
         if (own) continue;
         const key = `${r.org_id}\t${r.app_id}`, c = counts.get(key);
-        if (c) { c.rows++; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: 1, bytes: size });
+        if (c) { c.rows += made.length; c.bytes += size; } else counts.set(key, { org: r.org_id, app: r.app_id, rows: made.length, bytes: size });
         if (bytes > SHIP_BYTES) throw new RangeError(`ship: at most ${SHIP_BYTES} bytes at once`);
       }
       const tellOver = () => { for (const x of over.values()) say(...x); };
@@ -607,5 +642,5 @@ export async function openTelemetry(o: Options) {
     if (done) unlock();
   }
 
-  return { ship, hurry, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, accept, hurry, leftOut: say, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }

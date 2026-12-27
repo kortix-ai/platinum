@@ -296,7 +296,7 @@ describe('which VM a visitor reaches', () => {
     await Bun.sleep(150);
     await pg`UPDATE app_vms SET state = 'draining', drain_until = now() + interval '1 hour' WHERE app_id = ${a.id}`;
     await Bun.sleep(1050);
-    expect([(await rig.visit(a.slug)).status, rig.seen.length - n]).toEqual([404, 0]);
+    expect([(await rig.visit(a.slug)).status, rig.seen.length - n]).toEqual([503, 0]);
     const { refreshAppState } = await import('./state');
     expect([(await rig.app(a.id)).current_sandbox_id, await refreshAppState(a.id)]).toEqual([was, 'degraded']);
     await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE app_id = ${a.id}`;
@@ -461,7 +461,7 @@ describe('by a hostname of the customer\'s own', () => {
     expect(await customDomainTlsAllowed(host)).toBe(true);
     await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${second!}`;
     await fresh();
-    expect((await visit(host)).status).toBe(404);
+    expect((await visit(host)).status).toBe(503);
     expect(await customDomainTlsAllowed(host)).toBe(false);
     await pg`UPDATE sandboxes SET deleted_at = NULL WHERE id = ANY(${[first!, second!]})`;
 
