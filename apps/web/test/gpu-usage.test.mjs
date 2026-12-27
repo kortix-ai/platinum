@@ -85,6 +85,11 @@ test('the chart is there only when the server sends GPU time by day', async () =
   await page.close();
   const u = await open({ ...gpu, points: [point(2), point(1, { gpu_seconds: 3600 })] });
   expect(u.card.querySelector('[role=img]').getAttribute('aria-label')).toBe('GPU-hours per day, last 30 days');
+  expect(u.card.textContent).not.toContain('Some days');
+  await page.close();
+  // null: a day from before the server kept GPU time, which is not a day without any.
+  const old = await open({ ...gpu, points: [point(2, { gpu_seconds: null }), point(1, { gpu_seconds: 3600 })] });
+  expect(old.card.textContent).toContain('Some days could not be counted and show no bar.');
 });
 
 test('hours come from the whole org, and a list cut at 200 sandboxes says there may be more', async () => {
@@ -119,6 +124,7 @@ test('which answer the total comes from', () => {
   expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free) })).toEqual({ seconds: 500, partial: true });
   // The days are the whole org's, a zero included.
   expect(gpuTotal({ bySandbox: rows(true), points: [{ gpu_seconds: 0 }] })).toEqual({ seconds: 0, partial: false });
+  expect(gpuTotal({ bySandbox: rows(true), points: [{ gpu_seconds: 700 }, { gpu_seconds: null }] })).toEqual({ seconds: 700, partial: true });
   expect(gpuTotal({ bySandbox: rows(true), points: [{}] })).toEqual({ seconds: 0, partial: true });
   expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free), points: [{ gpu_seconds: 700 }] })).toEqual({ seconds: 700, partial: false });
   expect(gpuTotal({ units: 500, bySandbox: null })).toEqual({ seconds: 500, partial: true });

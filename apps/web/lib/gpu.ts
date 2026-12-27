@@ -43,17 +43,18 @@ export const gpuText = (s: GpuRow) => (Number(s.gpus) > 0 ? `${s.gpus}× ${gpuNa
 export type GpuUsage = {
   units?: number;
   bySandbox?: { truncated?: boolean; by_sandbox?: { gpu_seconds?: number }[] } | null;
-  points?: { gpu_seconds?: number }[] | null;
+  points?: { gpu_seconds?: number | null }[] | null;
 };
 
 /**
- * An org's GPU-seconds, and whether there may be more. The days count the whole org. Without them, the roll-up's line
+ * An org's GPU-seconds, and whether there may be more. The days count the whole org, unless one is
+ * null: a day the server cannot count. Without them, the roll-up's line
  * counts every sandbox but only time that had a price, and the rows count all time but stop at the costliest 200
  * sandboxes: once the rows are cut off, or could not be read, time without a price may be missing (`partial`).
  */
 export function gpuTotal({ units = 0, bySandbox, points }: GpuUsage) {
-  const sum = (list: { gpu_seconds?: number }[] | null | undefined) => (list ?? []).reduce((a, r) => a + (r.gpu_seconds || 0), 0);
-  const wholeOrg = (points ?? []).some((p) => p.gpu_seconds != null);
+  const sum = (list: { gpu_seconds?: number | null }[] | null | undefined) => (list ?? []).reduce((a, r) => a + (r.gpu_seconds || 0), 0);
+  const wholeOrg = !!points?.length && points.every((p) => p.gpu_seconds != null);
   return {
     seconds: Math.max(units, sum(bySandbox?.by_sandbox), sum(points)),
     partial: !wholeOrg && (!bySandbox || !!bySandbox.truncated),

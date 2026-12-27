@@ -6771,6 +6771,7 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
   }, [api, authedAt]);
   const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
     .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: (p.gpu_seconds || 0) / 3600 })), [points]);
+  const uncounted = (points || []).some(p => p.gpu_seconds === null);
   const { seconds, partial } = gpuTotal({ units, bySandbox, points });
   const hours = !ready || !points ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
   const figure = micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h';
@@ -6790,7 +6791,8 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
       gpus && h('div', { className: 'dx-gpu-now' },
         capped && gpus.cap <= 16 && h(GpuPips, { used: gpus.used, cap: gpus.cap }),
         h('span', { className: 'tabular-nums whitespace-nowrap' }, capped ? `${gpus.used} of ${gpus.cap} in use` : `${gpus.used} in use`))),
-    data.some(d => d.value > 0) && h('div', { className: 'min-w-0', style: { height: 132 }, role: 'img', 'aria-label': 'GPU-hours per day, last 30 days' },
+    data.some(d => d.value > 0) && h('div', { className: 'min-w-0' },
+     h('div', { style: { height: 132 }, role: 'img', 'aria-label': 'GPU-hours per day, last 30 days' },
       h(ResponsiveContainer, { width: '100%', height: '100%' },
         h(BarChart, { data, margin: { top: 8, right: 0, left: 0, bottom: 0 } },
           h(XAxis, { hide: true, dataKey: 'label' }),
@@ -6801,6 +6803,7 @@ function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
             formatter: v => [fmtQty(v) + ' GPU-hours', 'GPU'],
           }),
           h(Bar, { dataKey: 'value', fill: '#db2777', maxBarSize: 44, isAnimationActive: false })))),
+     uncounted && h('div', { className: 'dx-gpu-note' }, 'Some days could not be counted and show no bar.')),
   );
 }
 
