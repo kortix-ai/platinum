@@ -11,10 +11,13 @@ setDefaultTimeout(40_000);
 const pg = intPg(4), rig = new Rig(pg), socket = `/tmp/last-lines-${process.pid}.sock`;
 /** What was asked, and how long each question was open that got no answer, in ms. */
 let asked: LastLines[] = [], held: number[] = [], silent = true, process_: ReturnType<typeof Bun.serve>;
+/** The rig's VMs have no agent: a call for a failed app's own log would be tried again for 12 s, as while a host's agent restarts. */
+const noAgent = { appLog: async () => '' };
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
-  const { TUNING } = await import('./worker');
+  const { TUNING, __setAppsPlatformForTests } = await import('./worker');
+  __setAppsPlatformForTests(noAgent);
   Object.assign(TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 500, leaseMs: 3000 });
   process_ = Bun.serve({ unix: socket, fetch: async (req) => {
     if (!new URL(req.url).pathname.endsWith('/last-lines')) return Response.json({});
@@ -35,12 +38,14 @@ afterAll(async () => {
 /** From the end of a release to its VM's delete command, in ms. */
 const deletedAfter = (d: any) => rig.until('the delete', async () => (await pg`SELECT extract(epoch FROM created_at) * 1000 AS at FROM host_commands WHERE sandbox_id = ${d.sandbox_id} AND op = 'sandbox.delete'`)[0]?.at, 15_000)
   .then((at) => Number(at) - Date.parse(d.finished_at));
+/** One VM's state, whatever else the org has; undefined = it was deleted. */
+const stateOf = async (vm: string) => (await rig.vms()).find((v) => v.id === vm)?.state;
 
 dbTest('a failed release\'s VM waits for its last lines: 3 s when nobody answers, once, and not at all when they were read', async () => {
   rig.answers.set('bad', { down: true });
   const { __setAppsPlatformForTests } = await import('./worker'), { platform } = await import('./platform');
   const waits: (boolean | undefined)[] = [];
-  __setAppsPlatformForTests({ deleteVm: async (d, id, wait) => { waits.push(wait); if (waits.length === 1) { await platform.deleteVm(d, 'sbx_none', wait); throw new Error('the host is away'); } return platform.deleteVm(d, id, wait); } });
+  __setAppsPlatformForTests({ ...noAgent, deleteVm: async (d, id, wait) => { waits.push(wait); if (waits.length === 1) { await platform.deleteVm(d, 'sbx_none', wait); throw new Error('the host is away'); } return platform.deleteVm(d, id, wait); } });
   try {
     const a = await rig.create('web:1', 'bad', { runtime_env: { RELEASE: { value: 'bad' }, TOKEN: { value: 'the-token-value', secret: true } } });
     const d = await rig.ended(a.d);
@@ -50,7 +55,7 @@ dbTest('a failed release\'s VM waits for its last lines: 3 s when nobody answers
     expect(waits).toEqual([true, false]);
     // It asked all the same, and nothing waited for that: it may come after the delete.
     await rig.until('the question', async () => asked.some((x) => x.vm.sandbox === d.sandbox_id));
-  } finally { __setAppsPlatformForTests(null); }
+  } finally { __setAppsPlatformForTests(noAgent); }
 
   asked = []; held = [];
   const b = await rig.create('web:1', 'bad', { runtime_env: { RELEASE: { value: 'bad' }, TOKEN: { value: 'the-token-value', secret: true } } }), e = await rig.ended(b.d);
@@ -71,17 +76,17 @@ dbTest('a stop, an app\'s delete and a replaced release wait for nobody, and sti
   const a = await rig.create('web:1', 'one'), one = await rig.ended(a.d);
   const d2 = await rig.deploy(a.id, 'web:2'), two = await rig.ended(d2);
   expect(two.status).toBe('live');
-  await rig.until('the first VM to go', async () => (await rig.vms()).every((v) => v.id !== one.sandbox_id), 2_500);
+  await rig.until('the first VM to go', async () => !await stateOf(one.sandbox_id), 2_500);
   let at = Date.now();
   expect((await rig.call('POST', `/${a.id}/stop`)).status).toBeLessThan(300);
   expect(Date.now() - at).toBeLessThan(1_500);
-  await rig.until('the VM to stop', async () => (await rig.vms())[0]?.state === 'stopped', 2_500);
+  await rig.until('the VM to stop', async () => await stateOf(two.sandbox_id) === 'stopped', 2_500);
   expect((await rig.call('POST', `/${a.id}/start`)).status).toBeLessThan(300);
-  await rig.until('the VM to run', async () => (await rig.vms())[0]?.state === 'running');
+  await rig.until('the VM to run', async () => await stateOf(two.sandbox_id) === 'running');
   at = Date.now();
   await rig.call('DELETE', `/${a.id}`);
   expect(Date.now() - at).toBeLessThan(1_500);
-  await rig.until('the VM to go', async () => (await rig.vms()).length === 0, 2_500);
-  expect(asked.map((x) => x.vm.sandbox)).toEqual([one.sandbox_id, two.sandbox_id, two.sandbox_id]);
+  await rig.until('the VM to go', async () => !await stateOf(two.sandbox_id), 2_500);
+  expect(asked.filter((x) => x.vm.app === a.id).map((x) => x.vm.sandbox)).toEqual([one.sandbox_id, two.sandbox_id, two.sandbox_id]);
   await rig.settled(a.id);
 });
