@@ -142,6 +142,33 @@ one "looked fine"; it begins on its evidence.
   an exclusive lock. Plan a window; do not assume a delete shrinks the disk.
 - No retention cutoff is chosen here. That is a product decision.
 
+## GPU prices
+
+The table is `pricing.gpu_hour_micros` in `BILLING_POLICY` (`apps/api/src/config.ts`).
+
+- **To change a price:** append a whole table with a `from` later than the
+  moment the deploy is live on every control plane. Never edit or remove one.
+  Time is charged at the table in force when it was used: a settlement that
+  crosses `from` is split there, on a whole second. A control plane that does
+  not have the table yet settles past `from` at the old price, and nothing
+  corrects that afterwards.
+- **Minimum version:** once any GPU price has been above 0, never run a control
+  plane older than the one that added `from`. Setting the price to 0 does not
+  lift this, because what was already charged is still read. Older code:
+  - multiplies a `gpu` row's GPU-seconds by the price per hour ($10,800 for $3);
+  - leaves the GPU part out of priced segments, in usage and in spend limits;
+  - extends an open priced segment and ignores its frozen GPU price.
+- **To stop charging:** append a table of zeros. Open priced segments close at
+  that instant, and earlier time still reads at what it was charged.
+- **To go below the minimum version** a data migration has to come first: close
+  the open segments with a `gpu_price_micros`, and rewrite the `gpu` rows and
+  the priced segments into something the older code reads correctly. Nobody has
+  written it.
+- **Growth:** in `events` and `dual` a priced GPU sandbox writes one more
+  `billing_events` row per minute while it runs: 1,440 a day, 144,000 a day for
+  100 of them. Nothing removes them by itself (`billingArchive.ts` is run by
+  hand, and needs a cutoff). `accumulators` writes none, so price GPUs there.
+
 ## Known gap: a settlement that defers or throws is not retried
 
 Convergence cannot wait on billing -- a sandbox wedged in a transient state costs

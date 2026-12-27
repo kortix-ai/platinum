@@ -35,6 +35,10 @@ async function mode(m: typeof MODES[number]) {
   await loadConfig();
 }
 const since = () => Date.now() - 3_600_000;
+/** Prices, each table in force from its instant. */
+const setPrices = (...tables: [Date, Record<string, number>][]) =>
+  __setPolicyForTest(K.GPU_HOUR_PRICES, tables.map(([from, table]) => ({ from: from.toISOString(), ...table })));
+const EPOCH = new Date(0);
 const usd = (micros: number) => micros / 1_000_000;
 /** A sandbox running for 10 minutes, metered up to when it started. */
 async function running(gpus: number, model: string | null = null) {
@@ -77,7 +81,7 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   if (!DB_READY) return;
-  __setPolicyForTest(K.GPU_HOUR_PRICES, PRICES);
+  setPrices([EPOCH, PRICES]);
   orgs.push(ORG = await makeOrg(pg));
 });
 afterEach(__resetPolicyForTest);
@@ -142,7 +146,7 @@ for (const m of MODES) {
     await mode(m);
     const { id } = await running(2, H100);
     for (const [i, h100] of [0, 3_600_000, 7_200_000, 0].entries()) {
-      __setPolicyForTest(K.GPU_HOUR_PRICES, { default: 0, h100 });
+      setPrices([EPOCH, { default: 0, h100 }]);
       if (i) await owesAMinute(id);
       await sample(id);
     }
@@ -163,6 +167,58 @@ for (const m of MODES) {
       for (const s of segs) expect(s.micros).toBeCloseTo(s.other + 2 * s.secs * (s.price ?? 0) / 3600, 3);
     }
     expect(micros).toBeGreaterThanOrEqual(2 * 59 * 3000);
+  });
+
+  for (const by of ['the sampler', 'the flush', 'the DELETE'] as const) {
+    dbTest(`${m}: a price change inside one unsettled interval charges the seconds before it at the old price, by ${by}`, async () => {
+      await mode(m);
+      const { id, from } = await running(2, H100);
+      // Free for 300 s; the second that started before the change is free too. Then 1000 µ$ a second, and 2000 from 400 s.
+      const at = (secs: number) => new Date(from.getTime() + secs * 1000);
+      setPrices([EPOCH, { default: 0 }], [at(300.5), { default: 0, h100: 3_600_000 }], [at(400), { default: 0, h100: 7_200_000 }]);
+      if (by === 'the sampler') for (let i = 0; i < 3; i++) await sample(id);
+      else if (by === 'the flush') {
+        const spec = { sandboxId: id, orgId: ORG, userId: 'u_gpu', cpu: 1, ramMb: 512, diskGb: 2 };
+        const r = await finalizeInterval({ spec, endAt: at(500), computeUntil: true, terminal: false });
+        expect([r.billed, r.computeSecs]).toEqual([true, 500]);
+      } else expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);
+
+      const u = await getSandboxUsage(ORG, id, since());
+      const secs = u.cpu_seconds;
+      expect(secs).toBeGreaterThanOrEqual(by === 'the flush' ? 500 : 600);
+      expect(u.gpu_seconds).toBe(2 * secs);
+      const micros = 2 * (99 * 1000 + (secs - 400) * 2000);
+      expect(u.cost_breakdown_usd.gpu).toBeCloseTo(usd(micros), 5);
+      expect(Math.abs((await settled()).debit - u.cost_usd * 1e6)).toBeLessThanOrEqual(3);
+      if (m === 'events') expect((await events(id)).filter((r) => r.size_class === 'cpu').map((r) => r.quantity)).toEqual([301, 99, secs - 400]);
+      else expect((await segments(id)).map((s) => [s.price, s.secs, s.why])).toEqual([
+        // A DELETE marks all it closes itself 'delete'.
+        [null, 301, 'price'], [3_600_000, 99, by === 'the DELETE' ? 'delete' : 'price'], [7_200_000, secs - 400, { 'the sampler': null, 'the flush': 'stop', 'the DELETE': 'delete' }[by]]]);
+    });
+  }
+
+  dbTest(`${m}: after the prices go back to 0, priced time still reads at what it was charged`, async () => {
+    await mode(m);
+    const { id, from } = await running(2, H100);
+    await sample(id);
+    const priced = await getSandboxUsage(ORG, id, since());
+    expect(priced.cost_breakdown_usd.gpu).toBeCloseTo(usd(priced.gpu_seconds * 1000), 5);
+
+    setPrices([EPOCH, PRICES], [from, { default: 0 }]);
+    await owesAMinute(id);
+    await sample(id);
+    expect((await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })).status).toBe(200);
+    const u = await getSandboxUsage(ORG, id, since());
+    expect(u.gpu_seconds).toBeGreaterThanOrEqual(priced.gpu_seconds + 2 * 60);
+    expect(u.cost_breakdown_usd.gpu).toBeCloseTo(priced.cost_breakdown_usd.gpu, 6);
+    if (m !== 'events') expect((await segments(id)).map((s) => [s.price, s.why])).toEqual([[3_600_000, 'price'], [null, 'delete']]);
+    if (m !== 'accumulators') expect((await events(id)).filter((r) => r.size_class === 'gpu').map((r) => r.price)).toEqual([3_600_000]);
+    const near = (v: number) => expect(Math.abs(v - u.cost_usd * 1e6)).toBeLessThanOrEqual(3);
+    near((await settled()).debit);
+    near(await treeSpentMicros(ORG, id, new Date(since())));
+    near((await getOrgUsage(ORG, since())).total_usd * 1e6);
+    near((await getOrgUsageBySandbox(ORG, since())).by_sandbox[0].cost_usd * 1e6);
+    near((await getOrgUsageSeries(ORG, since(), 'hour')).points.reduce((sum: number, p: any) => sum + p.cost_usd, 0) * 1e6);
   });
 
   dbTest(`${m}: a GPU price changes nothing of a sandbox without GPUs`, async () => {

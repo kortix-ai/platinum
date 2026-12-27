@@ -25,7 +25,7 @@ import { sql } from 'drizzle-orm';
 export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
-import { gpuHourPrices } from './gpuPricing';
+import { gpuPriceVersions } from './gpuPricing';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
 import type { GateFlags } from './billingGate';
@@ -356,7 +356,7 @@ import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
@@ -631,7 +631,7 @@ export function buildSampleRows(
   /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
   storagePrice: number;
 } {
-  const { sampledAtMs, prices, billStorage } = opts;
+  const { sampledAtMs, billStorage } = opts;
   const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
   const rows: SampleRow[] = [];
   let capped = false;
@@ -655,6 +655,8 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // Compute stops at a GPU price change; the next cycle settles the rest at the new price.
+  const { prices, endMs: computeEndMs } = gpuPriceSpan(c, opts.prices, computeFromMs, sampledAtMs);
   // The arrears bound above already cut the base to within maxArrearsSecs, so
   // this cap lets one settlement retire the whole remaining debt.
   const capSecs = catchUpCapSecs(maxArrearsSecs);
@@ -670,14 +672,14 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
+    const secs = boundedSecs(computeFromMs, computeEndMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
-    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, sampledAtMs, secs);
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, computeEndMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
     // from the sample instant and is exact.
-    computeToMs = computeSettledThroughMs(computeFromMs, secs, sampledAtMs,
+    computeToMs = computeSettledThroughMs(computeFromMs, secs, computeEndMs,
       cb.forgivenSecs > 0 ? 0 : (c.anchorSubMs ?? 0));
     if (secs > 0) {
       const gpu = meterGpu(secs, c, prices);
@@ -819,7 +821,7 @@ export async function sampleUptime(
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
     archivedStorage: Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)),
-    gpuHour: gpuHourPrices(),
+    gpuVersions: gpuPriceVersions(),
   };
   // Read ONCE per cycle, like the prices and for the same reason: a knob that
   // decides whether a customer is charged for an interval must not change
