@@ -38,7 +38,7 @@
    "command": "cd apps/api && bun test src/api/observe/alerts.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "the route's module does not exist on the parent commit, so the file does not load"
+   "without_change": "the route's module does not exist on the parent commit, so the file does not load; 8 pass with it, one of them that an alert that is off has no value"
   }
  ],
  "eval": [
