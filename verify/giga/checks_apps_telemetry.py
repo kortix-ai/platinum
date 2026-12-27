@@ -1,7 +1,8 @@
 """An app's log as it is kept: read from its VMs, stored, and still there when they are gone.
 
-The lines are looked for where an app's owner looks, GET /v1/apps/:id/logs/search. An installation that keeps none
-answers 404 there (telemetry_off), and so does one from before that route; then there is nothing to check: Skip.
+The lines are looked for where an app's owner looks, GET /v1/apps/:id/logs/search. Skip only where it is sure that
+nothing is kept: the API says so (404 telemetry_off, and no appsTelemetry in /v1/auth/me), or its own description
+(/openapi.json) has no such route. Any other 404 is a fault.
 """
 import time
 import uuid
@@ -13,12 +14,25 @@ from core import Fail, Skip, check
 STORED_S = 90  # a line is read from its VM, stored, and found
 
 
+def _missing(ctx, b):
+    """Skip if this installation keeps no logs of apps, and says so in a second place too; else Fail."""
+    if (b or {}).get("code") == "telemetry_off":
+        code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+        if code == 200 and not (me.get("features") or {}).get("appsTelemetry"):
+            return Skip("this installation has no store for the logs of apps (404 telemetry_off, as it should be)")
+        return Fail(f"logs/search answers telemetry_off, and /v1/auth/me -> HTTP {code} does not agree: {str(me)[:200]}")
+    code, spec, _ = ctx.req("GET", "/openapi.json", retry_503=False)
+    paths = spec.get("paths") if code == 200 and isinstance(spec, dict) else None
+    if paths and "/v1/apps/{id}" in paths and "/v1/apps/{id}/logs/search" not in paths:
+        return Skip("this API is from before the search of kept logs: its /openapi.json has no such route")
+    return Fail(f"GET logs/search -> HTTP 404, and /openapi.json (HTTP {code}) does not say that the route is missing: {str(b)[:200]}")
+
+
 def _kept(ctx, app, q, **more):
     """The newest kept lines of this app that hold `q`."""
     code, b, _ = ctx.req("GET", f"/v1/apps/{app['id']}/logs/search?{urlencode({'q': q, **more})}", retry_503=False)
     if code == 404:
-        raise Skip("this installation has no store for the logs of apps (404 telemetry_off, as it should be)" if (b or {}).get("code") == "telemetry_off"
-                   else f"this API has no search of kept logs yet: {str(b)[:120]}")
+        raise _missing(ctx, b)
     if code == 503:  # the store is slow, or away: a line that stays away is what fails a check
         return []
     if code != 200:

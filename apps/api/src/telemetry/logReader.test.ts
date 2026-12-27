@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, TRICKLE_APP, TRICKLE_MS } from './limits';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, READS_ALL, TRICKLE_APP, TRICKLE_MS } from './limits';
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
 import type { LogRow, ProgressRow, UsageRow } from './rows';
@@ -39,7 +39,11 @@ class World {
       usage: async (rows) => { this.usage.push(...rows); },
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
-      progress: async (vm, boot) => { if (!this.storeUp) throw new Error('down'); return this.stored.get(`${vm.sandbox} ${boot}`) ?? 0; },
+      progress: async (vm, boot) => {
+        if (!this.storeUp) throw new Error('down');
+        const [k, to] = [...this.stored].filter(([k]) => k.startsWith(`${vm.sandbox} ${boot}`)).sort(([a], [b]) => b.length - a.length || (a < b ? 1 : -1))[0] ?? [];
+        return { boot: k?.split(' ')[1] ?? boot, to: to ?? 0 };
+      },
       now: () => this.now, sleep: (ms) => this.sleep(ms),
     };
     const r = new LogReader(d, saved);
@@ -479,6 +483,131 @@ test('a VM whose release was replaced is looked at every second until it goes', 
   const reads = g.reads;
   await w.pass(r, 20_000);
   expect(g.reads - reads).toBeGreaterThanOrEqual(18);
+});
+
+test('a log that is emptied or replaced while its VM runs is read on from its first byte, as another file, and says so once', async () => {
+  // The app opens its log for appending: what it prints next begins at 0.
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), old = text(numbered(0, 50));
+  g.print(old);
+  await w.pass(r, 40_000);
+  g.file = enc.encode('after\n');
+  await w.pass(r, 12_000);
+  g.print('and more\n');
+  await w.pass(r, 40_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 50), 'after', 'and more']);
+  expect(w.lines('s', 'platform')).toEqual(['platinum: this app\'s log was emptied or replaced in its VM; up to 10 s of lines before that may be missing']);
+  // Another box finds which file it is, and goes on in it without a gap.
+  g.print('for the other\n');
+  await w.pass(w.reader(), 40_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 50), 'after', 'and more', 'for the other']);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'app')).toHaveLength(53);
+});
+
+test('an app that writes on at its old place after its log was emptied loses no line, and none is said to be left out', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`;
+  for (let i = 0; i < 40; i++) { g.print(row.repeat(1024)); await w.pass(r, 3_000); }
+  await w.pass(r, 20_000);
+  const at = g.file.length, before = w.lines('s').length;
+  expect(before).toBe(at / 1024);
+  g.file = new Uint8Array(0);
+  await w.pass(r, 12_000);
+  // As a file that is open without O_APPEND: its length is back, and before the new line is nothing.
+  g.file = new Uint8Array(at); g.print('after\n');
+  await w.pass(r, 12_000);
+  expect(w.lines('s').length).toBe(before + 1);
+  expect(w.lines('s').at(-1)).toBe('after');
+  await r.settle(true);
+  expect(w.usage.filter((u) => u.reason === 'behind')).toEqual([]);
+}, 30_000);
+
+test('a log whose old part was given back to the disk keeps its places: nothing is read twice and nothing is new', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  g.print(text(numbered(0, 2000)));
+  await w.pass(r, 40_000);
+  // apps/logTrim.ts: a hole where the old lines were, the same length.
+  g.file.fill(0, 0, 8192);
+  g.print(text(numbered(2000, 10)));
+  await w.pass(r, 40_000);
+  await w.pass(w.reader(), 40_000);
+  expect(w.lines('s')).toEqual(numbered(0, 2010));
+  expect(w.lines('s', 'platform')).toEqual([]);
+  expect(w.shipped.flatMap((s) => s.rows)).toHaveLength(2010);
+});
+
+test('after a restart or on another box, a line whose beginning was left out is not taken for a whole one', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), lines = numbered(0, (BEHIND + 4 * MiB) / 1000, 990);
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  g.print(text(lines));
+  // It goes on near the end, and before one line of that is safe the process ends.
+  w.diskUp = false;
+  await w.pass(r, 70_000);
+  expect(w.used('a', 'behind').bytes).toBeGreaterThan(BEHIND);
+  const saved = r.state(), told = [...w.stored], whole = new Set(['first', ...lines]);
+  w.diskUp = true;
+  for (const next of [w.reader(saved), w.reader()]) {
+    w.stored = new Map(told);
+    await w.pass(next, 40_000);
+    expect(w.lines('s').filter((l) => !whole.has(l))).toEqual([]);
+    expect(w.lines('s').at(-1)).toBe(lines.at(-1)!);
+    w.shipped = [];
+  }
+}, 30_000);
+
+test('VMs told in several parts are all read, and one is forgotten only after a whole round without it', async () => {
+  const w = new World(), r = w.reader(), all = Array.from({ length: 6 }, (_, i) => new Guest(w, `s${i}`, 'o', `a${i}`)), part = (a: number, b: number) => all.slice(a, b).map((g) => g.vm);
+  r.feed(part(0, 2), w.secrets, { first: true, last: false });
+  r.feed(part(2, 4), {}, { first: false, last: false });
+  expect(r.status().vms).toBe(4);
+  r.feed(part(4, 6), {}, { first: false, last: true });
+  expect(r.status().vms).toBe(6);
+  // The next round breaks off: who was not reached stays.
+  r.feed(part(0, 2), {}, { first: true, last: false });
+  expect(r.status().vms).toBe(6);
+  r.feed(part(0, 2), {}, { first: true, last: false });
+  r.feed(part(3, 6), {}, { first: false, last: true });
+  expect(r.status().vms).toBe(5);
+  // A process that began in the middle of a round forgets nobody by its end.
+  const two = w.reader();
+  two.feed(part(0, 4), {}, { first: true, last: true });
+  const three = w.reader();
+  three.feed(part(0, 2), {}, { first: false, last: false });
+  three.feed(part(4, 6), {}, { first: false, last: true });
+  expect([two.status().vms, three.status().vms]).toEqual([4, 4]);
+});
+
+test('who has the most VMs costs no more for each of them: apps are counted once a feed, and nobody is asked for without a free place', async () => {
+  const w = new World(), r = w.reader(), N = 5_000;
+  let looked = 0, asked = 0;
+  for (let i = 0; i < N; i++) {
+    const g = new Guest(w, `s${i}`, `o${i % 100}`, `a${i}`), { app, ...vm } = g.vm;
+    g.vm = Object.defineProperty(vm as FeedVm, 'app', { enumerable: true, get: () => { looked++; return app; } });
+    g.before = () => w.sleep(60_000);
+  }
+  const d = (r as any).d as Deps, left = d.left;
+  d.left = (o, a) => { asked++; return left(o, a); };
+  r.feed(w.feed(), w.secrets);
+  looked = asked = 0;
+  // Every place is taken by the first call; in the others there is none.
+  for (let i = 0; i < 20; i++) r.tick();
+  expect(asked).toBeLessThanOrEqual(READS_ALL);
+  expect(looked).toBeLessThanOrEqual(READS_ALL * 10);
+});
+
+test('how far logs are goes to the store for all VMs at once, twice a minute at most, and only of those that moved', async () => {
+  const w = new World(), r = w.reader(), all = Array.from({ length: 12 }, (_, i) => new Guest(w, `s${i}`, 'o', `a${i}`));
+  let calls = 0;
+  const d = (r as any).d as Deps, tell = d.tell;
+  d.tell = (rows) => { calls++; return tell(rows); };
+  for (const g of all) g.runs = false;
+  // One more each five seconds, and all but the last print on without end.
+  await w.pass(r, 60_000, () => { const i = (w.now - T0) / 5_000; if (Number.isInteger(i) && all[i - 1]) all[i - 1]!.runs = true; for (const g of all) if (g.runs && (g !== all[11] || !g.file.length)) g.print(`${w.now}\n`); });
+  calls = 0; w.progress = [];
+  await w.pass(r, 5 * 60_000, () => { for (const g of all.slice(0, 11)) g.print(`${w.now}\n`); });
+  expect(calls).toBeGreaterThanOrEqual(9);
+  expect(calls).toBeLessThanOrEqual(10);
+  expect(w.progress.filter((p) => p.sandbox_id === 's0').length).toBe(calls);
+  expect(w.progress.filter((p) => p.sandbox_id === 's11').length).toBeLessThanOrEqual(1);
 });
 
 test('a guest that lies hurts nobody but itself', async () => {
