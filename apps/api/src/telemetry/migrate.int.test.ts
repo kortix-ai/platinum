@@ -51,6 +51,29 @@ storeTest('two first runs at once make one store', async () => {
   } finally { await other.stop(); }
 });
 
+storeTest('control planes that test the store while the step runs find it whole, also while it adds a table', async () => {
+  const other = await testStore();
+  const of = { ownerUrl: other.ownerUrl, readUrl: other.readUrl, writeUrl: other.writeUrl, region: '' };
+  /** What self-tests, three at a time, say while `work` runs. */
+  const during = async (work: () => Promise<unknown>) => {
+    let done = false, asked = 0;
+    const wrong = new Set<string | null>();
+    const tests = [0, 1, 2].map(async () => { while (!done) { const t = await selfTest(other.readUrl); asked++; if (!t.ok) wrong.add(t.reason); } });
+    try { await work(); } finally { done = true; }
+    await Promise.all(tests);
+    expect(asked).toBeGreaterThan(10);
+    return [...wrong];
+  };
+  try {
+    expect(await during(async () => { for (let i = 0; i < 4; i++) await migrateStore(of); })).toEqual([]);
+    using more = withFile(MORE + POLICY);
+    for (let i = 1; i <= 3; i++) {
+      writeFileSync(join(more.dir, `${String(newest + i).padStart(4, '0')}_more.sql`), (MORE + POLICY).replaceAll('app_more', `app_more${i}`));
+      expect(await during(() => migrateStore({ ...of, dir: more.dir }))).toEqual([]);
+    }
+  } finally { await other.stop(); }
+}, 60_000);
+
 storeTest('a file that leaves a table open to every org is not recorded, and is finished once it is right', async () => {
   using bad = withFile(MORE);
   await expect(migrateStore({ ...o, dir: bad.dir })).rejects.toThrow(/self-test: (one org sees another's rows|the test row is missing) in app_more/);
@@ -102,6 +125,16 @@ storeTest('a new password in a URL is taken over; one login for two jobs is refu
   await migrateStore(o);
   await expect(migrateStore({ ...o, readUrl: store.ownerUrl })).rejects.toThrow('three different users');
   await expect(migrateStore({ ...o, readUrl: store.writeUrl })).rejects.toThrow('three different users');
+});
+
+storeTest('a login with the name of a role is refused before anything is made', async () => {
+  const database = `${store.database}_new`;
+  const url = (raw: string, user?: string) => { const u = new URL(raw); u.pathname = `/${database}`; if (user) u.username = user; return u.href; };
+  const good = { ...o, ownerUrl: url(o.ownerUrl), readUrl: url(o.readUrl), writeUrl: url(o.writeUrl) };
+  for (const role of [`${database}_reader`, `${database}_writer`]) for (const login of ['ownerUrl', 'readUrl', 'writeUrl'] as const) {
+    await expect(migrateStore({ ...good, [login]: url(o[login], role) })).rejects.toThrow(/no login may be called \w+_reader or \w+_writer/);
+  }
+  expect((await store.owner(`SELECT (SELECT count() FROM system.databases WHERE name = '${database}') + (SELECT count() FROM system.roles WHERE startsWith(name, '${database}')) FORMAT TSVRaw`)).trim()).toBe('0');
 });
 
 storeTest('a right that was taken away is told', async () => {
