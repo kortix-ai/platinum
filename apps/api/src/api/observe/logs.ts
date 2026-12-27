@@ -22,13 +22,16 @@ const SPAN_MAX = 31 * DAY;
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
-/** A line read again after this long shows twice. */
-const AGAIN_MS = DAY;
+/**
+ * How far back a copy of a line makes it the same line again, read by another reader: 24 hours, from the start of the
+ * hour, so that counting (logs_counted) can go by whole hours. Read again later than that, it is one more line.
+ */
+const againFrom = (ms: number): number => ms - (ms % HOUR) - DAY;
 /** A live view leaves out what was read longer ago than this: it is no news. */
 const NEWS_MS = 15 * MIN;
 
 export type LogLine = {
-  /** The same for one line however often it is asked for. */
+  /** The same for one line however often it is asked for, or was read. */
   id: string;
   /** When it was read from the VM. */
   t: string;
@@ -110,16 +113,16 @@ export function rangeOf(p: { since?: number; until?: number }, now: number): { s
 const before = (ms: number): Place => [ms, '', '', '0', ''];
 const placeOf = (r: Row): Place => [r.at_ms, r.vm, r.vm_boot, r.place, r.event];
 
-/** Without the lines that were read, or stored, before: those are the same line again. A copy from before `kept` is none: nothing shows it. */
+/** Without the lines of which a copy was read, or stored, before: those are the same line again. A copy from before `kept` is none: nothing shows it. */
 async function firsts(app: AppRow, rows: Row[], kept: number, signal: AbortSignal, by: 'at_ms' | 'arrived_ms'): Promise<Row[]> {
   if (!rows.length) return rows;
   const times = rows.map((r) => r.at_ms), places = rows.map((r) => BigInt(r.place));
   const least = (of: bigint[]) => of.reduce((a, b) => (b < a ? b : a)), most = (of: bigint[]) => of.reduce((a, b) => (b > a ? b : a));
-  const seen = await query<{ id: string; at_ms: number; arrived_ms: number }>(app.orgId, 'logs_first', {
-    app: app.id, from: new Date(Math.max(kept, Math.min(...times) - AGAIN_MS)), until: new Date(Math.max(...times) + (by === 'arrived_ms' ? NEWS_MS : 0)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
+  const seen = await query<{ id: string; copies: { at_ms: number; arrived_ms: number }[] }>(app.orgId, 'logs_copies', {
+    app: app.id, from: new Date(Math.max(kept, againFrom(Math.min(...times)))), until: new Date(Math.max(...times) + (by === 'arrived_ms' ? NEWS_MS : 0)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
   }, { signal });
-  const first = new Map(seen.map((s) => [s.id, s[by]]));
-  return rows.filter((r) => r[by] <= (first.get(r.id) ?? Infinity));
+  const copies = new Map(seen.map((s) => [s.id, s.copies]));
+  return rows.filter((r) => !copies.get(r.id)?.some((c) => c[by] < r[by] && c.at_ms >= againFrom(r.at_ms)));
 }
 
 /**
@@ -171,7 +174,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   const now = Date.now(), kept = keptSince('logs', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: p.cursor.u } : rangeOf(p, now);
   const secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
-  const lines: LogLine[] = [], ids = new Set<string>(), read: Row[] = [];
+  const lines: LogLine[] = [], have = new Set<string>(), read: Row[] = [];
   // Everything asked for is after `at` or in `lines`.
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
@@ -203,14 +206,15 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
       taken += size;
     }
     let cut = n < news.length;
-    const places = new Map(news.map((r) => [r.id, r]));
+    // A line that was stored twice as it is comes once. One read again after a day has its id too, and another time.
+    const key = (id: string, t: string) => `${id} ${t}`, places = new Map(news.map((r) => [key(r.id, isoOf(r.at_ms)), r]));
     for (const l of shown(news.slice(0, n), secrets, filters.q)) {
-      if (ids.has(l.id)) continue;
+      if (have.has(key(l.id, l.t))) continue;
       // Masking can make a line longer.
       const size = encoded(l);
       if (lines.length && bytes + size > ANSWER_MAX) { n = 0; cut = true; break; }
-      lines.push(l); ids.add(l.id); bytes += size;
-      at = placeOf(places.get(l.id)!);
+      lines.push(l); have.add(key(l.id, l.t)); bytes += size;
+      at = placeOf(places.get(key(l.id, l.t))!);
     }
     if (cut) { if (n) at = placeOf(news[n - 1]!); break; }
     // Fewer than there is room for: that was all of this time.

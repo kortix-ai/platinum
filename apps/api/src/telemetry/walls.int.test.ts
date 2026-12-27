@@ -18,7 +18,7 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_after: {
     ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ms: new Date(0), limit: 10, ...any,
   },
-  logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_copies: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
   logs_capped: range,
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
@@ -36,7 +36,7 @@ beforeAll(async () => {
     await store.insert('samples', [{ ...of, minute, sandbox_id: 'sbx_1', release: 1, cpu_pct: n % 7 }]);
     await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
   }
-  ASK.logs_first!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
+  ASK.logs_copies!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });
 afterAll(() => store?.stop());
 
