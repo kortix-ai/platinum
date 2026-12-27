@@ -5,7 +5,7 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { FILTERS, RANGE, againFrom, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { FILTERS, RANGE, againFrom, filterParams, rangeOf } from './logFilters';
 import { type Missing, lacking } from './missing';
 import { isoOf, keptSince } from './params';
 import { inTime, observe } from './read';
@@ -20,17 +20,27 @@ const STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 14_400,
 
 export type LogSummary = {
   step_s: number;
-  /** Every bucket of the time asked for, the oldest first. */
+  /** Why nothing is counted. Null: it is. */
+  not_counted: string | null;
+  /** Every bucket of the time asked for, the oldest first; none when nothing is counted. */
   buckets: Array<{ t: string; info: number; warn: number; error: number }>;
   /** All of the buckets together. */
-  total: number;
+  total: number | null;
   /** When lines were left out, the oldest first: a bucket there holds fewer than were printed, and an empty one says nothing. */
   missing: Missing[];
   /** Rows of the region were lost, last then, and nobody knows whose: any count of a time before it can be too low. Null: none were. */
   uncertain_before: string | null;
-  /** The VMs these lines are of, whichever `vm` was asked for, the last to print first. */
+  /** The VMs these lines are of, whichever `vm` was asked for, the last to print first; whatever the text when nothing is counted. */
   vms: Array<{ id: string; release: number | null; last_at: string }>;
 };
+/**
+ * The search leaves out what it finds only in what is taken out of a line. The store, which counts, holds the line as it
+ * came, so a count by text could tell what was taken out. Whether one is refused goes by the app alone: by the text, it
+ * would tell the same.
+ */
+const NOT_COUNTED = 'A search by text is not counted for an app that has secrets, as the count could tell what was taken out of its lines.';
+const hasSecrets = (secrets: string[] | null): boolean => !secrets || secrets.some((s) => s.trim());
+
 type Counted = { t_s: number; info: number; warn: number; error: number };
 
 const Summary = z.strictObject({ ...RANGE, ...FILTERS });
@@ -47,16 +57,16 @@ async function summary(app: AppRow, p: z.infer<typeof Summary>, signal: AbortSig
   const now = Date.now(), { since, until } = rangeOf(p, now), { step, starts } = bucketsOf(since, until), filters = filterParams(p);
   const time = AbortSignal.timeout(COUNT_MS), by = AbortSignal.any([signal, time]);
   const range = { app: app.id, since: new Date(since), until: new Date(until) };
-  const none = asksForSecret(filters.q, appSecrets(app, await liveRelease(app)));
+  const not_counted = filters.q && hasSecrets(appSecrets(app, await liveRelease(app))) ? NOT_COUNTED : null;
   // One after the other: an organization has two at a time, and the search is the other one.
-  const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, from: new Date(Math.max(keptSince('logs', now), againFrom(since))), step, piece: Math.min(step, HOUR_S), ...filters }, { signal: by }));
-  const vms = none ? [] : await inTime(time, signal, () => query<{ vm: string; release_seq: number; last_ms: number }>(app.orgId, 'logs_vms', { ...range, ...filters, vm: '', limit: VMS_MAX }, { signal: by }));
+  const counted = not_counted ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, from: new Date(Math.max(keptSince('logs', now), againFrom(since))), step, piece: Math.min(step, HOUR_S), ...filters }, { signal: by }));
+  const vms = await inTime(time, signal, () => query<{ vm: string; release_seq: number; last_ms: number }>(app.orgId, 'logs_vms', { ...range, ...filters, vm: '', ...(not_counted ? { q: '' } : {}), limit: VMS_MAX }, { signal: by }));
   const { missing, uncertain_before } = await inTime(time, signal, () => lacking(app, 'logs', range, by));
   const at = new Map(counted.map((r) => [r.t_s, r]));
   return {
-    step_s: step,
-    buckets: starts.map((s) => { const r = at.get(s); return { t: isoOf(s * 1000), info: r?.info ?? 0, warn: r?.warn ?? 0, error: r?.error ?? 0 }; }),
-    total: counted.reduce((n, r) => n + r.info + r.warn + r.error, 0),
+    step_s: step, not_counted,
+    buckets: not_counted ? [] : starts.map((s) => { const r = at.get(s); return { t: isoOf(s * 1000), info: r?.info ?? 0, warn: r?.warn ?? 0, error: r?.error ?? 0 }; }),
+    total: not_counted ? null : counted.reduce((n, r) => n + r.info + r.warn + r.error, 0),
     missing, uncertain_before,
     vms: vms.map((v) => ({ id: v.vm, release: v.release_seq || null, last_at: isoOf(v.last_ms) })),
   };

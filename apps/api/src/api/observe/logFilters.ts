@@ -33,6 +33,3 @@ export function rangeOf(p: { since?: number; until?: number }, now: number): { s
   if (until - since > SPAN_MAX) throw new z.ZodRealError([{ code: 'custom', path: ['since'], message: 'at most 31 days before `until`', input: since }]);
   return { since: Math.max(since, keptSince('logs', now)), until };
 }
-
-/** A text that holds a whole secret of the app's finds nothing, and does not reach the store. A part of one is asked for like any text: shown() drops what it finds only there. */
-export const asksForSecret = (q: string, secrets: string[] | null): boolean => !!secrets?.some((s) => s.trim().length >= 4 && q.includes(s.trim()));
