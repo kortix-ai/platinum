@@ -38,10 +38,12 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNV
 import { getOrgSuspension, invalidateOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgGpusHeld } from '../orgPool';
 import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+import { telemetryOn } from '../telemetry/store';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -290,6 +292,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
       // the answer must not name a feature the org does not have.
       ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
+      // Logs and metrics of apps are kept here (telemetry/store.ts): the dashboard then reads those, else a VM's own.
+      // The same predicate the routes answer 404 telemetry_off behind. Absent while off.
+      ...(appsEnabled(auth.orgId) && telemetryOn() ? { appsTelemetry: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
@@ -637,16 +642,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb, COALESCE(SUM(gpus),0)::int AS gpus
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
-      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0, gpus: 0 };
-      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb), gpus: Number(r.gpus) };
+      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
+      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb) };
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
-    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+    const [sandboxesUsed, inflightUsed, templatesUsed, gpusUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
@@ -657,6 +662,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND state IN ('provisioning','starting')`),
       count(sql`
         SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
+      orgGpusHeld(db, auth.orgId),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -689,7 +695,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
-        gpus:   { used: used.gpus,   cap: pool.maxTotalGpus },
+        gpus:   { used: gpusUsed,    cap: pool.maxTotalGpus },
       },
     });
   })

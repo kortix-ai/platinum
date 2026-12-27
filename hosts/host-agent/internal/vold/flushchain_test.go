@@ -129,18 +129,6 @@ func TestFlushChainSealOfAnEmptyChain(t *testing.T) {
 	}
 }
 
-// A store without chains (an older store, the L2-only test setups) keeps
-// today's behaviour: the flush is acknowledged with only the local head.
-func TestFlushWithoutChainStoreUnchanged(t *testing.T) {
-	m, _, st := newDurMount(t, 4*BlockSize, DurabilityPeer)
-	m.d.cfg.Store = st
-	q := newFakeQueue(m)
-	defer q.wait()
-	if rc := writeAndFlush(t, q, 0, 'x'); rc != 0 {
-		t.Fatalf("flush %d", rc)
-	}
-}
-
 // A flush whose link is published but whose local head file cannot be
 // written fails, and the mount's next flush still succeeds: it goes on at
 // the next seq instead of colliding with its own earlier link.

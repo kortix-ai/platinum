@@ -19,7 +19,7 @@ import { Books } from './books';
 import { StoreError, insert } from './http';
 import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
-import { STORED_TABLE } from './selfTest';
+import { STORED_TABLE, STORE_ORG } from './selfTest';
 import { type Count, HEAD_MAX, type Head, type Reason, Refused, type Segment, Spool } from './spool';
 
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
@@ -517,7 +517,7 @@ export async function openTelemetry(o: Options) {
     if (spool.lowDisk && !lowSaid) capabilityLost('telemetry.disk', 'less than 5 GiB is free on the disk of this control-plane box: saved logs and counters of apps may not take more of it, so what the telemetry store does not take at once is refused or dropped, and counted.', {}, 'warning');
     lowSaid = spool.lowDisk;
     rollCall();
-    const marks = KINDS.map((signal) => ({ writer: box, signal, until: storedUntil(signal), lost_at: lostAt[signal] })).filter((m) => m.until);
+    const marks = KINDS.map((signal) => ({ org_id: STORE_ORG, writer: box, signal, until: storedUntil(signal), lost_at: lostAt[signal] })).filter((m) => m.until);
     if (!marks.length) return;
     await insert(o.writeUrl, `INSERT INTO ${STORED_TABLE} FORMAT JSONEachRow`, {
       body: marks.map((m) => JSON.stringify({ ...m, until: iso(m.until), lost_at: iso(m.lost_at) ?? '1970-01-01T00:00:00Z' })).join('\n'),

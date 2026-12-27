@@ -80,12 +80,14 @@ export class Rig {
   async up(): Promise<void> {
     await this.upHost(await makeOrg(this.pg));
     const { appsRoute } = await import('../api/apps');
+    const { appAlertsRoute } = await import('../api/observe/alerts');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     await setConfig(K.APPS_ENABLED, true, 'apps-rig');
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
     this.api.route('/', appsRoute);
+    this.api.route('/', appAlertsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
