@@ -25,6 +25,18 @@ WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {at:DateTime64(3
 ORDER BY ts DESC, sandbox_id DESC, boot DESC, pos DESC, event_key DESC
 LIMIT {limit:UInt32}`,
   },
+  /** The lines after a place among those that arrived, less those already seen. */
+  logs_after: {
+    sql: `SELECT ${COLUMNS}
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ingested_at >= {after:DateTime64(3, 'UTC')}
+  AND (ingested_at, ts, sandbox_id, boot, pos, event_key) > ({after:DateTime64(3, 'UTC')}, {after_ts:DateTime64(3, 'UTC')}, {after_vm:String}, {after_boot:String}, {after_pos:UInt64}, {after_event:String})
+  AND NOT has(arrayMap(i -> toUInt64(i), {seen:Array(String)}), ${ID})
+  AND (ingested_at > {older_at:DateTime64(3, 'UTC')} OR (ts, sandbox_id, boot, pos, event_key) >= ({older_ts:DateTime64(3, 'UTC')}, {older_vm:String}, {older_boot:String}, {older_pos:UInt64}, {older_event:String}))
+  AND ${ASKED}
+ORDER BY ingested_at, ts, sandbox_id, boot, pos, event_key
+LIMIT {limit:UInt32}`,
+  },
   /** When each of these lines was read, and stored, each time. */
   logs_copies: {
     sql: `SELECT toString(${ID}) AS id, groupUniqArray(CAST((toUnixTimestamp64Milli(ts), toUnixTimestamp64Milli(ingested_at)), 'Tuple(at_ms Int64, arrived_ms Int64)')) AS copies
