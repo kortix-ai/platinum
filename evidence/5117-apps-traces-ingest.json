@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-traces-ingest",
+  "pr": 5117,
+  "commit": "d44640c9db4989ad640fb88f4f421dcf00681b2a",
+  "claim": "Where a store is configured, spans sent with the token of an app's VM are saved: 16 of 16 spans of three stock SDKs, 0 before. Strangers, broken batches and bombs are refused.",
+  "metrics": [
+    {
+      "name": "spans of stock SDKs saved, of 16 sent",
+      "unit": "spans",
+      "before": 0,
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "three programs with the unchanged OpenTelemetry SDKs of Node, Python and Go, against bun src/server.ts and bun scripts/telemetry.ts from this commit, given only OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, _HEADERS, _PROTOCOL and _COMPRESSION; then SELECT from app_spans; before: without the route the address answers 401 and nothing is saved"
+    },
+    {
+      "name": "small request to the control plane beside a flood of 400 batches a second of 500 spans, p99",
+      "unit": "ms",
+      "before": 1.2,
+      "after": 6.2,
+      "n": 1063,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
+    },
+    {
+      "name": "the control plane's thread held during that flood, p99",
+      "unit": "ms",
+      "before": 0.8,
+      "after": 3.6,
+      "n": 9194,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
+    },
+    {
+      "name": "small request beside 400 zip bombs a second of 32 MiB each, p99",
+      "unit": "ms",
+      "before": 1.2,
+      "after": 3.7,
+      "n": 897,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own); before: the same without any batch"
+    },
+    {
+      "name": "answer to a batch of 100 spans at 20 batches a second, median",
+      "unit": "ms",
+      "after": 4,
+      "n": 161,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/otlp.bench.ts 8 (16 organizations with 64 VMs, 8 s a part; ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work; the telemetry process and the senders are processes of their own)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_traces.py::apps.traces_ingest",
+      "kind": "giga",
+      "command": "LOCAL: python3 verify/giga/giga.py run --target rig --match apps.traces_ingest against a control plane and a telemetry process from this commit (postgres:16, all migrations) beside a throwaway store; the VM is a row in the database, and the check is given its token",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the route removed the check fails: a protobuf batch is answered as application/json by the API's own sign-in"
+    },
+    {
+      "id": "apps/api/src/api/otlp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/otlp.int.test.ts: 10 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/traceToken.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/traceToken.test.ts: 2 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "result": "pass",
+      "detail": "Local control plane, telemetry process and store on one build machine, no hosts: strangers and a forged token are refused in both formats, 100 spans with a VM's token are all taken, a broken batch answers 400 and 32 MiB in 32 KiB answers 413.",
+      "source": "giga run 20261227T002603-2d1a8e, --target rig --match apps.traces_ingest",
+      "commit": "d44640c9db4989ad640fb88f4f421dcf00681b2a"
+    },
+    {
+      "kind": "bench",
+      "result": "pass",
+      "detail": "400 batches a second of 500 spans: 90 kept and 3,111 told to come back in 8 s, the control plane at 12% of a CPU, its thread held 12.1 ms at most.",
+      "source": "cd apps/api && NODE_ENV=test bun src/api/otlp.bench.ts 8",
+      "commit": "82932ccad2db813b30b6e6e28a7501ff041e7aa1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a batch sent from inside a real app's VM",
+      "why": "no app is given a token yet; the SDK programs ran on the build machine beside the control plane"
+    },
+    {
+      "what": "the endpoint against a managed store, on the lane or on Dev",
+      "why": "none has a store yet; every number here is one build machine"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; without a store the check skips there and says so"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration, and nothing sends to it yet."
+}
