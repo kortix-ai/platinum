@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-platform-lines",
   "pr": 5123,
-  "commit": "e394b192130e5f663be6f1b34ee3f045fa4b8884",
-  "claim": "An app's saved log says what happened to the app: 'release 1 is live' and 'release 2 failed: manifest unknown' were 2 of 2 lines looked for; before, 0 of 2 were there.",
+  "commit": "3c683284a09caff2adee30cc7bd28342b80d834f",
+  "claim": "An app's saved log says what happened to it in fixed words: 'release 1 is live' and 'release 2 failed: the image could not be built or pulled' are 2 of 2 lines looked for; before, 0 of 2 were there.",
   "metrics": [
     {
       "name": "of a release that went live and one that failed, lines about them in the app's saved log",
@@ -12,40 +12,41 @@
       "after": 2,
       "n": 2,
       "where": "local",
-      "source": "apps.platform_lines, runs before 20261227T001647-b96622 and after 20261227T001641-ada5f1: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+      "source": "apps.platform_lines, runs before 20261227T012353-90154c and after 20261227T012351-b1b636: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_apps_telemetry.py::apps.platform_lines",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --match apps.platform_lines on the stack that eval names: PASS in 54.8 s (run 20261227T001641-ada5f1)",
+      "command": "python3 verify/giga/giga.py run --match apps.platform_lines on the stack that eval names: PASS in 50.6 s (run 20261227T012351-b1b636)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, 'release 1 is live' was not in the log after 90 s (run 20261227T001647-b96622)"
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, 'release 1 is live' was not in the log after 90 s (run 20261227T012353-90154c)"
     },
     {
       "id": "apps/api/src/apps/platformLines.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/apps/platformLines.int.test.ts: 3 pass. Live, failed without the secret in its error, cancelled by the owner and not said; asleep, awake, restarted, each once over several monitor rounds; nothing without a store",
+      "command": "cd apps/api && bun test src/apps/platformLines.int.test.ts: 4 pass. Live, failed, cancelled by the owner and not said; asleep, awake; a restart that is asked for, one that cannot be, and the health check that passes again; nothing without a store",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "on ec4792e4b the test of an unknown internal error fails: its raw text is in the app's log. The live check fails there too (run 20261227T012353-d5cb90): the line was release 2 failed: manifest unknown"
     },
     {
       "id": "apps/api/src/apps/deploy.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test, one database each, on the stack up to the platform lines: deploy 29, vms 39, sleep 24, releaseCmd 48, vmTakeover 21, logRedact 21, monitor 11, all pass",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": false,
+      "command": "cd apps/api && bun test, one database each, on the stack up to the platform lines: deploy 29, vms 39, sleep 24, releaseCmd 48, vmTakeover 21, logRedact 21, monitor 11 pass"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "e394b192130e5f663be6f1b34ee3f045fa4b8884",
+      "commit": "3c683284a09caff2adee30cc7bd28342b80d834f",
       "result": "pass",
-      "detail": "Each line is there once, marked as the platform's, the failed one at level error.",
-      "source": "python3 verify/giga/giga.py run --match apps.platform_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T001641-ada5f1"
+      "detail": "Each line is there once, marked as the platform's, the failed one at level error and with a reason of the fixed list.",
+      "source": "python3 verify/giga/giga.py run --match apps.platform_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T012351-b1b636"
     }
   ],
   "not_measured": [
