@@ -12,7 +12,7 @@ const TRIES = 5;
 /** The wait before try `n` + 1: twice the last one, a minute at most, and never the same for two pages. Not less than the API named. */
 const backOff = (n: number, named: number) => Math.max(named, Math.min(60_000, named * 2 ** (n - 1))) * (1 + Math.random() / 2);
 
-const pause = (ms: number, signal: AbortSignal) => new Promise<void>((go, no) => {
+export const pause = (ms: number, signal: AbortSignal) => new Promise<void>((go, no) => {
   const t = setTimeout(go, ms);
   signal.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); }, { once: true });
 });
@@ -37,8 +37,8 @@ type Found = {
   problem: Problem | null; /** It is asked again by itself. */ waiting: boolean;
   asking: boolean; further: boolean;
 };
-/** After how long a list with a partial trace is read again. Then no more: some are partial for good. */
-const PARTIAL = [15_000, 30_000, 60_000];
+/** After how long an answer with a partial trace is read again. Then no more: some are partial for good. */
+export const PARTIAL = [15_000, 30_000, 60_000];
 
 /** The requests that answer `q`. What was found before stays while another question is asked (`asking`). */
 export function useTraces(app: string, q: TracesQuery) {

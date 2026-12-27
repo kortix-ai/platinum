@@ -93,7 +93,8 @@ export function fmtTook(ms: number): string {
 
 /* ── one trace: GET /v1/apps/:id/traces/:trace ────────────────────────────── */
 
-export const tracePath = (app: string, trace: string): string => `/v1/apps/${encodeURIComponent(app)}/traces/${encodeURIComponent(trace)}`;
+/** `span` is the row's: where a trace has more steps than one answer holds, that one is not left out. */
+export const tracePath = (app: string, trace: string, span = ''): string => `/v1/apps/${encodeURIComponent(app)}/traces/${encodeURIComponent(trace)}${span && `?span=${encodeURIComponent(span)}`}`;
 
 export type SpanEvent = { ms: number; name: string; attributes: [string, string][] };
 /** One step of a request. Times are ms after the first step began. */
@@ -162,7 +163,7 @@ export function stepRows(spans: SpanStep[], open: ReadonlySet<string>): StepRow[
 }
 
 /** The time at least one of them ran, inside `within`. */
-function covered(steps: SpanStep[], within: SpanStep | null = null): number {
+export function covered(steps: SpanStep[], within: SpanStep | null = null): number {
   let sum = 0, end = within ? within.from : -Infinity;
   const last = within ? within.from + within.ms : Infinity;
   for (const s of [...steps].sort((a, b) => a.from - b.from)) {
@@ -171,10 +172,29 @@ function covered(steps: SpanStep[], within: SpanStep | null = null): number {
   }
   return sum;
 }
-/** What to look at first: the step that failed, the one that ran again and again, or the one most of the time went to.
- *  Null: nothing stands out. */
-export function whereItWent(t: WholeTrace): { name: string; says: string } | null {
-  const { under, roots } = childrenOf(t.spans), entry = t.spans.find((s) => s.entry) ?? roots[0];
+/** The request a row of the list stands for: its step, or the request that step is part of. A trace can hold more than
+ *  one: an app that calls itself. Null: not here, or not known which. */
+export function entryOf(t: WholeTrace, span: string): SpanStep | null {
+  const by = new Map(t.spans.map((s) => [s.id, s])), seen = new Set<string>(), row = by.get(span);
+  for (let s = row; s && !seen.has(s.id); s = by.get(s.parent ?? '')) { if (s.entry) return s; seen.add(s.id); }
+  const entries = t.spans.filter((s) => s.entry);
+  return !row && !t.truncated && entries.length === 1 ? entries[0] : null;
+}
+/** The row, with what its request says once that has arrived. */
+export function arrived(row: Trace, t: WholeTrace, entry: SpanStep | null): Trace {
+  if (!row.partial || !entry) return row;
+  const has = new Map(entry.attributes), of = (...keys: string[]) => keys.map((k) => has.get(k)).find(Boolean) ?? '';
+  return {
+    ...row, title: traceTitle(entry.name, [of('http.request.method', 'http.method'), of('http.route')].filter(Boolean).join(' ')), t: Math.floor(t.t + entry.from), ms: entry.ms,
+    status: Number(of('http.response.status_code', 'http.status_code')) || null, error: entry.error, vm: entry.vm, release: entry.release, partial: t.partial,
+  };
+}
+
+/** What to look at first in a request: the step of it that failed, the one that ran again and again, or the one most of
+ *  its time went to. Null: nothing stands out, or not all of it is here. */
+export function whereItWent(t: WholeTrace, entry: SpanStep | null): { name: string; says: string } | null {
+  if (!entry || t.partial || t.truncated) return null;
+  const { under } = childrenOf(t.spans);
   if (entry.error) {
     // The deepest one: those above it failed because it did.
     let s = entry;
@@ -182,13 +202,17 @@ export function whereItWent(t: WholeTrace): { name: string; says: string } | nul
     const why = s.message || s.events.find((e) => e.name === 'exception')?.attributes.find(([k]) => k === 'exception.message')?.[1] || '';
     return { name: s === entry ? '' : s.name, says: `${s === entry ? 'It failed' : 'failed'}${why ? `: ${why}` : '.'}` };
   }
-  if (t.partial || t.ms <= 0) return null;
-  const of = (ms: number) => `${fmtTook(ms)} of ${fmtTook(t.ms)}`;
-  const many = stepRows(t.spans, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!) })).sort((a, b) => b.ms - a.ms)[0];
-  if (many && many.ms >= t.ms * 0.3) {
-    const steps = many.r.again!, inTurn = steps.reduce((n, s) => n + s.ms, 0) <= many.ms * 1.05;
-    return { name: many.r.step.name, says: `ran ${steps.length} times${inTurn ? ', one after another' : ''}: ${of(many.ms)}.` };
+  if (entry.ms <= 0) return null;
+  // Its own steps, on its VM: another one's clock can be off. The step that called over there has that time.
+  const its = new Set<SpanStep>();
+  const take = (s: SpanStep) => { for (const c of under.get(s.id) ?? []) if (c !== entry && c.vm === entry.vm && !its.has(c)) { its.add(c); take(c); } };
+  take(entry);
+  const steps = [...its], of = (ms: number) => `${fmtTook(ms)} of ${fmtTook(entry.ms)}`;
+  const many = stepRows(steps, new Set()).filter((r) => r.again && r.again.length >= 5).map((r) => ({ r, ms: covered(r.again!, entry) })).sort((a, b) => b.ms - a.ms)[0];
+  if (many && many.ms >= entry.ms * 0.3) {
+    const all = many.r.again!, inTurn = all.reduce((n, s) => n + s.ms, 0) <= many.ms * 1.05;
+    return { name: many.r.step.name, says: `ran ${all.length} times${inTurn ? ', one after another' : ''}: ${of(many.ms)}.` };
   }
-  const own = t.spans.filter((s) => s !== entry).map((s) => ({ s, ms: s.ms - covered(under.get(s.id) ?? [], s) })).sort((a, b) => b.ms - a.ms)[0];
-  return own && own.ms >= t.ms * 0.5 ? { name: own.s.name, says: `took ${of(own.ms)}.` } : null;
+  const own = steps.map((s) => ({ s, ms: covered([s], entry) - covered((under.get(s.id) ?? []).filter((c) => its.has(c)), s) })).sort((a, b) => b.ms - a.ms)[0];
+  return own && own.ms >= entry.ms * 0.5 ? { name: own.s.name, says: `took ${of(own.ms)}.` } : null;
 }

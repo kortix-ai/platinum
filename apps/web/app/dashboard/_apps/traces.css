@@ -59,6 +59,7 @@ html.pt-boot-light .td [data-bad]:is(span, p) { color: #c01f1e; }
 .td-name > svg { flex: none; color: var(--dx-muted); transition: transform 120ms ease; }
 .td-name > svg[data-open] { transform: rotate(90deg); }
 .td-name > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.td-step[aria-current] .td-name > code { font-weight: 600; }
 .td-name > b { flex: none; padding: 0 5px; background: var(--dx-select); font-size: 11px; font-weight: 500; line-height: 18px; }
 .td-lane { position: relative; height: 10px; overflow: hidden; }
 .td-lane > i { position: absolute; inset-block: 0; min-width: 2px; background: var(--dx-muted); }
