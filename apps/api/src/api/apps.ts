@@ -28,7 +28,7 @@ import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -39,6 +39,7 @@ import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { deleteApp } from '../apps/remove';
 import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
@@ -49,7 +50,7 @@ import { chooseVm } from '../apps/vmChoice';
 import { olderRuns, vmsOf } from '../apps/vms';
 import { orgPoolViolation, poolExceededBody } from '../orgPool';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
-import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
@@ -989,7 +990,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
-    // DESTROY(app-delete): git_connections, not sandboxes.
+    // DESTROY(git-connection-delete): git_connections, not sandboxes.
     await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
     await audit(auth, 'git_connection.delete', cid, c);
     return c.json({ id: cid, deleted: true });
@@ -1129,22 +1130,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
-    // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
-    // And with its custom domains: a soft delete fires no ON DELETE CASCADE, and a hostname left behind would be held
-    // by an app that no longer exists.
-    const { pending, hostnames } = await act(app.id, async (x) => {
-      await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
-      return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
-    });
-    // The proxy is told once it is committed.
-    accessChanged(app, APP_DELETED);
-    for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
-    // From here no release can go live: the switch refuses a deleted app. Its
-    // releases are cancelled and everything they hold is deleted, retried until
-    // it is gone. A control plane that dies between the two statements leaves
-    // the rest to the worker's sweep.
-    await releaseDeletedApp(app.id);
+    const pending = await deleteApp(app);
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
