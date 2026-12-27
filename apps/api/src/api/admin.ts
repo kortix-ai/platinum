@@ -69,6 +69,7 @@ import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
 import { setOrgPlatformKey } from '../orgMetadata';
+import { telemetryStatus } from '../telemetry/store';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -655,11 +656,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // set by the systemd unit, infra/systemd/platinum-control-plane@.service): what a process actually runs with, which
   // `systemctl show` does not say once a node.env override applies (verify/giga/checks_cp_runtime.py).
   // `unit`: the systemd unit the process runs in (its cgroup), e.g. platinum-control-plane@blue.service, or null.
+  // `telemetry`: whether this process may read the telemetry store, and if not why (telemetry/store.ts).
   .get('/runtime', (c) => c.json({
     pid: process.pid,
     bun: Bun.version,
     unit: runtimeUnit(),
     jsc: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('BUN_JSC_')).sort(([a], [b]) => a.localeCompare(b))),
+    telemetry: telemetryStatus(),
   }))
 
   // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
