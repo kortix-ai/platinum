@@ -23,7 +23,7 @@ const pg = intPg(4);
 const dir = mkdtempSync(join(tmpdir(), 'otlp-'));
 const orgs: string[] = [], templates = new Map<string, string>();
 let store: TestStore, t: Telemetry, route: { request(path: string, init: RequestInit): Response | Promise<Response> };
-const quick = { lingerMs: 5, paceMs: 0, tellMs: 60_000, settleMs: 0, free: async () => 1e12 };
+const quick = { lingerMs: 5, saveMs: 50, paceMs: 0, tellMs: 60_000, settleMs: 0, free: async () => 1e12 };
 
 async function processUp(o: Partial<Parameters<typeof openTelemetry>[0]> = {}): Promise<Telemetry> {
   const p = await openTelemetry({ ...quick, writeUrl: process.env.PT_TELEMETRY_WRITE_URL!, dir: join(dir, 'process'), ...o });
