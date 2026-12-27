@@ -3617,7 +3617,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first.', properties: {
+  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
     searched_to: { type: 'string', format: 'date-time' },

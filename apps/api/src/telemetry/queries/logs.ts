@@ -1,5 +1,5 @@
 // What reads app_logs. A line is (sandbox_id, boot, pos, event_key), whoever stored it and however often: a VM read
-// again after a hand-over gives the same line a later `ts` and `ingested_at`. The first copy is the line (logs_first).
+// again after a hand-over gives the same line a later `ts` and `ingested_at`. The first copy is the line (logs_copies).
 import type { Query } from '../queries';
 
 /** A line's identity as a number, short enough to send back in a cursor. */
@@ -31,14 +31,15 @@ LIMIT {limit:UInt32}`,
 FROM app_logs
 WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ingested_at >= {after:DateTime64(3, 'UTC')}
   AND (ingested_at, ts, sandbox_id, boot, pos, event_key) > ({after:DateTime64(3, 'UTC')}, {after_ts:DateTime64(3, 'UTC')}, {after_vm:String}, {after_boot:String}, {after_pos:UInt64}, {after_event:String})
-  AND NOT has(arrayMap(i -> toUInt64(i), {seen:Array(String)}), ${ID}) AND (ingested_at > {older_at:DateTime64(3, 'UTC')} OR ts >= {older_ms:DateTime64(3, 'UTC')})
+  AND NOT has(arrayMap(i -> toUInt64(i), {seen:Array(String)}), ${ID})
+  AND (ingested_at > {older_at:DateTime64(3, 'UTC')} OR (ts, sandbox_id, boot, pos, event_key) >= ({older_ts:DateTime64(3, 'UTC')}, {older_vm:String}, {older_boot:String}, {older_pos:UInt64}, {older_event:String}))
   AND ${ASKED}
 ORDER BY ingested_at, ts, sandbox_id, boot, pos, event_key
 LIMIT {limit:UInt32}`,
   },
-  /** When each of these lines was first read, and first stored. */
-  logs_first: {
-    sql: `SELECT toString(${ID}) AS id, toUnixTimestamp64Milli(min(ts)) AS at_ms, toUnixTimestamp64Milli(min(ingested_at)) AS arrived_ms
+  /** When each of these lines was read, and stored, each time. */
+  logs_copies: {
+    sql: `SELECT toString(${ID}) AS id, groupUniqArray(CAST((toUnixTimestamp64Milli(ts), toUnixTimestamp64Milli(ingested_at)), 'Tuple(at_ms Int64, arrived_ms Int64)')) AS copies
 FROM app_logs
 WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')}
   AND pos BETWEEN {pos_min:UInt64} AND {pos_max:UInt64} AND has({ids:Array(String)}, toString(${ID}))
