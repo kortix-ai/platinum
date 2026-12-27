@@ -55,6 +55,15 @@ dbTest('saving one plain variable keeps every secret the client could not send b
   expect((await call('PATCH', `/${a.body.id}`, { runtime_env: { NOPE: { keep: true } } })).body.code).toBe('env_key_not_stored');
 });
 
+dbTest('an app and the list leave its alert settings to their own route', async () => {
+  const a = await call('POST', '/', { slug: uniq(), port: 80 });
+  const list = await call('GET', '/');
+  for (const x of [a.body, (await call('GET', `/${a.body.id}`)).body, list.body.find((r: any) => r.id === a.body.id)]) {
+    expect(x.id).toBe(a.body.id);
+    expect(x).not.toHaveProperty('alerts');
+  }
+});
+
 dbTest('a 63-character slug is accepted and names a template the build accepts; a longer or dash-ended one is refused', async () => {
   const slug = `${uniq()}-`.padEnd(63, 'x');
   const a = await call('POST', '/', { slug, port: 80 });
