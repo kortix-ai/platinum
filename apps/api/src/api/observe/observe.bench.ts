@@ -1,0 +1,32 @@
+// How long the reads of an app's saved telemetry take, through the real routes, on a store of a busy organization.
+// Run: PT_INT_TELEMETRY_URL=… DATABASE_URL=… NODE_ENV=test bun src/api/observe/observe.bench.ts [lines, in millions]
+import postgres from 'postgres';
+import { Observed } from './fixture';
+
+const DAY = 86_400_000, millions = Number(process.argv[2] ?? 10);
+const pg = postgres(process.env.DATABASE_URL!, { max: 2 });
+const on = new Observed(pg as any);
+await on.up();
+try {
+  const app = await on.app(), [org] = on.orgs, now = Date.now();
+  // A week of one app at `millions` lines, evenly; one line in a million says `needle`.
+  for (let i = 0; i < millions; i++) await on.store.owner(`INSERT INTO app_logs (org_id, app_id, ts, sandbox_id, boot, pos, release, level, line)
+    SELECT '${org}', '${app}', fromUnixTimestamp64Milli(toInt64(${now - 60_000} - n * ${Math.floor((6.5 * DAY) / (millions * 1e6) * 1000)} / 1000), 'UTC'), concat('sbx_', toString(n % 4)), 'b', n * 120, 1,
+      if(n % 50 = 0, 'error', 'info'), concat('GET /orders/', toString(cityHash64(n)), if(n % 1000000 = 999999, ' needle ', ' '), 'status=200 duration=', toString(n % 900), 'ms agent=Mozilla/5.0 ', hex(sipHash128(n)))
+    FROM (SELECT number + ${i * 1e6} AS n FROM numbers(1000000))`);
+  const [size] = await on.store.rows(`SELECT sum(rows) AS lines, round(sum(data_compressed_bytes) / 1048576) AS mib, round(sum(data_uncompressed_bytes) / 1048576) AS mib_raw FROM system.parts WHERE active AND database = currentDatabase() AND table = 'app_logs'`);
+  console.log(JSON.stringify(size));
+  const time = async (name: string, path: string, params: Record<string, string | number>, n = 15) => {
+    const ms: number[] = []; let last: any;
+    for (let i = 0; i < n; i++) { const t = performance.now(); last = await on.get(`${app}/${path}`, params); ms.push(performance.now() - t); }
+    ms.sort((a, b) => a - b);
+    console.log(JSON.stringify({ name, n, p50: Math.round(ms[n >> 1]!), max: Math.round(ms.at(-1)!), status: last.status, lines: last.body.lines?.length, older: last.body.older === undefined ? undefined : !!last.body.older, searched_to: last.body.searched_to, code: last.body.code }));
+  };
+  const week = new Date(now - 6.6 * DAY).toISOString();
+  await time('the last hour, newest 200', 'logs/search', {});
+  await time('newest 1000', 'logs/search', { limit: 1000 });
+  await time('errors of the last hour', 'logs/search', { level: 'error' });
+  await time('a rare text, the whole week', 'logs/search', { since: week, q: 'needle' }, 5);
+  await time('a text no line has, the whole week', 'logs/search', { since: week, q: 'nowhere' }, 5);
+} finally { await on.down(); await pg.end(); }
+process.exit(0);

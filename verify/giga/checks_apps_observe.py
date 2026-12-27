@@ -1,0 +1,228 @@
+"""What an app's saved logs, traces and metrics answer (/v1/apps/:id/logs/search and the routes beside it).
+
+They are kept in a store of their own that an installation may not have. Where there is none, every one of these
+routes says so (404 telemetry_off), /v1/auth/me does not name the feature, and there is nothing more to check: Skip.
+
+What is kept is what an app that runs there did. A target without hosts can give the store's write address instead
+(meta.telemetry_write_url_file): then these checks put the rows in themselves, as the process that ships them does,
+for an app that never ran. That leaves the reading of a VM's log unchecked, and they say so in their result.
+"""
+import base64
+import json
+import os
+import time
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlencode, urlsplit
+
+from checks_apps import IMAGE, _until, apps_on
+from core import Fail, Skip, check
+
+STORED_S = 90  # a line is read from its VM, stored, and found
+ROWS = "rows were put into the store by this check; no VM's log was read"
+
+
+def _write_url(ctx):
+    p = os.path.expanduser(ctx.t.meta.get("telemetry_write_url_file") or "")
+    return open(p).read().strip() if p and os.path.exists(p) else None
+
+
+def _store(ctx, table, rows):
+    """Insert as the shipping process does: with its login, which may write and not read."""
+    u = urlsplit(_write_url(ctx))
+    q = urlencode({"database": u.path.strip("/"), "date_time_input_format": "best_effort", "query": f"INSERT INTO {table} FORMAT JSONEachRow"})
+    r = urllib.request.Request(f"{u.scheme}://{u.hostname}:{u.port or 443}/?{q}", data="\n".join(json.dumps(x) for x in rows).encode(), method="POST")
+    r.add_header("Authorization", "Basic " + base64.b64encode(f"{unquote(u.username)}:{unquote(u.password)}".encode()).decode())
+    urllib.request.urlopen(r, timeout=30).read()
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _needs_store(ctx, apps, path):
+    """An app with nothing deployed, and Skip where this installation keeps nothing of it."""
+    a = apps.call("POST", "", {"slug": f"giga-obs-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+    apps.made.append(a["id"])
+    code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/{path}", retry_503=False)
+    said = (ctx.req("GET", "/v1/auth/me", retry_503=False)[1].get("features") or {}).get("appsTelemetry") is True
+    if code == 404 and (b or {}).get("code") == "telemetry_off":
+        if said:
+            raise Fail(f"/v1/auth/me says appsTelemetry, and GET {path} answers telemetry_off")
+        raise Skip("this installation has no store for logs and metrics of apps (404 telemetry_off, as it should be)")
+    if code != 200 or not said:
+        raise Fail(f"GET {path} of a new app -> HTTP {code}, appsTelemetry={said}: {str(b)[:200]}")
+    return a, b
+
+
+class Printing:
+    """An app that prints a line of its own for each word it is told. `app` has its id, `vm` the VM it runs in."""
+
+    def __init__(self, ctx, apps, empty):
+        self.ctx, self.apps, self.direct, self.n = ctx, apps, bool(_write_url(ctx)), 0
+        if self.direct:
+            self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
+            self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
+        else:
+            self.app = apps.create({"kind": "image", "image": IMAGE})
+            apps.live(self.app["id"], self.app["deployment"]["id"])
+            self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+
+    def say(self, word):
+        if not self.direct:
+            self.apps.visit(self.app, f"/{word}")  # the image prints each request, and an error for a file it has not got
+            return
+        self.n += 100
+        line = {"org_id": self.org, "app_id": self.app["id"], "ts": _iso(time.time()), "sandbox_id": self.vm, "boot": "b1", "pos": self.n, "release": 1, "line": f"GET /{word} 404"}
+        _store(self.ctx, "app_logs", [line])
+        _store(self.ctx, "app_logs", [line | {"ts": _iso(time.time() + 0.5)}])  # a second reader took the same line
+
+    def redeploy(self):
+        """Release 2 is live and the first VM is gone."""
+        if self.direct:
+            return
+        again = self.apps.call("POST", f"/{self.app['id']}/deploy", {"source": {"kind": "image", "image": "nginx:1.26-alpine"}})
+        self.apps.live(self.app["id"], again["deployment"]["id"])
+        _until("the first VM to be deleted", lambda: self.ctx.req("GET", f"/v1/sandboxes/{self.vm}", retry_503=False)[0] == 404, 180, 3)
+
+    @property
+    def how(self):
+        return ROWS if self.direct else "lines came from the app's own VM"
+
+
+@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_search(ctx):
+    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/search")
+        if b["lines"]:
+            raise Fail("an app that never ran has lines")
+        p = Printing(ctx, apps, empty)
+        word = f"giga-{uuid.uuid4().hex[:12]}"
+
+        def found(query):
+            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
+        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
+        p.redeploy()
+        lines = found(f"q={word}&vm={p.vm}&release=1")
+        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
+            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
+        if p.direct and len(lines) != 1:
+            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
+        if found(f"q={word}-not") or found(f"q={word}&release=2"):
+            raise Fail("lines were found that do not match what was asked")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how
+
+
+SPANS = "spans were put into the store by this check; no app sent them"
+
+
+class Tracing:
+    """An app that tells of the requests it serves. `app` has its id, `vm` the VM it runs in."""
+
+    def __init__(self, ctx, apps, empty):
+        self.ctx, self.apps, self.direct = ctx, apps, bool(_write_url(ctx))
+        if self.direct:
+            self.app, self.vm = empty, f"sbx_giga{uuid.uuid4().hex[:16]}"
+            self.org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
+            return
+        self.app = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(self.app["id"], self.app["deployment"]["id"])
+        self.vm = apps.call("GET", f"/{self.app['id']}")["currentSandboxId"]
+
+    def request(self):
+        """A request that took a second and was answered 503, with one step inside it. Its trace's id."""
+        trace, t0 = uuid.uuid4().hex, time.time() - 1
+        spans = [("GET /giga/:id", 2, {"http.route": "/giga/:id", "http.request.method": "GET", "http.response.status_code": "503"}), ("SELECT giga", 3, {"db.system": "giga"})]
+        (self._put if self.direct else self._send)(trace, t0, spans)
+        return trace
+
+    def _put(self, trace, t0, spans):
+        rows = [{"org_id": self.org, "app_id": self.app["id"], "received": _iso(time.time()), "started": _iso(t0 + i / 1000), "trace_id": trace, "span_id": f"{i + 1:016x}",
+                 "parent_id": f"{1:016x}" if i else "", "entry": not i, "name": name, "kind": {2: "server", 3: "client"}[kind], "duration_us": 10**6 - i * 2000, "error": not i,
+                 "route": "" if i else name, "status": 0 if i else 503, "sandbox_id": self.vm, "release": 1, "attributes": attributes} for i, (name, kind, attributes) in enumerate(spans)]
+        _store(self.ctx, "app_spans", rows)
+        _store(self.ctx, "app_spans", rows)  # an SDK that got no answer sends them again
+
+    def _send(self, trace, t0, spans):
+        """From inside the VM, with what the platform gave the app to send them with. Skip where it gives nothing."""
+        ns = int(t0 * 1000) * 10**6
+        batch = {"resourceSpans": [{"scopeSpans": [{"spans": [
+            {"traceId": trace, "spanId": f"{i + 1:016x}", "parentSpanId": f"{1:016x}" if i else "", "name": name, "kind": kind, "startTimeUnixNano": str(ns + i * 10**6),
+             "endTimeUnixNano": str(ns + 10**9 - i * 10**6), "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attributes.items()]}
+            for i, (name, kind, attributes) in enumerate(spans)]}]}]}
+        script = ('[ -n "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" ] || { echo none; exit 0; }; H="$OTEL_EXPORTER_OTLP_TRACES_HEADERS"; '
+                  'curl -sS -m 20 -w " %{http_code}" -H "content-type: application/json" -H "${H%%=*}: ${H#*=}" --data-binary "$1" "$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"')
+        r = self.apps.call("POST", f"/{self.app['id']}/vms/{self.vm}/exec", {"cmd": ["sh", "-c", script, "sh", json.dumps(batch)], "timeout_ms": 30_000})
+        if r["stdout"].strip() == "none":
+            raise Skip("this installation gives its apps nowhere to send traces yet")
+        if r["exit_code"] != 0 or not r["stdout"].endswith(" 200") or "rejected" in r["stdout"]:
+            raise Fail(f"a trace sent from an app's VM: {str(r)[:300]}")
+
+    @property
+    def how(self):
+        return SPANS if self.direct else "spans came from the app's own VM"
+
+
+@check("apps.traces_list", "lifecycle", kind="correctness", cost="light", serial=True)
+def traces_list(ctx):
+    """A request an app's own spans tell of is in the list of its traces, by its route, and gone from it with another filter."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "traces")
+        if b["traces"] or b["older"] or b["routes"]:
+            raise Fail(f"an app that never ran has traces: {str(b)[:200]}")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{empty['id']}/traces?min_msec=5", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        p = Tracing(ctx, apps, empty)
+        trace = p.request()
+
+        def found(query=""):
+            return apps.call("GET", f"/{p.app['id']}/traces?{query}")["traces"]
+        t0 = time.monotonic()
+        _until(f"trace {trace}", found, STORED_S, 1)
+        ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
+        want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False}
+        if not p.direct and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
+            raise Fail("the app sent a trace, and its list says that it cannot")
+        rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
+        if len(rows) != 1 or any(rows[0][k] != v for k, v in want.items()):
+            raise Fail(f"the request that was sent: {str(rows)[:300]}, not {want}")
+        if found("min_ms=5000") or found("route=GET%20/other"):
+            raise Fail("requests were found that do not match what was asked")
+        return p.how
+
+
+@check("apps.traces_read", "lifecycle", kind="correctness", cost="light", serial=True)
+def traces_read(ctx):
+    """One trace of an app gives each of its spans once, under the one that called it; an id the app does not have is 404."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "traces")
+        p = Tracing(ctx, apps, empty)
+        trace = p.request()
+        path = f"/v1/apps/{p.app['id']}/traces/"
+
+        def read():
+            code, b, _ = ctx.req("GET", f"{path}{trace}?span={1:016x}", retry_503=False)
+            if code not in (200, 404) or (code == 404 and b.get("code") != "trace_not_found"):
+                raise Fail(f"GET of one trace -> HTTP {code}: {str(b)[:200]}")
+            return b if code == 200 and len(b["spans"]) >= 2 else None
+        b = _until(f"trace {trace}", read, STORED_S, 1)
+        got = [(s["name"], s["kind"], s["parent"], s["entry"], s["vm"]) for s in b["spans"]]
+        want = [("GET /giga/:id", "server", None, True, p.vm), ("SELECT giga", "client", b["spans"][0]["id"], False, p.vm)]
+        if got != want or b["partial"] or b["truncated"] or b["spans"][1]["attributes"].get("db.system") != "giga":
+            raise Fail(f"the trace that was sent: {str(b)[:400]}, not {want}")
+        other = apps.call("POST", "", {"slug": f"giga-obt-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+        apps.made.append(other["id"])
+        for of, ask in ((p.app["id"], uuid.uuid4().hex), (other["id"], trace)):
+            code, b, _ = ctx.req("GET", f"/v1/apps/{of}/traces/{ask}", retry_503=False)
+            if code != 404 or b.get("code") != "trace_not_found":
+                raise Fail(f"a trace the app does not have -> HTTP {code}: {str(b)[:200]}")
+        return p.how

@@ -10,9 +10,18 @@ import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 const A = 'org_a', B = 'org_b', now = Date.now();
 const minute = new Date(Math.floor(now / 60_000) * 60_000).toISOString();
 const range = { app: 'app_1', since: new Date(now - 3600_000), until: new Date(now + 3600_000) };
+const spans = { ...range, received_from: range.since, received_until: range.until }, all = { ...spans, vm: '', release: 0, route: '', min_us: 0, errors: 0, at_us: (now + 3600_000) * 1000, at_trace: '', at_span: '', limit: 10 };
+const TRACE = 'a'.repeat(32), SPAN = 'b'.repeat(16);
 /** Parameters with which each question finds the rows below. A question that is not here fails the first test. */
+const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
+  logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
+  logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_capped: range,
+  traces_new: { ...all, with_open: 1, request_from: range.since }, traces_slow: { ...all, at_took: 1e12 },
+  traces_beside: { ...spans, page_from: range.since, page_until: range.until, ids: [TRACE], first: 1 },
+  trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;
@@ -23,11 +32,18 @@ beforeAll(async () => {
   // Alike in everything but the org and what they hold: the same app, VM, place and writer.
   for (const [org, n] of [[A, 1], [B, 1000]] as const) {
     const of = { org_id: org, app_id: 'app_1' };
-    await store.insert('logs', [{ ...of, ts: new Date(now).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos: 0, line: `line of ${org}` }]);
+    // B has a line more: a question that only counts or names lines tells the two apart as well.
+    await store.insert('logs', [0, 1].slice(0, org === A ? 1 : 2).map((pos) => ({ ...of, ts: new Date(now + pos).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos, release: 1 + pos, line: `line of ${org}` })));
     await store.insert('requests', [{ ...of, minute, release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: n, bytes_in: n, bytes_out: n, writer: 'w', flush: 1, row: 0 }]);
     await store.insert('samples', [{ ...of, minute, sandbox_id: 'sbx_1', release: 1, cpu_pct: n % 7 }]);
+    // One request each, and of B one more step and one more trace whose request is still to come.
+    const span = { ...of, received: new Date(now).toISOString(), started: new Date(now).toISOString(), trace_id: TRACE, span_id: SPAN, entry: true, name: `GET /${org}`, route: `GET /${org}`, kind: 'server' as const, status: 200, duration_us: n, sandbox_id: 'sbx_1', release: 1 };
+    const step = { ...span, parent_id: SPAN, entry: false, route: '', status: 0 };
+    await store.insert('spans', [span, { ...step, span_id: 'c'.repeat(16) }, { ...step, span_id: 'd'.repeat(16), trace_id: 'e'.repeat(32) }].slice(0, org === A ? 1 : 3));
+    await store.insert('usage', [{ ...of, minute, signal: 'spans', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 1 }]);
     await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
   }
+  ASK.logs_first!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });
 afterAll(() => store?.stop());
 
