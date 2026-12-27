@@ -86,14 +86,22 @@ const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`
  */
 export const RELEASE_VM_TTL_S = 20 * 60;
 
+/**
+ * What a volume is refused with while it is not free yet, each only when it says when to ask again (retry_after):
+ * its last holder was deleted and is still closing or saving it, a merge is landing, its image was just replaced.
+ * The same code without one is for good: volume_in_use by a sandbox that lives.
+ */
+const VOLUME_NOT_YET = new Set(['volume_in_use', 'volume_flushing', 'volume_busy', 'base_changed']);
+
 /** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
 function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'boot_failed'): never {
   const why = refusalText(r);
   const body = r.body?.code as string | undefined;
   if (body === 'insufficient_credits') throw new Refused('quota', why, 'Add credits under Billing, then deploy again.');
   if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') throw new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
-  // Paced, no capacity right now, the database or a host away: nothing is wrong with the app.
-  if (r.status === 429 || r.status >= 500) throw new NotYet(why, Math.min((r.retryAfterS ?? 5) * 1000, 60_000));
+  // Paced, no capacity right now, the database or a host away, a volume on its way out: nothing is wrong with the app.
+  const volumeFreeInS = r.status === 409 && VOLUME_NOT_YET.has(body ?? '') && r.body.retry_after > 0 ? Number(r.body.retry_after) : null;
+  if (r.status === 429 || r.status >= 500 || volumeFreeInS) throw new NotYet(why, Math.min((r.retryAfterS ?? volumeFreeInS ?? 5) * 1000, 60_000));
   throw new Refused(code, why, sizeHint(r.body));
 }
 
@@ -190,6 +198,8 @@ async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
+      // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
+      appId: d.appId,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);

@@ -475,19 +475,44 @@ host, which this does not manage. Use PCIe cards.
 ### 2. Clear GPU memory between tenants
 
 When a sandbox stops, its GPU is reset by the kernel before anyone else can get
-it. A PCI reset does not promise to clear the card's memory. Set a command that
-does, and the agent runs it after every reset with the PCI address as its only
-argument. If it fails, or takes over a minute, the GPU is quarantined:
+it. A PCI reset does not promise to clear the card's memory, so the agent clears
+it: it starts a small VM of its own with that GPU, whose driver writes all the
+memory CUDA hands out, reads all of it back, does both again with zeros, and
+reports. The GPU is reset once more and is free. If anything about that fails, it
+takes over a minute, or more than 1 GiB of what CUDA counts as the card's memory
+was left out, the GPU is quarantined: offered to nobody until the agent restarts,
+with the reason in the log and on the host's page.
+
+All GPUs of a host may be cleared at once. A scrub VM can use 2.5 GiB of RAM at
+most, so the host registers 2.5 GiB less RAM for each of its GPUs.
+Its memory and time are limited by its systemd scope: where `pt-vms.slice` is not
+loaded it is not started, and the GPU is quarantined.
+
+The VM boots `/var/platinum/data/builds/gpu-scrub-<version>.ext4`, and an agent
+runs only the version it was built with. `/install.sh --gpu` and every host deploy
+build that one on the host, before they put the agent in place; it needs the
+Ubuntu archive's snapshot service and some minutes. On a host set up by hand:
+
+```
+sudo bash /opt/platinum/infra/gpu-scrub/build-image.sh    # before the agent of the same tree
+sudo systemctl restart platinum-host-agent
+```
+
+**Without that image every GPU is quarantined.** What it does not cover: memory
+the card's firmware and driver keep for themselves, which CUDA never hands out.
+A card CUDA does not show is quarantined too, which is what we expect of one that
+a tenant left in MIG mode; that was not tried on a real card.
+
+To clear memory your own way, name a command. The agent then runs it instead of
+the VM, with the PCI address as its only argument, and quarantines the GPU if it
+fails or takes over a minute:
 
 ```
 PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env
 ```
 
 Step 5 marks a card's memory as one tenant and looks for the marks as the next.
-Marks found: the host needs this command. None found: the next tenant's CUDA
-programs cannot read them, which does not prove that the memory was cleared. A
-tenant is root in its sandbox and could load a driver that reads it raw. Set the
-command before you serve tenants that do not trust each other.
+Run it once on every new model of card.
 
 ### 3. Build the template
 

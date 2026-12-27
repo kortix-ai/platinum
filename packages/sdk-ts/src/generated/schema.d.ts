@@ -3830,6 +3830,11 @@ export interface components {
                 /** @description The saved profile (bpf_…) the browser started from; null when none. */
                 profile_id: string | null;
             } | null;
+            /** @description Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days. */
+            app?: {
+                id: string;
+                slug: string;
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
