@@ -545,7 +545,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			release()
 		}
 	}()
-	if !spec.ReadOnly && policyDurability(spec.Policy) == DurabilityPeer {
+	if !spec.ReadOnly && (spec.Replay != nil || policyDurability(spec.Policy) == DurabilityPeer) {
 		if _, ok := d.cfg.Store.(volimg.FlushChainStore); !ok {
 			return nil, nil, ErrNoFlushChain
 		}

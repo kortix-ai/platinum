@@ -276,6 +276,13 @@ func (m *Mount) durableFlush(ctx context.Context, level string) error {
 	if err := m.unwritable(); err != nil {
 		return err
 	}
+	if level == DurabilityPeer {
+		// Also when nothing is dirty: a recovered mount may owe the chain
+		// writes the previous daemon never flushed.
+		if _, ok := m.d.cfg.Store.(volimg.FlushChainStore); !ok {
+			return ErrNoFlushChain
+		}
+	}
 	f := m.flushState()
 	target := f.started.Load() + 1
 	f.mu.Lock()
