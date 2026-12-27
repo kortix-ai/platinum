@@ -8,6 +8,7 @@ import { fromNow, sealLive } from './live';
 
 /** Each of these routes, with what it needs to answer. */
 const ROUTES: [path: string, params?: Record<string, string>][] = [
+  ['traces'],
   ['logs/search'],
   ['logs/search', { tail: sealLive(fromNow(Date.now())) }],
 ];

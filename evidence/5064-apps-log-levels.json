@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-levels",
+  "pr": 5064,
+  "commit": "5e640ff8b81cf1de7ff41996b47b4a7b3593e4ec",
+  "claim": "For an hour with 1,076 saved lines the page says 1,076; before, it said 200, the lines it had loaded.",
+  "metrics": [
+    {
+      "name": "lines the page says there are, for an hour in which a fixture app with three VMs printed 1,076",
+      "unit": "lines",
+      "before": 200,
+      "after": 1076,
+      "n": 1,
+      "where": "local",
+      "source": "the dashboard over a fixture API in headless Chromium, the parent commit and this one at the same time: open the page and read the count over the log"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the dashboard lacks ['Lines over time']"
+    },
+    {
+      "id": "apps/web/test/app-observe.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/app-observe.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the change the lib has no countsPath, linesIn or logCounts, and the page has no bars"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5e640ff8b81cf1de7ff41996b47b4a7b3593e4ec",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 50.4 s against this commit's own dashboard build served on 127.0.0.1.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages, run 20261227T033522-b28cd3"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page on an installation that has a store",
+      "why": "no lane has the store and the route is not merged; the page was run in a browser over the route's own branch with a real store and Postgres filled by hand, and it stays off until the API reports the store"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
