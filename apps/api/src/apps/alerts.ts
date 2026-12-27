@@ -97,15 +97,14 @@ async function saveTurns(turns: Turn[]): Promise<void> {
 
 // ── the app is down ───────────────────────────────────────────────────────
 
-/** A VM that serves, with its state in the database. `silent`: its host has said nothing for so long that this state may be a guess (reconciler.ts demoteSilentHosts). */
+/** A VM that serves, with its state in the database. `silent`: its host has said nothing for so long that an end written here may be a guess (reconciler.ts demoteSilentHosts). */
 export type Served = { v: VmRow; state: string | null; silent: boolean };
 
 /** What is known of one VM. Null: nothing. */
 function tells({ v, state, silent }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
   if (sleeps && v.health === 'sleeping') return 'asleep';
-  if (silent) return null;
   // Of an app that sleeps, only the monitor can say whether a VM that is stopped is asleep.
-  if (hasEnded(state) && !(sleeps && (state === 'stopped' || state === 'archived'))) return { down: v.detail ?? 'its VM does not run' };
+  if (hasEnded(state)) return silent || (sleeps && (state === 'stopped' || state === 'archived')) ? null : { down: v.detail ?? 'its VM does not run' };
   if (state !== 'running' || !v.checkedAt || now.getTime() - v.checkedAt.getTime() > ALERTS.freshMs) return null;
   // One bad answer leaves a VM `healthy` for a while (monitor.ts), so that word alone is not enough.
   if (v.health === 'healthy' && !v.unhealthySince && v.healthySince) return 'well';
