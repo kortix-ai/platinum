@@ -3,7 +3,7 @@
   "feature": "apps-preview-by-hand",
   "pr": 5197,
   "commit": "345bcbab8702ec1973dbfb1ca168cfc2144bc603",
-  "claim": "A preview that was deleted comes back when a person has the pull request deployed by hand, and so does the newest commit after each of 10 things that can have become of it before; main has no such route.",
+  "claim": "A person has a pull request deployed by hand and its deleted preview comes back, and so after each of 10 things that can have become of it before; main has no such route.",
   "metrics": [
     {
       "name": "previews there are after the preview was deleted and its pull request deployed by hand",
