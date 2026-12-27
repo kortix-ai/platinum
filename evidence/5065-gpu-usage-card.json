@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-usage-card",
   "pr": 5065,
-  "commit": "9f1de8860e99e14b8c4d23110cf08eb13208c9e5",
+  "commit": "76ae6d7e16627f00a386bbea539f5b9103740fe8",
   "claim": "Billing names what GPUs cost and which sandboxes used them: 3 of 3 GPU sandboxes carry model and hours, where the table named 0.",
   "metrics": [
     {
@@ -13,6 +13,15 @@
       "n": 3,
       "where": "local",
       "source": "a browser on the Usage page, in one build of the four GPU dashboard branches, against a local stand-in API with 3 GPU and 3 CPU sandboxes; the table on the parent commit has no GPU column"
+    },
+    {
+      "name": "total tiles whose figure is cut off, all five eight digits long, 320 px screen",
+      "unit": "tiles",
+      "before": 4,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
     }
   ],
   "tests": [
@@ -30,22 +39,22 @@
       "command": "cd apps/web && bun test ./test/gpu-usage.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "4 of 5 fail, among them: the card leads with the GPU cost, its hours and the GPUs in use"
+      "without_change": "on the parent commit there is no card; on its first version 3 of 9 fail: a list cut at 200 sandboxes reads as the whole total, and large totals are cut off"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "9f1de8860e99e14b8c4d23110cf08eb13208c9e5",
+      "commit": "76ae6d7e16627f00a386bbea539f5b9103740fe8",
       "result": "pass",
-      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
     }
   ],
   "not_measured": [
     {
-      "what": "a live usage answer with GPU hours and GPU cost",
-      "why": "that API is not on main yet; until then the page counts hours from gpu_seconds and says the price is not set"
+      "what": "a live usage answer with GPU hours by day and GPU cost",
+      "why": "that API is not on main yet; the daily bars stay hidden until the series sends gpu_seconds, and until there is a price the card says it is not set"
     },
     {
       "what": "a real GPU sandbox in the dashboard",
