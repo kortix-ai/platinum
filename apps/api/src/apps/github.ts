@@ -239,6 +239,9 @@ function toldApp(path: string, ...fields: string[]): Promise<any> {
   return answer;
 }
 
+/** owner/name of a github.com address, as GitHub compares them. */
+export const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
+
 /** 'unknown': GitHub did not say, just now. */
 export type Allowed = 'yes' | 'no' | 'unknown';
 export type RepoAccess = {
@@ -281,6 +284,13 @@ export async function repoAccess(conn: Pick<Conn, 'kind' | 'installationId'> | u
     pull_requests: allowed(here, hears('pull_request'), may('pull_requests')),
     approve_url: waits('statuses') || waits('pull_requests') ? install.html_url ?? null : null,
   };
+}
+
+/** The number that GitHub gave `repo` (owner/name), read with a connection's own access. */
+export async function repositoryNumber(conn: Conn, repo: string): Promise<number> {
+  const r = await callGitHub(`/repos/${repo}`, await connectionToken(conn));
+  if (!Number.isSafeInteger(r?.id)) throw new GitHubError(502, "GitHub's answer has no number for the repository");
+  return r.id;
 }
 
 // OAuth code → user access token (used to VERIFY the installer owns the install;

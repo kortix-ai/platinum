@@ -531,6 +531,13 @@ function deployByHand(a: MockApp, number: number, now: number) {
   for (const d of previewOf(a, p)?.dpls ?? []) if (!ended(d, now)) d.cancelled = now;
   return new MockReply(202, pullView(a, p, now));
 }
+function setPreviews(a: MockApp, { enabled, runtime_env, build_env }: any) {
+  const was = a.pulls ?? pulls({ on: false });
+  a.pulls = { ...was, env: runtime_env ? toEnv(runtime_env, was.env) : was.env, build: build_env ? toEnv(build_env, was.build) : was.build, ...(enabled === undefined ? {} : { on: enabled, moved: false }) };
+  if (enabled !== false) return;
+  STORE = store().filter((x) => x.of?.app !== a.id);
+  a.pulls.all = [];
+}
 
 const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
 const PROD = process.env.NODE_ENV === 'production';
@@ -664,6 +671,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
     if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
+    if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
   }

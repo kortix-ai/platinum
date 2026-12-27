@@ -31,6 +31,10 @@ export type ReleaseCmdPlan = { exit?: number; out?: string; err?: string; throws
 export class Rig {
   org = '';
   host = `host_apps_${process.pid}_${Math.random().toString(36).slice(2, 7)}`;
+  /** Hosts beside the first (addHost), those that take no new VM, and those that have gone silent (loseHost). */
+  more: string[] = [];
+  full = new Set<string>();
+  dark = new Set<string>();
   builds = new Map<string, BuildPlan>();
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
@@ -68,13 +72,28 @@ export class Rig {
     const { K, setConfig } = await import('../config');
     const pg = this.pg;
     await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${this.org}, 1000000000000, now())`;
-    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, proxy_reachable, metadata)
-             VALUES (${this.host}, 'fr-par', 'tz', '127.0.0.1', 'ready', 100000, 100000000, 10000000, now(), now(), true,
-                     ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3 })})`;
+    await this.makeHost(this.host);
     await setConfig(K.ORG_OVERRIDES, { [this.org]: { tier: 'enterprise', apps: 20, templates: 2, inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000, spawnRatePerS: 1000, spawnBurst: 1000 } }, 'apps-rig');
     this.agent = setInterval(() => {
       this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
     }, 40);
+  }
+
+  private makeHost = (id: string) => this.pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, proxy_reachable, metadata)
+    VALUES (${id}, 'fr-par', 'tz', '127.0.0.1', 'ready', 100000, 100000000, 10000000, now(), now(), true,
+            ${this.pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3 })})`;
+  /** Another host, on the same edge. */
+  async addHost(): Promise<string> {
+    const id = `${this.host}_${this.more.length + 2}`;
+    await this.makeHost(id);
+    this.more.push(id);
+    return id;
+  }
+  /** The host says nothing any more, for `forMs` by now, and the control plane has noticed that much. */
+  async loseHost(id: string, forMs = 11 * 60_000): Promise<void> {
+    this.dark.add(id);
+    await this.working;
+    await this.pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - ${`${forMs} milliseconds`}::interval WHERE id = ${id}`;
   }
 
   async up(): Promise<void> {
@@ -112,10 +131,10 @@ export class Rig {
       for (const tbl of ['sandbox_billing_watermark', 'sandbox_idempotency_keys', 'billing_events']) {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
-      await t`DELETE FROM host_commands WHERE host_id = ${this.host}`;
+      await t`DELETE FROM host_commands WHERE host_id = ANY(${[this.host, ...this.more]})`;
       for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
-      await t`DELETE FROM host_recent_reservations WHERE host_id = ${this.host}`;
-      await t`DELETE FROM hosts WHERE id = ${this.host}`;
+      await t`DELETE FROM host_recent_reservations WHERE host_id = ANY(${[this.host, ...this.more]})`;
+      await t`DELETE FROM hosts WHERE id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;
     });
     await cleanupOrg(this.pg, this.org);
@@ -127,9 +146,12 @@ export class Rig {
 
   // ── the host agent ──────────────────────────────────────────────────────
   private async work(): Promise<void> {
+    for (const host of [this.host, ...this.more]) if (!this.dark.has(host)) await this.workOn(host);
+  }
+  private async workOn(host: string): Promise<void> {
     const pg = this.pg;
-    await pg`UPDATE hosts SET last_heartbeat = now(), state = 'ready' WHERE id = ${this.host}`;
-    const cmds = await pg`SELECT id, op, sandbox_id, payload FROM host_commands WHERE host_id = ${this.host} AND status IN ('pending', 'in_progress') ORDER BY created_at LIMIT 50`;
+    await pg`UPDATE hosts SET last_heartbeat = now(), state = ${this.full.has(host) ? 'draining' : 'ready'} WHERE id = ${host}`;
+    const cmds = await pg`SELECT id, op, sandbox_id, payload FROM host_commands WHERE host_id = ${host} AND status IN ('pending', 'in_progress') ORDER BY created_at LIMIT 50`;
     for (const c of cmds) {
       const p = c.payload as any;
       const done = () => pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
@@ -200,7 +222,8 @@ export class Rig {
       if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
       await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
     }
-    const [s] = await this.pg`SELECT env_vars, state FROM sandboxes WHERE id = ${hint.id}`;
+    const [s] = await this.pg`SELECT env_vars, state, host_id FROM sandboxes WHERE id = ${hint.id}`;
+    if (this.dark.has(s?.host_id)) return refuse('upstream-unreachable', 502);
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
     if (plan.down) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);

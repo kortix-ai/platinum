@@ -1,0 +1,69 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-previews-sdk-ts",
+  "pr": 5211,
+  "commit": "c8771d7e5cfb9571c68e3eec07ccce88eac57679",
+  "claim": "The TypeScript SDK lists 14 of 14 pull requests of an app as the API has them, and the API carried out 3 of 3 calls on them. Before, it had no such calls.",
+  "metrics": [
+    {
+      "name": "pull requests of an app that the SDK lists as the API has them",
+      "unit": "pull requests",
+      "before": 0,
+      "after": 14,
+      "n": 14,
+      "where": "local",
+      "source": "the built package in Node against a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: 14 pull requests, one in each state, each entry of apps.previews.list compared with that of GET /v1/apps/:id/previews; before: main's SDK has no apps.previews"
+    },
+    {
+      "name": "calls on previews that the SDK sent and the API carried out",
+      "unit": "calls",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the built package in Node against a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: deploy by number, deploy of one whose preview was deleted, delete by the preview's id, each read back from the API; before: main's SDK has no apps.previews"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_previews_sdk.py::apps.sdk_ts_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK the script stops at its second call: undefined is not an object (evaluating 'pt.apps.previews.list')"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-previews.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-previews.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's SDK has no apps.previews"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c8771d7e5cfb9571c68e3eec07ccce88eac57679",
+      "result": "pass",
+      "detail": "apps.sdk_ts_previews passed twice, 45.2 s each (runs 20261227T165707-8a135a and 20261227T165754-fe39c8); 45 s of it is switching Apps on and off, which a run of many checks does once.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_previews"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "previews that a real host runs, and github.com itself",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

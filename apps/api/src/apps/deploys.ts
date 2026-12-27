@@ -92,6 +92,8 @@ export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.c
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
  */
 export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (source.kind === 'static' ? undefined : config.volumes);
+/** Whether a VM of this release holds a volume. Two of them at once can be worse than none. */
+export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(mountsOf(d.source, releaseConfig(d, a)) ?? {}).length > 0;
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */

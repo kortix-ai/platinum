@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-switch",
+  "pr": 5221,
+  "commit": "426637609cd11f82c3e8c2ccfec24cec4c6f84e8",
+  "claim": "Once a constant is opened, an app's owner turns previews on and off through the API, or is told which of 8 reasons forbids it. Main ignores the field, and 0 previews are made.",
+  "metrics": [
+    {
+      "name": "previews there are after previews were turned on through the API and a pull request was opened",
+      "unit": "previews",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on main (fcfdb96ca) and on this commit (metric previews_made)"
+    },
+    {
+      "name": "previews left once they were turned off",
+      "unit": "previews",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, metric previews_left_once_off, of the 1 that was there"
+    },
+    {
+      "name": "cases in which an app cannot have previews: the answer says why, and nothing is written",
+      "unit": "cases",
+      "after": 17,
+      "n": 17,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/apps.previewSwitch.int.test.ts: an image, another git host, no connection, a token, another organization's connection, a removed one, too large, made too large by the same edit, a repository the App was not given, one of another installation, an App that is not told of pull requests, a permission that waits, a repository that is gone, and four ways in which GitHub does not say"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of main (fcfdb96ca): the PATCH answers 200 and ignores previews, and no preview is there 25 s after the pull request was opened, run 20261227T180717-cc8a53"
+    },
+    {
+      "id": "apps/api/src/api/apps.previewSwitch.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.previewSwitch.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main it does not load, as there is no apps/previewSwitch.ts; with one rule of the change broken at a time, 46 runs, 1 or more of its 6 tests fail in each"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "426637609cd11f82c3e8c2ccfec24cec4c6f84e8",
+      "result": "pass",
+      "detail": "apps.github_previews passed twice in a row on one database against a local control plane on Postgres with no real host, 55.3 s and 55.5 s (runs 20261227T180930-ced6a4 and 20261227T181027-ff78b5), with GitHub stood in for and the constant opened in the check's own copy: not_yet while it is closed, on, a preview for the pull request, off, the preview gone and the variables kept, on again.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "previews turned on for a repository on github.com itself",
+      "why": "nobody has installed the App yet; that comes before the constant is opened"
+    },
+    {
+      "what": "a preview that a real host runs",
+      "why": "nobody can turn previews on yet; a run on a real host comes before the constant is opened"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

@@ -1,9 +1,10 @@
 'use client';
 
-// The previews of an app's pull requests: what became of each, and beside them what one costs. The rules are in
+// The previews of an app's pull requests: what became of each, and beside them what one costs. The setup, at
+// #apps/<id>/previews/setup, takes the list's place while previews are off (previews-setup.tsx). The rules are in
 // lib/appPreviews.ts.
 
-import { useState, type CSSProperties } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowSquareOut, DotsThree, Gear, GitPullRequest, HourglassMedium, ListChecks, MoonStars, PauseCircle, Rocket, Trash, WarningCircle, X } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import { Button } from '@/components/ui/button';
@@ -11,17 +12,25 @@ import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
   PREVIEW_GROUPS, previewsBlocked, previewsMove, previewState, pullAbout, pullCost, pullNumber, pullTitle, repoOf, withPull,
-  type Blocked, type Previews, type PreviewState, type PullRequest,
+  type Blocked, type Previews, type PreviewsDraft, type PreviewState, type PullRequest,
 } from '@/lib/appPreviews';
 import { appsHref, canCancel, errText, isActive, shortSha, type App } from '@/lib/apps';
-import { Ago, Blank, cancelDeploy, go, LinkButton, LoadError, NewTab, StaleNote, StepIcon, TONE_CLASS, useApps, useLive, type Change } from './parts';
+import { Ago, Blank, cancelDeploy, go, LinkButton, LoadError, NewTab, StaleNote, StepIcon, TONE_CLASS, useApps, useDraft, useLive, type Change } from './parts';
+import { PreviewsSetup } from './previews-setup';
 import './previews.css';
+
+/** An app's previews, read while their tab is `open`, and the edits to their setup, which outlast a look at another tab. */
+export function usePreviews(id: string, open: boolean) {
+  const { api } = useApps();
+  const live = useLive<Previews | undefined>(`previews:${id}:${open}`, async () => (open ? api.get(`/v1/apps/${encodeURIComponent(id)}/previews`, { quiet: true }) : undefined),
+    (d) => (!open ? null : d && previewsMove(d) ? 2500 : 10_000));
+  return { ...live, form: useDraft<PreviewsDraft>(live.change) };
+}
 
 const newTab = (url: string) => () => { window.open(url, '_blank', 'noopener,noreferrer'); };
 
-export function PreviewsPage({ app }: { app: App }) {
-  const { api } = useApps();
-  const { data, error, reload, change } = useLive<Previews>(`previews:${app.id}`, () => api.get(`/v1/apps/${encodeURIComponent(app.id)}/previews`, { quiet: true }), (d) => (d && previewsMove(d) ? 2500 : 10_000));
+/** `domains`: how many of its own the app has. */
+export function PreviewsPage({ app, previews: { data, error, reload, change, form }, setup, domains }: { app: App; previews: ReturnType<typeof usePreviews>; setup: boolean; domains: number }) {
   if (!data) {
     if (!error) return <div className="ap-stack" role="status" aria-label="Loading"><Skeleton height={60} /><Skeleton height={240} /></div>;
     return error.body?.code === 'region_unsupported' ? <Blank icon={<GitPullRequest size={28} />} title="Previews are not available in this region yet" /> : <LoadError what="the previews" error={error} retry={reload} />;
@@ -30,23 +39,24 @@ export function PreviewsPage({ app }: { app: App }) {
   return (
     <>
       {error && <StaleNote error={error} retry={reload} />}
-      {data.enabled ? <List app={app} d={data} blocked={blocked} change={change} /> : blocked ? <BlockedNote of={blocked} /> : <Blank icon={<GitPullRequest size={28} />} title="Previews are off" />}
+      {data.enabled && !setup ? <List app={app} d={data} blocked={blocked} change={change} /> : <PreviewsSetup app={app} d={data} blocked={blocked} form={form} domains={domains} />}
     </>
   );
 }
 
-function BlockedNote({ of: { title, text, link } }: { of: Blocked }) {
+export function BlockedNote({ of: { title, text, link }, children }: { of: Blocked; children?: ReactNode }) {
   const away = !!link && !link.href.startsWith('#');
   return (
-    <Alert variant="warning" title={title}
-      actions={link && <LinkButton size="sm" href={link.href} {...(away ? { target: '_blank', rel: 'noopener noreferrer' } : {})}>{link.github ? <GithubMark size={14} /> : <Gear aria-hidden />}{link.label}{away && <NewTab />}</LinkButton>}>
-      {text}</Alert>
+    <Alert className="ap-pr-note" variant="warning" title={title} actions={<>
+      {link && <LinkButton size="sm" href={link.href} {...(away ? { target: '_blank', rel: 'noopener noreferrer' } : {})}>{link.github ? <GithubMark size={14} /> : <Gear aria-hidden />}{link.label}{away && <NewTab />}</LinkButton>}
+      {children}
+    </>}>{text}</Alert>
   );
 }
 
 /* ── the list ─────────────────────────────────────────────────────────────── */
 
-type ChangeAll = Change<Previews>;
+type ChangeAll = Change<Previews | undefined>;
 
 function List({ app, d, blocked, change }: { app: App; d: Previews; blocked: Blocked | null; change: ChangeAll }) {
   const { api, ui } = useApps();
@@ -65,7 +75,7 @@ function List({ app, d, blocked, change }: { app: App; d: Previews; blocked: Blo
       {blocked && <BlockedNote of={blocked} />}
       <aside className="ap-prs-side" aria-label="Cost of a preview">
         <Button disabled={!!blocked} onClick={ask}><Rocket aria-hidden />Deploy a pull request</Button>
-        <p className="ap-prs-cost"><span>Estimate per pull request</span><strong className="tabular-nums">{pullCost(d.estimate)}</strong></p>
+        <p className="ap-prs-cost"><span>Estimate per pull request</span><strong className="tabular-nums">{pullCost(d.estimate)}</strong><a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'previews', setup: true })}>Prices and setup</a></p>
       </aside>
       <div className="ap-stack ap-prs-list">
         {PREVIEW_GROUPS.map((group) => {

@@ -7,8 +7,8 @@
 // to be seen well once, or be on a release from after that (startedAt).
 //
 // OUR TROUBLE IS NOT THE APP'S. An app is down by its own wrong answer, by no
-// answer while its VM answers another way, or by the confirmed end of its VM
-// (tells). Anything else is unknown: a network or a host that is silent, a check
+// answer while its VM answers another way, or by the confirmed end of its VM,
+// which that of its host is too (tells). Anything else is unknown: a network or a host that is silent, a check
 // over a minute old. Such time does not count towards an alert, and ends none.
 // And when many apps of several organizations go down together it is taken for
 // ours: for half an hour nobody but whoever runs the platform is told
@@ -108,12 +108,13 @@ async function saveTurns(turns: Turn[]): Promise<void> {
 
 // ── the app is down ───────────────────────────────────────────────────────
 
-/** A VM that serves, with its state in the database. `silent`: its host has said nothing for so long that an end written here may be a guess (reconciler.ts demoteSilentHosts). */
-export type Served = { v: VmRow; state: string | null; silent: boolean };
+/** A VM that serves, with its state in the database. `silent`: its host has said nothing for so long that an end written here may be a guess (reconciler.ts demoteSilentHosts). `lost`: for longer still, and the platform has given it up. */
+export type Served = { v: VmRow; state: string | null; silent: boolean; lost?: boolean };
 
 /** What is known of one VM. Null: nothing. */
-function tells({ v, state, silent }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
+function tells({ v, state, silent, lost }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
   if (sleeps && v.health === 'sleeping') return 'asleep';
+  if (lost) return { down: (hasEnded(state) && v.detail) || 'the host of its VM is lost' };
   const fresh = !!v.checkedAt && now.getTime() - v.checkedAt.getTime() <= ALERTS.freshMs;
   if (hasEnded(state)) {
     // Of an app that sleeps, only the monitor can say whether a VM that is stopped is asleep. And one the monitor has
@@ -162,12 +163,12 @@ type Looked = Awaited<ReturnType<typeof lookAtApps>>[number];
 
 /** The VMs that serve, by app. */
 async function servedBy(of?: SQL): Promise<(a: Looked) => Served[]> {
-  const vms = new Map<string, Served[]>();
-  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostState: hosts.state }).from(appVms)
+  const vms = new Map<string, Served[]>(), { onLostHostSql } = await import('../reconciler');
+  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostState: hosts.state, lost: onLostHostSql(sql`${sandboxes.id}`) }).from(appVms)
     .leftJoin(appRuntime, eq(appRuntime.appId, appVms.appId)).leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).leftJoin(hosts, eq(hosts.id, sandboxes.hostId))
     .where(and(eq(appVms.state, 'serving'), of))) {
     const [v] = serving([withHealth(r.v, r.rt)]);
-    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt && r.state !== 'deleted' ? 'stopping' : r.state, silent: r.hostState === 'lost' }]);
+    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt && r.state !== 'deleted' ? 'stopping' : r.state, silent: r.hostState === 'lost', lost: r.lost }]);
   }
   return (a) => (vms.get(a.id) ?? []).filter((s) => s.v.deploymentId === a.release);
 }

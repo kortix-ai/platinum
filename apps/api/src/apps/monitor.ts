@@ -8,6 +8,7 @@
 //   the VM is stopped                                     → start it
 //   the VM no longer exists                               → boot the live release again;
 //                                                           of several, only that VM
+//   the platform gave up the VM's host                    → the same, unless it holds a volume
 //
 // An app that sleeps when idle (apps.sleep_after_minutes) is not down when its
 // VM is stopped: it is asleep, and stays so until a request wakes it. The
@@ -23,7 +24,7 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { SANDBOX_STATES } from '../sandboxState';
-import { RestoreRefused, asItIs, liveRelease, makeDue, mustNotRestore, rebuild, releaseConfig, wanted, type Tx } from './deploys';
+import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
@@ -192,6 +193,12 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     if (offPolicy(app, vm)) await setSleepPolicy(app, d, id);
   }
   if (isRestarting(rt.restart) && (await step(app, d, rt, vm, rows)).took) return;
+  // The platform takes it off that host, from its backup or as failed (reconciler.ts), once there is room: nothing to ask or to do here.
+  if (vm.state === 'running' && vm.hostLost) {
+    const now = clock();
+    await conclude(seen, { health: 'unhealthy', detail: HOST_LOST, checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null });
+    return;
+  }
   if (vm.state === 'running') {
     const cfg = releaseConfig(d, app);
     // It runs, so what was asked is done but for the answer. One still waiting for its turn is an app like any other meanwhile.
@@ -225,14 +232,15 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', d.seq);
     return;
   }
-  const now = clock();
-  if (MOVING.includes(vm.state)) {
+  const now = clock(), away = leftBehind(app, d, vm);
+  if (MOVING.includes(vm.state) && !away) {
     await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...notAsked(rt) });
     return;
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
-  // and the monitor must not. A cold restart's stop is not sleep.
-  if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart)) {
+  // and the monitor must not. A cold restart's stop is not sleep. Nor is it for one that no request can wake: its host
+  // is lost, and all there was of it.
+  if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart) && !(away && !await on.wakesElsewhere(id))) {
     // Written once as it falls asleep, not on every look at a sleeping app.
     if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null })) {
       platformLine(app, `${id}:${now.getTime()}`, { what: 'asleep', minutes: sleepMinutesOf(app) }, { vm: id, release: d.seq });
@@ -240,21 +248,34 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     return;
   }
   // Down.
-  const gone = !DOWN.includes(vm.state);
+  const gone = away || !DOWN.includes(vm.state);
+  // The release that brings its new VM is on its way, however long that waits for room: no recovery is spent meanwhile.
+  const coming = away && !rt.perVm ? await pendingRelease(app.id, db) : null;
   // Of several VMs one is made again for the release there is, never a new one (replace). An app with one:
   // nothing left to bring back: only a new deploy helps, so none of its recoveries is spent, and it says so.
-  const lost = gone && !rt.perVm && await mustNotRestore(d, app);
-  if (!await conclude(seen, { health: 'unhealthy', detail: lost ? new RestoreRefused().message : gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null })) return;
-  if (lost) return;
+  const lost = gone && !coming && !rt.perVm && await mustNotRestore(d, app);
+  const detail = lost ? new RestoreRefused().message : away ? `${HOST_LOST}${coming ? '; another VM is on its way' : ''}${coming?.errorMessage ? `, and waits: ${coming.errorMessage}` : ''}`
+    : gone ? 'the VM no longer exists' : `the VM is ${vm.state}`;
+  if (!await conclude(seen, { health: 'unhealthy', detail, checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null })) return;
+  if (lost || coming) return;
   const start = async () => {
-    const r = await (gone ? bootAgain : startLive)(app, d, rt);
+    const r = await (gone ? bootAgain(app, d, rt, away) : startLive(app, d, rt));
     if (r === NOT_OURS) return r;
     if (r && r.status >= 400) return refusal(r, d);
     if (!gone) await conclude(seen, { health: 'unknown', unhealthySince: null });
     return null;
   };
-  await recover(seen, now, start, gone ? 'boot' : 'start', gone ? 'gone' : 'down', d.seq);
+  await recover(seen, now, start, gone ? 'boot' : 'start', away ? 'host_lost' : gone ? 'gone' : 'down', d.seq);
 }
+
+const HOST_LOST = 'the host of its VM is lost';
+/**
+ * Whether this VM is down on a host that the platform has given up, or was told to stop there, which nothing will ever
+ * answer: the platform moves only what runs or starts (reconciler.ts). It is not started there again: another takes its
+ * place, and it is deleted, whether or not its host comes back. Not one that holds a volume: it may still run there and
+ * write, and a second one on its disk is worse than none.
+ */
+const leftBehind = (app: AppRow, d: DeploymentRow, vm: VmState): boolean => !!vm.hostLost && (DOWN.includes(vm.state) || vm.state === 'stopping') && !hasVolumes(d, app);
 
 /** What a VM's own route said no with, as it may be kept: it can hold one of the release's secrets. */
 const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusalText(r), d);
@@ -264,12 +285,13 @@ const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusa
  * with one VM is deployed again as it was. Of several, only this one is made
  * again, by the deploy worker, which deletes what is left of it: the others
  * serve on. At once: the wait before the next recovery is for the VM this makes.
+ * `away`: its host was lost, which says nothing about the app: the new one has every try a first one has.
  */
-export async function replace(app: AppRow, d: DeploymentRow, v: Vm): Promise<boolean> {
+export async function replace(app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<boolean> {
   if (!v.perVm) return !!await rebuild(app.id, d, null);
   const lost = await withVms(app.id, async (tx, a) => {
     if (a.stoppedAt || a.currentDeploymentId !== d.id) return false;
-    if (!await replaceVm(tx, v)) return false;
+    if (!await replaceVm(tx, v, away ? { restarts: 0 } : {})) return false;
     await repoint(tx, a);
     return true;
   });
@@ -277,8 +299,8 @@ export async function replace(app: AppRow, d: DeploymentRow, v: Vm): Promise<boo
   return !!lost;
 }
 /** As startLive, for a VM that is lost: a volume the release can no longer mount, or an image that went, is a refusal like any other. */
-const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult | null | typeof NOT_OURS> =>
-  replace(app, d, v).then((n) => (n ? null : NOT_OURS), (e) => {
+const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<LoopbackResult | null | typeof NOT_OURS> =>
+  replace(app, d, v, away).then((n) => (n ? null : NOT_OURS), (e) => {
     if (e instanceof AppVolumeRefusal) return { status: e.status, body: e.body, retryAfterS: null };
     if (e instanceof RestoreRefused) return { status: 409, body: { error: e.message }, retryAfterS: null };
     throw e;
@@ -313,7 +335,8 @@ async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmR
     await write(v, { detail: refusal(r, d), restart: null });
     return { took: true, refused: r };
   }
-  if (!DOWN.includes(vm.state)) return { took: false };
+  const away = leftBehind(app, d, vm);
+  if (!DOWN.includes(vm.state) && !away) return { took: false };
   // Down without its memory, a start is all that is left. Asleep with it, it is
   // woken first: a stop is what lets go of the memory and keeps the disk, and
   // only a running VM can be stopped.
@@ -321,9 +344,10 @@ async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmR
     if (v.perVm) await db.update(appVms).set({ restart: 'start' }).where(and(eq(appVms.id, v.id), eq(appVms.restart, 'cold')));
     else await db.update(appRuntime).set({ detail: RESTARTING }).where(and(eq(appRuntime.appId, v.appId), eq(appRuntime.detail, COLD_RESTART)));
   }
-  const r = await startLive(app, d, v);
+  const r = await (away ? bootAgain(app, d, v, true) : startLive(app, d, v));
   if (r === NOT_OURS) return { took: true };
-  if (!r || r.status < 400) { await write(v, { health: 'unknown', unhealthySince: null }); return { took: true }; }
+  // With another VM on its way there is nothing left to start: the next looks say what that one waits for.
+  if (!r || r.status < 400) { await write(v, { health: 'unknown', unhealthySince: null, ...(away ? { restart: null } : {}) }); return { took: true }; }
   // Nothing the app or its owner can change: asked again at the next look, however many it takes.
   return { took: r.status >= 500, refused: r };
 }
@@ -349,7 +373,7 @@ export async function carryOut(appId: string): Promise<LoopbackResult | null> {
     const v = (await look(app, at.id))?.v;
     if (!v) return { again: false };
     const vm = await on.vmState(v.sandboxId);
-    const settling = MOVING.includes(vm.state);
+    const settling = MOVING.includes(vm.state) && !leftBehind(app, d, vm);
     if (app.stoppedAt) {
       // Woken just before it was stopped: down as soon as it is up.
       if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, v.sandboxId);

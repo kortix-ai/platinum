@@ -117,7 +117,7 @@ async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
 /** Which variables of the app's own its previews are not given, by name. */
 const missing = (own: object, chosen: object = {}): string[] => Object.keys(own).filter((k) => !Object.hasOwn(chosen, k)).sort();
 
-const NOT_HERE = { error: 'pull request previews are not available in this region yet', code: 'region_unsupported' };
+export const NOT_HERE = { error: 'pull request previews are not available in this region yet', code: 'region_unsupported' };
 
 export async function appPreviews(c: any): Promise<Response> {
   const g = gate(c); if (g) return g;

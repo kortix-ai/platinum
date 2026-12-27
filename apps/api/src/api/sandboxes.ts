@@ -5379,7 +5379,10 @@ export async function revokeTokenVerdict(
 
 type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner;
   /** What says that this sandbox is a VM of an app (apps/charges.ts chargedTo; no request can set it). */
-  appMarks?: Record<string, string | number> };
+  appMarks?: Record<string, string | number>;
+  /** The id of the audit row that says there was no room for this sandbox: whoever asks again until there is gives the
+   *  same one each time, and it is written once (apps/platform.ts; no request can set it). */
+  noRoomAuditId?: string };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -16217,10 +16220,12 @@ async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any,
   // An org at its own pool cap is the limit working, not a platform fault: a
   // denial the admin Capacity page counts, never a page.
   const denied = action.endsWith('.pool_exceeded');
+  const once: string | undefined = action === 'sandbox.create.no_capacity' ? c.get('noRoomAuditId') : undefined;
   await writeAudit(c, action, {
+    id: once,
     resourceType: 'sandbox', resourceId,
     status: failed ? 'error' : denied ? 'denied' : 'ok',
     metadata,
-    sync: !BUFFERED_ACTIONS.has(action),
+    sync: !!once || !BUFFERED_ACTIONS.has(action),
   });
 }

@@ -4,7 +4,7 @@
 // release line, deployment rows, empty and error states).
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type ReactNode } from 'react';
-import { ArrowSquareOut, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretRight, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
 import { Button as BaseButton } from '@/components/base/button';
 import { GithubMark } from '@/components/github-mark';
 import { Badge } from '@/components/ui/feedback';
@@ -240,6 +240,15 @@ export function useConnectGithub(on = true) {
 /** A link that looks like a button. */
 export function LinkButton({ variant = 'secondary', size = 'md', children, ...rest }: { variant?: ButtonVariant; size?: 'sm' | 'md'; children: ReactNode } & AnchorHTMLAttributes<HTMLAnchorElement>) {
   return <BaseButton variant={variant} size={size} className="ui-btn" data-variant={variant} render={<a {...rest} />}>{children}</BaseButton>;
+}
+/** A group most people can leave alone: one line, opened when wanted. */
+export function More({ label, count, hint, children }: { label: string; count?: number; hint?: string; children: ReactNode }) {
+  return (
+    <details className="ap-more">
+      <summary><CaretRight size={12} weight="bold" aria-hidden />{label}{(!!count || hint) && <span className="ap-more-hint">{count || hint}</span>}</summary>
+      <div className="ap-more-body">{children}</div>
+    </details>
+  );
 }
 export const NewTab = () => <span className="sr-only"> (opens in a new tab)</span>;
 /** Copies a value, and names what it copied. */
