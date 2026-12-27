@@ -656,6 +656,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/traces/{trace}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTracesTrace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -968,6 +984,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1DeployPlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/gpu/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GpuCapacity"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2970,6 +3002,21 @@ export interface components {
             value: number | null;
             limit: number | null;
             detail: string | null;
+            /** @description What was told of it. */
+            notices: {
+                /** @enum {string} */
+                channel: "email";
+                /** @enum {string} */
+                of: "fired" | "resolved";
+                /** Format: date-time */
+                at: string;
+                /** @description How many it is for. */
+                to: number;
+                /** @description How many of them it was sent to. */
+                sent: number;
+                /** @description Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired. */
+                skipped: string | null;
+            }[];
         };
         /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
         RunnerSpec: {
@@ -3949,7 +3996,7 @@ export interface components {
             sandbox_id: string | null;
             /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
             event_type: string;
-            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            /** @description The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind. */
             size_class: string | null;
             /** @description Units of size_class. GiB-hours for `volume.storage`. */
             quantity: number;
@@ -4244,6 +4291,8 @@ export interface components {
             gpus?: number;
             /** @description The gpu_type it was created with, kept for every later start; null = any model, or no GPU. */
             gpuType?: string | null;
+            /** @description The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models. */
+            gpu_model?: string | null;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
@@ -4380,6 +4429,25 @@ export interface components {
             gpuAvailable?: boolean;
             /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
             api_url?: string;
+        };
+        /** @description GPUs a sandbox can be placed on in this region now. */
+        GpuCapacity: {
+            gpuTotal: number;
+            gpuAllocated: number;
+            gpuFree: number;
+            models: {
+                /** @description What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one. */
+                type: string;
+                total: number;
+                allocated: number;
+                free: number;
+                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max. */
+                price_usd_hour: number | null;
+                /** @description The lowest price of a board of this type. */
+                price_usd_hour_min: number;
+                /** @description The highest price of a board of this type. */
+                price_usd_hour_max: number;
+            }[];
         };
         TemplateInfo: {
             id: string;
@@ -8343,7 +8411,7 @@ export interface operations {
                             /** @description Steps of the whole trace that are here, itself included. */
                             spans: number;
                             vm: string;
-                            /** @description The release's number. */
+                            /** @description The release's number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before. */
                             release: number;
                             /** @description Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial. */
                             partial: boolean;
@@ -8377,6 +8445,112 @@ export interface operations {
                         routes: string[];
                         /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */
                         sends: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdTracesTrace: {
+        parameters: {
+            query?: {
+                span?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                trace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @description Said of all the trace, also where not all of it is in the answer: steps of it came and no request of it did. That is not over, or its VM ended first. */
+                        partial: boolean;
+                        /** @description Spans of the app were left out while this trace came in, as `sampled` or `capped` of the list says, and some can have been its own. */
+                        incomplete: boolean;
+                        /** @description There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace. */
+                        truncated: boolean;
+                        spans: {
+                            /** @description 16 hex digits. */
+                            id: string;
+                            /** @description The span that called it. Null when that one is not in this answer. */
+                            parent: string | null;
+                            name: string;
+                            /** @enum {string} */
+                            kind: "internal" | "server" | "client" | "producer" | "consumer";
+                            /** @description Milliseconds since 1970, with a fraction. */
+                            start_ms: number;
+                            ms: number;
+                            error: boolean;
+                            /** @description What the app said of the error. */
+                            message: string | null;
+                            attributes: {
+                                [key: string]: string;
+                            };
+                            events: {
+                                at_ms: number;
+                                name: string;
+                                attributes: {
+                                    [key: string]: string;
+                                };
+                            }[];
+                            /** @description A request the app served; the others are steps. */
+                            entry: boolean;
+                            vm: string;
+                            /** @description The release's number. */
+                            release: number;
+                        }[];
                     };
                 };
             };
@@ -9584,6 +9758,33 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GpuCapacity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GpuCapacity"];
+                };
             };
             /** @description Unauthorized */
             401: {

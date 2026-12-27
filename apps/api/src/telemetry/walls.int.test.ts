@@ -30,6 +30,7 @@ const ASK: Record<string, Record<string, Param>> = {
   usage_by_signal: range,
   traces_new: { ...all, with_open: 1 }, traces_slow: { ...all, at_took: 1e12 },
   traces_beside: { ...spans, ids: [TRACE], first: 1, join_s: 60 },
+  trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;

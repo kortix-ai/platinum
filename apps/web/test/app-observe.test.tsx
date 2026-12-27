@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { AT_ONCE, barSpan, countsPath, fmtBytes, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, searchPath, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
+import { AT_ONCE, axisTop, barSpan, countsPath, fmtBytes, fmtMs, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, ranDuring, rangeBackTo, readBack, readSaved, requestsPath, searchPath, visits, vmName, withAgain, withNewer, withOlder, withWaiting } from '../lib/appObserve';
 import type { App, AppTab } from '../lib/apps';
 import { held, mount, type Page } from './apps-rig';
 
@@ -22,17 +22,21 @@ const refused = (status: number, code = '', more = {}) => Object.assign(new Erro
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
 const at = (tab: AppTab) => <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>;
 /** Mounts it over `search`, which gets each search's parameters. Everything asked for is in `asked`. */
-async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); } } = {}) {
+async function observe(search: (q: URLSearchParams) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); }, requests = (_: URLSearchParams): any => { throw refused(501); }, metrics = (_: URLSearchParams): any => { throw refused(501); }, element = null as ReactNode } = {}) {
   const asked: string[] = [];
   const get = async (path: string) => {
     asked.push(path);
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
+    const deployment = u.pathname.match(/\/deployments\/(\w+)(\/logs)?$/);
+    if (deployment) return deployment[2] ? { text: 'built', cursor: 5, done: true } : app.deployments!.find((d) => d.id === deployment[1]);
     if (u.pathname.endsWith('/logs/search')) return search(u.searchParams);
     if (u.pathname.endsWith('/logs/summary')) return summary(u.searchParams);
+    if (u.pathname.endsWith('/requests')) return requests(u.searchParams);
+    if (u.pathname.endsWith('/metrics')) return metrics(u.searchParams);
     return u.pathname.endsWith('/logs') ? { logs: 'from inside the VM' } : [];
   };
-  await mount({ get }, at(tab), (p) => run({ ...p, asked }));
+  await mount({ get }, element ?? at(tab), (p) => run({ ...p, asked }));
 }
 const texts = (node: any) => [...node.querySelectorAll('.ob-text')].map((x: any) => x.textContent);
 const searches = (asked: string[]) => asked.filter((p) => p.includes('/logs/search')).map((p) => new URL(p, 'http://x').searchParams);
@@ -62,6 +66,8 @@ test('a page of lines: no colour codes, no repeats, and only what the API said',
 });
 
 test('names, sizes and times', () => {
+  const night = new Date(2026, 11, 26, 2, 13).getTime(), next = new Date(2026, 11, 27, 0, 1).getTime();
+  assert.deepEqual([fmtSpan([night, next], next), fmtSpan([next - 480_000, next], next), fmtSpan([night, night + 300_000], next)], ['Dec 26 02:13 to Dec 27 00:01', '23:53 to Dec 27 00:01', 'Dec 26 02:13 to 02:18']);
   assert.deepEqual([0, 999, 1234, 250_400, 3_412_000_000].map(fmtBytes), ['0 B', '999 B', '1.2 KB', '250 KB', '3.4 GB']);
   assert.equal(vmName(VM), 'AAAAA1');
   assert.deepEqual([rangeBackTo(NOW - 5 * 86_400_000, NOW), rangeBackTo(NOW - 1000, NOW), rangeBackTo(null, NOW)], ['7d', '1h', '30d']);
@@ -211,12 +217,6 @@ test('a search that is too broad says so and is not repeated by itself', async (
     assert.match(text(), /Pick a shorter time/); await wait(20);
     assert.deepEqual([polls.length, searches(asked).length], [0, 1]);
   });
-});
-
-test('a static site has nothing to search', async () => {
-  await observe(() => page([]), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Settings']); assert.deepEqual(searches(asked), []);
-  }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, deployments: [], vms: [] } });
 });
 
 test('two reads at once, and the others wait; one that is given up leaves its place', async () => {
@@ -447,6 +447,9 @@ test('a line read again after a day is there twice, each a row of its own; one r
   assert.deepEqual(newLines({ lines: [twice(0)] }, [...first.lines, logPage(page([twice(3 * DAY)])).lines[0]]), [], 'while it is followed the same id is the same line, whenever it was read');
   const late = logPage(page([twice(0)])).lines, old = withOlder(first, logPage(page([twice(3 * DAY)])));
   assert.deepEqual(withNewer({ ...old, lines: old.lines.slice(1) }, late).lines.map((l) => NOW - l.t), [0, 5000, 3 * DAY], 'one that waits is not the one of days ago that was read meanwhile');
+  const days = { ...old, lines: old.lines.slice(1) };
+  assert.equal(withAgain(days, [], logPage(page([twice(0)]))).fresh.length, 1, 'nor is one that a second look finds');
+  assert.equal(withAgain(first, [], logPage(page([twice(60_000), line(5)]))).fresh.length, 0);
   await observe(() => page([twice(1000), twice(DAY + 2000)]), async ({ node }) => {
     assert.equal(texts(node).length, 2);
     await act(async () => node.querySelectorAll('.ob-line button')[1].click()); assert.equal(node.querySelectorAll('.ob-detail').length, 1, 'only the one that was pressed opens');
@@ -664,4 +667,383 @@ test('counts that may be too low say so, quietly: the bars and the total stay', 
 
 test('without a count the lines are there all the same', async () => {
   await observe(() => page([line(1)]), async ({ node, text }) => { await wait(20); assert.deepEqual(texts(node), ['line 1']); assert.match(text(), /1 line/); assert.equal(node.querySelector('.ob-bars'), null); });
+});
+
+const step = (i: number, more: any = {}) => ({ t: iso(NOW - (4 - i) * 60_000), requests: 100, s2: 96, s3: 0, s4: 0, s5: 3, no_answer: 1, wakes: 0, p50_ms: 40, p95_ms: 200, p99_ms: 900, bytes_in: 1000, bytes_out: 50_000, ...more });
+const counted = (points: any[], more: any = {}) => ({ from: iso(NOW - 3_600_000), to: iso(NOW), step_s: 60, points, total: { requests: 300, errors: 12, p95_ms: 230 }, releases: [{ number: 47, id: 'dpl_2', at: iso(NOW - 1_800_000) }], capped: null, ...more });
+const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
+const captions = (node: any) => [...node.querySelectorAll('.ob-requests figcaption')].map((f: any) => f.textContent);
+
+test('visits: what failed is the app\'s 5xx and what its VM did not answer; no visit has no latency', () => {
+  const v = visits(counted([step(2, { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null }), step(1)], { capped: { since: iso(NOW - 9), until: iso(NOW - 5), requests: 7 } }));
+  assert.deepEqual(v.points.map((p) => [p.requests, p.errors, p.p95]), [[100, 4, 200], [0, 0, null]]);
+  assert.deepEqual([v.step, v.releases, v.capped], [60_000, [{ number: 47, t: NOW - 1_800_000 }], [{ since: NOW - 9, until: NOW - 5, requests: 7 }]]);
+  assert.deepEqual(visits(null), { from: 0, to: 0, step: 0, points: [], total: { requests: 0, errors: 0, p95: null }, releases: [], missing: [], unsure: null, capped: [] });
+  const lost = (step_s: number, requests = 100) => visits(counted([step(1), step(2, { requests }), step(3)], { step_s, missing: [{ since: step(2).t, until: step(3).t }] })).points.map((p) => p.short);
+  assert.deepEqual([lost(60), lost(21_600)], [[false, true, false], [false, false, false]], 'a minute is nothing in 6 hours');
+  assert.deepEqual(lost(21_600, 0), [false, true, false], 'but where none were counted it may have had them all');
+  assert.equal(requestsPath('app_1', '7d', VM), `/v1/apps/app_1/requests?range=7d&vm=${VM}`);
+  assert.deepEqual([[230, 100], [0, 100], [2900, 100], [1000, 10], [0.4, 5]].map(([v, least]) => axisTop(v, least)), [250, 100, 3000, 1000, 5]);
+  assert.deepEqual([38, 999.6, 2900, 12_400].map(fmtMs), ['38 ms', '1 s', '2.9 s', '12 s']);
+});
+
+test('the charts say what the range comes to, and at one moment what each of them was then', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    assert.deepEqual(captions(node), ['Latencyp95 230 msp50 p99 ', 'Requests300', 'Error rate4% 12 errors', 'Trafficout 200 KBin 4 KB']);
+    assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-mark')].map((m: any) => m.textContent), ['#47', '', '', ''], 'a release is on each, and named once');
+    const plot = node.querySelectorAll('.ap-plot')[1];
+    assert.deepEqual([...node.querySelectorAll('.ap-plot')].map((p: any) => p.getAttribute('aria-valuemax')), ['3', '2', '3', '2'], 'the minute that is still running is no drop');
+    await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' });
+    assert.match(captions(node)[0], /^Latencyp95 200 msp50 40 msp99 900 ms/); assert.match(captions(node)[1], /^Requests100 in 1 min, 2 woke the app/);
+    assert.equal(asked.filter((p) => p.includes('/requests')).join(), '/v1/apps/app_1/requests?range=1h');
+  }, { requests: () => counted([step(1), step(2, { wakes: 2 }), step(3), { ...step(4), requests: 1 }]) });
+});
+
+test('a drag over a chart, or Enter, picks the time of the log; the charts keep their range', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked, press }) => {
+    const plot = node.querySelector('.ap-plot');
+    plot.getBoundingClientRect = () => ({ left: 0, width: 600 });
+    await send(plot, 'pointerdown', { clientX: 300, pointerType: 'mouse' }); await send(plot, 'pointermove', { clientX: 303, pointerType: 'mouse' }); await send(plot, 'pointerup', { clientX: 303, pointerType: 'mouse' });
+    assert.equal(node.querySelector('.ap-picked'), null, 'a click picks nothing');
+    await send(plot, 'pointerdown', { clientX: 400, pointerType: 'mouse' }); await send(plot, 'pointermove', { clientX: 300, pointerType: 'mouse' }); await send(plot, 'pointerup', { clientX: 300, pointerType: 'mouse' });
+    const last = () => searches(asked).at(-1)!;
+    assert.deepEqual([last().get('since'), last().get('until')], [iso(NOW - 1_800_000), iso(NOW - 1_200_000)]);
+    assert.equal(node.querySelectorAll('.ap-picked').length, 4); assert.equal(asked.filter((p) => p.includes('/requests')).length, 1);
+    await press(/Clear the picked time/);
+    assert.equal(node.querySelector('.ap-picked'), null);
+    await send(plot, 'pointerdown', { clientX: 400, pointerType: 'touch' }); await send(plot, 'pointermove', { clientX: 300, pointerType: 'touch' }); await send(plot, 'pointerup', { clientX: 300, pointerType: 'touch' });
+    assert.equal(node.querySelector('.ap-picked'), null, 'a finger reads it');
+    await send(plot, 'keydown', { key: 'Home' }); await send(plot, 'keydown', { key: 'Enter' });
+    assert.deepEqual([last().get('since'), last().get('until')], [iso(NOW - 180_000), iso(NOW - 120_001)]);
+  }, { requests: () => counted([step(1), step(2), step(3)]) });
+});
+
+test('Enter on the last step picks that step to its end, and nothing of the one that is still counting', async () => {
+  const t = (ago: number) => ({ t: iso(NOW - ago * 1000) });
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    const pick = async (chart: number, key: string) => {
+      const plot = node.querySelectorAll('.ap-plot')[chart];
+      await send(plot, 'keydown', { key }); await send(plot, 'keydown', { key: 'Enter' }); const q = searches(asked).at(-1)!; return [q.get('since'), q.get('until')];
+    };
+    assert.deepEqual(await pick(1, 'End'), [iso(NOW - 80_000), iso(NOW - 20_001)], 'the requests, drawn without it');
+    assert.deepEqual(await pick(0, 'End'), [iso(NOW - 20_000), iso(NOW - 1)], 'the latency, drawn with it: up to now');
+    assert.deepEqual(await pick(1, 'Home'), [iso(NOW - 440_000), iso(NOW - 380_001)], 'nor what is missing after one');
+  }, { requests: () => counted([step(1, t(440)), step(2, t(140)), step(3, t(80)), step(4, t(20))]) });
+});
+
+test('the VM picked for the log is the charts\' too, and is let go from the top of the page', async () => {
+  await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, asked, press }) => {
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.equal(asked.filter((p) => p.includes('/requests')).at(-1), `/v1/apps/app_1/requests?range=1h&vm=${OLD}`);
+    await press(/Show every VM/); assert.equal(node.querySelector('.ob-chip'), null);
+  }, { requests: () => counted([step(1)]) });
+});
+
+test('only the logs: no chart is asked for, and the way back is there', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    assert.deepEqual([texts(node), node.querySelector('.ob-requests'), asked.some((p) => p.includes('/requests'))], [['line 1'], null, false]);
+    assert.equal(node.querySelector('[aria-label="Show the charts too"]').getAttribute('href'), '#apps/app_1/observability');
+  }, { tab: 'logs' });
+});
+
+test('a static site has its visitors, and no log', async () => {
+  await observe(() => assert.fail('it prints nothing'), async ({ node, asked }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Settings']);
+    assert.equal(captions(node).length, 4); assert.deepEqual(asked.filter((p) => /logs|requests|metrics/.test(p)), ['/v1/apps/app_1/requests?range=24h']);
+  }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App, requests: () => counted([step(1)]) });
+});
+
+test('no visits yet: empty charts and no error; what was not counted is said', async () => {
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual(captions(node).slice(0, 3), ['LatencyNo sample', 'Requests0', 'Error rateNo sample']); assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.getAttribute('aria-label')), ['Latency, last hour', 'Requests, last hour', 'Error rate, last hour', 'Traffic, last hour'], 'none has a peak'); },
+    { requests: () => counted([], { total: { requests: 0, errors: 0, p95_ms: null }, releases: [] }) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to \d\d:\d\d\./); },
+    { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 } }) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted since \d\d:\d\d\./); },
+    { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW + 3_600_000), requests: 1200 } }) });
+});
+
+test('a store that is down says so for the charts, and they come back by themselves; an API without them shows the log', async () => {
+  let down = true;
+  await observe(() => page([line(1)]), async ({ node, polls, text, press }) => {
+    assert.match(text(), /Requests are not available right now\. Trying again/); assert.deepEqual(texts(node), ['line 1'], 'the log goes on');
+    down = false; await press(/^Try again$/);
+    assert.equal(captions(node).length, 4);
+    down = true; await act(async () => polls.pop()!());
+    assert.equal(captions(node).length, 4, 'what is shown stays'); assert.match(text(), /Not available right now/);
+  }, { requests: () => { if (down) throw refused(503, '', { retryAfter: 20 }); return counted([step(1)]); } });
+  await observe(() => page([line(1)]), async ({ node, text }) => { assert.deepEqual([texts(node), node.querySelector('.ap-plot')], [['line 1'], null]); assert.doesNotMatch(text(), /not available/i); });
+});
+
+test('visits left out at several times are said together, with each time', async () => {
+  const of = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000), requests: 600 });
+  await observe(() => page([]), async ({ text }) => assert.match(text(), /1,800 requests were not counted from .+ to .+, from .+ to .+, since [^,]*\d\d:\d\d\./), { requests: () => counted([step(1)], { capped: [of(50, 40), of(30, 20), of(10, -600)] }) });
+  await observe(() => page([]), async ({ text }) => assert.doesNotMatch(text(), /not counted/), { requests: () => counted([step(1)], { capped: [] }) });
+});
+
+test('a time that was not counted breaks the line and is marked; it is no drop to zero', async () => {
+  const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 };
+  const lines = (node: any) => [...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => [...p.querySelector('g').querySelectorAll('path')].reduce((n: number, l: any) => n + l.getAttribute('d').match(/M/g).length, 0));
+  const points = [step(0), step(1), step(2, none), step(3), step(4)];
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual([lines(node), node.querySelector('.ap-missing')], [[2, 1, 2, 1], null], 'no visitors are a zero'); }, { requests: () => counted(points) });
+  await observe(() => page([]), async ({ node }) => {
+    assert.deepEqual([lines(node), node.querySelectorAll('.ap-missing').length], [[2, 2, 2, 2], 4]);
+    const plot = node.querySelectorAll('.ap-plot')[1];
+    await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' }); assert.match(captions(node)[1], /^RequestsNo sample/);
+  }, { requests: () => counted(points, { missing: [{ since: step(2).t, until: step(3).t }] }) });
+});
+
+test('6 hours with none counted and one minute lost are not known, and a range with nothing else says so; others beside them are drawn, and hatched', async () => {
+  const none = { requests: 0, s5: 0, no_answer: 0, p50_ms: null, p95_ms: null, p99_ms: null, bytes_in: 0, bytes_out: 0 }, H6 = 21_600_000;
+  const at6 = (i: number, more: any = {}) => step(4, { t: iso(NOW - (i + 1) * H6), ...more }), of = (points: any[], total: any = {}) => counted(points, { from: iso(NOW - 30 * 86_400_000), step_s: 21_600, missing: [{ since: iso(NOW - 2 * H6), until: iso(NOW - 2 * H6 + 60_000) }], total: { requests: 300, errors: 12, p95_ms: 230, ...total } });
+  const second = async (node: any) => { const plot = node.querySelectorAll('.ap-plot')[1]; await send(plot, 'keydown', { key: 'End' }); await send(plot, 'keydown', { key: 'ArrowLeft' }); return [captions(node)[1].replace(/[A-Z][a-z]{2} \d.*/, ''), node.querySelectorAll('.ap-missing').length]; };
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(await second(node), ['RequestsNo sample', 4]), { requests: () => of([at6(2), at6(1, none), at6(0)]) });
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(await second(node), ['Requests100 in 6 h', 4]), { requests: () => of([at6(2), at6(1), at6(0)]) });
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(captions(node), ['LatencyNo sample', 'RequestsNo sample', 'Error rateNo sample', 'TrafficNo sample']), { requests: () => of([at6(1, none)], { requests: 0, errors: 0, p95_ms: null }) });
+});
+
+test('another VM or range shows that it loads, never the numbers of the last one; what was left out is of the whole app', async () => {
+  const late = held(); let n = 0;
+  await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, text }) => {
+    assert.match(text(), /1,200 requests were not counted/);
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.deepEqual([captions(node), !!node.querySelector('[aria-label="Requests"][aria-busy]')], [[], true]);
+    await late.answer(counted([step(1)], { capped })); assert.match(text(), /1,200 requests of the whole app were not counted/);
+  }, { requests: () => (n++ ? late.promise : counted([step(1)], { capped })) });
+});
+const capped = { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 };
+
+test('visits that may be too few are said once on the page, and still drawn; the lines are asked for first, then the visits', async () => {
+  const low = { uncertain_before: iso(NOW - 1_200_000) };
+  await observe(() => page([line(1)]), async ({ node, text, asked }) => {
+    await wait(20); assert.deepEqual([text().match(/Counts before \d\d:\d\d may be too low/g)?.length, captions(node)[1], node.querySelectorAll('.ob-bars button').length], [1, 'Requests300', 48]);
+    assert.deepEqual(asked.flatMap((p) => p.match(/logs\/\w+|\/requests/) ?? []), ['logs/search', '/requests', 'logs/summary']);
+  }, { requests: () => counted([step(1), step(2)], low), summary: () => ({ ...summary, ...low }) });
+});
+
+test('over 30 days the moment read out has its day, the last one too', async () => {
+  await observe(() => page([]), async ({ node }) => {
+    await send(node.querySelectorAll('.ap-plot')[1], 'keydown', { key: 'End' });
+    assert.match(node.querySelector('.ap-chart-t').textContent, /^[A-Z][a-z]{2} \d+ \d\d:\d\d$/);
+  }, { requests: () => counted([step(1), step(2)], { from: iso(NOW - 30 * 86_400_000) }) });
+});
+
+test('a static site says when its visitors cannot be read, and asks again', async () => {
+  const site = { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App; let old = true;
+  await observe(() => assert.fail('it prints nothing'), async ({ node, text, polls }) => {
+    assert.match(text(), /Requests are not available right now\. Trying again/);
+    old = false; await act(async () => polls.pop()!()); assert.equal(captions(node).length, 4);
+  }, { app: site, requests: () => { if (old) throw refused(404, 'not_found'); return counted([step(1)]); } });
+});
+
+const FROM = NOW - 3 * 86_400_000;
+const NEXT = { id: 'dpl_2', seq: 2, status: 'live', started_at: iso(NOW - 86_400_000), finished_at: iso(NOW - 86_340_000), createdAt: iso(NOW - 86_400_000) };
+const GONE = { id: 'dpl_1', seq: 1, status: 'superseded', templateId: 't', can_rollback: true, started_at: iso(FROM), finished_at: iso(FROM + 60_000), createdAt: iso(FROM), steps: ['build', 'boot', 'health', 'switch'].map((name) => ({ name, status: 'done', started_at: iso(FROM), finished_at: iso(FROM + 1000) })) } as any;
+const release = (d: any, more: any = {}) => ({ app: { ...APP, deployments: [NEXT, d].filter((x, i, all) => all.findIndex((y) => y.id === x.id) === i), ...more } as App, element: <Saved><AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} /></Saved> });
+const choose = (node: any, label: string) => act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === label).click());
+
+test('a release that is gone ran from its start until a while after the next took its place; the live one still runs', () => {
+  assert.deepEqual(ranDuring({ deployments: [NEXT, GONE] }, GONE), [FROM, NOW - 86_340_000 + 600_000]);
+  assert.equal(ranDuring({ deployments: [NEXT, GONE] }, NEXT), null);
+  const [a, b] = ranDuring({ deployments: [NEXT, GONE] }, { ...GONE, started_at: iso(NOW - 60 * 86_400_000) })!; assert.equal(b - a, 30 * 86_400_000, 'the API takes no longer question');
+  assert.deepEqual(ranDuring({ deployments: [NEXT, GONE] }, { ...NEXT, status: 'failed' }), [NOW - 86_400_000, NOW - 86_340_000 + 600_000]);
+});
+
+test('what a release printed is on its page: its own lines, of its own time, whatever else is looked for', async () => {
+  await observe(() => page([line(1, { vm: OLD, release: 1, text: 'first release' })]), async ({ node, asked, press, type, settle }) => {
+    assert.deepEqual(searches(asked), [], 'not before it is wanted');
+    await choose(node, 'Runtime log');
+    const last = () => Object.fromEntries(searches(asked).at(-1)!), its = { since: iso(FROM), until: iso(NOW - 86_340_000 + 600_000), release: '1', limit: '200' };
+    assert.deepEqual([texts(node), last()], [['first release'], its]);
+    assert.deepEqual([...node.querySelectorAll('.ob-vm option')].map((o: any) => o.textContent), ['All VMs', 'AAAAB2 (#1)'], 'and no VM of another');
+    await type('Search logs', 'nope'); await wait(350); await settle();
+    assert.deepEqual(last(), { ...its, q: 'nope' });
+    await press(/Clear search/); assert.deepEqual(last(), its);
+    await act(async () => node.querySelector('.ob-line').click()); await press(/30 seconds around it/);
+    assert.deepEqual([last().release, last().vm], ['1', OLD]);
+    await press(/Clear the picked time/); assert.equal(last().since, its.since);
+    await choose(node, 'Build log'); assert.equal(node.querySelector('.ob-box'), null);
+  }, release(GONE));
+});
+
+test('a release with nothing kept says so; the live one can be followed; one that never started, a static site and an API without a store have the build log only', async () => {
+  await observe(() => page([]), async ({ node, text }) => { await choose(node, 'Runtime log'); assert.match(text(), /Nothing is kept that this release printed\./); }, release(GONE));
+  await observe(() => page([line(1)], { tail: 't' }), async ({ node, button }) => { await choose(node, 'Runtime log'); assert.ok(button(/^Live$/)); }, release(NEXT));
+  for (const it of [release({ ...GONE, status: 'failed', steps: [{ name: 'build', status: 'failed' }] }), release({ ...GONE, source: { kind: 'static', bundle_s3_key: 'x' } }), { ...release(GONE), element: <AppPage route={{ page: 'deployment', id: 'app_1', deployment: 'dpl_1' }} /> }])
+    await observe(() => page([]), async ({ node }) => { assert.equal(node.querySelector('[role=radio]'), null); assert.ok(node.querySelector('.ap-log')); }, it);
+});
+
+test('a followed release that ends leaves Live, says so, and its last lines are still read until its time is over', async () => {
+  // It was replaced 9 min 30 s ago: there are 30 s left in which it may still print.
+  let last = false; const ended = Date.now() - 570_000;
+  const search = (q: URLSearchParams) => (q.get('tail') ? { lines: [], tail: 'b' } : page([...(last ? [line(1, { release: 1, text: 'bye' })] : []), line(5, { release: 1, text: 'hello' })], { tail: q.get('until') ? null : 'a' }));
+  const runs = release({ ...GONE, status: 'live', finished_at: iso(FROM + 60_000) }, { deployments: [{ ...GONE, status: 'live' }] });
+  await observe(search, async ({ node, text, press, button, polls, asked }) => {
+    await choose(node, 'Runtime log'); await press(/^Live$/); assert.ok(button(/^Pause$/));
+    runs.app.deployments = [{ ...NEXT, finished_at: iso(ended) } as any, GONE];
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    assert.match(text(), /This release has ended\. Its last lines may still come in\./); assert.ok(![...node.querySelectorAll('button')].some((b: any) => /^(Live|Pause)$/.test(b.textContent)));
+    assert.deepEqual(texts(node), ['hello']); assert.equal(searches(asked).at(-1)!.get('until'), iso(ended + 600_000));
+    last = true; const was = searches(asked).length, due = polls.splice(0);
+    for (const p of due) await act(async () => p());
+    assert.deepEqual([texts(node), searches(asked).length], [['bye', 'hello'], was + 1]);
+  }, runs);
+});
+
+test('the first a release that has ended prints is more than one answer holds: all of it can be read', async () => {
+  const burst = Array.from({ length: 300 }, (_, i) => line(i + 1, { release: 1, text: `bye ${i + 1}` })), ended = Date.now() - 570_000;
+  let last = false;
+  const search = (q: URLSearchParams) => (q.get('cursor') ? page(burst.slice(200)) : last ? page(burst.slice(0, 200), { older: 'rest' }) : page([]));
+  await observe(search, async ({ node, text, press, polls, asked }) => {
+    await choose(node, 'Runtime log'); assert.match(text(), /Nothing is kept/); assert.match(text(), /has ended/);
+    last = true; for (const p of polls.splice(0)) await act(async () => p());
+    assert.equal(texts(node).length, 200); assert.doesNotMatch(text(), /skipped/);
+    await press(/^(Show earlier|Search before)/); assert.equal(searches(asked).at(-1)!.get('cursor'), 'rest');
+    assert.deepEqual([texts(node).length, texts(node)[299]], [300, 'bye 300']);
+  }, release(GONE, { deployments: [{ ...NEXT, finished_at: iso(ended) }, GONE] }));
+});
+
+/** An API that has these lines, and gives `size` of them at once at most, with where to go on. */
+const keeps = (all: any[], size: number) => (q: URLSearchParams) => {
+  const order = (a: any, b: any) => (a.t < b.t ? 1 : a.t > b.t ? -1 : a.id < b.id ? 1 : -1);
+  const [since, until, after] = q.get('cursor') ? JSON.parse(q.get('cursor')!) : [q.get('since'), q.get('until'), null];
+  const left = all.filter((l) => l.t >= since && l.t <= until && (!after || order(l, after) > 0)).sort(order), lines = left.slice(0, Math.min(size, Number(q.get('limit')))), last = lines.at(-1);
+  const more = left.length > lines.length;
+  return page(lines, { older: more ? JSON.stringify([since, until, { t: last.t, id: last.id }]) : null, searched_to: more ? last.t : since });
+};
+/** A release that has ended and still prints. Each step is what comes in before its log is read again; then every line
+ *  there is has to be on the page, or behind the button that reads further back. */
+async function endsWith(size: number, first: any[], steps: Array<{ comes: any[]; /** reads further back first */ back?: boolean; /** has a line open meanwhile */ open?: boolean }>, what = '') {
+  const all = [...first], ended = Date.now() - 570_000;
+  await observe(keeps(all, size), async ({ node, polls }) => {
+    const back = () => [...node.querySelectorAll('button')].find((b: any) => /^(Show earlier|Search before|Keep searching)/.test(b.textContent)) as any, press = (b: any) => act(async () => { b?.click(); await new Promise((r) => setTimeout(r, 0)); });
+    const shut = () => press(node.querySelector('.ob-line button[aria-expanded=true]'));
+    await choose(node, 'Runtime log');
+    for (const step of steps) {
+      if (step.back) await press(back());
+      if (step.open) await press(node.querySelector('.ob-line button'));
+      all.push(...step.comes); for (const p of polls.splice(0)) await act(async () => p()); await wait(1);
+    }
+    await shut();
+    for (let i = 0; back() && i < 200; i++) { const n = texts(node).length; await press(back()); assert.ok(!back() || texts(node).length > n, `${what}: it was pressed for nothing`); }
+    assert.deepEqual([...new Set<string>(texts(node))].sort(), all.map((l) => l.text).sort(), what); assert.equal(texts(node).length, all.length, `${what}: each once`);
+  }, release(GONE, { deployments: [{ ...NEXT, finished_at: iso(ended) }, GONE] }));
+}
+const printed = (from: number, n: number, more: any = {}) => Array.from({ length: n }, (_, i) => line(from + i, { release: 1, ...more }));
+
+test('one line is shown and more earlier ones come late than one answer holds: all of them can be read', () => endsWith(200, printed(1, 1), [{ comes: printed(2, 300) }]));
+
+test('after any refresh, every line the API has can be reached', LONG, async () => {
+  await endsWith(10, printed(100, 35), [{ comes: printed(300, 1), back: true }, { comes: printed(120.5, 1), back: true }], 'late ones far down');
+  await endsWith(10, printed(100, 25), [{ comes: printed(1, 25) }], 'a burst of new ones');
+  await endsWith(10, printed(100, 5), [{ comes: printed(100.5, 25) }], 'a burst between those shown');
+  await endsWith(10, printed(100, 5), [{ comes: printed(90, 2), open: true }, { comes: printed(200, 40) }], 'while a line is open');
+  await endsWith(10, [], [{ comes: [] }, { comes: Array.from({ length: 30 }, (_, i) => line(5, { id: `same${i + 10}`, text: `same ${i}`, release: 1 })) }], 'all at one time');
+  let seed = 7;
+  const any = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  for (let run = 0, id = 1000; run < 30; run++) {
+    const some = () => printed(0, any(3) ? any(6) : any(40)).map((l) => ({ ...l, id: `r${++id}`, text: `line ${id}`, t: iso(NOW - any(400) * 1000) }));
+    await endsWith(10, some(), Array.from({ length: 1 + any(4) }, () => ({ comes: some(), back: !any(2), open: !any(3) })), `run ${run}`);
+  }
+});
+
+test('a release\'s empty search offers no wider one, for it went over all its time; a time picked in it does', async () => {
+  await observe((q) => page(q.get('q') ? [] : [line(1, { vm: OLD, release: 1 })]), async ({ node, text, press, type }) => {
+    await choose(node, 'Runtime log'); await type('Search logs', 'nope'); await wait(350);
+    assert.match(text(), /No lines match/); assert.doesNotMatch(text(), /Search everything kept/);
+    await press(/Clear search/); await act(async () => node.querySelector('.ob-line').click()); await press(/30 seconds around it/);
+    await type('Search logs', 'nope'); await wait(350); assert.match(text(), /Search everything kept/);
+    await press(/Search everything kept/); assert.equal(node.querySelector('.ob-chip'), null);
+  }, release(GONE));
+});
+
+const sample = (i: number, more: any = {}) => ({ t: iso(NOW - i * 60_000), cpu_pct: 20 + i, mem_mb: 512, mem_limit_mb: 2048, vms: 2, disk_used_mb: 3072, disk_limit_mb: 10_240, ...more });
+const used = (points: any[], more: any = {}) => ({ points, mem_limit_mb: 2048, step_s: 60, ...more });
+const resources = (node: any) => [...node.querySelectorAll('.ob-usage figcaption')].map((f: any) => f.textContent);
+
+test('Enter on a sample picks its own time, not all the time until the app was up again', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked }) => {
+    const plot = node.querySelector('.ob-usage .ap-plot'); await send(plot, 'keydown', { key: 'Home' }); await send(plot, 'keydown', { key: 'Enter' });
+    const q = searches(asked).at(-1)!; assert.deepEqual([q.get('since'), q.get('until')], [iso(NOW - 40 * 60_000), iso(NOW - 39 * 60_000 - 1)]);
+  }, { metrics: () => used([sample(40), sample(2), sample(1)]) });
+});
+
+test('CPU, memory and disk over the page\'s range, read at the moment the other charts are; Overview has them no more', async () => {
+  await observe(() => page([line(1)]), async ({ node, asked, press, show }) => {
+    assert.deepEqual(resources(node), ['CPU21%Now', 'Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+    await send(node.querySelectorAll('.ob-requests .ap-plot')[1], 'keydown', { key: 'Home' });
+    assert.match(resources(node)[0], /^CPU23%\d\d:\d\d$/);
+    assert.equal(node.querySelectorAll('.ob-usage .ap-mark').length, 3, 'a release is on these too');
+    await act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === '30d').click());
+    assert.ok(asked.includes('/v1/apps/app_1/metrics?range=30d'));
+    const before = asked.length;
+    await show(at('overview'));
+    assert.equal(asked.slice(before).some((p) => p.includes('/metrics')), false); assert.equal(node.querySelector('.ap-chart'), null);
+  }, { requests: () => counted([step(1), step(2), step(3)]), metrics: () => used([sample(3), sample(2), sample(1)]) });
+});
+
+test('the last sample of an app that sleeps is not of now; one with nothing in the range says so; an API that gives no disk has two charts', async () => {
+  await observe(() => page([]), async ({ node }) => { assert.match(resources(node).join('|'), /^CPU50%Last at .*\d\d:\d\d\|Memory512 MiB of 2 GiBLast at .*\d\d:\d\d\|Disk3 GiB of 10 GiBLast at .*\d\d:\d\d$/); }, { metrics: () => used([sample(32), sample(31), sample(30)]) });
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /No samples in this time\./); }, { metrics: () => used([]) });
+  await observe(() => page([]), async ({ node }) => { assert.equal(resources(node).length, 2); }, { metrics: () => used([sample(2, { disk_used_mb: undefined }), sample(1, { disk_limit_mb: undefined })]) });
+});
+
+test('a gap and what is of now go by the step the API gives; one sample alone is drawn', async () => {
+  const drawn = (node: any) => [...node.querySelector('.ob-usage .ap-plot').querySelectorAll('path')].map((p: any) => [p.getAttribute('class'), p.getAttribute('d').match(/M/g).length]);
+  // Two runs an hour and a half apart, and one sample between them.
+  const runs = [92, 91, 90, 45, 2, 1, 0].map((i) => sample(i * 5));
+  await observe(() => page([]), async ({ node }) => { assert.deepEqual([drawn(node), /Now/.test(resources(node)[0])], [[[null, 2], ['ap-lone', 1]], true]); }, { metrics: () => used(runs, { step_s: 300 }) });
+  // The same samples four minutes old: of now where one comes every five, and not where one comes every minute.
+  for (const [step_s, now] of [[300, true], [60, false]] as const) await observe(() => page([]), async ({ node }) => { assert.deepEqual([drawn(node), /Now/.test(resources(node)[0])], [[['ap-lone', 1]], now]); }, { metrics: () => used([sample(4)], { step_s }) });
+});
+
+test('while the API does not answer, what was read ages: "Now" becomes the time of the last sample, and the chart stays where it was', async () => {
+  const real = Date.now;
+  let down = false;
+  try {
+    await observe(() => page([]), async ({ node, polls, text }) => {
+      const axis = () => node.querySelector('.ob-usage .ap-axis').textContent, was = axis();
+      assert.match(resources(node)[0], /Now$/);
+      down = true; Date.now = () => real() + 20 * 60_000;
+      await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
+      assert.match(resources(node).join('|'), /^CPU21%Last at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d\|.*GiBLast at .*\d\d:\d\d$/); assert.equal(axis(), was); assert.match(text(), /Not available right now/);
+    }, { metrics: () => { if (down) throw refused(503); return used([sample(3), sample(2), sample(1)]); } });
+  } finally { Date.now = real; }
+});
+
+test('a disk that could not be read is asked for again soon, and only then the page says so; what was read before stays', LONG, async () => {
+  const bare = { disk_used_mb: null, disk_limit_mb: null }, off = { disk_unavailable: true };
+  let n = 0;
+  await observe(() => page([]), async ({ node, text, polls }) => {
+    await act(async () => { polls.splice(0).forEach((f) => f()); await new Promise((r) => setTimeout(r, 20)); });
+    assert.equal(n, 2); assert.doesNotMatch(text(), /Disk could not/);
+    await wait(3100); assert.equal(n, 3); assert.match(text(), /Disk could not be read right now/);
+    assert.deepEqual(resources(node).slice(1), ['Memory512 MiB of 2 GiBNow', 'Disk3 GiB of 10 GiBNow']);
+  }, { metrics: () => (n++ ? used([sample(2, bare), sample(1, bare), sample(0, bare)], off) : used([sample(2), sample(1)])) });
+  n = 0;
+  await observe(() => page([]), async ({ node, text }) => {
+    assert.equal(resources(node).length, 2);
+    await wait(3100); assert.equal(resources(node).length, 3); assert.doesNotMatch(text(), /Disk could not/);
+  }, { metrics: () => (n++ ? used([sample(1)]) : used([sample(1, bare)], off)) });
+  // The newest sample is there before how full the disks are.
+  await observe(() => page([]), async ({ node }) => assert.deepEqual(resources(node).slice(2), ['Disk3 GiB of 10 GiBNow']), { metrics: () => used([sample(2), sample(1), sample(0, bare)]) });
+});
+
+test('an API that knows two ranges is not read as if it had the others', async () => {
+  await observe(() => page([]), async ({ node }) => {
+    assert.equal(resources(node).length, 3);
+    await act(async () => [...node.querySelectorAll('[role=radio]')].find((r: any) => r.textContent === '7d').click());
+    assert.equal(node.querySelector('.ob-usage'), null);
+  }, { metrics: () => used([sample(2), sample(1)], { step_s: undefined }) });
+});
+
+test('a store that is down leaves CPU and memory of the last hour; of one VM they are shown only by an API that can', async () => {
+  await observe(() => { throw refused(503); }, async ({ node, text }) => { assert.equal(resources(node).length, 3); assert.match(text(), /Requests are not available right now/); },
+    { requests: () => { throw refused(503); }, metrics: () => used([sample(2), sample(1)]) });
+  for (const [knows, charts] of [[true, 3], [false, 0]] as const) await observe(() => page([line(1), line(2, { vm: OLD, release: 1 })]), async ({ node, asked }) => {
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    assert.ok(asked.includes(`/v1/apps/app_1/metrics?range=1h&vm=${OLD}`)); assert.equal(resources(node).length, charts);
+  }, { metrics: () => used([sample(2), sample(1)], knows ? {} : { step_s: undefined }) });
 });

@@ -56,17 +56,18 @@
 //       cache entries and policy, images). The shared actions cache's objects
 //       expire on the cache nodes' 7-day default retention once the org's
 //       policy row is gone (apps/runner-cache replicate.ts sweep).
-//     app_deployments (their env snapshots), then the files of static sites:
+//     app_vms and app_runtime (the apps' VMs and health) once every sandbox is
+//       ended, app_deployments (their env snapshots), then the files of static sites:
 //       every object under <prefix>/static-sites/<installation>/ of the org's
 //       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files), and the
 //       app_sites rows
 //       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state);
-//       orphan_backups of the org (the objects, then
+//       git_connections; orphan_backups of the org (the objects, then
 //       the rows)
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
 //     deliveries, org_secrets and every version, chatgpt_logins, oidc_trusts, apps,
-//     git_connections, browser_profiles (and their archive objects, through
+//     browser_profiles (and their archive objects, through
 //     browsers/profiles.ts deleteProfile; an archive in a bucket this region
 //     holds no credentials for stays, unreadable, its sealed data key deleted
 //     with the row), browser_credentials, app_pull_requests,
@@ -359,6 +360,7 @@ export const REGIONAL_KINDS: Kind[] = [
   { kind: 'app_sites', count: byOrg('app_sites') },
   { kind: 'app_alert_events', count: byOrg('app_alert_events') },
   { kind: 'app_alert_state', count: byOrg('app_alert_state') },
+  { kind: 'git_connections', count: byOrg('git_connections') },
   { kind: 'orphan_backups', count: byOrg('orphan_backups') },
 ];
 
@@ -371,6 +373,11 @@ const RUNNER_TABLES = [
   'runner_cache_repo_stats', 'runner_cache_policies', 'runner_images',
 ] as const;
 for (const t of RUNNER_TABLES) REGIONAL_KINDS.push({ kind: t, count: byOrg(t) });
+
+/** What names an app and not its org: found through the org's apps, and through its releases once the home region has deleted those. */
+const APP_TABLES = ['app_vms', 'app_runtime'] as const;
+const appsOf = (org: string) => sql`(SELECT id FROM apps WHERE org_id = ${org} UNION SELECT app_id FROM app_deployments WHERE org_id = ${org})`;
+for (const t of APP_TABLES) REGIONAL_KINDS.push({ kind: t, count: (o) => sql`(SELECT count(*) FROM ${sql.raw(t)} WHERE app_id IN ${appsOf(o)})` });
 
 const tenantMetadataSql = (col: SQL) => sql`(jsonb_typeof(${col}) = 'object' AND EXISTS (
   SELECT 1 FROM jsonb_object_keys(${col}) k(key) WHERE k.key <> ALL(${`{${PLATFORM_METADATA_KEYS.join(',')}}`}::text[])))`;
@@ -389,7 +396,6 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'oidc_trusts', count: byOrg('oidc_trusts') },
   { kind: 'apps', count: byOrg('apps') },
   { kind: 'app_pull_requests', count: byOrg('app_pull_requests') },
-  { kind: 'git_connections', count: byOrg('git_connections') },
   { kind: 'browser_profiles', count: byOrg('browser_profiles') },
   { kind: 'browser_credentials', count: byOrg('browser_credentials') },
   { kind: 'browser_signing_keys', count: byOrg('browser_signing_keys') },
@@ -947,13 +953,33 @@ async function eraseTemplateCopies(ctx: Ctx): Promise<void> {
   if (left) bump(ctx.blocked, 'template_copies_left', left);
 }
 
+/** Whether every sandbox of the org is ended (step 1 ends a batch a pass). An app's rows wait for it: they say which are its VMs. */
+async function sandboxesEnded(ctx: Ctx): Promise<boolean> {
+  const [live] = await db.execute(sql`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ctx.orgId} AND deleted_at IS NULL`);
+  if (Number(live?.n)) ctx.blocked.apps_wait_for_sandboxes = Number(live.n);
+  return !Number(live?.n);
+}
+
+/** The releases last: where the app is a copy, its delete takes nothing along, and they still say whose the other rows are. */
+async function eraseAppRows(ctx: Ctx): Promise<void> {
+  if (!await sandboxesEnded(ctx)) return;
+  for (const t of APP_TABLES) {
+    const r = await db.execute(sql`DELETE FROM ${sql.raw(t)} WHERE ctid IN (
+      SELECT ctid FROM ${sql.raw(t)} WHERE app_id IN ${appsOf(ctx.orgId)} LIMIT ${ROW_BATCH}) RETURNING 1`);
+    bump(ctx.erased, t, r.length);
+    if (r.length >= ROW_BATCH) return;   // more next pass
+  }
+  await deleteRows(db, ctx, 'app_deployments');
+}
+
 // 7. The rest of this region's rows. Runner rows wait for the sandboxes: a
 //    runner VM is a sandbox, and its row is how the controller finds it.
 async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   await guard(ctx);
-  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'app_alert_events', 'app_alert_state', 'volume_cache_entries']) {
+  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_alert_events', 'app_alert_state', 'git_connections', 'volume_cache_entries']) {
     await deleteRows(db, ctx, t);
   }
+  await eraseAppRows(ctx);
   // Static sites once no release serves one: the objects, then the rows that say there are some.
   const [serving] = await db.execute(sql`SELECT count(*)::int AS n FROM app_deployments WHERE org_id = ${ctx.orgId}`);
   const own = ctx.store?.own;
@@ -1015,9 +1041,8 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
   }
   try { await deleteRows(g, ctx, 'org_secrets'); }       // versions cascade
   catch (e: any) { bump(ctx.blocked, 'secrets_bound', 1); console.warn(`[org-erasure] ${ctx.orgId}: secrets still bound: ${e?.message ?? e}`); }
-  // apps (their deployments, regional, went in eraseRegionalRows of this same pass).
-  try { await deleteRows(g, ctx, 'apps'); } catch (e: any) { bump(ctx.blocked, 'apps_held', 1); console.warn(`[org-erasure] ${ctx.orgId}: apps held: ${e?.message ?? e}`); }
-  await deleteRows(g, ctx, 'git_connections');
+  // apps (their deployments, regional, went in eraseRegionalRows of this same pass). Here the delete takes app_vms along.
+  if (await sandboxesEnded(ctx)) try { await deleteRows(g, ctx, 'apps'); } catch (e: any) { bump(ctx.blocked, 'apps_held', 1); console.warn(`[org-erasure] ${ctx.orgId}: apps held: ${e?.message ?? e}`); }
 
   // Browser profiles through their own delete: archive objects first, then the row.
   const profiles = await g.execute(sql`SELECT id FROM browser_profiles WHERE org_id = ${ctx.orgId} LIMIT ${SANDBOX_BATCH}`) as any[];

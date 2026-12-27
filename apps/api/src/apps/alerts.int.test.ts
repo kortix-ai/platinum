@@ -20,16 +20,13 @@ beforeAll(async () => {
   if (!DB_READY) return;
   const { TUNING } = await import('./worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
-  await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
-  await alerts.alertsPass(); // every app of these tests is made after the first look
 });
-// Each test starts at its own `now`: the last round of the one before it was in its future.
-const forget = () => pg`DELETE FROM region_state WHERE key = 'app_alerts:app_down:round'`;
 /** Whether the agent in every VM answers: the rig has none. */
 let agents = true;
 const stand = (p: Parameters<typeof monitor.__setMonitorPlatformForTests>[0] = {}) => monitor.__setMonitorPlatformForTests({ vmAnswers: async () => agents, ...p });
-beforeEach(() => { agents = true; stand(); });
-afterEach(async () => { rig.answers.clear(); monitor.__setMonitorPlatformForTests(null); if (DB_READY) await forget(); });
+/** The region's first look is now: every app a test makes comes after it. */
+beforeEach(async () => { agents = true; stand(); if (DB_READY) { await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; await alerts.alertsPass(); } });
+afterEach(() => { rig.answers.clear(); monitor.__setMonitorPlatformForTests(null); });
 afterAll(async () => { if (DB_READY) { await rig.down(); await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; } await pg.end(); });
 
 const live = async (release: string, extra = {}) => { const a = await rig.create('web:1', release, extra); const d = await rig.ended(a.d); expect(d.status).toBe('live'); await rig.settled(a.id); return a; };
@@ -284,11 +281,150 @@ describe('the app is down', () => {
   });
 });
 
+describe('a deploy failed', () => {
+  const fails = async (id: string) => { rig.builds.set('docker.io/library/web:broken', { fail: 'the image has no such tag' }); const d = await rig.deploy(id, 'web:broken'); expect((await rig.ended(d)).status).toBe('failed'); await rig.settled(id); return d; };
+  const failed = async (id: string) => (await events(id)).filter((e) => e.kind === 'deploy_failed');
+
+  dbTest('told of once per release, with its error, and over when a newer one is live', async () => {
+    const a = await live('fine');
+    const d = await fails(a.id);
+    const again = './alerts?another-process', other: typeof alerts = await import(again);
+    await Promise.all([alerts, other].map((m) => m.alertsPass()));
+    await alerts.alertsPass();
+    const [e, ...more] = await failed(a.id);
+    expect([e!.ref, e!.resolved_at, more]).toEqual([d, null, []]);
+    expect(e!.detail).toContain('no such tag');
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[1]).toMatchObject({ kind: 'deploy_failed', state: 'firing' });
+
+    const d2 = await fails(a.id);
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((x) => x.ref)).toEqual([d, d2]);
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await alerts.alertsPass();
+    // Over is over: the release that failed is never told of again.
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((x) => x.resolution)).toEqual(['recovered', 'recovered']);
+    await remove(a.id);
+  });
+
+  dbTest('nobody is told that a preview is down or that its deploy failed, while the app beside it is told of both', async () => {
+    const [a, b] = [await live('previewed'), await live('beside')];
+    for (const x of [a, b]) { await fails(x.id); await leftDown(x.id); rig.answers.set(x === a ? 'previewed' : 'beside', { status: 500 }); }
+    const previewOf = (of: string | null) => pg`UPDATE apps SET preview_of = ${of}, preview_repository = ${of && 700}, preview_number = ${of && 12} WHERE id = ${a.id}`;
+    await previewOf(b.id);
+    await every30s(0, 3 * MIN);
+    expect([await events(a.id), (await events(b.id)).map((e) => e.kind).sort()]).toEqual([[], ['app_down', 'deploy_failed']]);
+    await previewOf(null);
+    for (const x of [a, b]) await remove(x.id);
+  });
+
+  dbTest('two that failed between two looks are both told of; one that a newer release made good is written down as over, whatever the clocks say', async () => {
+    const a = await live('fast');
+    const [d1, d2] = [await fails(a.id), await fails(a.id)];
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    // The control plane that switched to it is a minute behind the one that saw the others fail.
+    await pg`UPDATE app_deployments SET finished_at = finished_at - interval '1 minute' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => [e.ref, e.resolution])).toEqual([[d1, 'recovered'], [d2, 'recovered']]);
+    // And one a minute ahead does not make an older release a newer one.
+    const d3 = await fails(a.id);
+    await pg`UPDATE app_deployments SET finished_at = now() + interval '1 minute' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).filter((e) => !e.resolved_at).map((e) => e.ref)).toEqual([d3]);
+    await remove(a.id);
+  });
+
+  dbTest('newer goes by the number alone, also once the record of the release that failed is gone', async () => {
+    const a = await live('pruned');
+    const [d, d2] = [await fails(a.id), await fails(a.id)];
+    await alerts.alertsPass();
+    await pg`DELETE FROM app_deployments WHERE id = ${d}`; // as worker.ts pruneDeployments does, to all but the newest
+    // The clock of the control plane that switched to the older one was ahead.
+    await pg`UPDATE app_deployments SET finished_at = now() + interval '1 minute' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => [e.ref, e.resolution])).toEqual([[d, null], [d2, null]]);
+    // That of the one that switched to the newer one is behind.
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await pg`UPDATE app_deployments SET finished_at = now() - interval '1 hour' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => [e.ref, e.resolution])).toEqual([[d, 'recovered'], [d2, 'recovered']]);
+    await remove(a.id);
+  });
+
+  dbTest('one that was told of is not told again within its hour, however many alerts come after it', async () => {
+    const a = await live('crowded');
+    const d = await fails(a.id);
+    await alerts.alertsPass();
+    const [first] = await failed(a.id);
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await alerts.alertsPass();
+    await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at, resolved_at, resolution)
+      SELECT 'ale_' || ${a.id} || n, ${a.id}, ${rig.org}, 'app_down', now() + n * interval '1 second', now() + n * interval '2 seconds', 'recovered' FROM generate_series(1, 205) n`;
+    const d2 = await fails(a.id); // another one, so what is too much goes
+    await alerts.alertsPass(at(S)); await alerts.alertsPass(at(2 * S));
+    expect((await failed(a.id)).map((e) => [e.id, e.ref])).toEqual([[first!.id, d], [expect.any(String), d2]]);
+    expect((await events(a.id)).length).toBeLessThanOrEqual(202);
+    await remove(a.id);
+  });
+
+  dbTest('those not to be told of never keep another waiting, however many there are', async () => {
+    const crowd = `app_crowd_${process.pid}_`;
+    await pg`INSERT INTO apps (id, org_id, slug, source, port, alerts) SELECT ${crowd} || n, ${rig.org}, ${`crowd-${process.pid}-`} || n, '{}'::jsonb, 80, '{"deploy_failed":{"on":false}}'::jsonb FROM generate_series(1, 600) n`;
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, finished_at) SELECT 'dpl_' || id, id, org_id, 1, '{}'::jsonb, 'failed', now() FROM apps WHERE id LIKE ${`${crowd}%`}`;
+    await pg`UPDATE apps SET deleted_at = now() WHERE id LIKE ${`${crowd}%`}`; // out of the way of this one's creation
+    const a = await live('behind');
+    await fails(a.id);
+    await pg`UPDATE apps SET deleted_at = NULL WHERE id LIKE ${`${crowd}%`}`;
+    try { await alerts.alertsPass(); } finally { await pg`UPDATE apps SET deleted_at = now() WHERE id LIKE ${`${crowd}%`}`; }
+    expect(await failed(a.id)).toHaveLength(1);
+    expect(await pg`SELECT 1 FROM app_alert_events WHERE app_id LIKE ${`${crowd}%`}`).toHaveLength(0);
+    await remove(a.id);
+  });
+
+  dbTest('one a dead control plane left behind counts; one that ended over an hour ago, or before this ran, does not', async () => {
+    const [a, b, c] = [await live('left'), await live('late'), await live('before')];
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, created_at) VALUES (${`dpl_left_${a.id}`}, ${a.id}, ${rig.org}, 9, '{}'::jsonb, 'building', now() - interval '2 hours')`;
+    expect(await (await import('./worker')).closeAbandonedDeploys()).toBeGreaterThan(0);
+    await pg`UPDATE app_deployments SET finished_at = now() - interval '61 minutes' WHERE id = ${await fails(b.id)}`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => e.detail)).toEqual(['deploy abandoned: the control plane running it stopped before it finished']);
+    expect(await failed(b.id)).toHaveLength(0);
+
+    await fails(c.id);
+    await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
+    const first = './alerts?first-of-its-region';
+    await (await import(first) as typeof alerts).alertsPass(at(S));
+    expect(await failed(c.id)).toHaveLength(0);
+    await fails(c.id);
+    await pg`UPDATE app_deployments SET finished_at = ${at(2 * S)} WHERE app_id = ${c.id} AND status = 'failed' AND seq = (SELECT max(seq) FROM app_deployments WHERE app_id = ${c.id})`;
+    await alerts.alertsPass(at(3 * S));
+    expect(await failed(c.id)).toHaveLength(1);
+    for (const x of [a, b, c]) await remove(x.id);
+  });
+
+  dbTest('told of while the app sleeps; not while it is stopped or silenced, nor later what failed while it was silenced', async () => {
+    const [a, b, c] = [await live('halted'), await live('napping', { sleep_after_minutes: 5 }), await live('quiet')];
+    await rig.call('PUT', `/${c.id}/alerts/deploy_failed`, { on: false });
+    for (const x of [a, b, c]) await fails(x.id);
+    await pg`UPDATE apps SET stopped_at = now() WHERE id = ${a.id}`;
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await rig.app(b.id)).current_sandbox_id}`;
+    await look(0);
+    await rig.call('PUT', `/${c.id}/alerts/deploy_failed`, { on: true });
+    await alerts.alertsPass();
+    expect((await rig.call('GET', `/${b.id}`)).body.state).toBe('sleeping');
+    expect([await failed(a.id), await failed(b.id), await failed(c.id)].map((e) => e.length)).toEqual([0, 1, 0]);
+    await rig.call('PUT', `/${b.id}/alerts/deploy_failed`, { on: false });
+    await alerts.alertsPass();
+    expect((await failed(b.id))[0]!.resolution).toBe('off');
+    for (const x of [a, b, c]) await remove(x.id);
+  });
+});
+
 dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
   const a = await live('kept');
   const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;
-  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, notify_at)
-    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${notifyAt})`;
+  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, resolved_at, notify_at)
+    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${at(-ago)}, ${notifyAt})`;
   const ids = async () => (await events(a.id)).map((e) => (e.id as string).split('_')[0]!);
   await put('old', 31 * day); await put('owed', 33 * day, new Date()); await put('new', day);
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at) VALUES (${name('open')}, ${a.id}, ${rig.org}, 'app_down', ${at(-32 * day)})`;

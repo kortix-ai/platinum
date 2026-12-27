@@ -7,11 +7,12 @@ import { z } from 'zod';
 import { db } from '../../db/client';
 import type { AuthCtx } from '../../auth';
 import { audit } from '../../audit';
+import { canMail, told } from '../../apps/alertNotify';
 import { ALERT_KINDS, FOR_MINUTES, changeRule, isAlertKind, isDefault, ruleOf } from '../../apps/alertRules';
-import { liveRelease } from '../../apps/deploys';
+import { PreviewRefused, liveRelease } from '../../apps/deploys';
 import { appAlertEvents, appAlertState, type AppAlertKind } from '../../apps/schema';
 import type { AppRow } from '../../apps/state';
-import { gate, loadApp } from '../apps';
+import { gate, loadApp, refusals } from '../apps';
 
 const EVENTS = 50;
 const NO_APP = { error: 'app not found' };
@@ -26,6 +27,7 @@ const eventView = (e: typeof appAlertEvents.$inferSelect) => ({
   id: e.id, kind: e.kind, ref: e.ref, fired_at: e.firedAt, resolved_at: e.resolvedAt,
   // Null while it lasts; otherwise why it is over.
   resolution: e.resolution, value: e.value, limit: e.threshold, detail: e.detail,
+  notices: told(e),
 });
 
 /** Each alert of the app with how it stands. `no_data`: nothing has been measured yet to judge by. */
@@ -52,6 +54,8 @@ async function change(c: any, patch: (kind: AppAlertKind) => Promise<z.infer<(ty
   const g = gate(c); if (g) return g;
   const { app } = await loadApp(c);
   if (!app) return c.json(NO_APP, 404);
+  // Not an act() (deploys.ts), which refuses it by itself.
+  if (app.previewOf) throw new PreviewRefused();
   const kind = c.req.param('kind');
   if (!isAlertKind(kind)) return c.json({ error: `no such alert; there are ${ALERT_KINDS.join(', ')}`, code: 'not_found' }, 404);
   const to = await patch(kind);
@@ -69,14 +73,14 @@ export const appAlertsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (unknown !== undefined) return c.json({ error: `unknown parameter ${unknown}`, code: 'bad_request' }, 400);
     const { app } = await loadApp(c);
     if (!app) return c.json(NO_APP, 404);
-    // A static site has no VM to be down.
-    const kinds = (await liveRelease(app))?.siteId ? ALERT_KINDS.filter((k) => k !== 'app_down') : ALERT_KINDS;
+    // Nobody is alerted about a preview, and a static site has no VM to be down.
+    const kinds = app.previewOf ? [] : (await liveRelease(app))?.siteId ? ALERT_KINDS.filter((k) => k !== 'app_down') : ALERT_KINDS;
     const [alerts, events] = await Promise.all([
       alertsOf(app, kinds),
       db.select().from(appAlertEvents).where(eq(appAlertEvents.appId, app.id)).orderBy(desc(appAlertEvents.firedAt), desc(appAlertEvents.id)).limit(EVENTS),
     ]);
-    // Neither sends yet, so neither is offered.
-    return c.json({ alerts, events: events.map(eventView), channels: { email: false, webhook: false } });
+    // Webhooks are not told yet, so they are not offered.
+    return c.json({ alerts, events: events.map(eventView), channels: { email: canMail(), webhook: false } });
   })
-  .put('/:id/alerts/:kind', (c) => change(c, async (kind) => CHANGE[kind].parse(await c.req.json().catch(() => null))))
-  .delete('/:id/alerts/:kind', (c) => change(c, async () => null));
+  .put('/:id/alerts/:kind', (c) => refusals(c, () => change(c, async (kind) => CHANGE[kind].parse(await c.req.json().catch(() => null)))))
+  .delete('/:id/alerts/:kind', (c) => refusals(c, () => change(c, async () => null)));

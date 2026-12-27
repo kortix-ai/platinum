@@ -99,8 +99,9 @@ export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ * `untold`: how many alerts like it nobody was told of. `via`: by whom, which mail provider gave no clear answer.
  */
-export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string; untold?: number; via?: Record<string, string> };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
 
 /**
@@ -359,13 +360,15 @@ export const appVms = pgTable('app_vms', {
 // each kind. A failed deploy names its release in ref, and has one row ever,
 // open or over. Both are held by an index, so of two control planes one writes it.
 //
-// Bounded: an app's newest 200 rows and 30 days. Deleted with the app.
+// Bounded: an app's newest 200 rows and 30 days, and the deploys that failed within 2 hours. Deleted with the app.
 export const appAlertEvents = pgTable('app_alert_events', {
   id: text('id').primaryKey(),                    // ale_<ulid>
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull(),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   ref: text('ref'),
+  // The number of the release in ref: which one is newer goes by it, also when the release's own row is gone.
+  refSeq: integer('ref_seq'),
   // What was measured, and the limit it went past; null for a kind without a number.
   value: doublePrecision('value'),
   threshold: doublePrecision('threshold'),
