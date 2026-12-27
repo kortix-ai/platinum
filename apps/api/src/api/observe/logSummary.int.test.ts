@@ -75,7 +75,7 @@ storeTest('a line read again later counts once, when it was first read, as the s
     const to = r.buckets[i + 1]?.t ?? '9', shown = lines.filter((l: any) => l.t >= b.t && l.t < to);
     expect([b.t, b.info, b.warn, b.error]).toEqual([b.t, ...levels.map((v) => shown.filter((l: any) => l.level === v).length)]);
   }
-  for (const f of [{ level: 'error' }, { vm: VM[0]! }, { q: 'line 80' }]) {
+  for (const f of [{ level: 'error' }, { vm: VM[0]! }, { q: 'line 80' }] as Record<string, string>[]) {
     const n = await summary(app, { since, ...f });
     expect([f, n.total]).toEqual([f, (await on.get(`${app}/logs/search`, { since, limit: 1000, ...f })).body.lines.length]);
   }
