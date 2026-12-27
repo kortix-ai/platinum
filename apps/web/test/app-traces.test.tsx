@@ -319,7 +319,7 @@ async function look(row: any, read: (q: URLSearchParams) => any, run: (p: Page &
   const get = async (path: string) => {
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1/traces/t1') return read(u.searchParams);
-    asked.push(u.searchParams); const l = typeof lines === 'function' ? lines() : lines; return { lines: Array.isArray(l) ? l : [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [], ...(Array.isArray(l) ? {} : l) };
+    asked.push(u.searchParams); const l = await (typeof lines === 'function' ? lines() : lines); return { lines: Array.isArray(l) ? l : [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: [], ...(Array.isArray(l) ? {} : l) };
   };
   await mount({ get }, <Sheet open><Request app={APP} t={trace(row)} onLogs={(...a) => left.push(a)} /></Sheet>, async (p) => { await p.settle(); await run({ ...p, asked, left }); });
 }
@@ -345,6 +345,19 @@ test('a partial request says so and is asked for again; one with too many steps 
     assert.doesNotMatch(text(), /has not arrived/); assert.match(text(), /Failed/);
     assert.deepEqual(asked.map((a) => a.get('since')), [iso(NOW - 60_000), iso(T0 - 60_000)], 'the lines are looked for around the request, not around the step that came first'); assert.match(text(), /It has more steps than fit here\. 2 are shown\./); assert.match(text(), /100 ms/);
   });
+});
+
+test('once a partial request has its time, nothing is said of the lines of the time before', async () => {
+  for (const [before, said] of [[[LINE], /pool is full/], [[], /No matching lines/], [null, /The logs could not be loaded/]] as const) {
+    const next = held();
+    let done = false, n = 0;
+    await look(req(1, { t: iso(NOW), span: 'pool.acquire', partial: true }), () => ({ id: 't1', partial: !done, spans: done ? FAILED : FAILED.slice(1) }), async ({ text, polls, settle }) => {
+      assert.match(text(), said);
+      done = true; await act(async () => polls.splice(0).forEach((f) => f())); await settle();
+      assert.equal(n, 2); assert.doesNotMatch(text(), said); assert.doesNotMatch(text(), /No matching lines|Open in Logs/);
+      await next.answer([{ ...LINE, text: 'the pool is back' }]); await settle(); assert.match(text(), /the pool is back/);
+    }, () => { if (++n > 1) return next.promise; if (!before) throw refused(500, 'broken'); return before; });
+  }
 });
 
 test('a request that may have lost steps, one that is cut off and one that is partial each say it in their own words', async () => {
