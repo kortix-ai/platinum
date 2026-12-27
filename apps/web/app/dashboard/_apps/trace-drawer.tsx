@@ -9,7 +9,7 @@ import { Sheet, SheetPopup, SheetTitle } from '@/components/base/sheet';
 import { Button } from '@/components/ui/button';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { usePortalContainer } from '@/components/ui/portal';
-import { fmtAt, logPage, NO_FILTER, problemOf, searchPath, vmName, vmRuns, type LogFilter, type LogLine, type Span } from '@/lib/appObserve';
+import { fmtAt, fmtSpan, logPage, NO_FILTER, problemOf, searchPath, vmName, vmRuns, type LogFilter, type LogPage, type Span } from '@/lib/appObserve';
 import { ARRIVING, arrived, covered, entryOf, fmtTook, stepRows, tracePath, whereItWent, wholeTrace, type SpanStep, type StepRow, type Trace, type WholeTrace } from '@/lib/appTraces';
 import { appsHref, type App } from '@/lib/apps';
 import { useApps } from './parts';
@@ -46,18 +46,28 @@ function useTrace(app: string, t: Trace) {
   return { ...s, again: () => { setS((v) => ({ ...v, says: '', retry: false })); setTurn((n) => n + 1); } };
 }
 
-/** The lines that carry the trace; null: not known yet. `failed` says why they never will be, until `again`. */
-function useLines(app: string, id: string, [from, to]: Span): { lines: LogLine[] | null; failed: string; again: () => void } {
+/** The search for the lines that carry the trace; null: not known yet. `failed` says why they never will be, until `again`. */
+function useLines(app: string, id: string, [from, to]: Span): { found: LogPage | null; failed: string; again: () => void } {
   const { api } = useApps();
-  const [s, setS] = useState<{ lines: LogLine[] | null; failed: string }>({ lines: null, failed: '' });
+  const [s, setS] = useState<{ found: LogPage | null; failed: string }>({ found: null, failed: '' });
   const [turn, setTurn] = useState(0);
   useEffect(() => {
     const stop = new AbortController(), { signal } = stop;
     readPatiently(api, searchPath(app, { ...NO_FILTER, trace: id }, { span: [from, to], range: '1h', now: to }), signal)
-      .then((r) => { if (!signal.aborted) setS({ lines: logPage(r).lines.reverse(), failed: '' }); }, (e) => { if (!signal.aborted) setS({ lines: null, failed: gaveUp(problemOf(e)) }); });
+      .then((r) => { if (!signal.aborted) setS({ found: logPage(r), failed: '' }); }, (e) => { if (!signal.aborted) setS({ found: null, failed: gaveUp(problemOf(e)) }); });
     return () => stop.abort();
   }, [app, id, from, to, turn]);
-  return { ...s, again: () => { setS({ lines: null, failed: '' }); setTurn((n) => n + 1); } };
+  return { ...s, again: () => { setS({ found: null, failed: '' }); setTurn((n) => n + 1); } };
+}
+
+/** What of the time since `from` the search did not see; empty: it saw all of it. */
+function unseen({ older, searchedTo, capped, keptSince }: LogPage, from: number): string {
+  const now = Date.now();
+  return [
+    older && `The search stopped ${searchedTo == null ? 'early' : `at ${fmtAt(searchedTo, now, true)}`}. Earlier lines can be missing.`,
+    capped && `Only part of the log is kept ${capped.until == null ? `since ${fmtAt(capped.since, now)}` : `from ${fmtSpan([capped.since, capped.until], now)}`}.`,
+    keptSince != null && keptSince > from && `Kept since ${fmtAt(keptSince, now)}.`,
+  ].filter(Boolean).join(' ');
 }
 
 /** `onLogs` shows lines in the page's log, which the drawer then makes way for. */
@@ -87,7 +97,7 @@ export function Request({ app, t: row, title, onLogs }: { app: App; t: Trace; ti
   const { trace, says, retry, again } = useTrace(app.id, row);
   const entry = trace && entryOf(trace, row.span), t = trace ? arrived(row, trace, entry) : row, { ms } = t, partial = t.partial || !!trace?.partial;
   const during: Span = [t.t - 60_000, t.t + Math.max(600_000, (t.ms ?? 0) + 60_000)];
-  const log = useLines(app.id, t.id, during), { lines } = log;
+  const log = useLines(app.id, t.id, during), { found } = log, short = found && unseen(found, during[0]);
   const release = app.deployments?.find((d) => d.seq === t.release), went = trace && whereItWent(trace, entry);
   return (
     <div className="td-in">
@@ -106,17 +116,18 @@ export function Request({ app, t: row, title, onLogs }: { app: App; t: Trace; ti
         {says && <p className="td-note" role="status">{says} {retry && <button type="button" className="ap-link hit-area-y-3" onClick={again}>Try again</button>}</p>}
         {went && <p className="td-went" data-bad={t.error || undefined}>{went.name && <code>{went.name}</code>} {went.says}</p>}
         {partial && <p className="td-note">Its first step has not arrived. These are the steps so far. <button type="button" className="ap-link hit-area-y-3" onClick={again}>Look again</button></p>}
-        {trace?.truncated && <p className="td-note">It has more steps than are shown: the first {trace.spans.length.toLocaleString()} are here.</p>}
+        {trace?.truncated && <p className="td-note">Showing {trace.spans.length.toLocaleString()} steps. Some were left out.</p>}
         {trace ? <Steps trace={trace} entry={entry} /> : !says && <div className="grid gap-2" aria-label="Loading the steps">{[70, 52, 60, 38].map((w) => <Skeleton key={w} className="h-4" style={{ width: `${w}%` }} />)}</div>}
         <section className="td-lines">
           <div className="ap-hrow"><h3 className="ap-h">Logs</h3><div className="flex flex-wrap gap-2">
-            {!!lines?.length && <Button size="sm" onClick={() => onLogs({ trace: t.id }, during)}>Open in Logs</Button>}
+            {!!(found?.lines.length || found?.older) && <Button size="sm" onClick={() => onLogs({ trace: t.id }, during)}>Open in Logs</Button>}
             <Button size="sm" onClick={() => onLogs({ vm: t.vm }, [t.t - 30_000, t.t + (ms ?? 0) + 30_000])}>Everything around it</Button>
           </div></div>
           {log.failed && <p className="td-note" role="status">The logs could not be loaded: {log.failed} <button type="button" className="ap-link hit-area-y-3" onClick={log.again}>Try again</button></p>}
-          {lines && !lines.length && <p className="td-note">No line carries this trace.</p>}
-          {!!lines?.length && <ol className="td-log" tabIndex={0} aria-label="Lines of this request">
-            {lines.map((l) => <li key={l.id} data-level={l.level}><span className="tabular-nums">{fmtAt(l.t, Date.now(), true)}</span><span>{l.text}</span></li>)}
+          {found && !found.lines.length && <p className="td-note">No matching lines found in this time.</p>}
+          {short && <p className="td-note" role="status">{short}</p>}
+          {!!found?.lines.length && <ol className="td-log" tabIndex={0} aria-label="Lines of this request">
+            {[...found.lines].reverse().map((l) => <li key={l.id} data-level={l.level}><span className="tabular-nums">{fmtAt(l.t, Date.now(), true)}</span><span>{l.text}</span></li>)}
           </ol>}
         </section>
       </div>

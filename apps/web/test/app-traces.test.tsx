@@ -234,9 +234,12 @@ test('what to look at first: what failed, what ran again and again, where most o
   const five = [1, 2, 3, 4, 5].map((n) => query(n, n * 10, 9));
   assert.equal(says([span('root', null, 0, 100), ...five]), 'SELECT ran 5 times, one after another: 45 ms of 100 ms.');
   assert.equal(says([span('root', null, 0, 100), ...five.map((s, i) => ({ ...s, start_ms: T0 + 10 + i, ms: 60 }))]), 'SELECT ran 5 times: 64 ms of 100 ms.');
+  assert.equal(says([span('root', null, 0, 100), ...five.map((s) => ({ ...s, ms: 10.4 }))]), 'SELECT ran 5 times: 50 ms of 100 ms.', 'a little at the same time is not one after another');
+  assert.equal(says([span('root', null, 0, 100), ...five.map((s) => ({ ...s, ms: 10 }))]), 'SELECT ran 5 times, one after another: 50 ms of 100 ms.');
   assert.equal(says([span('root', null, 0, 100), span('render', 'root', 10, 80)]), 'render took 80 ms of 100 ms.');
   assert.equal(says([span('root', null, 0, 100), span('render', 'root', 10, 30)]), null);
-  assert.equal(says([span('render', 'root', 10, 95), span('root', null, 0, 100)]), 'render took 90 ms of 100 ms.', 'only what ran while the request did');
+  assert.equal(says([span('render', 'root', 10, 95), span('root', null, 0, 100)]), 'render took 95 ms, 90 ms of it in the request’s 100 ms.', 'its whole time, and what of it the request waited for at most');
+  assert.equal(says([span('root', null, 0, 1000), span('load', 'root', 100, 800), span('parse', 'load', 200, 200)]), 'load took 800 ms of 1.00 s, 600 ms of it outside its own steps.');
   const parts = [span('root', null, 0, 100), span('render', 'root', 10, 80)];
   assert.equal(says(parts, { partial: true }), null, 'half a request says nothing about where its time went');
   assert.equal(says(parts, { truncated: true }), null, 'nor does one cut off');
@@ -253,6 +256,7 @@ test('of two requests in one trace, a row is its own, and what stands out in it 
   assert.equal(entryOf(t, 'unknown'), null); assert.equal(entryOf(t, ''), null);
   const one = [span('root', null, 0, 100), span('orphan', 'gone', 1, 5)];
   assert.deepEqual([entryOf(whole(one), '')?.id, entryOf(whole(one), 'orphan'), entryOf(whole(one, { truncated: true }), '')], ['root', null, null]);
+  assert.equal(entryOf(whole(one), 'not here'), null, 'the only other request is still another one');
   // The one over there failed; this one did not.
   const bad = whole([span('outer', null, 0, 100), span('inner', 'outer', 5, 50, { ...far, error: true, message: 'boom' })]);
   assert.equal(whereItWent(bad, entryOf(bad, 'outer')), null); assert.equal(whereItWent(bad, entryOf(bad, 'inner'))!.says, 'It failed: boom');
@@ -268,19 +272,19 @@ test('a partial row takes all it lacked from its request once that is here', () 
 
 const FAILED = [span('GET /r1', null, 0, 100, { error: true, entry: true }), span('pool.acquire', 'GET /r1', 2, 80, { error: true, message: 'no connection free', attributes: { size: 20 }, events: [{ at_ms: T0 + 82, name: 'exception', attributes: { 'exception.type': 'PoolTimeout' } }] })];
 const LINE = { id: 'l1', t: iso(NOW - 600_000), level: 'error', source: 'app', text: 'pool is full', cut: 0, vm: VM, release: 2, trace: 't1' };
-/** What the drawer holds for a row of the list. `asked` has the searches for its lines. */
-async function look(row: any, read: (q: URLSearchParams) => any, run: (p: Page & { asked: URLSearchParams[]; left: Array<[Partial<LogFilter>, Span]> }) => Promise<void>, lines: any[] | (() => any[]) = []) {
+/** What the drawer holds for a row of the list. `asked` has the searches for its lines; `lines` is the answer to them, or what of it is not usual. */
+async function look(row: any, read: (q: URLSearchParams) => any, run: (p: Page & { asked: URLSearchParams[]; left: Array<[Partial<LogFilter>, Span]> }) => Promise<void>, lines: any = []) {
   const asked: URLSearchParams[] = [], left: Array<[Partial<LogFilter>, Span]> = [];
   const get = async (path: string) => {
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1/traces/t1') return read(u.searchParams);
-    asked.push(u.searchParams); return { lines: typeof lines === 'function' ? lines() : lines, older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: null };
+    asked.push(u.searchParams); const l = typeof lines === 'function' ? lines() : lines; return { lines: Array.isArray(l) ? l : [], older: null, searched_to: iso(NOW - 3_600_000), kept_since: null, capped: null, ...(Array.isArray(l) ? {} : l) };
   };
   await mount({ get }, <Sheet open><Request app={APP} t={trace(row)} onLogs={(...a) => left.push(a)} /></Sheet>, async (p) => { await p.settle(); await run({ ...p, asked, left }); });
 }
 
 test('a request is shown step by step, with its own lines, and goes on in the page\'s log', async () => {
-  await look(req(1, { status: 503, error: true }), () => ({ id: 't1', partial: false, truncated: false, spans: FAILED }), async ({ text, press, asked, left }) => {
+  await look(req(1, { span: 'GET /r1', status: 503, error: true }), () => ({ id: 't1', partial: false, truncated: false, spans: FAILED }), async ({ text, press, asked, left }) => {
     assert.match(text(), /503/); assert.match(text(), /pool\.acquire failed: no connection free/); assert.match(text(), /2 steps/); assert.match(text(), /pool is full/); assert.doesNotMatch(text(), /exception\.type/);
     await press(/^pool\.acquire/); assert.match(text(), /size20/); assert.match(text(), /exception\.typePoolTimeout/);
     assert.equal(asked[0].get('trace'), 't1');
@@ -294,11 +298,11 @@ test('a request is shown step by step, with its own lines, and goes on in the pa
 test('a partial request says so and is asked for again; one with too many steps says that', async () => {
   let done = false;
   await look(req(1, { t: iso(NOW), span: 'pool.acquire', partial: true, name: null, route: null, status: null, ms: null }), () => ({ id: 't1', partial: !done, truncated: done, spans: done ? FAILED : FAILED.slice(1) }), async ({ text, polls, settle, asked }) => {
-    assert.match(text(), /Its first step has not arrived\. These are the steps so far\./); assert.match(text(), /Partial/); assert.match(text(), /No line carries this trace/);
+    assert.match(text(), /Its first step has not arrived\. These are the steps so far\./); assert.match(text(), /Partial/); assert.match(text(), /No matching lines found in this time\./);
     assert.doesNotMatch(text(), /pool\.acquire failed/, 'not known yet whether that is what went wrong');
     done = true; await act(async () => polls.splice(0).forEach((f) => f())); await settle();
     assert.doesNotMatch(text(), /has not arrived/); assert.match(text(), /Failed/);
-    assert.deepEqual(asked.map((a) => a.get('since')), [iso(NOW - 60_000), iso(T0 - 60_000)], 'the lines are looked for around the request, not around the step that came first'); assert.match(text(), /It has more steps than are shown: the first 2 are here/); assert.match(text(), /100 ms/);
+    assert.deepEqual(asked.map((a) => a.get('since')), [iso(NOW - 60_000), iso(T0 - 60_000)], 'the lines are looked for around the request, not around the step that came first'); assert.match(text(), /Showing 2 steps\. Some were left out\./); assert.match(text(), /100 ms/);
   });
 });
 
@@ -323,11 +327,37 @@ test('a trace that stays partial is not asked for for ever, and can be looked at
 test('logs that cannot be read are not taken for no logs', async () => {
   let fails = true;
   await look(req(1), () => ({ id: 't1', spans: FAILED }), async ({ text, press, settle }) => {
-    assert.match(text(), /The logs could not be loaded: broken/); assert.doesNotMatch(text(), /No line carries/);
+    assert.match(text(), /The logs could not be loaded: broken/); assert.doesNotMatch(text(), /No matching lines/);
     fails = false; await press(/^Try again$/); await settle(); assert.match(text(), /pool is full/); assert.doesNotMatch(text(), /could not/);
   }, () => { if (fails) throw refused(500, 'broken'); return [LINE]; });
 });
 
 test('steps that ran at the same time took the time they cover, not their sum', async () => {
   await look(req(1), () => ({ id: 't1', spans: [span('root', null, 0, 100), ...[1, 2, 3, 4].map((n) => query(n, 10, 50))] }), async ({ text }) => assert.match(text(), /SELECT×450 ms/));
+});
+
+test('another request of the trace is not what a row that is not in it stands for', async () => {
+  await look(req(1), () => ({ id: 't1', spans: FAILED }), async ({ text }) => { assert.match(text(), /2 steps/); assert.doesNotMatch(text(), /pool\.acquire failed/); });
+});
+
+test('a search for the lines that did not see all of the time says so, with lines and without', async () => {
+  const at = NOW - 640_000, says = (saved: any, run: (note: string, p: Page) => void | Promise<void>) => look(req(1), () => ({ id: 't1', spans: FAILED }), (p) => Promise.resolve(run(p.node.ownerDocument.querySelector('.td-lines').textContent, p)), saved);
+  await says([], (s) => { assert.match(s, /No matching lines found in this time\./); assert.doesNotMatch(s, /stopped|kept|Open in Logs/i); });
+  for (const lines of [[], [LINE]]) {
+    await says({ lines, older: 'c1', searched_to: iso(at) }, async (s, { press }) => { assert.match(s, /The search stopped at .+\. Earlier lines can be missing\./); assert.equal(/No matching lines/.test(s), !lines.length); await press(/^Open in Logs$/); });
+    await says({ lines, capped: { since: iso(at), until: null, bytes: 5 } }, (s) => assert.match(s, /Only part of the log is kept since /));
+    await says({ lines, kept_since: iso(at) }, (s) => assert.match(s, /Kept since /));
+  }
+  await says({ lines: [LINE], kept_since: iso(NOW - 7 * 86_400_000), searched_to: iso(at) }, (s) => assert.doesNotMatch(s, /stopped|kept/i, 'it saw all of it'));
+});
+
+test('a chain as deep as an answer is long', async () => {
+  const deep = (last: any = {}) => Array.from({ length: 2000 }, (_, i) => span(`s${i}`, i ? `s${i - 1}` : null, i / 10, 1000 - i / 5, i === 1999 ? last : {}));
+  const t = whole(deep()), rows = stepRows(t.spans, new Set());
+  assert.deepEqual([rows.length, rows.at(-1)!.step.id, rows.at(-1)!.depth], [2000, 's1999', 1999]);
+  assert.deepEqual(whereItWent(t, entryOf(t, 's1999')), { name: 's1999', says: 'took 600 ms of 1.00 s.' }, 'found from its deepest step too');
+  await look(req(1, { span: 's0' }), () => ({ id: 't1', spans: deep() }), async ({ text, press, node }) => {
+    const steps = () => node.ownerDocument.querySelectorAll('.td-step').length;
+    assert.match(text(), /2,000 steps/); assert.equal(steps(), 300); await press(/^Show 1,700 more steps$/); assert.equal(steps(), 2000);
+  });
 });
