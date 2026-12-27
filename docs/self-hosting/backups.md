@@ -23,7 +23,7 @@ With the bundled store, all stored sandbox data lives on the control plane machi
 ## Dump the database
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose exec -T postgres pg_dump -U platinum -Fc platinum > platinum-$(date +%F).dump
 cp .env env-$(date +%F).backup
 ```
@@ -41,7 +41,7 @@ docker compose exec -T postgres pg_restore --list < platinum-DATE.dump | head
 Restore into the stack before the server starts:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose stop server caddy
 docker compose up -d postgres
 docker compose exec -T postgres pg_restore -U platinum -d platinum --clean --if-exists < platinum-DATE.dump

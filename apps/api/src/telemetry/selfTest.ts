@@ -15,6 +15,9 @@ export const TEST_ORGS = ['platinum-selftest-a', 'platinum-selftest-b'] as const
 export const TEST_DAY = '2100-01-01';
 /** Not a tenant's: which files were applied, and the region the store belongs to. */
 export const VERSION_TABLE = 'schema_version';
+/** Up to when each box has stored each signal, as rows of an org that is the store's own: process.ts writes them, store.ts
+ *  storedUntil reads them, and no tenant is called that. */
+export const STORED_TABLE = 'stored_until', STORE_ORG = 'platinum-store';
 /** What a row policy says, without the brackets and spaces a server may write it with. */
 export const plainFilter = (s: string) => s.replace(/[\s()]/g, '');
 export const ONE_ORG = plainFilter(`org_id = getSetting('SQL_org_id')`);

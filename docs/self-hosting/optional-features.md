@@ -23,7 +23,7 @@ A new install runs sandboxes, templates, snapshots, volumes and preview URLs. Th
 The commands below run on the control plane. Set these first:
 
 ```bash
-# in /opt/platinum/infra/compose
+# in /opt/platinum-control-plane/infra/compose
 ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 API=https://api.example.com
 ```
