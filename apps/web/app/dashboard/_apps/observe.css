@@ -16,8 +16,10 @@
 html.pt-boot-light .ob-skipped { color: #a14e00; }
 
 .ob-bars { display: flex; align-items: flex-end; gap: 2px; height: 52px; padding: 6px 12px 0; border-bottom: 1px solid var(--dx-line); transition: opacity 150ms ease; }
-.ob-bars[aria-busy='true'] { opacity: .55; }
+.ob-bars[data-stale] { opacity: .55; }
 .ob-bars button { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; height: 100%; }
+/* Lines of this time were left out: its height says too little, and no height says nothing. */
+.ob-bars button[data-part] { background: repeating-linear-gradient(135deg, transparent 0 3px, var(--dx-line) 3px 4px); }
 .ob-bars button:hover { background: var(--dx-select); }
 .ob-bars button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -1px; }
 .ob-bars i { flex: none; min-height: 1px; background: var(--dx-disabled); }
@@ -52,8 +54,6 @@ html.pt-boot-light .ob-line[data-level='warn'] :is(.ob-text, .ob-level) { color:
 .ob-none p { margin: 0; }
 
 .ob > section + section { margin-top: 36px; }
-.ob-requests { transition: opacity 150ms ease; }
-.ob-requests[aria-busy='true'] { opacity: .55; }
 .ob-requests > .ap-chart .ap-plot { height: 190px; }
 /* The time read out is under the chart, so that the caption keeps its one row. */
 .ob-requests .ap-chart { position: relative; }

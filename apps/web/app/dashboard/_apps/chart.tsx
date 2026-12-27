@@ -32,7 +32,7 @@ function placed(marks: Array<Mark & { at: number }>): Array<Mark & { at: number;
   return out;
 }
 
-export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, dots, picked, onPick, at, onAt }: {
+export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, missing = [], dots, picked, onPick, at, onAt }: {
   label: string;
   /** The range in words, for a screen reader: `last hour`. */
   over: string;
@@ -45,6 +45,8 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   whole?: { values: Array<number | null>; note?: string };
   /** `named` writes their labels too. */
   marks?: Mark[]; named?: boolean;
+  /** Times it knows nothing of. */
+  missing?: Span[];
   /** Each opens on a click. Together they are one stop for Tab: the arrow keys go from one to the next, Enter opens it. */
   dots?: { label: string; all: Dot[] };
   /** The time picked, here or elsewhere on the page. */
@@ -71,7 +73,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   };
   const nearest = (t: number) => seen.reduce((best, p, k) => (Math.abs(p.t - t) < Math.abs(seen[best].t - t) ? k : best), 0);
   const i = at == null ? last : nearest(at), cur = seen[i] as P | undefined;
-  const all = at == null ? whole : undefined, clock = (t: number) => fmtAt(t, to);
+  const all = at == null ? whole : undefined, days = to - from > 20 * 3_600_000, clock = (t: number) => fmtAt(t, days ? Infinity : to);
   const values = all ? all.values : cur ? series.map((s) => s.value(cur)) : [], sampled = values.some((v) => v != null);
   const after = !sampled ? '' : all ? all.note : cur && note?.(cur);
   const when = at != null && cur ? clock(cur.t) : all ? '' : 'Now';
@@ -129,6 +131,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
         <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}, peak ${fmt(peak)}`}
           aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={all ? `${said}, ${over}` : cur ? `${said} at ${clock(cur.t)}` : said}
           onPointerMove={move} onPointerDown={down} onPointerUp={() => done(true)} onPointerCancel={() => done(false)} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
+          {missing.filter(([a, b]) => b > from && a < to).map(([a, b]) => <span key={a} className="ap-missing" style={{ left: `${pct(a)}%`, width: `${pct(b) - pct(a)}%` }} />)}
           {shown && shown[1] > from && shown[0] < to && <span className="ap-picked" style={{ left: `${pct(shown[0])}%`, width: `${pct(shown[1]) - pct(shown[0])}%` }} />}
           {placed(marks.filter((m) => m.t >= from && m.t <= to).map((m) => ({ ...m, at: pct(m.t) }))).map((m) => (
             <span key={m.t} className="ap-mark tabular-nums" data-left={m.left || undefined} style={{ left: `${m.at}%` }} aria-hidden>{named && m.said && m.label}</span>
@@ -137,7 +140,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
             {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="square" vectorEffect="non-scaling-stroke" />)}
           </svg>
           {at != null && sampled && <span className="ap-cross" style={{ left }} />}
-          {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `${(y(v) / H) * 100}%` }} />)}
+          {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `calc(var(--ap-head) + (100% - var(--ap-head)) * ${y(v) / H})` }} />)}
           <span className="ap-max tabular-nums" aria-hidden>{fmt(max)}</span>
         </div>
         {/* Beside the slider, for what is in a slider cannot be reached. One over the top of the axis points up from it. */}
