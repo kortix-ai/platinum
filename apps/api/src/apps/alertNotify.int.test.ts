@@ -140,7 +140,7 @@ dbTest('a kind from a newer version is left to it, never told of as another', as
   await pass(0);
   expect([got(), (await row(e)).lease_until, (await row(e)).notices]).toEqual([[], null, {}]);
   const { renderAppAlertEmail } = await import('../email/templates/appAlert');
-  expect(() => renderAppAlertEmail({ kind: 'too_many_hats' as any, step: 'fired', app: 'web', detail: null, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: '' })).toThrow('too_many_hats');
+  expect(() => renderAppAlertEmail({ kind: 'too_many_hats' as any, step: 'fired', app: 'web', detail: null, value: null, limit: null, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: '' })).toThrow('too_many_hats');
 });
 
 dbTest('a deploy that failed: what was live still is, unless nothing was', async () => {
