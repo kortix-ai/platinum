@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-model-picker",
   "pr": 5067,
-  "commit": "6b28122511d6a96e6743b962bcfdfc49c110f1a4",
+  "commit": "89135e5283d8a73fa9c30684bfbedc2ec0b27b7e",
   "claim": "New sandbox offers each GPU model with its free count and price: 3 of 3 models listed, where it had a bare number field and listed 0.",
   "metrics": [
     {
@@ -47,13 +47,13 @@
       "command": "cd apps/web && bun test ./test/spawn-sandbox-modal-gpu.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the first version of this form, with its limit prop renamed, 14 of 23 fail, among them: a model with fewer free takes the most that fits (no number selected, 3 sent); on the parent commit the model choice does not exist"
+      "without_change": "on the first version of this form, with its limit prop renamed, 16 of 25 fail, among them: a model with fewer free takes the most that fits (no number selected, 3 sent); on the parent commit the model choice does not exist"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "6b28122511d6a96e6743b962bcfdfc49c110f1a4",
+      "commit": "89135e5283d8a73fa9c30684bfbedc2ec0b27b7e",
       "result": "pass",
       "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
