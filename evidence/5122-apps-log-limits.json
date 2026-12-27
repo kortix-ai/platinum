@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-limits",
+  "pr": 5122,
+  "commit": "39562edf190e5e5c935c41c2aa235df4d968e04d",
+  "claim": "Where lines are missing from an app's saved log, the log says how much and why: after 60 MB printed at once it said that 56.2 MiB are left out; before, it said nothing.",
+  "metrics": [
+    {
+      "name": "lines in an app's saved log that say its lines are missing, after it printed 60 MB in one go",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.log_limits, runs before 20261227T001648-37a619 and after 20261227T001913-eb309e: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine. The line: platinum: 56.2 MiB of lines are left out here: they came faster than they are read"
+    },
+    {
+      "name": "time until the line of another app of the same org, printed during that, was found",
+      "unit": "s",
+      "after": 3.6,
+      "n": 1,
+      "where": "local",
+      "source": "apps.log_limits, run 20261227T001913-eb309e: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.log_limits",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.log_limits on the stack that eval names: PASS in 79.5 s (run 20261227T001913-eb309e)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, its log did not say within 90 s that lines are left out (run 20261227T001648-37a619)"
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 19 pass. The text for each of the four reasons, its place before the first line after the gap, and once a day for a used-up allowance",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "39562edf190e5e5c935c41c2aa235df4d968e04d",
+      "result": "pass",
+      "detail": "The app that printed 60 MB has its newest line and the line about the gap; the other app's line was found after 3.6 s.",
+      "source": "python3 verify/giga/giga.py run --match apps.log_limits against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T001913-eb309e"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "a used-up day of 2 GiB on a live control plane",
+      "why": "only a unit test with a small allowance uses a day up"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}

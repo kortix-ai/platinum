@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-last-lines",
+  "pr": 5120,
+  "commit": "8d35f242bdb9523c2c500dbc8268c2e0a8558351",
+  "claim": "The last line a failed release printed is kept although its VM is deleted: before, it was missing after 90 s. Only the background deploy worker waits for the read, at most 3 s, once.",
+  "metrics": [
+    {
+      "name": "last lines of a failed release found in the saved log after its VM was deleted, of 1 looked for",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.last_log_lines, runs before 20261227T001648-06c944 and after 20261227T001914-8335de: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "longest answer to an app stop or an app delete while the telemetry process never answers",
+      "unit": "ms",
+      "after": 67,
+      "n": 6,
+      "where": "local",
+      "source": "3 runs of lastLines.int.test.ts with its two times printed: stop 67, 43 and 49 ms, delete 29, 18 and 21 ms; the test asks for less than 1,500; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "longest time from the end of a failed release to the delete of its VM while the telemetry process never answers",
+      "unit": "ms",
+      "after": 3858,
+      "n": 3,
+      "where": "local",
+      "source": "the same 3 runs: 3,858, 3,285 and 3,274 ms; when the read is answered at once 788, 483 and 557 ms; on a 16-CPU Linux build machine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.last_log_lines",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.last_log_lines on the stack that eval names: PASS in 231.1 s (run 20261227T001914-8335de)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, the last line the release printed was not kept after 90 s (run 20261227T001648-06c944)"
+    },
+    {
+      "id": "apps/api/src/apps/lastLines.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/lastLines.int.test.ts: 2 pass. A telemetry process that never answers: a failed release waits 3 s once, also when its delete has to be done again; a stop, a delete and a replaced release wait for nobody and still ask",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 19 pass. New here: a VM about to go is read to its end; one that does not answer is given up after 3 s and said once; the VMs of a replaced release are read every second",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test, one database each, on the stack up to the platform lines: deploy 29, vms 39, sleep 24, releaseCmd 48, vmTakeover 21, logRedact 21, monitor 11, all pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8d35f242bdb9523c2c500dbc8268c2e0a8558351",
+      "result": "pass",
+      "detail": "A release that fails its health check prints one last line; its VM is deleted and the line is found by search.",
+      "source": "python3 verify/giga/giga.py run --match apps.last_log_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T001914-8335de"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "the last lines of a VM that dies with its host",
+      "why": "nobody can read them any more; what was known to be unread is said in the log"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}
