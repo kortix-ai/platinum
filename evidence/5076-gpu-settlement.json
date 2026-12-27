@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-settlement",
   "pr": 5076,
-  "commit": "b723018d3b5038e3da4c649eca2486b0e3c36d29",
-  "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before; with the shipped prices, all 0, the GPU line of the cost is 0.",
+  "commit": "ae532b3672397ed78606839201cb45e110120085",
+  "claim": "With a price set, GPU time is charged in 3 of 3 billing write modes, 0 before, and an interval that crosses a price change is charged at each price to the second; with the shipped prices, all 0, the GPU line of the cost is 0.",
   "metrics": [
     {
       "name": "Billing write modes that charge GPU time once its model has a price",
@@ -22,6 +22,15 @@
       "n": 3,
       "where": "local",
       "source": "Postgres 17, src/gpuBilling.int.test.ts with injected prices ($3.60 per GPU-hour for the model): cost_breakdown_usd.gpu from getSandboxUsage after the stop flush, once per write mode; before as above"
+    },
+    {
+      "name": "GPU charge by the DELETE for 600 s of 2 GPUs with 300.5 s before the first price, 99 s at $3.60 and the rest at $7.20 per GPU-hour",
+      "unit": "USD",
+      "before": 2.4,
+      "after": 0.998,
+      "n": 1,
+      "where": "local",
+      "source": "Postgres 17, src/gpuBilling.int.test.ts, accumulators mode, one unsettled interval; due: 2 x (99 x 1000 + 200 x 2000) micros = 0.998; before = the same run with the price change check of the one-batch DELETE taken out, which charges the last price for all of it"
     }
   ],
   "tests": [
@@ -31,7 +40,14 @@
       "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuBilling.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "One part taken out at a time: no GPU model in the DELETE's read, 1.23 USD where 1.32 is due; no gpu divisor in the readers, NaN; the old formula in the parent budget, off by 4750680000 micros; the price left out of the segment merge, 1 test fails; every model treated as unpriced, 0 where 0.6 is due."
+      "without_change": "One part taken out at a time: no GPU model in the DELETE's read, 1.23 USD where 1.32 is due; no gpu divisor in the readers, NaN; the old formula in the parent budget, off by 4750680000 micros; the price left out of the segment merge, 1 test fails; every model treated as unpriced, 0 where 0.6 is due. No split at a price change: 9 tests fail, 3 settlement paths in 3 modes. No price change check in the one-batch DELETE: 2.4 USD where 0.998 is due."
+    },
+    {
+      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
     },
     {
       "id": "apps/api/src/billingTerminalSQLPlan.parity.int.test.ts",
@@ -52,7 +68,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "b723018d3b5038e3da4c649eca2486b0e3c36d29",
+      "commit": "ae532b3672397ed78606839201cb45e110120085",
       "result": "pass",
       "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. The GPU line of the cost is there and is 0 for a sandbox without GPUs.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
@@ -72,7 +88,7 @@
       "why": "the release gate runs on staging's head after merge"
     }
   ],
-  "rollback": "Revert the squash commit while every GPU price is 0. After a price was set, set it back to 0 first: older code reads a gpu row without its hour divisor.",
+  "rollback": "Revert the squash commit only while no GPU price was ever above 0. After that this is the oldest version a control plane may run: append a table of zeros to stop charging. Going below it needs a data migration, which is not written.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/5076",
     "https://github.com/kortix-ai/platinum/pull/5056"
