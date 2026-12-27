@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-trace-drawer",
   "pr": 5095,
-  "commit": "aa52442839f36ab463f9214c97df114eb6add491",
+  "commit": "280c42f4d35ab33dd2c5d4bea2d53fa46989d14d",
   "claim": "A request in the dashboard opens step by step: 41 of 41 stored steps are shown, where before a request could not be opened.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 41,
       "n": 1,
       "where": "local",
-      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces/:trace (branch apps/trace-read, 852f7b427) and its store: a trace of 41 spans was inserted, its row was opened and the drawer's count was read; before: the parent's rows do not open"
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces/:trace (branch apps/trace-read, 92bea03d0) and its store: a trace of 41 spans was inserted, its row was opened and the drawer's count was read; before: the parent's rows do not open"
     }
   ],
   "tests": [
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "aa52442839f36ab463f9214c97df114eb6add491",
+      "commit": "280c42f4d35ab33dd2c5d4bea2d53fa46989d14d",
       "result": "pass",
-      "detail": "web.apps_pages passed in 162.8 s on a production build of this commit's pages. It was built before the branch took the last fix of the request charts, which touches none of this PR's files.",
+      "detail": "web.apps_pages passed in 43.5 s on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
