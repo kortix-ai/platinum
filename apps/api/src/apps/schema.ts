@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, check, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -79,6 +79,23 @@ export type AppAccessMode = 'public' | 'password' | 'token';
  */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
+/** What an app can be alerted about (apps/alertRules.ts). */
+export type AppAlertKind = 'app_down' | 'deploy_failed';
+/**
+ * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
+ * so that what failed while it was off stays untold.
+ */
+export type AppAlertSetting = { on?: boolean; on_since?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
+export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
+/** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
+export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
+/**
+ * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
+ * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ */
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -135,6 +152,8 @@ export const apps = pgTable('apps', {
   // at once, without a redeploy.
   accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),
   accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
+  // Which alerts the owner changed, one entry per kind; none = every default (apps/alertRules.ts).
+  alerts: jsonb('alerts').$type<AppAlertSettings>().notNull().default({}),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -284,6 +303,62 @@ export const appVms = pgTable('app_vms', {
   appIdx: index('app_vms_app_idx').on(t.appId),
   deploymentIdx: index('app_vms_deployment_idx').on(t.deploymentId),
   sandboxUniq: uniqueIndex('app_vms_sandbox_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
+}));
+
+// When an app was in trouble: one row from the moment an alert fires, updated
+// when it is over. Nothing is written while things are fine.
+//
+// The row is also the record of what is still to be told, so an alert and its
+// notices are written together or not at all: notify_at is when they are next
+// looked at (null = nothing is owed), lease_until who is at it now.
+//
+// ONCE. An ongoing trouble has no ref, and an app has at most one open row of
+// each kind. A failed deploy names its release in ref, and has one row ever,
+// open or over. Both are held by an index, so of two control planes one writes it.
+//
+// Bounded: an app's newest 200 rows and 30 days. Deleted with the app.
+export const appAlertEvents = pgTable('app_alert_events', {
+  id: text('id').primaryKey(),                    // ale_<ulid>
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  kind: text('kind').$type<AppAlertKind>().notNull(),
+  ref: text('ref'),
+  // What was measured, and the limit it went past; null for a kind without a number.
+  value: doublePrecision('value'),
+  threshold: doublePrecision('threshold'),
+  detail: text('detail'),                         // at most 500 characters
+  firedAt: timestamp('fired_at', { withTimezone: true }).defaultNow().notNull(),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  resolution: text('resolution').$type<AppAlertResolution>(),
+  notifyAt: timestamp('notify_at', { withTimezone: true }),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  notices: jsonb('notices').$type<AppAlertNotices>().notNull().default({}),
+  // Mails taken from the org's daily limit for this row, and when last.
+  mailedAt: timestamp('mailed_at', { withTimezone: true }),
+  mails: integer('mails').notNull().default(0),
+}, (t) => ({
+  openUniq: uniqueIndex('app_alert_events_open_uniq').on(t.appId, t.kind).where(sql`${t.resolvedAt} is null and ${t.ref} is null`),
+  refUniq: uniqueIndex('app_alert_events_ref_uniq').on(t.kind, t.ref).where(sql`${t.ref} is not null`),
+  openIdx: index('app_alert_events_open_idx').on(t.appId).where(sql`${t.resolvedAt} is null`),
+  appIdx: index('app_alert_events_app_idx').on(t.appId, t.firedAt),
+  orgMailedIdx: index('app_alert_events_org_mailed_idx').on(t.orgId, t.mailedAt),
+  firedIdx: index('app_alert_events_fired_idx').on(t.firedAt),
+  dueIdx: index('app_alert_events_due_idx').on(t.notifyAt).where(sql`${t.notifyAt} is not null`),
+}));
+
+// Since when an app has been well or in trouble, for an alert that waits for it
+// to last. Here and not in a control plane's memory, so whoever leads next goes
+// on from it. No row: it was never seen well, and what was broken before alerts
+// existed raises none. Written only as it changes; at most one row per app and
+// kind, deleted with the app.
+export const appAlertState = pgTable('app_alert_state', {
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  kind: text('kind').$type<AppAlertKind>().notNull(),
+  orgId: text('org_id').notNull(),
+  state: text('state').$type<'ok' | 'bad'>().notNull(),
+  since: timestamp('since', { withTimezone: true }).notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.appId, t.kind] }),
 }));
 
 // A reusable git provider connection, per org. Two kinds:

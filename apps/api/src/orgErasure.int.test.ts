@@ -108,6 +108,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, site_id)
            VALUES (${'dpl_' + orgId}, ${'app_' + orgId}, ${orgId}, 1, '{}'::jsonb, 'live', ${'site_' + orgId})`;
   await pg`INSERT INTO app_sites (id, app_id, org_id) VALUES (${'site_' + orgId}, ${'app_' + orgId}, ${orgId})`;
+  await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${'ale_' + orgId}, ${'app_' + orgId}, ${orgId}, 'app_down')`;
+  await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${'app_' + orgId}, ${orgId}, 'app_down', 'bad', now())`;
   await pg`INSERT INTO app_site_files (site_id, path, sha256, size_bytes, content_type) VALUES (${'site_' + orgId}, 'index.html', ${'c'.repeat(64)}, 1, 'text/html')`;
   await pg`INSERT INTO browser_profiles (id, org_id, name) VALUES (${'bp_' + orgId}, ${orgId}, 'shop login')`;
   const userId = s.userId;
@@ -205,7 +207,7 @@ afterAll(async () => {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
                        'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'oidc_trusts', 'apps',
-                       'app_sites', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
+                       'app_sites', 'app_alert_events', 'app_alert_state', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
       await pg`DELETE FROM snapshots WHERE sandbox_id = ANY(${s.sandboxes})`;
@@ -234,7 +236,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'app_deployments', 'app_sites', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_sites', 'app_alert_events', 'app_alert_state', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
