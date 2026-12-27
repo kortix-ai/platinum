@@ -1914,6 +1914,13 @@
       "breakpoints": true
     },
     {
+      "idx": 285,
+      "version": "7",
+      "when": 1798324958370,
+      "tag": "0285_app_alerts",
+      "breakpoints": true
+    },
+    {
       "idx": 286,
       "version": "7",
       "when": 1798326000000,

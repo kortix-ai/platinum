@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drives-host-install",
+  "pr": 5011,
+  "commit": "250bef57594ef70b22957e7d0649b5565b87ffb7",
+  "claim": "A host installed with the control plane's install command gets the Drive client: the served installer went from 0 to 1 steps that put pt-sharedfs in place, so the host can serve Drives.",
+  "metrics": [
+    {
+      "name": "steps in the served installer that put the Drive client in place",
+      "unit": "steps",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "installer_places_drive_client of the giga check install.host_serves_drives: run 20261226T223720-2c6a26 on 8520cdca3 (before), 20261226T223717-0a9839 on 250bef575 (after); private control planes with PT_SHAREDFS_METAD set"
+    },
+    {
+      "name": "metadata addresses the served installer writes when the control plane has one",
+      "unit": "addresses",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "installer_metadata_addresses of the same two runs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_install_drives.py::install.host_serves_drives",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target after --cost light --match install.host_serves_drives",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against 8520cdca3's control plane: FAIL, the served installer does not put pt-sharedfs in place by a rename and does not warn when the bundle has none"
+    },
+    {
+      "id": "apps/api/src/installSharedfs.guards.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/installSharedfs.guards.test.ts: 3 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 8520cdca3's Dockerfile and server.ts: 0 pass, 3 fail"
+    },
+    {
+      "id": "verify/giga/test_install_drives.py",
+      "kind": "unit",
+      "command": "python3 verify/giga/test_install_drives.py: 3 pass; the check fails on an installer with no Drive client and revokes its token",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "250bef57594ef70b22957e7d0649b5565b87ffb7",
+      "result": "pass",
+      "detail": "Run 20261226T223717-0a9839 against a private control plane at this commit: the served /install.sh renames pt-sharedfs into place and writes 1 metadata address. No host was installed by it.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target after --cost light --match install.host_serves_drives"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real host install at this exact commit",
+      "why": "a blank Ubuntu 24.04 VM was installed and served a Drive to two sandboxes, but from a build with the other open self-hosting changes merged in"
+    },
+    {
+      "what": "upgrading an existing host",
+      "why": "only new hosts were installed"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "Dev runs main, not this branch; the check needs only the operator key there"
+    }
+  ],
+  "rollback": "Revert the PR. A host already installed keeps the pt-sharedfs binary, which nothing starts without PT_SHAREDFS_METAD.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5011"
+  ]
+}

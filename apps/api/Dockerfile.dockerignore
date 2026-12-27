@@ -7,6 +7,8 @@
 !hosts/host-agent
 !hosts/invm-agent
 !hosts/pt-ka
+!hosts/sharedfs
+!hosts/volfmt
 !packages/sdk-ts
 !packages/mcp
 !packages/captcha-turnstile
