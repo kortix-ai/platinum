@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-repository-list-cut",
+  "pr": 5171,
+  "commit": "714a73ac4c8bb168c659a0e23f62b9c84ce32f2f",
+  "claim": "A list of repositories whose answer from GitHub breaks off is a 502 that says so: 0 of 1 such lists is shown as an account without repositories, where it was 1 of 1.",
+  "metrics": [
+    {
+      "name": "lists answered 200 with 0 repositories when GitHub's answer broke off",
+      "unit": "lists",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.repository_picker, on this commit and on its parent (metric empty_lists_shown)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_repos.py::apps.repository_picker",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.repository_picker",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of the parent commit: the list whose answer broke off was answered 200 with 0 repositories"
+    },
+    {
+      "id": "apps/api/src/apps/githubRepos.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/githubRepos.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent commit's line: 6 pass, 2 fail; the two are the new test, for a token and for the GitHub App"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "714a73ac4c8bb168c659a0e23f62b9c84ce32f2f",
+      "result": "pass",
+      "detail": "apps.repository_picker passed in 47.5 s against a local control plane on Postgres, with GitHub stood in for: an account of 2,400 repositories was listed, paged and searched as before, a list whose answer broke off was a 502, and the next request got the first 100.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.repository_picker, run 20261227T081909-e837ae"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "github.com itself",
+      "why": "an answer of its own cannot be made to break off; a stand-in sends the start of a list and ends"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting, no migration and nothing stored."
+}

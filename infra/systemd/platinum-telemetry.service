@@ -11,8 +11,8 @@ ConditionPathExists=/opt/platinum/apps/api/scripts/telemetry.ts
 
 [Service]
 Type=simple
-# The store's write login, and where to report errors: a deploy copies these few lines, and no others, from the control
-# plane's files (infra/deploy-bundle.sh). Not there: no store, and the program ends at once.
+# The store's write login, the hosts' token, and where to report errors: a deploy copies these few lines, and no others,
+# from the control plane's files (infra/deploy-bundle.sh). Not there: no store, and the program ends at once.
 EnvironmentFile=-/etc/platinum/telemetry.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun --no-env-file scripts/telemetry.ts
