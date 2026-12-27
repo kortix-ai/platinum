@@ -259,21 +259,27 @@ describe('pt app', () => {
     expect(asked()).toMatchObject({ min_ms: '250', errors: 'true', route: 'GET /orders/:id', sort: 'slow' });
     traced = { traces: [], older: null };
     expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', '--errors')).err).toContain('no requests with traces in the last 1h match');
-    const capped = { since: '2026-12-26T10:00:00.000000Z', until: '2026-12-27T00:00:00.000000Z' };
-    traced = { capped: [capped] };
-    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toContain('only some requests are kept from 2026-12-26 10:00:00 to 2026-12-27 00:00:00');
-    traced = { capped: [{ since: '2026-12-24T09:00:00Z', until: '2026-12-25T00:00:00Z' }, capped] };
-    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toContain('only some requests are kept on 2 days, the last from 2026-12-26 10:00:00 to 2026-12-27 00:00:00');
-    traced = { capped: [{ ...capped, until: '2999-01-01T00:00:00Z' }] };
-    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toMatch(/only some requests are kept since 2026-12-26 10:00:00\n/);
+    const day = { since: '2026-12-26T10:00:00.000000Z', until: '2026-12-27T00:00:00.000000Z' }, on = 'from 2026-12-26 10:00:00 to 2026-12-27 00:00:00';
+    const said = async (more: Record<string, unknown>) => { traced = more; return (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err; };
+    const limit = 'the daily limit was used up', gone = ': requests of that time can be missing';
+    expect(await said({ capped: [day] })).toContain(`${limit} ${on}${gone}`);
+    expect(await said({ capped: [day, { ...day, until: '2999-01-01T00:00:00Z' }] })).toContain(`${limit} ${on}, since 2026-12-26 10:00:00${gone}`);
+    // Left out on purpose is not the limit, and is said beside it.
+    const busy = await said({ capped: [day], sampled: [{ ...day, one_of: 4 }, { ...day, one_of: 7 }] });
+    expect(busy).toContain(`1 in 4 traces kept ${on}, 1 in 7 traces kept ${on}`); expect(busy).toContain(limit);
+    expect(await said({ sampled: Array(5).fill({ ...day, one_of: 2 }) })).toMatch(/00:00:00 and 2 more/);
+    expect(await said({ sampled: [{ ...day, one_of: 4 }] })).not.toContain(limit);
+    traced = { traces: [{ ...TRACES[0], incomplete: true }, TRACES[1]] };
+    const some = (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).out;
+    expect(some).toMatch(/2\.04s +4 or more +abc1/); expect(some).toMatch(/- +2 +abc2/);
   }, 30_000);
 
   test('trace shows the steps under each other, what failed and what has not arrived', async () => {
     const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
     expect(out).toMatch(/GET \/orders\/:id +0ms +2\.04s +failed *\n {2}pool\.acquire +3\.4ms +2\.00s +no connection free/);
-    traced = { partial: true, truncated: true };
-    const part = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
-    expect(part.err).toContain('its first step has not arrived'); expect(part.err).toContain('showing 2 steps, some were left out');
+    // Each has words of its own.
+    const words = { partial: 'its first step has not arrived', incomplete: 'some of its steps may be missing', truncated: 'it has more steps than fit here, 2 are shown' };
+    for (const own of Object.keys(words)) { traced = { [own]: true }; const { err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1'); expect([own, ...Object.entries(words).filter(([, w]) => err.includes(w)).map(([k]) => k)]).toEqual([own, own]); }
     const gone = await pt('trace', 'app_1', 'gone');
     expect([gone.code, gone.err.includes('this trace is not kept')]).toEqual([1, true]);
   }, 30_000);

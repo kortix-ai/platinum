@@ -579,13 +579,16 @@ const msOf = (flag: string, v: string, most: number, said: string): number => {
 const LONGEST = 31 * MS.d - MS.m, SLOWEST = 99_999_999;
 const clock = (t: unknown) => String(t).slice(0, 19).replace('T', ' ');
 const took = (ms: unknown): string => (typeof ms !== 'number' ? '-' : ms < 999.5 ? `${ms < 9.95 ? Number(ms.toFixed(1)) : Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`);
+/** `from A to B, since C`: three times at most. The API ends one that goes on in the future. */
+const during = (all: Array<{ since: string; until: string }>, said: (one: any) => string = () => ''): string =>
+  all.slice(0, 3).map((s) => said(s) + (Date.parse(s.until) < Date.now() ? `from ${clock(s.since)} to ${clock(s.until)}` : `since ${clock(s.since)}`)).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
 const orNoTraces = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no traces for apps yet', 'update the server') : e; };
 const TRACE_COLS: Column[] = [
   { key: 't', header: 'time', get: (r) => clock(r.t) },
   { key: 'name', header: 'request', get: (r) => r.name || '-' },
   { key: 'status', get: (r) => (r.partial ? 'partial' : r.status || (r.error ? 'failed' : '-')), color: (r) => (r.error ? paint.red : undefined) },
   { key: 'ms', header: 'took', get: (r) => took(r.ms) },
-  { key: 'spans', header: 'steps' },
+  { key: 'spans', header: 'steps', get: (r) => (r.incomplete ? `${r.spans} or more` : r.spans) },
   { key: 'id', header: 'trace' },
 ];
 
@@ -604,8 +607,9 @@ const traces = defineCommand({
       since: new Date(Date.now() - since).toISOString(), min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, sort: slow === undefined ? 'new' : 'slow', limit: 50,
     }).catch(orNoTraces);
     if (ctx.output !== 'table') return render(r, ctx.output);
-    const days = r.capped ?? [], cut = days.at(-1);   // one for each day over the limit
-    if (cut) note(ctx, paint.yellow('•') + ` only some requests are kept ${days.length > 1 ? `on ${days.length} days, the last ` : ''}${Date.parse(cut.until) < Date.now() ? `from ${clock(cut.since)} to ${clock(cut.until)}` : `since ${clock(cut.since)}`}`);
+    if (r.capped?.length) note(ctx, paint.yellow('•') + ` the daily limit was used up ${during(r.capped)}: requests of that time can be missing`);
+    // On purpose: whole traces are left out while the app is very busy.
+    if (r.sampled?.length) note(ctx, paint.dim(during(r.sampled, (s) => `1 in ${s.one_of} traces kept `)));
     if (!r.traces.length) return note(ctx, `no requests with traces in the last ${args.since ?? '1h'}${slow || args.errors || args.route ? ' match' : ''}`);
     render(r.traces, ctx.output, TRACE_COLS);
     if (r.older) note(ctx, paint.dim('there are more: narrow it with --since, --slow, --errors or --route'));
@@ -659,7 +663,8 @@ const trace = defineCommand({
     const r = await ctx.client.get(`/v1/apps/${args.id}/traces/${resourceIdSegment(args.trace, 'trace id')}`).catch(orNoTraces);
     if (ctx.output !== 'table') return render(r, ctx.output);
     if (r.partial) note(ctx, paint.yellow('•') + ' partial: its first step has not arrived, these are the steps so far');
-    if (r.truncated) note(ctx, paint.yellow('•') + ` showing ${r.spans.length} steps, some were left out`);
+    if (r.incomplete) note(ctx, paint.yellow('•') + ' some of its steps may be missing');
+    if (r.truncated) note(ctx, paint.yellow('•') + ` it has more steps than fit here, ${r.spans.length} are shown`);
     render(traceLines(r.spans), ctx.output, [
       { key: 'step' }, { key: 'at', header: 'starts', get: (l) => took(l.at) }, { key: 'ms', header: 'took', get: (l) => took(l.ms) }, { key: 'error', get: (l) => l.error ?? '', color: () => paint.red },
     ]);
