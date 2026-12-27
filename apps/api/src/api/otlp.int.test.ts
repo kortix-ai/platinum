@@ -243,6 +243,32 @@ it('while the telemetry process is away it says to come back, at once, and nothi
   await stored(vm, 1);
 }, 30_000);
 
+it('a batch that is sent again because its answer was lost reads as the one trace it is', async () => {
+  const vm = await vmOf(), other = await vmOf();
+  const root = span('GET /pay', { 'http.route': '/pay', 'http.request.method': 'GET' }), again = batch(root, ...[1, 2].map((i) => span(`step ${i}`, {}, { traceId: root.traceId, parentSpanId: root.spanId, kind: 3 })));
+  // The process takes the batch, and the control plane does not hear of it.
+  const real = process.env.PT_TELEMETRY_SOCKET!, between = join(dir, 'between');
+  const deaf = Bun.serve({ unix: between, fetch: async (req) => {
+    const { pathname } = new URL(req.url), took = await fetch(`http://t${pathname}`, { unix: real, method: 'POST', headers: { 'x-client': 'deaf' }, body: await req.arrayBuffer() } as RequestInit);
+    expect(await took.json()).toMatchObject({ kept: 3 });
+    return new Response(new ReadableStream({ start(c) { c.error(new Error('gone')); } }));
+  } });
+  process.env.PT_TELEMETRY_SOCKET = between;
+  try { const lost = await send(vm.token, again); expect([lost.status, lost.headers.get('retry-after')]).toEqual([503, '10']); } finally { process.env.PT_TELEMETRY_SOCKET = real; await deaf.stop(true); }
+  await stored(vm, 3);
+  const second = await send(vm.token, again);
+  expect([second.status, await second.json()]).toEqual([200, {}]);
+  // Stored in the order they came, so the second one is there too.
+  expect((await send(other.token, batch(span('GET /')))).status).toBe(200);
+  await stored(other, 1);
+  const { appsRoute } = await import('./apps'), { Hono } = await import('hono');
+  const api = new Hono<{ Variables: { auth: any } }>().use('*', async (c, next) => { c.set('auth', { orgId: vm.org, role: 'org', apiKeyId: null }); await next(); }).route('/', appsRoute);
+  const get = async (path: string) => (await api.request(`/${vm.app}/traces${path}`)).json() as Promise<any>;
+  expect((await get('')).traces).toMatchObject([{ id: root.traceId, span: root.spanId, route: 'GET /pay', spans: 3, partial: false }]);
+  const one = await get(`/${root.traceId}`);
+  expect([one.spans.map((x: any) => x.name).sort(), one.truncated, one.partial]).toEqual([['GET /pay', 'step 1', 'step 2'], false, false]);
+}, 30_000);
+
 it('an installation without a store has no such route', async () => {
   const vm = await vmOf(), was = process.env.PT_TELEMETRY_READ_URL;
   delete process.env.PT_TELEMETRY_READ_URL;
