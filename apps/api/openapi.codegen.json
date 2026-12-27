@@ -11497,6 +11497,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "vms": {
                       "type": "array",
                       "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.",
@@ -11531,6 +11539,7 @@
                     "buckets",
                     "total",
                     "missing",
+                    "uncertain_before",
                     "vms"
                   ]
                 }
@@ -11987,6 +11996,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "capped": {
                       "type": [
                         "object",
@@ -12021,6 +12038,7 @@
                     "total",
                     "releases",
                     "missing",
+                    "uncertain_before",
                     "capped"
                   ]
                 }
