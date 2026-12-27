@@ -28,12 +28,15 @@ grep -q '^ln -sfn /usr/local/bin/invm-agent "$_pt_bin/pt-vol"$' $BUILD \
   && pass "the build links the helper, which a first boot needs before the agent is up" || bad "$BUILD does not link pt-vol"
 
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
-# The program: what it was started with.
+# The program: what it was started with. Its open files and signals it reads first and at once: a shell that starts a
+# command, let alone a pipeline, has files open and signals blocked that nobody gave it, and the kernel writes status
+# anew for a shell that reads it line by line.
 cat > "$WORK/program" <<'EOF'
 #!/bin/bash
-{ echo "pid is the launcher's: $([ $$ = "$LAUNCHED" ] && echo yes || echo no)"
-  printf 'arg [%s]\n' "$@"; pwd; env -0 | sort -z | tr '\0' '\n' | grep -v '^\(_\|SHLVL\|LAUNCHED\)='
-  ls /proc/$$/fd 2>/dev/null | grep -v '^255$' | tr '\n' ' '; grep -E '^Sig(Ign|Blk)' /proc/$$/status 2>/dev/null; } > "$OUT"
+{ files=(/proc/$$/fd/*); mapfile -t status < /proc/$$/status
+  echo "files ${files[*]##*/}"; printf '%s\n' "${status[@]}" | grep -E '^Sig(Ign|Blk)'
+  [ $$ = "$LAUNCHED" ] && echo "pid is the launcher's: yes" || echo "pid is the launcher's: no"
+  printf 'arg [%s]\n' "$@"; pwd; env -0 | sort -z | tr '\0' '\n' | grep -v '^\(_\|SHLVL\|LAUNCHED\)='; } > "$OUT"
 EOF
 chmod +x "$WORK/program"
 
