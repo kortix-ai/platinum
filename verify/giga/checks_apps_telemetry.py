@@ -72,3 +72,44 @@ def logs_outlive_vm(ctx):
                 raise Fail(f"a line of release 1 in {vm} is kept as {str(l)[:300]}")
             if secret in l["text"] or "[REDACTED]" not in l["text"]:
                 raise Fail("a secret of the app is in its kept log")
+
+
+@check("apps.last_log_lines", "lifecycle", kind="correctness", cost="light", serial=True)
+def last_log_lines(ctx):
+    """The last thing a release printed before it failed, and its VM was deleted, is kept."""
+    with apps_on(ctx) as apps:
+        word = _word()
+        a = apps.create({"kind": "image", "image": IMAGE}, health_path=f"/{word}")  # it has no such file, and prints that at each look
+        _kept(ctx, a, "")
+        d = apps.ended(a["id"], a["deployment"]["id"])
+        if d["status"] != "failed":
+            raise Fail(f"a release whose health check answers 404 ended {d['status']}")
+        log = apps.call("GET", f"/{a['id']}/deployments/{d['id']}/logs?cursor=0")
+        printed = [l.strip() for l in str(log.get("text")).splitlines() if word in l and "open()" in l]
+        if not printed:
+            raise Fail(f"the release's own log does not show what the app printed: {str(log)[-300:]}")
+        t0 = time.monotonic()
+        _until("the last line the release printed to be kept", lambda: any(l["text"].strip() == printed[-1] for l in _kept(ctx, a, word, release=1)), STORED_S, 1)
+        ctx.metric("apps_last_line_kept_s", round(time.monotonic() - t0, 1))
+
+
+@check("apps.log_limits", "lifecycle", kind="correctness", cost="light", serial=True)
+def log_limits(ctx):
+    """An app that prints more than is read of it is told so in its log, keeps its newest lines, and holds up no other app's."""
+    with apps_on(ctx) as apps:
+        loud, calm = _app(ctx, apps), _app(ctx, apps)
+        first, last, word = _word(), _word(), _word()
+        flood = f"echo {first}; yes 'a line of an app that prints far too many of them' | head -c 60000000; echo; echo {last}"
+        r = apps.call("POST", f"/{loud['id']}/exec", {"cmd": ["sh", "-c", f"({flood}) >> /var/log/pt-app.log"], "timeout_ms": 60_000})
+        if r.get("exit_code") != 0:
+            raise Fail(f"the app could not print: {str(r)[:300]}")
+        t0 = time.monotonic()
+        apps.visit(calm, f"/{word}")
+        _until("the other app's line to be kept", lambda: _kept(ctx, calm, word), STORED_S, 1)
+        ctx.metric("apps_log_line_kept_beside_a_flood_s", round(time.monotonic() - t0, 1))
+        _until("the newest line of the app that prints too much", lambda: _kept(ctx, loud, last), STORED_S, 1)
+        said = _until("its log to say that lines are left out", lambda: _kept(ctx, loud, "of lines are left out here"), STORED_S, 1)
+        if any(l["source"] != "platform" for l in said):
+            raise Fail(f"the lines that say so are not the platform's: {str(said)[:300]}")
+        if _kept(ctx, calm, "of lines are left out here"):
+            raise Fail("lines of the other app were left out")

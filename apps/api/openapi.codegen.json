@@ -24,7 +24,9 @@
             "type": "string",
             "enum": [
               "app_down",
-              "deploy_failed"
+              "deploy_failed",
+              "cpu",
+              "disk"
             ]
           },
           "on": {
@@ -112,7 +114,9 @@
             "type": "string",
             "enum": [
               "app_down",
-              "deploy_failed"
+              "deploy_failed",
+              "cpu",
+              "disk"
             ]
           },
           "ref": {
@@ -151,7 +155,8 @@
             "type": [
               "number",
               "null"
-            ]
+            ],
+            "description": "For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so."
           },
           "limit": {
             "type": [
@@ -174,7 +179,8 @@
                 "channel": {
                   "type": "string",
                   "enum": [
-                    "email"
+                    "email",
+                    "webhook"
                   ]
                 },
                 "of": {
@@ -194,7 +200,7 @@
                 },
                 "sent": {
                   "type": "integer",
-                  "description": "How many of them it was sent to."
+                  "description": "How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went."
                 },
                 "skipped": {
                   "type": [
@@ -7845,6 +7851,12 @@
                   "on": {
                     "type": "boolean"
                   },
+                  "threshold": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it."
+                  },
                   "for_minutes": {
                     "type": "integer",
                     "enum": [
@@ -11431,7 +11443,7 @@
                       "items": {
                         "$ref": "#/components/schemas/AppAlert"
                       },
-                      "description": "One of each kind that can be told of this app: a static site has no `app_down`."
+                      "description": "One of each kind that can be told of this app: a static site has only `deploy_failed`."
                     },
                     "events": {
                       "type": "array",
@@ -12112,6 +12124,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "vms": {
                       "type": "array",
                       "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.",
@@ -12147,6 +12167,7 @@
                     "buckets",
                     "total",
                     "missing",
+                    "uncertain_before",
                     "vms"
                   ]
                 }
@@ -12608,6 +12629,14 @@
                         ]
                       }
                     },
+                    "uncertain_before": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were."
+                    },
                     "capped": {
                       "type": "array",
                       "description": "Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.",
@@ -12642,6 +12671,7 @@
                     "total",
                     "releases",
                     "missing",
+                    "uncertain_before",
                     "capped"
                   ]
                 }

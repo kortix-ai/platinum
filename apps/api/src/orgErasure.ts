@@ -66,7 +66,7 @@
 //       the rows)
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
-//     deliveries, org_secrets and every version, chatgpt_logins, oidc_trusts, apps,
+//     deliveries, org_secrets and every version, chatgpt_logins, agent_profiles, oidc_trusts, apps,
 //     browser_profiles (and their archive objects, through
 //     browsers/profiles.ts deleteProfile; an archive in a bucket this region
 //     holds no credentials for stays, unreadable, its sealed data key deleted
@@ -392,6 +392,7 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'webhook_deliveries', count: (o) => sql`(SELECT count(*) FROM webhook_deliveries
       WHERE webhook_id IN (SELECT id FROM webhooks WHERE org_id = ${o}))` },
   { kind: 'chatgpt_logins', count: byOrg('chatgpt_logins') },
+  { kind: 'agent_profiles', count: byOrg('agent_profiles') },
   { kind: 'org_secrets', count: byOrg('org_secrets') },
   { kind: 'oidc_trusts', count: byOrg('oidc_trusts') },
   { kind: 'apps', count: byOrg('apps') },
@@ -1036,7 +1037,7 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
   bump(ctx.erased, 'webhook_deliveries', deliveries.length);
   await deleteRows(g, ctx, 'webhook_create_receipts');
   if (deliveries.length < ROW_BATCH) await deleteRows(g, ctx, 'webhooks');
-  for (const t of ['chatgpt_logins', 'oidc_trusts', 'app_pull_requests', 'browser_credentials', 'browser_signing_keys', 'browser_extensions', 'browser_site_routes']) {
+  for (const t of ['chatgpt_logins', 'agent_profiles', 'oidc_trusts', 'app_pull_requests', 'browser_credentials', 'browser_signing_keys', 'browser_extensions', 'browser_site_routes']) {
     await deleteRows(g, ctx, t);
   }
   try { await deleteRows(g, ctx, 'org_secrets'); }       // versions cascade

@@ -13,6 +13,8 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
 class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'
+    cpu = 'cpu'
+    disk = 'disk'
 
 
 class State(Enum):
@@ -52,6 +54,7 @@ class Resolution(Enum):
 
 class Channel(Enum):
     email = 'email'
+    webhook = 'webhook'
 
 
 class Of(Enum):
@@ -64,7 +67,7 @@ class Notice(BaseModel):
     of: Of
     at: AwareDatetime
     to: int = Field(..., description='How many it is for.')
-    sent: int = Field(..., description='How many of them it was sent to.')
+    sent: int = Field(..., description='How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.')
     skipped: str | None = Field(..., description='Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.')
 
 
@@ -75,7 +78,7 @@ class AppAlertEvent(BaseModel):
     fired_at: AwareDatetime
     resolved_at: AwareDatetime | None
     resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
-    value: float | None
+    value: float | None = Field(..., description='For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
     limit: float | None
     detail: str | None
     notices: list[Notice] = Field(..., description='What was told of it.')

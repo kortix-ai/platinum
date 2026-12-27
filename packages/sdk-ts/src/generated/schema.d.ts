@@ -2958,7 +2958,7 @@ export interface components {
     schemas: {
         AppAlert: {
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed";
+            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
             on: boolean;
             /** @description Nothing about it was changed, or it was changed back. */
             is_default: boolean;
@@ -2987,7 +2987,7 @@ export interface components {
         AppAlertEvent: {
             id: string;
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed";
+            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
             /** @description For `deploy_failed`, the deployment that failed. */
             ref: string | null;
             /** Format: date-time */
@@ -2999,20 +2999,21 @@ export interface components {
              * @enum {string|null}
              */
             resolution: "recovered" | "asleep" | "stopped" | "off" | null;
+            /** @description For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
             value: number | null;
             limit: number | null;
             detail: string | null;
             /** @description What was told of it. */
             notices: {
                 /** @enum {string} */
-                channel: "email";
+                channel: "email" | "webhook";
                 /** @enum {string} */
                 of: "fired" | "resolved";
                 /** Format: date-time */
                 at: string;
                 /** @description How many it is for. */
                 to: number;
-                /** @description How many of them it was sent to. */
+                /** @description How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went. */
                 sent: number;
                 /** @description Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired. */
                 skipped: string | null;
@@ -5350,6 +5351,8 @@ export interface operations {
             content: {
                 "application/json": {
                     on?: boolean;
+                    /** @description Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it. */
+                    threshold?: number;
                     /**
                      * @description Not for `deploy_failed`.
                      * @enum {integer}
@@ -7683,7 +7686,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        /** @description One of each kind that can be told of this app: a static site has no `app_down`. */
+                        /** @description One of each kind that can be told of this app: a static site has only `deploy_failed`. */
                         alerts: components["schemas"]["AppAlert"][];
                         /** @description The last 50 that fired, newest first. */
                         events: components["schemas"]["AppAlertEvent"][];
@@ -7953,6 +7956,11 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                         }[];
+                        /**
+                         * Format: date-time
+                         * @description Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.
+                         */
+                        uncertain_before: string | null;
                         /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too. */
                         vms: {
                             id: string;
@@ -8170,6 +8178,11 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                         }[];
+                        /**
+                         * Format: date-time
+                         * @description Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.
+                         */
+                        uncertain_before: string | null;
                         /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on. */
                         capped: {
                             /** Format: date-time */

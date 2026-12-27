@@ -82,7 +82,7 @@ test('what each failure asks for next', () => {
 
 test('with a store Observability is there in place of Logs, and the old address still opens it', async () => {
   await observe(() => page([line(1)]), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Variables', 'Settings']);
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Alerts', 'Variables', 'Settings']);
     assert.equal(node.querySelector('.ap-tabs [aria-current]').textContent, 'Observability');
     assert.deepEqual(texts(node), ['line 1']); assert.ok(!asked.some((p) => /\/logs\?/.test(p)), 'the VM is not asked');
   }, { tab: 'logs' });
@@ -92,7 +92,7 @@ test('without a store the page is as it was: the Logs tab, read from the VM, at 
   for (const tab of ['logs', 'observability'] as const) {
     const asked: string[] = [];
     await mount({ get: async (p: string) => { asked.push(p); return p === '/v1/apps/app_1' ? APP : { logs: 'from inside the VM' }; } }, <AppPage route={{ page: 'app', id: 'app_1', tab }} />, async ({ node, text }) => {
-      assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
+      assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Deployments', 'Logs', 'Alerts', 'Variables', 'Settings']);
       assert.match(text(), /from inside the VM/); assert.deepEqual(searches(asked), []);
     });
   }
@@ -749,7 +749,7 @@ test('only the logs: no chart is asked for, and the way back is there', async ()
 
 test('a static site has its visitors, and no log', async () => {
   await observe(() => assert.fail('it prints nothing'), async ({ node, asked }) => {
-    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Settings']);
+    assert.deepEqual([...node.querySelectorAll('.ap-tabs a')].map((a: any) => a.textContent), ['Overview', 'Observability', 'Deployments', 'Alerts', 'Settings']);
     assert.equal(captions(node).length, 4); assert.deepEqual(asked.filter((p) => /logs|requests|metrics/.test(p)), ['/v1/apps/app_1/requests?range=24h']);
   }, { app: { ...APP, source: { kind: 'static', bundle_s3_key: 'x' }, vms: [] } as App, requests: () => counted([step(1)]) });
 });

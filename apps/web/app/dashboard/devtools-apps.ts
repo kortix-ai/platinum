@@ -34,6 +34,7 @@ type MockApp = {
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
   access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null;
+  alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
 };
 
@@ -117,7 +118,7 @@ function build(now: number): MockApp[] {
       { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
     ]),
     add({
-      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped',
+      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped', alerts: { cpu: { on: true } },
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
     // First deploy failed its health check: no live release at all.
@@ -409,6 +410,40 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
   return refuse(404, 'not_found', 'The dev tools mock has no such action.');
 }
 
+/* ── alerts ───────────────────────────────────────────────────────────────── */
+
+type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
+const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
+const ALERTS: Record<string, Alert & { unit?: string }> = {
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
+};
+const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
+function alertEvents(a: MockApp, now: number) {
+  const event = (kind: string, fired: number, resolved: number | null, more = {}) => ({
+    id: `ale_dev${a.id.slice(-4)}${kind}${Math.round((now - fired) / MIN)}`, kind, ref: null, fired_at: iso(fired), resolved_at: iso(resolved), resolution: resolved == null ? null : 'recovered', value: null, limit: null, detail: null, notices: told(fired, 2, 1), ...more,
+  });
+  const failed = a.dpls.filter((d) => ended(d, now) && d.start != null && d.cancelled == null && d.outcome !== 'live').map((d) => {
+    const end = plan(d).end, next = a.dpls.find((x) => x.seq > d.seq && succeeded(x, now));
+    return event('deploy_failed', end, next ? plan(next).end : null, { ref: dplId(a, d.seq), detail: errorFor(a, d).message });
+  });
+  const past = a.health !== 'unhealthy' ? [] : [
+    event('app_down', now - 12 * MIN, null, { detail: `${a.healthPath} on port ${a.port} answered 503` }),
+    event('cpu', now - 5 * DAY, now - 5 * DAY + 21 * MIN, { value: 96.4, limit: 90, notices: told(now - 5 * DAY, 2, 0) }),
+    event('disk', now - 8 * DAY, now - 8 * DAY + 3 * HOUR, { value: 83, limit: 80, resolution: 'off' }),
+    event('app_down', now - 9 * DAY, now - 9 * DAY + 6 * MIN, { detail: 'connection refused', resolution: 'stopped', notices: told(now - 9 * DAY, 0, 0) }),
+    event('cpu', now - 11 * DAY, now - 11 * DAY + 14 * MIN, { value: 91, limit: 90, resolution: 'asleep' }),
+  ];
+  return [...failed, ...past].sort((x, y) => Date.parse(y.fired_at!) - Date.parse(x.fired_at!)).slice(0, 50);
+}
+// A static site runs in no VM: nothing of it can be down, or full.
+const alertKinds = (a: MockApp) => Object.keys(ALERTS).filter((k) => k === 'deploy_failed' || a.source.kind !== 'static');
+function alertView(a: MockApp, kind: string, now: number) {
+  const set = a.alerts?.[kind], x = { ...ALERTS[kind], ...set }, open = x.on ? alertEvents(a, now).find((e) => e.kind === kind && !e.resolved_at) : undefined;
+  // An app that is down measures nothing.
+  const known = !!liveOf(a, now) && (kind === 'deploy_failed' || a.health === 'healthy');
+  return { kind, unit: null, ...x, is_default: !set, state: !x.on ? 'off' : open ? 'firing' : known ? 'ok' : 'no_data', since: open?.fired_at ?? null, value: open?.value ?? null };
+}
+
 const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
 const PROD = process.env.NODE_ENV === 'production';
 
@@ -430,6 +465,11 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
+  const alerts = p.match(/^\/v1\/apps\/([^/]+)\/alerts$/);
+  if (alerts) {
+    const a = store().find((x) => x.id === alerts[1]);
+    return a ? { alerts: alertKinds(a).map((k) => alertView(a, k, now)), events: alertEvents(a, now), channels: { email: true, webhook: true } } : refuse(404, 'not_found', 'app not found');
+  }
   const saved = p.match(/^\/v1\/apps\/([^/]+)\/(logs\/search|logs\/summary|requests)$/);
   if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? (saved[2] === 'requests' ? requestCounts : saved[2] === 'logs/search' ? savedLogs : logSummary)(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
   const traced = p.match(/^\/v1\/apps\/([^/]+)\/traces(?:\/([^/]+))?$/);
@@ -488,6 +528,14 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains(?:\/(.+))?$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? domainsWrite(a, method, dom[2] ?? '', body, now) : refuse(404, 'not_found', 'app not found'); }
+  const alert = p.match(/^\/v1\/apps\/([^/]+)\/alerts\/([^/]+)$/);
+  if (alert) {
+    const a = store().find((x) => x.id === alert[1]), kind = alert[2];
+    if (!a || !alertKinds(a).includes(kind)) return refuse(404, 'not_found', a ? 'no such alert' : 'app not found');
+    const { [kind]: was, ...rest } = a.alerts ?? {};
+    a.alerts = method === 'DELETE' ? rest : { ...rest, [kind]: { ...was, ...body } };
+    return alertView(a, kind, now);
+  }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
   if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
   const a = store().find((x) => x.id === m[1]);

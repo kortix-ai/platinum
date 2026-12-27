@@ -420,6 +420,143 @@ describe('a deploy failed', () => {
   });
 });
 
+describe('CPU and disk', () => {
+  /** What the VMs reported at `ms`, in the order they were made: null, nothing. */
+  const measured = async (id: string, ms: number, cpu: number | (number | null)[], disk: (number | null)[] = [10, 10]) => {
+    const vms = await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${id} AND state = 'serving' ORDER BY id`, when = at(ms).toISOString();
+    for (const [i, v] of vms.entries()) {
+      const c = typeof cpu === 'number' ? cpu : cpu[i] ?? null, d = disk[i] ?? null;
+      await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ ...(c !== null && { res: { cpuPct: c, at: when } }), ...(d !== null && { vmDisk: { usedPct: d, at: when } }) })} WHERE id = ${v.sandbox_id}`;
+    }
+  };
+  const during = async (id: string, from: number, to: number, cpu: number | (number | null)[], disk?: (number | null)[]) => { for (let t = from; t <= to; t += 30 * S) { await measured(id, t, cpu, disk); await alerts.alertsPass(at(t)); } };
+  const told = async (id: string) => (await pg`SELECT kind, value, threshold, resolution FROM app_alert_events WHERE app_id = ${id} ORDER BY fired_at`).map((e) => ({ ...e }));
+
+  dbTest('off unless asked for; then told of after the time and above the limit its owner chose, and over after two minutes back under it', async () => {
+    const a = await live('busy');
+    await during(a.id, 0, 12 * MIN, 99, [95]);
+    expect(await told(a.id)).toEqual([]);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts.slice(2)).toMatchObject([
+      { kind: 'cpu', on: false, threshold: 90, unit: '%', for_minutes: 10, state: 'off' }, { kind: 'disk', on: false, threshold: 80, unit: '%', for_minutes: 10, state: 'off' }]);
+
+    expect((await rig.call('PUT', `/${a.id}/alerts/cpu`, { on: true, threshold: 50, for_minutes: 5 })).body).toMatchObject({ on: true, threshold: 50, for_minutes: 5, state: 'no_data' });
+    // One look under the limit, and the five minutes start again.
+    await during(a.id, 20 * MIN, 24 * MIN, 80); await during(a.id, 24 * MIN + 30 * S, 25 * MIN, 50); await during(a.id, 25 * MIN + 30 * S, 30 * MIN, 97.44);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 30 * MIN + 30 * S, 33 * MIN, 97.44);
+    expect(await told(a.id)).toEqual([{ kind: 'cpu', value: 97.4, threshold: 50, resolution: null }]);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[2]).toMatchObject({ kind: 'cpu', state: 'firing', value: 97.4 });
+    // Up and down around the limit is one alert.
+    await during(a.id, 34 * MIN, 35 * MIN, 20); await during(a.id, 35 * MIN + 30 * S, 36 * MIN, 90); await during(a.id, 37 * MIN, 38 * MIN, 20);
+    expect(await told(a.id)).toHaveLength(1);
+    expect((await told(a.id))[0]!.resolution).toBeNull();
+    await during(a.id, 38 * MIN + 30 * S, 39 * MIN + 30 * S, 20);
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
+    await remove(a.id);
+  });
+
+  dbTest('old numbers, and those of a time to come, say nothing: they start no alert, end none, and a stretch with a hole in it starts again', async () => {
+    const a = await live('quietly');
+    for (const kind of ['cpu', 'disk']) await rig.call('PUT', `/${a.id}/alerts/${kind}`, { on: true, threshold: 50, for_minutes: 1 });
+    const looks = async (from: number, to: number) => { for (let t = from; t <= to; t += 30 * S) await alerts.alertsPass(at(t)); };
+    await measured(a.id, -2 * MIN, 99, [99]);
+    await looks(0, 3 * MIN);
+    await measured(a.id, 9 * MIN, 99, [99]);
+    await looks(3 * MIN + 30 * S, 8 * MIN);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 10 * MIN, 10 * MIN + 30 * S, 99, [99]);
+    await looks(13 * MIN, 15 * MIN);
+    await during(a.id, 16 * MIN, 16 * MIN + 30 * S, 99, [99]);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 17 * MIN, 17 * MIN + 30 * S, 99, [99]);
+    expect((await told(a.id)).map((e) => e.kind).sort()).toEqual(['cpu', 'disk']);
+    // Two minutes under the limit, with a hole in the middle: open still.
+    await during(a.id, 18 * MIN, 19 * MIN, 5, [5]);
+    await looks(21 * MIN, 22 * MIN);
+    await during(a.id, 22 * MIN + 30 * S, 24 * MIN, 5, [5]);
+    // And one where nobody looked: neither does that count.
+    await during(a.id, 27 * MIN, 28 * MIN + 30 * S, 5, [5]);
+    expect((await told(a.id)).map((e) => e.resolution)).toEqual([null, null]);
+    await during(a.id, 29 * MIN, 29 * MIN, 5, [5]);
+    expect((await told(a.id)).map((e) => e.resolution)).toEqual(['recovered', 'recovered']);
+    await remove(a.id);
+  });
+
+  dbTest('a minute is a minute between two measurements: one that many looks see again is no stretch', async () => {
+    const a = await live('once', { replicas: 2 });
+    await rig.call('PUT', `/${a.id}/alerts/cpu`, { on: true, threshold: 50, for_minutes: 1 });
+    const looks = async (from: number, to: number) => { for (let t = from; t <= to; t += 15 * S) await alerts.alertsPass(at(t)); };
+    await measured(a.id, 0, 99);
+    await looks(0, 90 * S);
+    expect(await told(a.id)).toEqual([]);
+    // Of one VM there is a newer one, of the other not.
+    await measured(a.id, 90 * S, [99, null]);
+    await looks(90 * S, 90 * S);
+    expect(await told(a.id)).toEqual([]);
+    await measured(a.id, 100 * S, 99);
+    await looks(100 * S, 100 * S);
+    expect(await told(a.id)).toHaveLength(1);
+    // The same for its end: a minute and a half under the limit, looked at for three.
+    await measured(a.id, 2 * MIN, 5); await looks(2 * MIN, 3 * MIN + 15 * S);
+    await measured(a.id, 3 * MIN + 30 * S, 5); await looks(3 * MIN + 30 * S, 5 * MIN);
+    expect((await told(a.id))[0]!.resolution).toBeNull();
+    await measured(a.id, 5 * MIN, 5); await looks(5 * MIN, 5 * MIN);
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
+    await remove(a.id);
+  });
+
+  dbTest('another limit or length of time counts from when it was chosen', async () => {
+    const a = await live('changed');
+    await rig.call('PUT', `/${a.id}/alerts/cpu`, { on: true, threshold: 50, for_minutes: 5 });
+    await during(a.id, 0, 4 * MIN, 95);
+    // Chosen now, for the test's clock.
+    await rig.call('PUT', `/${a.id}/alerts/cpu`, { threshold: 90, for_minutes: 2 });
+    await pg`UPDATE apps SET alerts = jsonb_set(alerts, '{cpu,changed_at}', to_jsonb(${at(4 * MIN).toISOString()}::text)) WHERE id = ${a.id}`;
+    await during(a.id, 4 * MIN + 30 * S, 5 * MIN + 30 * S, 95);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 6 * MIN, 6 * MIN, 95);
+    expect(await told(a.id)).toMatchObject([{ kind: 'cpu', threshold: 90, resolution: null }]);
+    // Files alone, from here on: there is no CPU to be busy.
+    await pg`UPDATE app_deployments SET site_id = 'site' WHERE id = ${(await rig.app(a.id)).current_deployment_id}`;
+    for (let t = 6 * MIN + 30 * S; t <= 8 * MIN + 30 * S; t += 30 * S) await alerts.alertsPass(at(t));
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
+    await remove(a.id);
+  });
+
+  dbTest('of two VMs one says nothing: over the limit by the other alone counts, under it does not', async () => {
+    const a = await live('pair', { replicas: 2 });
+    for (const kind of ['cpu', 'disk']) await rig.call('PUT', `/${a.id}/alerts/${kind}`, { on: true, threshold: 40, for_minutes: 1 });
+    // At least 35 % CPU, as an average of two: nobody can say that it is over 40.
+    await during(a.id, 0, 3 * MIN, [70, null], [91, null]);
+    expect(await told(a.id)).toEqual([{ kind: 'disk', value: 91, threshold: 40, resolution: null }]);
+    await during(a.id, 3 * MIN + 30 * S, 5 * MIN, [90, null], [91, null]);
+    expect((await told(a.id)).map((e) => [e.kind, e.value])).toEqual([['disk', 91], ['cpu', 45]]);
+    // It may be more, and whoever is told reads so.
+    expect((await events(a.id)).map((e) => e.detail)).toEqual(Array(2).fill('1 of its 2 VMs said nothing, so it may be more'));
+    // The one that was full says nothing now, and the other was never full.
+    await during(a.id, 7 * MIN + 30 * S, 12 * MIN, [null, 1], [null, 5]);
+    expect((await told(a.id)).map((e) => e.resolution)).toEqual([null, null]);
+    await during(a.id, 12 * MIN + 30 * S, 14 * MIN + 30 * S, 1, [5, 5]);
+    expect((await told(a.id)).map((e) => e.resolution)).toEqual(['recovered', 'recovered']);
+    await remove(a.id);
+  });
+
+  dbTest('disk is its fullest VM\'s; asleep, stopped or silenced, what was told of ends without a word', async () => {
+    const full = async (name: string, extra = {}) => { const a = await live(name, extra); await rig.call('PUT', `/${a.id}/alerts/disk`, { on: true, for_minutes: 1 }); await during(a.id, 0, 2 * MIN, 1, [5, 91]); return a; };
+    const [a, b] = [await full('two', { replicas: 2 }), await live('dozer', { sleep_after_minutes: 5 })];
+    expect(await told(a.id)).toEqual([{ kind: 'disk', value: 91, threshold: 80, resolution: null }]);
+    await rig.call('PUT', `/${b.id}/alerts/disk`, { on: true, for_minutes: 1 });
+    await during(b.id, 0, 2 * MIN, 1, [85]);
+    expect(await told(b.id)).toHaveLength(1);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await rig.app(b.id)).current_sandbox_id}`;
+    await rig.call('PUT', `/${a.id}/alerts/disk`, { on: false });
+    await look(3 * MIN);
+    await alerts.alertsPass(at(3 * MIN + 30 * S));
+    expect([(await told(a.id))[0]!.resolution, (await told(b.id))[0]!.resolution]).toEqual(['off', 'asleep']);
+    for (const x of [a, b]) await remove(x.id);
+  });
+});
+
 dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
   const a = await live('kept');
   const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;

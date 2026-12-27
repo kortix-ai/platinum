@@ -83,6 +83,29 @@ test('a store that is down: rows wait on the disk, and each arrives once when it
   expect([files(dir, 'logs'), t.status().lanes.logs]).toMatchObject([[], { bytes: 0, failing_since: null, error: null }]);
 }, 30_000);
 
+test('a batch somebody waits for does not linger, also when the store is long away, until what is kept for that is used', async () => {
+  const store = fakeStore(), dir = newDir(), limits = { ...SPOOL, logs: { ...SPOOL.logs, files: 40 } };
+  // One second, and five while the store takes nothing: as in production.
+  const t = await start({ writeUrl: store.url, dir, limits, lingerMs: undefined });
+  await accepting(t);
+  await t.listen(join(dir, 's'));
+  store.say = () => 'down';
+  const took = async (hurry: boolean) => { const at = Date.now(), safe = Promise.all([t.ship('logs', [line(at)]), t.ship('logs', [line(at + 1)])]); await Bun.sleep(5); for (let i = 0; hurry && i < 3; i++) t.hurry('logs'); await safe; return Date.now() - at; };
+  expect(await took(true)).toBeLessThan(700);
+  await until(() => t.status().lanes.logs.failing_since !== null, 'a failure');
+  // Both rows of it in one file, up to half of the files the lane may hold.
+  while (files(dir, 'logs').length < 20) expect(await took(true)).toBeLessThan(700);
+  // Of the other half such batches have a twentieth of all: two of 40. Then they wait as long as any other.
+  expect([await took(true), await took(true)].every((ms) => ms < 700)).toBe(true);
+  expect(files(dir, 'logs')).toHaveLength(22);
+  expect(await took(true)).toBeGreaterThan(4_000);
+  // The store is back, and so is what was kept.
+  store.say = () => 'yes';
+  await until(() => !files(dir, 'logs').length && !t.status().lanes.logs.failing_since, 'an empty spool', 20_000);
+  store.say = () => 'down';
+  while (files(dir, 'logs').length < 22) expect(await took(true)).toBeLessThan(700);
+}, 40_000);
+
 test('an answer that never came: the same batch goes again under the same token', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir });
   let lost = 3;

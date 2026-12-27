@@ -320,6 +320,9 @@ def requests_metrics(ctx):
             raise Fail(f"no latency or no bytes: {r['total']}")
         if not p.direct and [x["number"] for x in r["releases"]] != [1]:
             raise Fail(f"release 1 went live, and the answer names {r['releases']}")
+        # Where the process that ships rows runs, it says how far it is; where it does not, no count is certain.
+        if p.direct and r["uncertain_before"] is None or not p.direct and any(m["until"] >= r["to"] for m in r["missing"]):
+            raise Fail(f"how far these counts can be trusted: missing {r['missing']}, uncertain before {r['uncertain_before']}")
         if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
             raise Fail("release 2 never ran and has requests")
         return p.how.replace("lines", "visits")
@@ -393,3 +396,38 @@ def telemetry_usage(ctx):
         if code != 400:
             raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
         return p.how.replace("lines", "rows")
+
+
+@check("apps.metrics_sampled", "lifecycle", kind="correctness", cost="light", serial=True)
+def metrics_sampled(ctx):
+    """What an app's VM uses, as its host reports it, is stored minute by minute and comes back over /metrics. This check puts nothing in."""
+    with apps_on(ctx) as apps:
+        _needs_store(ctx, apps, "requests")
+        if _write_url(ctx):
+            raise Skip("no host runs VMs on this target, so nothing reports what one uses")
+        app = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(app["id"], app["deployment"]["id"])
+        vm = apps.call("GET", f"/{app['id']}")["currentSandboxId"]
+
+        def points(query):
+            return [p for p in apps.call("GET", f"/{app['id']}/metrics?{query}")["points"] if p["mem_mb"] is not None]
+
+        def two_minutes():  # one VM alone is known to the store and nobody else
+            got = [p for p in points(f"range=1h&vm={vm}") if p["disk_used_mb"] is not None]
+            return got if len(got) >= 2 else None
+        stored = _until("two minutes of the VM to be stored", two_minutes, 420, 5)
+        for p in stored:
+            if p["vms"] != 1 or not 0 < p["mem_mb"] <= p["mem_limit_mb"] or not 0 <= p["disk_used_mb"] <= p["disk_limit_mb"]:
+                raise Fail(f"one VM's minute cannot be: {p}")
+        # The app's own record of the hour is made in the control plane's database, of the same reports.
+        mine = {p["t"] // 60: p for p in points("range=1h")}
+        both = [(p, mine[p["t"] // 60]) for p in stored if p["t"] // 60 in mine]
+        if not both or any(abs(a["mem_mb"] - b["mem_mb"]) > 0.25 * a["mem_limit_mb"] for a, b in both):
+            raise Fail(f"the store and the app's own record tell of different VMs: {stored} and {list(mine.values())}")
+        longer = points("range=6h")
+        if not longer or longer[-1]["vms"] != 1 or longer[-1]["disk_used_mb"] is None:
+            raise Fail(f"the VM is not in the last 6 hours: {str(longer)[:300]}")
+        last = stored[-1]
+        for k in ("cpu_pct", "mem_mb", "mem_limit_mb", "disk_used_mb", "disk_limit_mb"):
+            ctx.metric(k, last[k])
+        return f"{len(stored)} minutes of {vm}: {last['mem_mb']} of {last['mem_limit_mb']} MB, disk {last['disk_used_mb']} of {last['disk_limit_mb']} MB"

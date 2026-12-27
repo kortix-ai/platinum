@@ -55,7 +55,7 @@ export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name'
 
 /* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
-export const APP_TABS = ['overview', 'observability', 'deployments', 'logs', 'variables', 'settings'] as const;
+export const APP_TABS = ['overview', 'observability', 'deployments', 'logs', 'alerts', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
 /** The tabs an app has. `telemetry`: its output is saved, and Observability shows it in place of Logs. Files served as
  *  they are write no log and read no variables. */
@@ -562,6 +562,90 @@ export function metricPoints(raw: any): Point[] {
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
+
+/* ── alerts ───────────────────────────────────────────────────────────────── */
+
+/** One of the alerts of an app. `threshold` and `for_minutes` are null for a kind that has none. `no_data`: it is on, and
+ *  nothing measured says how it stands. `value` is what was measured when it fired, null while it does not. */
+export type AppAlert = {
+  kind: string; on: boolean; is_default?: boolean; threshold: number | null; unit?: string | null; for_minutes: number | null;
+  email: boolean; webhook: boolean; state: 'ok' | 'firing' | 'off' | 'no_data'; since?: string | null; value?: number | null;
+};
+/** What became of telling one channel. `sent`: how many have it. `skipped`: why it is not sent. */
+export type AppAlertNotice = { channel: string; of: string; to: number; sent: number; skipped?: string | null };
+/** One time an alert went off. `ref` is the release of a failed deploy; `limit` is what the threshold was then; `resolution` is why it is over. */
+export type AppAlertEvent = {
+  id: string; kind: string; ref?: string | null; fired_at: string; resolved_at?: string | null;
+  resolution?: string | null; value?: number | null; limit?: number | null; detail?: string | null; notices?: AppAlertNotice[];
+};
+/** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
+export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
+
+type AlertKind = { label: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
+const round = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1 });
+const percent = { min: 1, max: 100, step: 1, unit: '%', fmt: (v: number) => `${round(v)}%` };
+/** The kinds this page knows, with the limits the API takes. */
+const ALERT_KINDS: Record<string, AlertKind> = {
+  app_down: { label: 'App down' },
+  deploy_failed: { label: 'Deploy failed' },
+  error_rate: { label: 'Error rate', ...percent },
+  latency: { label: 'p95 latency', min: 10, max: 120_000, step: 10, unit: 'ms', fmt: (v) => `${round(v)} ms` },
+  requests: { label: 'Requests', min: 0.1, max: 100_000, step: 0.1, unit: 'per second', fmt: (v) => `${round(v)}/s` },
+  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', ...percent }, disk: { label: 'Disk', ...percent },
+};
+/** A kind from a newer API still reads as words. */
+export const alertKind = (kind: string): AlertKind => ALERT_KINDS[kind] ?? { label: (kind[0] ?? '').toUpperCase() + kind.slice(1).replaceAll('_', ' ') };
+export const alertValue = (kind: string, v: number) => (alertKind(kind).fmt ?? round)(v);
+/** What sets it off, in one line: "Error rate above 5% for 5 min". */
+export const alertRule = (a: Pick<AppAlert, 'kind' | 'threshold' | 'for_minutes'>): string =>
+  [alertKind(a.kind).label, a.threshold != null && `above ${alertValue(a.kind, a.threshold)}`, a.for_minutes != null && `for ${a.for_minutes} min`].filter(Boolean).join(' ');
+export const ALERT_MINUTES = [1, 2, 5, 10, 15, 30] as const;
+
+/** An alert's settings while they are edited; the threshold as typed. */
+export type AlertForm = { threshold: string; for_minutes: number | null; email: boolean; webhook: boolean };
+export const alertForm = (a: AppAlert): AlertForm => ({ threshold: a.threshold == null ? '' : String(a.threshold), for_minutes: a.for_minutes, email: a.email, webhook: a.webhook });
+export function alertProblem(a: AppAlert, f: AlertForm): string | null {
+  if (a.threshold == null) return null;
+  const { min = 0, max = Infinity } = alertKind(a.kind), v = Number(f.threshold);
+  return f.threshold.trim() && v >= min && v <= max ? null : `Enter a number from ${round(min)} to ${round(max)}.`;
+}
+/** What the API is sent: only what the alert has, and only what changed. */
+export function alertPatch(a: AppAlert, f: AlertForm): Partial<Pick<AppAlert, 'threshold' | 'for_minutes' | 'email' | 'webhook'>> {
+  return {
+    ...(a.threshold != null && Number(f.threshold) !== a.threshold ? { threshold: Number(f.threshold) } : {}),
+    ...(f.for_minutes !== a.for_minutes ? { for_minutes: f.for_minutes } : {}),
+    ...(f.email !== a.email ? { email: f.email } : {}), ...(f.webhook !== a.webhook ? { webhook: f.webhook } : {}),
+  };
+}
+/** The alerts with the one a change answered with. */
+export const withAlert = (d: AppAlerts | undefined, now: any): AppAlerts | undefined =>
+  (d && now?.kind ? { ...d, alerts: d.alerts.map((a) => (a.kind === now.kind ? { ...a, ...now } : a)) } : d);
+const ENDED: Record<string, string> = { recovered: 'Recovered', asleep: 'App fell asleep', stopped: 'App stopped', off: 'Alert turned off', deleted: 'App deleted' };
+/** Why it is over and when that was: "Recovered after 4 min". */
+export const alertEnded = (e: AppAlertEvent): string => (e.resolved_at ? `${ENDED[e.resolution ?? ''] ?? 'Ended'} after ${alertLasted(e.fired_at, e.resolved_at)}` : 'Ongoing');
+
+const UNTOLD: Record<string, string> = {
+  no_mail: 'email is not set up', over: 'it was over first', newer: 'a later alert was told', stopped: 'the app was stopped', late: 'sending failed for 24 hours', off: 'turned off',
+};
+/** Who was told that it fired; or, once every channel is done with, that nobody was and why. Nothing while it may still go out. */
+export function alertTold(e: AppAlertEvent): { email?: string; webhook?: string; nobody?: string } {
+  const [email, webhook] = ['email', 'webhook'].map((c) => e.notices?.find((n) => n.channel === c && n.of === 'fired'));
+  if (email?.sent || webhook?.sent) {
+    return {
+      ...(email?.sent ? { email: `Emailed ${email.sent} ${email.sent === 1 ? 'person' : 'people'}` } : {}),
+      ...(webhook?.sent ? { webhook: `Sent to ${webhook.sent} ${webhook.sent === 1 ? 'webhook' : 'webhooks'}` } : {}),
+    };
+  }
+  if (!email?.skipped || !webhook?.skipped) return {};
+  const why = email.skipped !== 'off' ? email : webhook;   // a channel that is off is off on purpose
+  const reason = why.skipped === 'nobody' ? (why === email ? 'there is nobody to email' : 'no webhook takes it') : UNTOLD[why.skipped!];
+  return { nobody: `Told nobody${reason ? `: ${reason}` : ''}` };
+}
+/** How long it lasted: "4 min", "2 h 5 min". */
+export function alertLasted(from: string, to: string): string {
+  const m = Math.max(1, Math.round((elapsed(from, to, 0) ?? 0) / 60_000)), h = Math.floor(m / 60);
+  return h < 1 ? `${m} min` : h < 48 ? `${h} h${m % 60 ? ` ${m % 60} min` : ''}` : `${Math.floor(h / 24)} days`;
+}
 
 /** An API failure in words: the field problems when there are any, else its message. */
 export function errText(e: any): string {

@@ -2,14 +2,16 @@
 // of the call between them:
 //
 //   api/otlp.ts  →  sendTraces()  ~ client.ts handOver ~>  takeTraces(), in the telemetry process
-//                                                          →  its turn  →  unpack  →  read  →  mask  →  accept()
+//                                                          →  its turn  →  unpack  →  read  →  thin out  →  mask  →  accept()
 //
 // The control plane checks who sends and how much; what is in a batch is read here and only here, as the thread over
 // there serves every visitor. A batch costs what its sender likes to make it cost, within the limits of apps/otlp.ts. So
 // batches are read one after the other, an org at a time, and no faster than RATE.
 import { MAX_SENT, Unreadable, readTraces, unpack } from '../apps/otlp';
 import { handOver } from './client';
+import { pace } from './pace';
 import type { Telemetry } from './process';
+import { sampledOut } from './sampling';
 import { type Sender, spanRows } from './spans';
 import { Refused, passes } from './spool';
 
@@ -80,29 +82,36 @@ export function turns(o: { rate?: number; patienceMs?: number } = {}) {
 }
 
 /** Reads the batches the control planes of this box hand over. Register before listen(). */
-export function takeTraces(t: Pick<Telemetry, 'route' | 'accept'>): void {
-  const turn = turns();
+export function takeTraces(t: Pick<Telemetry, 'route' | 'accept' | 'dayLeft' | 'leftOut'>): void {
+  const turn = turns(), thin = pace((org, app) => t.dayLeft('spans', org, app));
   t.route(ROUTE, 4 + MAX_FROM + MAX_SENT, ({ bytes }) => {
     const at = 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
     const from = JSON.parse(new TextDecoder().decode(bytes.subarray(4, at))) as From, sent = bytes.subarray(at);
-    return turn(from.orgId, () => take(t, from, sent));
+    return turn(from.orgId, () => take(t, thin, from, sent));
   });
 }
 
-async function take(t: Pick<Telemetry, 'accept'>, from: From, sent: Uint8Array): Promise<{ outcome: Outcome; size: number }> {
+async function take(t: Pick<Telemetry, 'accept' | 'leftOut'>, thin: ReturnType<typeof pace>, from: From, sent: Uint8Array): Promise<{ outcome: Outcome; size: number }> {
   let size = sent.length;
   try {
     const batch = from.gzip ? await unpack(sent) : sent;
     size = batch.length;
-    const { spans, rejected, why } = await readTraces(batch, from.format);
-    if (!spans.length) return { outcome: { kept: 0, rejected, why }, size };
-    const rows = await spanRows(from, spans);
+    const read = await readTraces(batch, from.format), { rejected, why } = read;
+    // Before they are masked, which is what costs most.
+    const { spans, oneOf } = thin(from.orgId, from.appId, read.spans), sampled = read.spans.length - spans.length;
+    // On purpose, so the sender is not told of them: it would send them again, or say that something is wrong. Whoever
+    // looks at the traces is. Only once it is settled what becomes of the others: a batch that comes again comes whole.
+    const tellSampled = () => { if (sampled) t.leftOut('spans', from.orgId, from.appId, sampledOut(oneOf), sampled, 0); };
+    if (!spans.length) { tellSampled(); return { outcome: { kept: 0, rejected, why }, size }; }
+    const rows = (await spanRows(from, spans)).map((r) => ({ ...r, one_of: oneOf }));
     try {
       const kept = await t.accept('spans', rows), over = rows.length - kept;
+      tellSampled();
       return { outcome: { kept, rejected: rejected + over, why: over ? 'the app, or its organization, has sent all the traces that are kept of one day' : why }, size };
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
       if (passes(e)) return { outcome: e.reason === 'memory' ? FULL : AWAY, size };
+      tellSampled();
       // A disk stays full for longer than a sender should try again.
       return { outcome: { kept: 0, rejected: rejected + rows.length, why: 'there is no room for more traces at the moment' }, size };
     }

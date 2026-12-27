@@ -15,6 +15,7 @@ import {
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
 } from './parts';
+import { Alerts } from './alerts-page';
 import { DeploymentPage } from './deployment-page';
 import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
@@ -23,7 +24,7 @@ import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
 import { Variables, type EnvDraft } from './variables';
 
-const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
+const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', logs: 'Logs', alerts: 'Alerts', variables: 'Variables', settings: 'Settings' };
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
   const { api, telemetry = false } = useApps();
@@ -61,6 +62,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
           : tab === 'observability' ? <ObservePage app={app} only={route.tab === 'logs'} vmLog={<RuntimeLogs app={app} actions={actions} />} />
+          : tab === 'alerts' ? <Alerts key={app.id} app={app} />
             : tab === 'variables' ? <Variables app={app} form={env} />
               : <Settings app={app} form={settings} change={change} />}
     </div>

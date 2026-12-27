@@ -1,0 +1,127 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-last-lines",
+  "pr": 5120,
+  "commit": "8ec51f985d5ef779c86c666a54d90dd218f86eda",
+  "claim": "The last line a failed release printed is kept although its VM is deleted: before, it was missing after 90 s. Only the background deploy worker waits for the read, at most 3 s, once.",
+  "metrics": [
+    {
+      "name": "last lines of a failed release found in the saved log after its VM was deleted, of 1 looked for",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.last_log_lines, runs before 20261227T001648-06c944 and after 20261227T024742-26fe28: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "longest answer to an app stop or an app delete while the telemetry process never answers",
+      "unit": "ms",
+      "after": 68,
+      "n": 6,
+      "where": "local",
+      "source": "3 runs of lastLines.int.test.ts with its times printed: stop 38, 40 and 68 ms, delete 16, 18 and 43 ms; the test asks for less than 1,500; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "longest time from the end of a failed release to the delete of its VM while the telemetry process never answers",
+      "unit": "ms",
+      "after": 3454,
+      "n": 3,
+      "where": "local",
+      "source": "3 runs of lastLines.int.test.ts with its times printed: 3,454, 3,420 and 3,098 ms, of which the question was open for 3,000 each time; when the read is answered at once 612, 622 and 270 ms; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "VMs whose last lines were safe within 3 s, of 2, with the store away and 10,000 of its 20,000 files used",
+      "unit": "VMs",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "logs.int.test.ts, the telemetry process as a program: 156 and 607 ms with no file waiting, 159 and 57 ms with 10,000; before is aa21dda0e, the code before it, with the same test, where both reads gave up at 3,006 ms; on a 16-CPU Linux build machine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.last_log_lines",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.last_log_lines on the stack that eval names: PASS in 227.8 s (run 20261227T024742-26fe28)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, the last line the release printed was not kept after 90 s (run 20261227T001648-06c944)"
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 36 pass. New: an answer without a byte ends a log only where the log is said to end",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on aa21dda0e, the code before it, the test of an empty answer fails: both reads say that they saw the end"
+    },
+    {
+      "id": "apps/api/src/telemetry/logs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 8 pass. The process as a program with the waits of production and a store that is away, with no file and with 10,000 files waiting: 156 and 607 ms with no file waiting, 159 and 57 ms with 10,000, and all of it in the store after a SIGKILL",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on aa21dda0e, the code before it, both reads answer false at 3,006 ms with 10,000 files waiting"
+    },
+    {
+      "id": "apps/api/src/telemetry/process.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/process.test.ts: 43 pass. New: once a lane holds half its files, 1,000 more batches still do not linger, also one that somebody else began; after those a batch waits as any other",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on aa21dda0e, the code before it, the test fails: past half of the files every batch lingers"
+    },
+    {
+      "id": "apps/api/src/apps/lastLines.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/lastLines.int.test.ts: 2 pass. A telemetry process that never answers: a failed release waits 3 s once, also when its delete has to be done again; a stop, a delete and a replaced release wait for nobody and still ask",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "result": "pass",
+      "fails_without_change": false,
+      "command": "cd apps/api && bun test, one database each, on the stack up to the platform lines: deploy 29, vms 39, sleep 24, releaseCmd 48, vmTakeover 21, logRedact 21, monitor 11 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8ec51f985d5ef779c86c666a54d90dd218f86eda",
+      "result": "pass",
+      "detail": "A release that fails its health check prints one last line; its VM is deleted and the line is found by search.",
+      "source": "python3 verify/giga/giga.py run --match apps.last_log_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T024742-26fe28"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "the last lines of a VM that dies with its host",
+      "why": "nobody can read them any more; what was known to be unread is said in the log"
+    },
+    {
+      "what": "a last read after 1,000 batches were hurried past half of a lane's files",
+      "why": "that share is used up then, so the read may give up at 3 s; what is missing is said in the app's log"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}

@@ -18,12 +18,13 @@
 //
 // ONCE. The row is the alert, and an index allows one (apps/schema.ts). So a
 // process that is no longer the leader, or two of them, still make one.
-import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { capabilityLost } from '../capabilityLoss';
 import { K, appsEnabled, cfgBool } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { guestDiskUsedPct } from '../diskGrow';
 import { hosts, regionState, sandboxes } from '../db/schema';
 import { notifyPass } from './alertNotify';
 import { countedFrom, isOnSql, ruleOf } from './alertRules';
@@ -47,6 +48,10 @@ export const ALERTS = {
    * back within `holdMs` is the same one.
    */
   many: { share: 0.1, min: 5, max: 50, orgs: 3, holdMs: 30 * 60_000 },
+  /** Back under its limit for this long, CPU or disk is fine again: one that goes up and down around it is one alert. */
+  backMs: 2 * 60_000,
+  /** A number measured longer ago says nothing about now (api/sandboxes.ts LIVE_STALE_MS), nor does one from this far ahead of our clock. */
+  measuredMs: 95_000, aheadMs: 5_000,
   /** The least an app may be down for a restart its owner asked for. */
   restartMs: 5 * 60_000,
   /** A deploy that failed longer ago is not told of any more. After that its record may be pruned: it cannot fire again. */
@@ -72,25 +77,25 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
 }
 
 /** The alert as it fires, and that it is to be told of, in one row; or null when it has already. */
-async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'refSeq' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
+async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'refSeq' | 'detail' | 'firedAt' | 'value' | 'threshold'>, now: Date): Promise<string | null> {
   const [row] = await db.insert(appAlertEvents).values({ firedAt: now, notifyAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
 }
 
 const over = async (ids: string[], resolution: AppAlertResolution, now: Date) => {
-  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution, ...(resolution === 'recovered' && { notifyAt: now }) }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
+  if (ids.length) await db.update(appAlertEvents).set({ resolvedAt: now, resolution, notifyAt: now }).where(and(inArray(appAlertEvents.id, ids), isNull(appAlertEvents.resolvedAt)));
 };
 
 // ── the rounds ────────────────────────────────────────────────────────────
 
-/** The last round, the first (`from`) and last (`many`) one of the last trouble of many apps, and since when many could not be judged (`blind`). As times. */
+/** The last round of a kind, the first (`from`) and last (`many`) one of the last trouble of many apps, and since when many could not be judged (`blind`). As times. */
 type Round = { at: number; from: number; many: number; blind: number | null };
-const ROUND = 'app_alerts:app_down:round';
-async function lastRound(): Promise<Round | null> {
-  return ((await db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, ROUND)).limit(1))[0]?.value as Round | undefined) ?? null;
+const roundOf = (kind: AppAlertKind) => `app_alerts:${kind}:round`;
+async function lastRound(kind: AppAlertKind): Promise<Round | null> {
+  return ((await db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, roundOf(kind))).limit(1))[0]?.value as Round | undefined) ?? null;
 }
-const saveRound = (value: Round) => db.insert(regionState).values({ key: ROUND, value, updatedBy: 'app-alerts' })
+const saveRound = (kind: AppAlertKind, value: Round) => db.insert(regionState).values({ key: roundOf(kind), value, updatedBy: 'app-alerts' })
   .onConflictDoUpdate({ target: regionState.key, set: { value, updatedAt: sql`now()` } });
 
 type Turn = typeof appAlertState.$inferInsert;
@@ -141,28 +146,42 @@ export function upOf(vms: Served[], sleeps: boolean, lookedAt: Date | null, now:
 /** Healthy from one check to a later one, for long enough: when many apps make the checks slow, two of them can be all there is. */
 const recovered = (vms: Served[], now: Date) => vms.some((s) => tells(s, false, now) === 'well' && s.v.checkedAt!.getTime() - s.v.healthySince!.getTime() >= ALERTS.recoveredMs);
 
-/** Every app of the region with a live release that has a VM, or with an alert still open. */
-async function lookAtApps() {
+/** Every app of the region with a live release that has a VM, or with an alert still open. For a kind that is off unless asked for, those that were asked. */
+async function lookAtApps(kind: AppAlertKind) {
   return db.select({
     id: apps.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, sleepAfterMinutes: apps.sleepAfterMinutes,
     release: appDeployments.id, siteId: appDeployments.siteId, liveAt: appDeployments.finishedAt,
     state: appAlertState.state, since: appAlertState.since, open: appAlertEvents.id,
   }).from(apps)
     .innerJoin(appDeployments, eq(appDeployments.id, apps.currentDeploymentId))
-    .leftJoin(appAlertState, and(eq(appAlertState.appId, apps.id), eq(appAlertState.kind, 'app_down')))
-    .leftJoin(appAlertEvents, and(eq(appAlertEvents.appId, apps.id), eq(appAlertEvents.kind, 'app_down'), isNull(appAlertEvents.resolvedAt)))
-    .where(and(isNull(apps.deletedAt), isNull(apps.previewOf), or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
+    .leftJoin(appAlertState, and(eq(appAlertState.appId, apps.id), eq(appAlertState.kind, kind)))
+    .leftJoin(appAlertEvents, and(eq(appAlertEvents.appId, apps.id), eq(appAlertEvents.kind, kind), isNull(appAlertEvents.resolvedAt)))
+    .where(and(isNull(apps.deletedAt), isNull(apps.previewOf), ruleOf({}, kind).on ? undefined : sql`${apps.alerts} ? ${kind}`, or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
 }
 type Looked = Awaited<ReturnType<typeof lookAtApps>>[number];
+
+/** The VMs that serve, by app. */
+async function servedBy(of?: SQL): Promise<(a: Looked) => Served[]> {
+  const vms = new Map<string, Served[]>();
+  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostState: hosts.state }).from(appVms)
+    .leftJoin(appRuntime, eq(appRuntime.appId, appVms.appId)).leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).leftJoin(hosts, eq(hosts.id, sandboxes.hostId))
+    .where(and(eq(appVms.state, 'serving'), of))) {
+    const [v] = serving([withHealth(r.v, r.rt)]);
+    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt && r.state !== 'deleted' ? 'stopping' : r.state, silent: r.hostState === 'lost' }]);
+  }
+  return (a) => (vms.get(a.id) ?? []).filter((s) => s.v.deploymentId === a.release);
+}
+
+/** Its owner did it, or asked not to be told: over without a mail, and counted afresh when it should be up. */
+const quiet = (a: Looked, kind: AppAlertKind, asleep: boolean): AppAlertResolution | null => (!ruleOf(a.alerts, kind).on ? 'off' : a.stoppedAt ? 'stopped' : asleep ? 'asleep' : null);
 
 /** What one look at an app comes to: `since` moves on by the time that does not count. `down`: it is, and has not been told of. */
 type Judged = { is?: Up['is']; turn?: { state: 'ok' | 'bad' | 'unsure'; since: Date }; end?: AppAlertResolution; down?: { since: Date; detail: string; restarting: boolean } };
 function judge(a: Looked, vms: Served[], started: Date, last: Round | null, now: Date): Judged {
   const well = () => (a.state === 'ok' ? {} : { turn: { state: 'ok' as const, since: now } });
   const up: Up = a.siteId ? { is: 'up' } : upOf(vms, sleepMinutesOf(a) > 0, lastPassAt(), now);
-  // Its owner did it, or asked not to be told: over without a word, and counted afresh when it should be up.
-  const quiet = !ruleOf(a.alerts, 'app_down').on ? 'off' : a.stoppedAt ? 'stopped' : up.is === 'asleep' ? 'asleep' : null;
-  if (quiet) return { ...well(), ...(a.open ? { end: quiet } : {}) };
+  const hush = quiet(a, 'app_down', up.is === 'asleep');
+  if (hush) return { ...well(), ...(a.open ? { end: hush } : {}) };
   if (up.is === 'up') return { is: 'up', ...well(), ...(a.open && (a.siteId || recovered(vms, now)) ? { end: 'recovered' } : {}) };
   if (a.open) return { is: up.is };
   // The time since the last round counts if the app was down then and is now, and the rounds went on as they should.
@@ -176,32 +195,30 @@ function judge(a: Looked, vms: Served[], started: Date, last: Round | null, now:
   return { is: 'down', ...(counts ? {} : { turn: { state: 'bad', since: from } }), down: { since: from, detail: up.detail, restarting: up.restarting } };
 }
 
-/** The apps as they are written: a region's copy may not know yet that one was stopped, deployed again or silenced. */
-async function asWritten(ids: string[]) {
-  const out = new Map<string, { alerts: AppAlertSettings; stoppedAt: Date | null; release: string | null }>();
+/**
+ * What is asked of an alert before it fires, of its app as it is written: a region's copy may not know yet that it was
+ * stopped, deployed again or silenced. The settings of those still to be told of.
+ */
+async function stillSo(due: Looked[], kind: AppAlertKind): Promise<Map<string, AppAlertSettings>> {
+  const out = new Map<string, AppAlertSettings>(), ids = due.map((a) => a.id), of = new Map(due.map((a) => [a.id, a]));
   for (let i = 0; i < ids.length; i += 500) {
     for (const { id, ...a } of await dbGlobal.select({ id: apps.id, alerts: apps.alerts, stoppedAt: apps.stoppedAt, release: apps.currentDeploymentId })
-      .from(apps).where(and(inArray(apps.id, ids.slice(i, i + 500)), isNull(apps.deletedAt)))) out.set(id, a);
+      .from(apps).where(and(inArray(apps.id, ids.slice(i, i + 500)), isNull(apps.deletedAt)))) {
+      if (!a.stoppedAt && a.release === of.get(id)!.release && ruleOf(a.alerts, kind).on) out.set(id, a.alerts);
+    }
   }
   return out;
 }
 
 async function appsDown(now: Date): Promise<void> {
-  const started = await startedAt('app_down', now), last = await lastRound();
-  const looked = (await lookAtApps()).filter((a) => appsEnabled(a.orgId));
-  const vms = new Map<string, Served[]>();
-  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostState: hosts.state }).from(appVms)
-    .leftJoin(appRuntime, eq(appRuntime.appId, appVms.appId)).leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).leftJoin(hosts, eq(hosts.id, sandboxes.hostId))
-    .where(eq(appVms.state, 'serving'))) {
-    const [v] = serving([withHealth(r.v, r.rt)]);
-    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt && r.state !== 'deleted' ? 'stopping' : r.state, silent: r.hostState === 'lost' }]);
-  }
+  const started = await startedAt('app_down', now), last = await lastRound('app_down');
+  const looked = (await lookAtApps('app_down')).filter((a) => appsEnabled(a.orgId)), served = await servedBy();
 
   const turns: Turn[] = [], ends = new Map<AppAlertResolution, string[]>();
   const down: { a: Looked; since: Date; detail: string; restarting: boolean }[] = [], unsure: Looked[] = [];
   let watched = 0, unknown = 0;
   for (const a of looked) {
-    const j = judge(a, (vms.get(a.id) ?? []).filter((s) => s.v.deploymentId === a.release), started, last, now);
+    const j = judge(a, served(a), started, last, now);
     if (j.turn) turns.push({ appId: a.id, kind: 'app_down', orgId: a.orgId, ...j.turn });
     if (j.end) ends.set(j.end, [...ends.get(j.end) ?? [], a.open!]);
     if (j.down) down.push({ a, ...j.down });
@@ -218,7 +235,7 @@ async function appsDown(now: Date): Promise<void> {
   const trouble = inIt.length >= many && new Set(inIt.map((a) => a.orgId)).size >= orgs, before = !!last?.many && t - last.many < holdMs;
   const from = trouble && !before ? t : last?.from ?? 0, holds = t - from < holdMs;
   const blind = unknown >= many ? last?.blind ?? t : null, blindFor = (at: number) => blind !== null && at - blind >= ALERTS.lostMs;
-  await saveRound({ at: t, from, many: trouble ? t : last?.many ?? 0, blind });
+  await saveRound('app_down', { at: t, from, many: trouble ? t : last?.many ?? 0, blind });
   // Said as it begins, and again once it is no longer kept from them.
   if (trouble && (!before || (!holds && last!.many - from < holdMs))) {
     capabilityLost('apps.alerts.held', `${inIt.length} of ${watched} apps are down at once, which looks like our trouble and not theirs: ${holds ? 'their owners are not told for 30 minutes, unless it clears before' : 'it has gone on for 30 minutes, so their owners are told now'}`, { down: inIt.length, watched, told: !holds });
@@ -232,11 +249,82 @@ async function appsDown(now: Date): Promise<void> {
   const cleared = holds ? last?.many ?? 0 : 0;
   const ripe = (d: (typeof down)[number], alerts: AppAlertSettings) => t - Math.max(d.since.getTime(), countedFrom(alerts, 'app_down'), cleared)
     >= Math.max(ruleOf(alerts, 'app_down').for_minutes! * MIN, d.restarting ? ALERTS.restartMs : 0);
-  const due = down.filter((d) => ripe(d, d.a.alerts)), written = await asWritten(due.map((d) => d.a.id));
+  const due = down.filter((d) => ripe(d, d.a.alerts)), written = await stillSo(due.map((d) => d.a), 'app_down');
   for (const d of due) {
-    const w = written.get(d.a.id);
-    if (!w || w.stoppedAt || w.release !== d.a.release || !ruleOf(w.alerts, 'app_down').on || !ripe(d, w.alerts)) continue;
+    const settings = written.get(d.a.id);
+    if (!settings || !ripe(d, settings)) continue;
     await fire({ appId: d.a.id, orgId: d.a.orgId, kind: 'app_down', detail: d.detail }, now).catch((e) => console.warn(`[apps] alerts of ${d.a.id}: ${e?.message ?? e}`));
+  }
+}
+
+// ── CPU and disk ──────────────────────────────────────────────────────────
+
+type Level = 'cpu' | 'disk';
+
+type Sample = { value: number; at: number };
+/** What each VM last reported, in percent and when, if that is of now: nothing is measured for this. The charts' points are older than what is in them. */
+async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<string, Sample>> {
+  const out = new Map<string, Sample>(), ids = vms.map((s) => s.v.sandboxId!);
+  for (let i = 0; i < ids.length; i += 500) {
+    const from = kind === 'cpu' ? sql<any>`${sandboxes.metadata} -> 'res'` : sql<any>`${sandboxes.metadata} -> 'vmDisk'`;
+    for (const { id, said } of await db.select({ id: sandboxes.id, said: from }).from(sandboxes).where(and(inArray(sandboxes.id, ids.slice(i, i + 500)), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt)))) {
+      const at = Date.parse(said?.at), age = now.getTime() - at, value = kind === 'cpu' ? said?.cpuPct : guestDiskUsedPct(said);
+      if (age <= ALERTS.measuredMs && age >= -ALERTS.aheadMs && typeof value === 'number') out.set(id, { value, at });
+    }
+  }
+  return out;
+}
+
+/**
+ * One number for the app: of CPU the average over its VMs, of disk the fullest,
+ * as an average would hide the one that is about to fail. `least`: with a VM that
+ * said nothing, it is at least that much. So it can be over the limit then, and
+ * never under it. `first` and `last`: the oldest and the newest sample in it.
+ */
+function levelOf(kind: Level, vms: Served[], said: Map<string, Sample>): { value: number; least: string | null; first: number; last: number } | null {
+  const known = vms.flatMap((s) => said.get(s.v.sandboxId!) ?? []);
+  if (!known.length) return null;
+  const of = known.map((k) => k.value), at = known.map((k) => k.at), missing = vms.length - known.length;
+  return {
+    value: kind === 'cpu' ? of.reduce((a, b) => a + b, 0) / vms.length : Math.max(...of),
+    least: missing ? `${missing} of its ${vms.length} VMs said nothing, so it may be more` : null, first: Math.min(...at), last: Math.max(...at),
+  };
+}
+
+/**
+ * Only of apps whose owner has ever asked: nobody else's are read. A number that
+ * is missing neither starts an alert nor ends one, and what is counted starts
+ * again after it: a stretch with a hole in it is no stretch. It is as long as what
+ * was measured says, from its first number to its last: a number that several looks
+ * see is one moment.
+ */
+async function levels(kind: Level, now: Date): Promise<void> {
+  const looked = (await lookAtApps(kind)).filter((a) => appsEnabled(a.orgId));
+  if (!looked.length) return;
+  const last = await lastRound(kind), went = !!last && now.getTime() - last.at <= ALERTS.gapMs;
+  const served = await servedBy(inArray(appVms.appId, looked.map((a) => a.id))), said = await reported(kind, looked.flatMap(served), now);
+  const turns: Turn[] = [], ends = new Map<AppAlertResolution, string[]>(), due: { a: Looked; level: NonNullable<ReturnType<typeof levelOf>>; since: Date }[] = [];
+  const lasted = (since: Date, to: number, settings: AppAlertSettings) => to - Math.max(since.getTime(), countedFrom(settings, kind));
+  const ripe = (since: Date, to: number, settings: AppAlertSettings) => lasted(since, to, settings) >= ruleOf(settings, kind).for_minutes! * MIN;
+  for (const a of looked) {
+    const vms = served(a), hush = quiet(a, kind, !a.siteId && upOf(vms, sleepMinutesOf(a) > 0, lastPassAt(), now).is === 'asleep');
+    // Files alone use nothing, what a release before them left open included.
+    const level = a.siteId ? { value: 0, least: null, first: now.getTime(), last: now.getTime() } : levelOf(kind, vms, said), limit = ruleOf(a.alerts, kind).threshold!;
+    const state = hush ? 'ok' : level && level.value > limit ? 'bad' : level && !level.least ? 'ok' : 'unsure';
+    const goesOn = a.state === state && (went || hush), since = goesOn ? a.since! : state === 'unsure' || hush ? now : new Date(level!.last);
+    if (!goesOn) turns.push({ appId: a.id, kind, orgId: a.orgId, state, since });
+    const end = hush ?? (state === 'ok' && lasted(since, level!.first, a.alerts) >= ALERTS.backMs ? 'recovered' : null);
+    if (a.open && end) ends.set(end, [...ends.get(end) ?? [], a.open]);
+    if (!a.open && state === 'bad' && ripe(since, level!.first, a.alerts)) due.push({ a, level: level!, since });
+  }
+  await saveTurns(turns);
+  for (const [why, ids] of ends) await over(ids, why, now);
+  await saveRound(kind, { at: now.getTime(), from: 0, many: 0, blind: null });
+  const written = await stillSo(due.map((d) => d.a), kind);
+  for (const { a, level: { value, least, first }, since } of due) {
+    const settings = written.get(a.id), limit = settings && ruleOf(settings, kind).threshold!;
+    if (!settings || value <= limit! || !ripe(since, first, settings)) continue;
+    await fire({ appId: a.id, orgId: a.orgId, kind, value: Math.round(value * 10) / 10, threshold: limit, detail: least }, now).catch((e) => console.warn(`[apps] alerts of ${a.id}: ${e?.message ?? e}`));
   }
 }
 
@@ -294,13 +382,13 @@ async function trim(appId: string, now: Date): Promise<void> {
     db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
 }
 
-/** The old ones, and those a delete of their app raced with. In batches, each found by an index. */
+/** The old ones, and those of deleted apps once their end is told. In batches, each found by an index. */
 export async function pruneAlerts(now = new Date()): Promise<number> {
   const old = new Date(now.getTime() - ALERTS.keepDays * 24 * 60 * MIN);
   let n = 0;
   for (const which of [
     and(settled, lt(appAlertEvents.firedAt, old)),
-    sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`,
+    and(isNull(appAlertEvents.notifyAt), sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`),
   ]) {
     for (;;) {
       const gone = await db.delete(appAlertEvents).where(inArray(appAlertEvents.id, db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(which).orderBy(appAlertEvents.firedAt).limit(ALERTS.pruneBatch))).returning({ id: appAlertEvents.id });
@@ -317,7 +405,7 @@ export async function pruneAlerts(now = new Date()): Promise<number> {
 let passing: Promise<void> | null = null;
 /** One look at every app. Asked for while one runs, it is that one. Neither kind waits on the other, or fails with it. */
 export const alertsPass = (now = new Date()): Promise<void> => (passing ??= (async () => {
-  const failed = (await Promise.allSettled([appsDown(now), deploysFailed(now)])).find((r) => r.status === 'rejected');
+  const failed = (await Promise.allSettled([appsDown(now), deploysFailed(now), levels('cpu', now), levels('disk', now)])).find((r) => r.status === 'rejected');
   if (failed) throw failed.reason;
 })().finally(() => { passing = null; }));
 

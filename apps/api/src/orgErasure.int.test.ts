@@ -102,6 +102,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO org_secret_versions (secret_id, gen, value_enc) VALUES (${'sec_' + orgId}, 1, '{"c": "x"}'::jsonb)`;
   await pg`INSERT INTO sandbox_secret_bindings (id, sandbox_id, org_id, secret_id, env_name, placeholder)
            VALUES (${'bnd_' + orgId}, ${stopped}, ${orgId}, ${'sec_' + orgId}, 'DB_PASSWORD', ${'ph_' + orgId})`;
+  await pg`INSERT INTO agent_profiles (id, org_id, name, keys, deleted_at)
+           VALUES (${'apf_' + orgId}, ${orgId}, 'ci', ${pg.json({ openai: 'sec_' + orgId })}, NULL), (${'apf_old_' + orgId}, ${orgId}, 'old', '{}'::jsonb, now())`;
   await pg`INSERT INTO oidc_trusts (id, org_id, issuer, audience, subject_pattern, scopes, ttl_seconds)
            VALUES (${'oidc_' + orgId}, ${orgId}, 'https://token.actions.githubusercontent.com', 'platinum', 'repo:acme/*', '["*"]'::jsonb, 600)`;
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${'app_' + orgId}, ${orgId}, ${'a' + orgId.slice(-8).toLowerCase()}, '{}'::jsonb, 3000)`;
@@ -210,7 +212,7 @@ afterAll(async () => {
       await pg`DELETE FROM host_commands WHERE sandbox_id = ANY(${[...ids, ...s.sandboxes]})`;
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
-                       'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'oidc_trusts', 'apps',
+                       'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'agent_profiles', 'oidc_trusts', 'apps',
                        'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
@@ -240,7 +242,7 @@ describe('org erasure (DPA Section 6)', () => {
     for (const s of [A, B, C, I]) {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
-                       'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
+                       'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'agent_profiles', 'oidc_trusts',
                        'apps', 'app_deployments', 'app_vms', 'app_runtime', 'app_sites', 'app_alert_events', 'app_alert_state', 'app_pull_requests', 'git_connections', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
@@ -288,6 +290,7 @@ describe('org erasure (DPA Section 6)', () => {
     expect(nonZero(await orgErasureInventory(A.orgId, { home: true }))).toEqual({});
     expect(objectsOf(A)).toEqual([]);
     expect((await pg`SELECT 1 FROM app_site_files WHERE site_id = ${'site_' + A.orgId}`).length).toBe(0);
+    expect((await pg`SELECT id FROM agent_profiles WHERE org_id = ${A.orgId}`).length).toBe(0);
     const [env] = await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${A.orgId}`;
     expect(env.n).toBe(0);
     const [tpl] = await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${A.orgId}`;
@@ -348,7 +351,7 @@ describe('org erasure (DPA Section 6)', () => {
     await eraseToTheEnd(G.orgId, false);
     expect((await pg`SELECT id FROM git_connections WHERE org_id = ${G.orgId}`).length).toBe(0);
     const left = nonZero(await orgErasureInventory(G.orgId, { home: true }));
-    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, members: 1 });
+    expect(left).toMatchObject({ api_keys: 1, apps: 1, org_secrets: 1, agent_profiles: 2, members: 1 });
     expect(objectsOf(G)).toEqual([]);
   });
 
