@@ -1919,6 +1919,34 @@
       "when": 1798324958370,
       "tag": "0285_app_alerts",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798326000000,
+      "tag": "0286_sandbox_gpu_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798326001000,
+      "tag": "0287_segment_gpu_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1798342842047,
+      "tag": "0288_app_start_cmd",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1798350055073,
+      "tag": "0289_app_previews",
+      "breakpoints": true
     }
   ]
 }

@@ -36,13 +36,19 @@ When `172.31.250.0/24` is in use on your network, change the subnet and the addr
 Write the settings, turn the override on, then start the stack.
 
 ```bash
-git clone https://github.com/kortix-ai/platinum.git
-cd platinum/infra/compose
+cd /opt
+sudo git clone https://github.com/kortix-ai/platinum.git platinum-control-plane
+sudo chown -R "$USER" platinum-control-plane
+cd platinum-control-plane/infra/compose
 ./setup.sh --domain api.example.com --email you@example.com --version X.Y.Z
 echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.single-server.yml' >> .env
 docker compose up -d
 docker compose exec s3 sh -c 'echo "s3.bucket.create -name platinum" | weed shell'
 ```
+
+After the [one-command install](installation.md#install-with-one-command), only the override is left to do: run the `echo` line in `/opt/platinum-control-plane/infra/compose`, then `docker compose up -d`.
+
+> **Important:** Keep the control plane out of `/opt/platinum`. The host's own files go there, and installing it replaces what is in it.
 
 Later runs of `setup.sh` keep the override. To build from source, run `./setup.sh --build` after the `echo` line, then `docker compose up -d --build`.
 

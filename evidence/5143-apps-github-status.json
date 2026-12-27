@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-github-status",
+  "pr": 5143,
+  "commit": "25c87a0b68dc85c661d1b882120e3dbee4c8a0ce",
+  "claim": "A commit that an app was deployed from through the GitHub App shows 2 states of that deploy: that it is deploying, and then how it ended.",
+  "metrics": [
+    {
+      "name": "states of a deploy that its commit shows: deploying, then how it ended",
+      "unit": "states",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_status, on this commit and on its parent (metric states_shown)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_status.py::apps.github_status",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_status",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of the parent commit: the deploy was cancelled, and the commit showed neither of the 2 states"
+    },
+    {
+      "id": "apps/api/src/apps/commitStatus.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/commitStatus.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent commit's code the file does not load: 0 pass, 1 fail. With one rule of the change broken at a time, 30 runs: 1 or more of the 13 tests fail in each"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "25c87a0b68dc85c661d1b882120e3dbee4c8a0ce",
+      "result": "pass",
+      "detail": "apps.github_status passed in 52.8 s against a local control plane on Postgres with no real host, with GitHub stood in for: the commit showed that the app was deploying, the deploy was cancelled, the request that said so was answered with a 502, and 3 seconds later the commit was looked at and told again.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_status, run 20261227T032734-571517"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "github.com itself",
+      "why": "no test target has a GitHub App installed; the status step of verify/apps_github_live.py is the check to run once one has"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration, and nothing is stored. A commit that says it is deploying at that moment keeps saying it."
+}
