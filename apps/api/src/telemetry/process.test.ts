@@ -77,6 +77,22 @@ test('a store that is down: rows wait on the disk, and each arrives once when it
   expect([files(dir, 'logs'), t.status().lanes.logs]).toMatchObject([[], { bytes: 0, failing_since: null, error: null }]);
 }, 30_000);
 
+test('a batch somebody waits for does not linger, but for the store that is long away', async () => {
+  const store = fakeStore(), dir = newDir(), limits = { ...SPOOL, logs: { ...SPOOL.logs, files: 4 } };
+  // One second, and five while the store takes nothing: as in production.
+  const t = await start({ writeUrl: store.url, dir, limits, lingerMs: undefined });
+  await accepting(t);
+  await t.listen(join(dir, 's'));
+  store.say = () => 'down';
+  const took = async (hurry: boolean) => { const at = Date.now(), safe = Promise.all([t.ship('logs', [line(at)]), t.ship('logs', [line(at + 1)])]); await Bun.sleep(5); for (let i = 0; hurry && i < 3; i++) t.hurry('logs'); await safe; return Date.now() - at; };
+  expect(await took(true)).toBeLessThan(700);
+  await until(() => t.status().lanes.logs.failing_since !== null, 'a failure');
+  // Both rows of it in one file. Then half of the files are used, and it waits as long as any other.
+  expect(await took(true)).toBeLessThan(700);
+  expect(files(dir, 'logs')).toHaveLength(2);
+  expect(await took(true)).toBeGreaterThan(4_000);
+}, 20_000);
+
 test('an answer that never came: the same batch goes again under the same token', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir });
   let lost = 3;

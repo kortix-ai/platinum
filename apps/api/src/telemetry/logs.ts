@@ -22,7 +22,7 @@ export const LAST_LINES = 'last-lines';
 const TICK_MS = 50, SAVE_MS = 5_000;
 
 /** Call it before the process listens: batches from before a restart are told to it as well. */
-export function startLogs(t: Pick<Telemetry, 'ship' | 'onStored' | 'route' | 'reserve' | 'dayLeft' | 'stateDir'>): { stop(): Promise<void>; status(): ReturnType<LogReader['status']> } {
+export function startLogs(t: Pick<Telemetry, 'ship' | 'hurry' | 'onStored' | 'route' | 'reserve' | 'dayLeft' | 'stateDir'>): { stop(): Promise<void>; status(): ReturnType<LogReader['status']> } {
   const file = join(t.stateDir, 'log-reader.json');
   let saved: string | null = null;
   // Not there on a first start. Without it the store is asked where to go on.
@@ -30,6 +30,7 @@ export function startLogs(t: Pick<Telemetry, 'ship' | 'onStored' | 'route' | 're
   const reader = new LogReader({
     piece: readPiece, small: readSmall, progress: progressOf, tell: writeProgress, now: Date.now, sleep: Bun.sleep,
     ship: (rows, note) => t.ship('logs', rows, note),
+    hurry: () => t.hurry('logs'),
     usage: (rows) => t.ship('usage', rows),
     reserve: (bytes) => t.reserve(bytes),
     left: (org, app) => t.dayLeft('logs', org, app),

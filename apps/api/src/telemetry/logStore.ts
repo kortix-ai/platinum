@@ -13,12 +13,12 @@ const DAYS_BACK = 9, DAY_MS = 86_400_000;
  * The newest log file of that boot (logReader.ts anew), and the byte before which everything of it is stored or was left
  * out. 0: nobody is known to have read it.
  */
-export async function progressOf(vm: Pick<FeedVm, 'org' | 'app' | 'sandbox'>, boot: string, now = Date.now()): Promise<{ boot: string; to: number }> {
+export async function progressOf(vm: Pick<FeedVm, 'org' | 'app' | 'sandbox'>, boot: string, signal?: AbortSignal, now = Date.now()): Promise<{ boot: string; to: number }> {
   const text = await statement(process.env.PT_TELEMETRY_WRITE_URL!, `SELECT boot, max(done_to) FROM app_log_progress
 WHERE org_id = {org:String} AND app_id = {app:String} AND sandbox_id = {sandbox:String} AND startsWith(boot, {boot:String}) AND ts >= {since:DateTime('UTC')} AND ts < {until:DateTime('UTC')}
 GROUP BY boot ORDER BY length(boot) DESC, boot DESC LIMIT 1 FORMAT TSVRaw`, {
     params: { org: vm.org, app: vm.app, sandbox: vm.sandbox, boot, since: new Date(now - DAYS_BACK * DAY_MS), until: new Date(now + DAY_MS) },
-    settings: { readonly: 1, max_execution_time: 5, max_threads: 2 }, timeoutMs: TIMEOUT_MS,
+    settings: { readonly: 1, max_execution_time: 5, max_threads: 2 }, timeoutMs: TIMEOUT_MS, signal,
   });
   const [name, to] = text.trim().split('\t');
   return name ? { boot: name, to: Number(to) } : { boot, to: 0 };

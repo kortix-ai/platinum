@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FeedVm } from './logReader';
 import { progressOf } from './logStore';
-import { LOG_FEED, type LogFeed, type LogFeedAnswer } from './logs';
+import { LAST_LINES, LOG_FEED, type LastLines, type LogFeed, type LogFeedAnswer } from './logs';
 import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 
 setDefaultTimeout(55_000);
@@ -19,8 +19,10 @@ beforeAll(async () => {
   // The way to the store, which can be shut.
   const to = new URL(store.writeUrl);
   door = Bun.serve({ port: 0, idleTimeout: 60, fetch: async (req) => {
-    if (away) return new Response('no', { status: 503 });
-    const u = new URL(req.url); u.protocol = to.protocol; u.host = to.host;
+    const u = new URL(req.url);
+    // It takes nothing. What it is asked it never answers.
+    if (away) { if (!u.searchParams.has('query')) await Bun.sleep(30_000); return new Response('no', { status: 503 }); }
+     u.protocol = to.protocol; u.host = to.host;
     const r = await fetch(u, { method: req.method, headers: req.headers, body: await req.arrayBuffer() });
     const headers = new Headers(r.headers);
     // It was unpacked on the way in.
@@ -64,9 +66,10 @@ class Box {
   child!: Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
   readonly socket = join(root, `box${++boxes}.sock`);
   constructor(readonly dir = mkdtempSync(join(root, 'box-'))) {}
-  async up(): Promise<this> {
+  /** `real`: with the waits it has in production, not the short ones of a test. */
+  async up(real = false): Promise<this> {
     const to = new URL(store.writeUrl); to.host = `127.0.0.1:${door.port}`;
-    this.child = Bun.spawn(['bun', join(import.meta.dir, 'logs.fixture.ts'), this.dir, this.socket], { stdout: 'pipe', stderr: 'inherit', stdin: 'ignore', env: { ...process.env, PT_TELEMETRY_WRITE_URL: to.href, PT_VM_DATA_ROOT: join(root, 'vms') } });
+    this.child = Bun.spawn(['bun', join(import.meta.dir, 'logs.fixture.ts'), this.dir, this.socket, ...(real ? ['real'] : [])], { stdout: 'pipe', stderr: 'inherit', stdin: 'ignore', env: { ...process.env, PT_TELEMETRY_WRITE_URL: to.href, PT_VM_DATA_ROOT: join(root, 'vms') } });
     running.push(this);
     await until('the process', async () => existsSync(this.socket));
     return this;
@@ -142,6 +145,35 @@ storeTest('a process that is killed, a store that is away and another box in its
   expect(await lines('app_c')).toEqual(masked);
   expect(Number((await store.rows(`SELECT count() AS n FROM app_logs WHERE app_id = 'app_c'`))[0].n)).toBeGreaterThan(600);
   vm.gone();
+});
+
+storeTest('the last lines of a VM are on this machine\'s disk within three seconds, with the waits of production and a store that is away', async () => {
+  const p = await new Box().up(true), known = new Vm('sbx_d', 'org_d', 'app_d'), fresh = new Vm('sbx_e', 'org_d', 'app_e');
+  const { feed_age_ms: _, ...none } = (await p.call<any>('test-status', {})).logs;
+  expect(none.vms).toBe(0);
+  known.print('before');
+  await until('the process to know what was used today', async () => (await p.call<any>('test-status', {})).process.accepting);
+  await p.feed(known);
+  await until('the first line', async () => (await lines('app_d')).length === 1);
+  away = true;
+  known.print('while it is away');
+  await until('a batch that was refused', async () => (await p.call<any>('test-status', {})).process.lanes.logs.failing_since);
+  known.print('Error: the last of it'); fresh.print('Error: it never came up');
+  const took = await Promise.all([known, fresh].map(async (v) => {
+    const at = Date.now(), { read } = await p.call<{ read: boolean }>(LAST_LINES, { vm: v.f, secrets: [SECRET], runs: true } satisfies LastLines);
+    v.gone();
+    return { read, ms: Date.now() - at };
+  }));
+  console.log(`last lines while the store is away: ${took.map((x) => `${x.ms} ms`).join(', ')}`);
+  expect(took.map((x) => x.read)).toEqual([true, true]);
+  expect(Math.max(...took.map((x) => x.ms))).toBeLessThan(3_000);
+  // It is killed at once, and the store is back.
+  await p.kill();
+  const files = everyFile(p.dir);
+  expect([files.includes('Error: the last of it'), files.includes('Error: it never came up')]).toEqual([true, true]);
+  away = false;
+  await new Box(p.dir).up();
+  await until('the last lines', async () => (await lines('app_d')).length === 3 && (await lines('app_e')).length === 1);
 });
 
 storeTest('the write login reads how far logs are, and no line', async () => {
