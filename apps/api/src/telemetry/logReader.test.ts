@@ -1,4 +1,8 @@
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Books } from './books';
 import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, READS_ALL, TRICKLE_APP, TRICKLE_MS } from './limits';
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
@@ -32,7 +36,7 @@ class World {
   private until<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
     return new Promise((ok, no) => { const stop = () => no(new Error('given up')); if (signal.aborted) stop(); signal.addEventListener('abort', stop); p.then(ok, no); });
   }
-  reader(saved?: string | null): LogReader {
+  reader(saved?: string | null, other: Partial<Deps> = {}): LogReader {
     const d: Deps = {
       piece: async (vm, path, offset, limit, signal) => { expect(path).toBe(LOG_FILE); return this.until(this.guests.get(vm.sandbox)!.piece(offset, limit), signal!); },
       small: async (vm, path) => { expect(path).toBe(BOOT_FILE); return this.guests.get(vm.sandbox)!.bootId(); },
@@ -42,6 +46,7 @@ class World {
         for (const x of rows) if (x.source === 'app' && this.left.has(x.app_id)) this.left.set(x.app_id, this.left.get(x.app_id)! - JSON.stringify(x).length - 1);
         this.shipped.push({ rows, note, at: this.now });
         if (note && this.confirm) queueMicrotask(() => r.confirmed(note));
+        return rows.length;
       },
       tell: async (rows) => { this.progress.push(...rows); for (const p of rows) this.stored.set(`${p.sandbox_id} ${p.boot}`, p.done_to); },
       usage: async (rows) => { this.usage.push(...rows); },
@@ -54,7 +59,7 @@ class World {
         const [k, to] = [...this.stored].filter(([k]) => k.startsWith(`${vm.sandbox} ${boot}`)).sort(([a], [b]) => b.length - a.length || (a < b ? 1 : -1))[0] ?? [];
         return { boot: k?.split(' ')[1] ?? boot, to: to ?? 0 };
       },
-      now: () => this.now, sleep: (ms) => this.sleep(ms),
+      now: () => this.now, sleep: (ms) => this.sleep(ms), ...other,
     };
     const r = new LogReader(d, saved);
     this.readers.push(r);
@@ -266,7 +271,7 @@ test('after a restart of the process it goes on from its own disk, also when the
   await two.settle(true);
   expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
   // A file that is no state is a first start.
-  for (const bad of ['', 'not json', '{"v":2}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
+  for (const bad of ['', 'not json', '{"v":1,"vms":[]}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
 });
 
 test('a VM that wakes goes on where it was; one that boots anew begins at its first byte and says so once', async () => {
@@ -416,6 +421,134 @@ test('an app whose day is used up keeps the last lines of every ten minutes, nev
   // The next day has its own.
   expect(w.lines('t', 'platform')).toEqual([]);
 }, 30_000);
+
+test('why lines are missing is said although the process ended before that was safe, or only our own health check came after them', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'x'.repeat(1023)}\n`, check = 'GET / 200 "platinum-health-check"\n';
+  const said = () => w.shipped.flatMap((s) => s.rows).filter((x) => x.event_key?.startsWith('left_out:')).map((x) => [x.pos, x.event_key, x.line]);
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  // It goes on near the end, this machine has no room for what it read there, and the process is killed.
+  g.print(row.repeat((BEHIND + 2 * MiB) / 1024));
+  w.diskUp = false;
+  await w.pass(r, 40_000);
+  expect(w.used('a', 'behind').bytes).toBeGreaterThan(BEHIND);
+  const saved = r.state()!;
+  w.diskUp = true;
+  const two = w.reader(saved);
+  await w.pass(two, 40_000);
+  expect(said()).toEqual([[6, 'left_out:behind', expect.stringMatching(/^platinum: 33\.\d MiB of lines are left out here: they came faster than they are read$/)]]);
+  // After the next gap there is nothing for the log but our own check.
+  const at = g.file.length;
+  g.print(row.repeat((BEHIND + 2 * MiB) / 1024) + check.repeat(2 * MiB / check.length));
+  await w.pass(two, 40_000);
+  expect(said().slice(1)).toEqual([[at, 'left_out:behind', expect.stringMatching(/^platinum: 3\d\.\d MiB of lines are left out here: they came faster than they are read$/)]]);
+}, 30_000);
+
+test('a gap at the end of a file that is read no more is said, also when the process ends before that is safe', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), old = g.boot;
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  g.print(`${'x'.repeat(1023)}\n`.repeat((BEHIND + 2 * MiB) / 1024));
+  w.diskUp = false;
+  await w.pass(r, 20_000);
+  g.restart(); g.print('booted\n');
+  await w.pass(r, 20_000);
+  expect(w.lines('s', 'platform')).toEqual([]);
+  const saved = r.state()!;
+  w.diskUp = true;
+  await w.pass(w.reader(saved), 20_000);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => [x.boot, x.pos, x.line])).toEqual([
+    [old, 6, expect.stringMatching(/^platinum: 33\.0 MiB of lines are left out here: they came faster than they are read$/)],
+    [undefined, undefined, 'platinum: this VM restarted; up to 10 s of lines before it may be missing'],
+  ]);
+  expect(w.lines('s').at(-1)).toBe('booted');
+});
+
+test('lines over an allowance that another box used up meanwhile are said to be missing', async () => {
+  const w = new World();
+  let room = 5;
+  const r = w.reader(null, { ship: async (rows, note) => { const some = rows.slice(0, room); w.shipped.push({ rows: some, note, at: w.now }); return some.length; } }), g = new Guest(w, 's', 'o', 'a');
+  g.print(text(numbered(0, 20)));
+  await w.pass(r, 5_000);
+  room = Infinity;
+  await w.pass(r, 5_000);
+  g.print('the next day\n');
+  await w.pass(r, 15_000);
+  expect(w.lines('s')).toEqual([...numbered(0, 5), 'the next day']);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => [x.pos, x.line])).toEqual([[text(numbered(0, 5)).length, 'platinum: 1 KiB of lines are left out here: today\'s stored logs of this app are used up']]);
+});
+
+test('two boxes that take turns go over a day by no more than they have not heard of each other, and each is charged once for a line', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'two-')), w = new World(), row = `${'x'.repeat(1023)}\n`, some = enc.encode(row.repeat(MiB / 1024 + 1));
+  w.now = T0 + 21 * 3_600_000;
+  // The usage table, as each box asks it (books.ts askOthers): what the others stored. An earlier box left 240 MiB of the day.
+  const REST = 240 * MiB, table = [{ writer: 'earlier.', rows: 1, bytes: DAY.logs.app.bytes - REST }];
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
+    const me = new URL(req.url).searchParams.get('param_me')!, others = table.filter((x) => !x.writer.startsWith(me));
+    return new Response(`logs\to\ta\t${others.reduce((n, x) => n + x.rows, 0)}\t${others.reduce((n, x) => n + x.bytes, 0)}\n`);
+  } }), url = `http://w:p@127.0.0.1:${server.port}/t`;
+  // It prints half a MiB a second, which is less than is read of an org, from an hour ago.
+  const began = w.now, g = new Guest(w, 's', 'o', 'a');
+  g.piece = async (offset, limit) => { const size = Math.floor((w.now - began) / 2_000) * MiB; return { size, bytes: some.slice(offset % 1024, offset % 1024 + Math.max(0, Math.min(limit, size - offset))) }; };
+  const box = (name: string) => {
+    const books = new Books(join(dir, name), name, [], () => w.now), charged = new Map<number, number>();
+    const b = { books, charged, taken: 0, reader: w.reader(null, {
+      left: (org, app) => books.left('logs', org, app),
+      // As process.ts take(): each row is charged, or left out.
+      ship: async (rows, note) => {
+        let n = 0, bytes = 0;
+        for (const x of rows) {
+          const size = JSON.stringify(x).length + 1;
+          if (books.take('logs', x.org_id, x.app_id, size)) continue;
+          n++; bytes += size;
+          if (x.source === 'app') charged.set(x.pos!, (charged.get(x.pos!) ?? 0) + 1);
+        }
+        b.taken += bytes;
+        if (w.confirm) { books.tell('logs', 'o', 'a', 'stored', n, bytes); if (note) queueMicrotask(() => b.reader.confirmed(note)); }
+        return n;
+      },
+    }) };
+    return b;
+  };
+  const a = box('a'), b = box('b'), taken = () => a.taken + b.taken;
+  // Every five minutes a box tells the table what it stored, and asks what the others did.
+  const hear = async () => { for (const x of [a, b]) table.push(...x.books.drain(true).filter((u) => u.reason === 'stored').map((u) => ({ writer: `${x === a ? 'a' : 'b'}.1`, rows: u.rows, bytes: u.bytes }))); for (const x of [a, b]) await x.books.askOthers(url); };
+  try {
+    await hear();
+    // The lead changes every half minute, for fifteen.
+    let unheard = 0, since = 0;
+    for (let turn = 0; turn < 30; turn++) {
+      await w.pass((turn % 2 ? b : a).reader, 30_000);
+      unheard = Math.max(unheard, taken() - since);
+      if (turn % 10 === 9) { await hear(); since = taken(); }
+    }
+    const over = taken() - REST;
+    console.log(`two boxes in turns, 15 min: ${(taken() / MiB).toFixed(0)} MiB of ${REST / MiB} taken, ${(over / MiB).toFixed(0)} over; at most ${(unheard / MiB).toFixed(0)} MiB in five minutes`);
+    expect(over).toBeGreaterThan(0);
+    expect(over).toBeLessThan(unheard);
+    // It is over for both now, however often they take turns.
+    const end = taken();
+    for (let turn = 0; turn < 10; turn++) await w.pass((turn % 2 ? b : a).reader, 30_000);
+    expect(taken()).toBe(end);
+    expect(Math.max(...a.charged.values(), ...b.charged.values())).toBe(1);
+
+    // The next day the store goes away once both have read, so nobody hears of the other: each has what was left then.
+    const LEFT = 60 * MiB;
+    w.now = (Math.floor(w.now / 86_400_000) + 1) * 86_400_000 + 21 * 3_600_000;
+    table.splice(0, table.length, { writer: 'earlier.', rows: 1, bytes: DAY.logs.app.bytes - LEFT });
+    for (const x of [a, b]) { x.taken = 0; x.charged.clear(); await x.books.askOthers(url); }
+    for (const x of [a, b]) await w.pass(x.reader, 15_000);
+    w.confirm = w.storeUp = false;
+    for (let turn = 0; turn < 30; turn++) await w.pass((turn % 2 ? b : a).reader, 30_000);
+    const [ca, cb] = [a.charged, b.charged], twice = [...ca.keys()].filter((p) => cb.has(p)).length;
+    console.log(`the store away for 15 min: ${(a.taken / MiB).toFixed(0)} and ${(b.taken / MiB).toFixed(0)} MiB taken of ${LEFT / MiB}; ${twice} of ${ca.size + cb.size - twice} lines by both boxes, none twice by one`);
+    expect(taken()).toBeGreaterThan(LEFT);
+    for (const x of [a, b]) expect(x.taken).toBeLessThanOrEqual(LEFT);
+    // Each read again what the other had read, and was charged for it once.
+    expect(twice).toBeGreaterThan(1000);
+    expect(Math.max(...ca.values(), ...cb.values())).toBe(1);
+  } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);
 
 test('short lines count with their rows: of a trickle the last of them are kept', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
