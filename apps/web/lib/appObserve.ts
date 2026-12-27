@@ -38,22 +38,27 @@ export function axisTop(v: number, least: number): number {
 /* ── requests: GET /v1/apps/:id/requests ──────────────────────────────────── */
 
 /** One step. `errors` are the app's 5xx and the visits its VM did not answer. What woke the app is in no latency. */
-export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number };
+export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** many of them were not counted: `requests`, `in` and `out` say too little */ short: boolean };
 export type Visits = {
   from: number; to: number; step: number; points: Visit[];
   total: { requests: number; errors: number; p95: number | null };
   releases: Array<{ number: number; t: number }>;
+  /** When visits were not counted: no line is drawn there. */
+  missing: Span[];
   /** Visits there was no room to count; `until` is null while that goes on. */
   capped: { since: number; until: number | null; requests: number } | null;
 };
 export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
 export function visits(raw: any): Visits {
   const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const missing = spans(raw?.missing), step = n(raw?.step_s) * 1000;
+  // A minute without counts is nothing in a step of hours, and everything in one of minutes.
+  const short = (t: number) => missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0) > step / 20;
   const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
-    .filter((p) => p.t).sort((a, b) => a.t - b.t);
+    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t) })).sort((a, b) => a.t - b.t);
   const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until), to = ms(raw?.to) ?? 0;
   return {
-    points, from: ms(raw?.from) ?? 0, to, step: n(raw?.step_s) * 1000,
+    points, from: ms(raw?.from) ?? 0, to, step, missing,
     total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
     releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
     capped: since == null ? null : { since, until: until != null && until < to ? until : null, requests: n(raw.capped.requests) },
@@ -81,8 +86,13 @@ export type LogPage = {
   tail: string | null;
   /** The oldest line's time, once lines before it were dropped from the page: reading back goes on from there. */
   cutAt?: number;
+  /** Where the range it was asked for began: following on for hours moves it no further. */
+  from?: number;
 };
 
+/** The times in an answer's `missing`: something of them was not stored. */
+const spans = (v: unknown): Span[] => (Array.isArray(v) ? v : []).flatMap((x) => { const a = ms(x?.since), b = ms(x?.until); return a == null || b == null ? [] : [[a, b] as Span]; });
+const touches = (all: Span[], from: number, to: number) => all.some(([a, b]) => a < to && b > from);
 const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
 
 export const logLine = (l: any): LogLine => ({
@@ -101,7 +111,7 @@ export function logPage(raw: any): LogPage {
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
   const have = new Set(shown.lines.map((l) => l.id));
-  return { ...next, capped: shown.capped, tail: shown.tail, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
 }
 
 /** Lines the page holds at most while it follows an app. */
@@ -111,10 +121,20 @@ export const newLines = (raw: any, shown: LogLine[]): LogLine[] => {
   const have = new Set(shown.map((l) => l.id));
   return (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine).filter((l: LogLine) => !have.has(l.id)).reverse();
 };
-/** The new lines on top, a late one where its time is. Past `max` the oldest go. */
+const latest = (lines: LogLine[]) => lines.sort((a, b) => b.t - a.t);
+/** The lines that wait to be shown, with those that came in since. `over`: there are more than the page holds, and the
+ *  oldest of them went. */
+export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX): { fresh: LogLine[]; over: boolean } {
+  const all = latest([...more, ...waiting]);
+  return { fresh: all.slice(0, max), over: all.length > max };
+}
+/** The new lines on top, a late one where its time is. Past `max` the oldest go, to be read again from `cutAt` back
+ *  while that is in the range. */
 export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
-  const lines = [...fresh, ...shown.lines].sort((a, b) => b.t - a.t);
-  return lines.length <= max ? { ...shown, lines } : { ...shown, lines: lines.slice(0, max), cutAt: lines[max - 1].t };
+  const lines = latest([...fresh, ...shown.lines]);
+  if (lines.length <= max) return { ...shown, lines };
+  const cutAt = lines[max - 1].t;
+  return { ...shown, lines: lines.slice(0, max), ...(cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
 }
 
 /** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
@@ -143,7 +163,7 @@ function setFilter(p: URLSearchParams, f: LogFilter) {
 
 /* ── how many lines, and when: GET /v1/apps/:id/logs/summary ──────────────── */
 
-export type LogBar = { t: number; info: number; warn: number; error: number };
+export type LogBar = { t: number; info: number; warn: number; error: number; /** lines of this time were left out: there were more, or some where it has none */ part: boolean };
 export type LogCounts = { step: number; bars: LogBar[]; vms: Array<{ id: string; release: number | null }> };
 /** Counted over every level, so that picking one changes no bar and asks for nothing. */
 export function countsPath(app: string, f: LogFilter, during: During): string {
@@ -152,14 +172,15 @@ export function countsPath(app: string, f: LogFilter, during: During): string {
   setFilter(p, { ...f, level: '' });
   return `/v1/apps/${encodeURIComponent(app)}/logs/summary?${p}`;
 }
-/** A bar for every step from `from` to `to`; the API may leave out those without a line. */
-export function logCounts(raw: any, [from, to]: Span): LogCounts {
-  const step = (Number(raw?.step_s) || 0) * 1000, said = new Map<number, LogBar>();
-  for (const b of Array.isArray(raw?.buckets) ? raw.buckets : []) { const t = ms(b.t); if (t != null) said.set(t, { t, info: Number(b.info) || 0, warn: Number(b.warn) || 0, error: Number(b.error) || 0 }); }
-  const vms = (Array.isArray(raw?.vms) ? raw.vms : []).map((v: any) => ({ id: String(v.id), release: typeof v.release === 'number' ? v.release : null }));
-  const first = said.keys().next().value, bars: LogBar[] = [];
-  if (step && first != null) for (let t = from - ((((from - first) % step) + step) % step); t < to && bars.length < 60; t += step) bars.push(said.get(t) ?? { t, info: 0, warn: 0, error: 0 });
-  return { step, bars, vms };
+/** The bars as the API has them: one for every step of the time it counted, which begins no earlier than what is kept. */
+export function logCounts(raw: any): LogCounts {
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const step = (Number(raw?.step_s) || 0) * 1000, missing = spans(raw?.missing);
+  return {
+    step,
+    bars: list(raw?.buckets).flatMap((b) => { const t = ms(b.t); return t == null ? [] : [{ t, info: Number(b.info) || 0, warn: Number(b.warn) || 0, error: Number(b.error) || 0, part: touches(missing, t, t + step) }]; }),
+    vms: list(raw?.vms).map((v) => ({ id: String(v.id), release: typeof v.release === 'number' ? v.release : null })),
+  };
 }
 /** The lines of a bar, or of all, that a level shows. */
 export const linesIn = (bars: LogBar[], level: LogFilter['level']): number =>

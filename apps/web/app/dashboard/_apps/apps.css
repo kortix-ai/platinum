@@ -70,11 +70,13 @@
 .ap-chart-v small { font-size: 12px; color: var(--dx-muted); }
 .ap-chart-key { display: inline-block; width: 12px; margin-right: 5px; border-top: 2px solid var(--dx-text); vertical-align: middle; }
 .ap-chart-t { margin-left: auto; font-size: 12px; }
-.ap-plot { position: relative; height: 112px; user-select: none; color: var(--dx-text); border-block: 1px solid var(--dx-line); cursor: crosshair; touch-action: pan-y; outline: none; }
+/* --ap-head: room over the lines for the top of the axis and the releases. */
+.ap-plot { --ap-head: 18px; position: relative; height: 122px; user-select: none; color: var(--dx-text); border-block: 1px solid var(--dx-line); cursor: crosshair; touch-action: pan-y; outline: none; }
 .ap-plot:focus-visible { box-shadow: 0 0 0 2px var(--ui-accent); }
-.ap-plot svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ap-plot svg { position: absolute; inset: var(--ap-head) 0 0; width: 100%; height: calc(100% - var(--ap-head)); }
 .ap-plot path[data-look] { color: var(--dx-muted); }
 .ap-plot path[data-look='dashed'] { stroke-dasharray: 2 5; }
+.ap-missing { position: absolute; inset-block: 0; min-width: 2px; background: repeating-linear-gradient(135deg, transparent 0 4px, var(--dx-line-strong) 4px 5px); pointer-events: none; }
 .ap-picked { position: absolute; inset-block: 0; background: var(--dx-select); pointer-events: none; }
 .ap-mark { position: absolute; inset-block: 0; border-left: 1px dashed var(--dx-line-strong); padding: 3px 0 0 4px; font-size: 11px; line-height: 14px; color: var(--dx-muted); pointer-events: none; }
 .ap-mark[data-left] { transform: translateX(-100%); border-left: 0; border-right: 1px dashed var(--dx-line-strong); padding: 3px 4px 0 0; }
