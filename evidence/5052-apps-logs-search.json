@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-search",
   "pr": 5052,
-  "commit": "81ce6ac9210d34daffb27f98f1de45b6c9517041",
+  "commit": "de4bd85a8575f62a6bb467b9b1300e48d22580ba",
   "claim": "Where app output is saved, the API finds an app's lines, those of deleted VMs too: 300 of 300 saved lines answered in 10 pages, 0 before.",
   "metrics": [
     {
@@ -78,8 +78,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a line put in twice is found once by its text, VM and release; a text no line has and another release find 0; an unknown parameter answers 400.",
-      "source": "giga run 20261227T005249-d2a247, --target rig --match apps.logs_search",
-      "commit": "81ce6ac9210d34daffb27f98f1de45b6c9517041"
+      "source": "giga run 20261227T022025-405669, --target rig --match apps.logs_search",
+      "commit": "de4bd85a8575f62a6bb467b9b1300e48d22580ba"
     },
     {
       "kind": "bench",
