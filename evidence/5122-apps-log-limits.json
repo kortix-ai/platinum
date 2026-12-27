@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-log-limits",
   "pr": 5122,
-  "commit": "39562edf190e5e5c935c41c2aa235df4d968e04d",
-  "claim": "Where lines are missing from an app's saved log, the log says how much and why: after 60 MB printed at once it said that 56.2 MiB are left out; before, it said nothing.",
+  "commit": "75106c990fbb916084cfd0e195e9d13224a39c1f",
+  "claim": "Where lines are missing from an app's saved log, the log says how much and why: after 60 MB printed at once it said that 53.2 MiB are left out; before, it said nothing.",
   "metrics": [
     {
       "name": "lines in an app's saved log that say its lines are missing, after it printed 60 MB in one go",
@@ -12,22 +12,38 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "apps.log_limits, runs before 20261227T001648-37a619 and after 20261227T001913-eb309e: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine. The line: platinum: 56.2 MiB of lines are left out here: they came faster than they are read"
+      "source": "apps.log_limits, runs before 20261227T001648-37a619 and after 20261227T012351-fb786f: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine. The line: platinum: 53.2 MiB of lines are left out here: they are from before this log was read for the first time"
     },
     {
       "name": "time until the line of another app of the same org, printed during that, was found",
       "unit": "s",
-      "after": 3.6,
+      "after": 3.3,
       "n": 1,
       "where": "local",
-      "source": "apps.log_limits, run 20261227T001913-eb309e: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+      "source": "apps.log_limits, run 20261227T012351-fb786f: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "taken over the 300 MiB an app had left of its day by two boxes that changed places every 30 s for 15 min",
+      "unit": "MiB",
+      "after": 55,
+      "n": 30,
+      "where": "local",
+      "source": "logReader.test.ts, two real accounts (books.ts) with one usage table, 0.5 MiB/s printed; at most 222 MiB were taken in the five minutes between two answers of the table; after that nothing more is taken by either"
+    },
+    {
+      "name": "most taken by one box while the store is away and each of two boxes knows of 60 MiB left",
+      "unit": "MiB",
+      "after": 44,
+      "n": 30,
+      "where": "local",
+      "source": "logReader.test.ts, the same two accounts for 15 min: 43 and 44 MiB; 32,244 of 40,919 lines were read by both boxes, and no box was charged twice for one"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_apps_telemetry.py::apps.log_limits",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --match apps.log_limits on the stack that eval names: PASS in 79.5 s (run 20261227T001913-eb309e)",
+      "command": "python3 verify/giga/giga.py run --match apps.log_limits on the stack that eval names: PASS in 115.2 s (run 20261227T012351-fb786f)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, its log did not say within 90 s that lines are left out (run 20261227T001648-37a619)"
@@ -35,18 +51,19 @@
     {
       "id": "apps/api/src/telemetry/logReader.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 19 pass. The text for each of the four reasons, its place before the first line after the gap, and once a day for a used-up allowance",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 35 pass. The text for each of the four reasons, its place, once a day for a used-up allowance, and two boxes that share a day",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "on b2d89202d the test of a gap that waits while the process restarts fails: after the restart nothing says that lines are left out"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "39562edf190e5e5c935c41c2aa235df4d968e04d",
+      "commit": "75106c990fbb916084cfd0e195e9d13224a39c1f",
       "result": "pass",
-      "detail": "The app that printed 60 MB has its newest line and the line about the gap; the other app's line was found after 3.6 s.",
-      "source": "python3 verify/giga/giga.py run --match apps.log_limits against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T001913-eb309e"
+      "detail": "The app that printed 60 MB has its newest line and the line about the gap; the other app's line was found after 3.3 s.",
+      "source": "python3 verify/giga/giga.py run --match apps.log_limits against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T012351-fb786f"
     }
   ],
   "not_measured": [
@@ -69,6 +86,10 @@
     {
       "what": "a used-up day of 2 GiB on a live control plane",
       "why": "only a unit test with a small allowance uses a day up"
+    },
+    {
+      "what": "two telemetry processes that spend one day at once on live machines",
+      "why": "the test uses the real accounts and a clock of its own; with the store up a box hears of the others within about 10 min"
     }
   ],
   "rollback": "Revert the PR. No setting and no migration."
