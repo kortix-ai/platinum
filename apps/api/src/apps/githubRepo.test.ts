@@ -52,6 +52,7 @@ test('a token can do one thing in one repository, and is never used for another'
   await callRepo(other, 'comment', 'issues/7/comments');
   await callRepo(elsewhere, 'comment', 'issues/7/comments');
   await callRepo(r, 'comment', 'issues/8/comments');
+  await callRepo(r, 'pull', 'pulls/7');
   expect(await repoToken(r, 'clone')).toBe(clone);
   expect(made.map((m) => [m.token, m.installation, m.body])).toEqual([
     ['t1', r.installationId, { repository_ids: [700], permissions: { contents: 'read' } }],
@@ -59,11 +60,12 @@ test('a token can do one thing in one repository, and is never used for another'
     ['t3', r.installationId, { repository_ids: [700], permissions: { pull_requests: 'write' } }],
     ['t4', r.installationId, { repository_ids: [701], permissions: { pull_requests: 'write' } }],
     ['t5', elsewhere.installationId, { repository_ids: [700], permissions: { pull_requests: 'write' } }],
+    ['t6', r.installationId, { repository_ids: [700], permissions: { pull_requests: 'read' } }],
   ]);
   expect(asked.map((a) => [a.method, a.path, a.token])).toEqual([
     ['POST', '/repositories/700/statuses/abc', 't2'], ['GET', '/repositories/700/issues/7/comments', 't3'],
     ['GET', '/repositories/701/issues/7/comments', 't4'], ['GET', '/repositories/700/issues/7/comments', 't5'],
-    ['GET', '/repositories/700/issues/8/comments', 't3'],
+    ['GET', '/repositories/700/issues/8/comments', 't3'], ['GET', '/repositories/700/pulls/7', 't6'],
   ]);
 });
 

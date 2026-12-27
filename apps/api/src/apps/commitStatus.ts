@@ -78,15 +78,19 @@ const releases = async (): Promise<Release[]> => await db.execute(sql`
        AND to_jsonb(g.installation_id) = d.commit->'repo'->'installationId')
    ORDER BY d.id DESC LIMIT ${STATUS.releases + 1}`) as unknown as Release[];
 
+/** How a release stands, where one that was superseded never served. */
+export const standing = (status: DeploymentStatus, code: DeployErrorCode | null): Says =>
+  (PENDING as string[]).includes(status) ? DEPLOYING : status === 'live' ? DEPLOYED : status === 'superseded' ? REPLACED
+    : status === 'cancelled' ? ENDED.cancelled : ENDED[code ?? 'internal'] ?? ENDED.internal;
+
 /** What a release says on its commit; null: nothing any more. */
 function saysOf(d: Release): Says | null {
-  if ((PENDING as string[]).includes(d.status)) return d.recent ? DEPLOYING : null;
-  if (served(d)) return DEPLOYED;
-  return d.status === 'superseded' ? REPLACED : d.status === 'cancelled' ? ENDED.cancelled : ENDED[d.code ?? 'internal'] ?? ENDED.internal;
+  if ((PENDING as string[]).includes(d.status) && !d.recent) return null;
+  return served(d) ? DEPLOYED : standing(d.status, d.code);
 }
 
 /** The release in the dashboard. None where this control plane has not been told its dashboard's address. */
-function linkOf(d: Release): string | undefined {
+export function linkOf(d: Pick<Release, 'id' | 'app_id'>): string | undefined {
   try { return new URL(`/dashboard#apps/${d.app_id}/deployments/${d.id}`, configuredPublicAppOrigin() || process.env.APP_BASE_URL).href; }
   catch { return undefined; }
 }

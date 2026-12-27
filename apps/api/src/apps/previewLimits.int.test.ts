@@ -275,6 +275,7 @@ dbTest('the row of a pull request speaks of 20 apps at most, in 8 KiB, or nothin
 
 dbTest('a row goes a day after its last message, unless there is something it still has to say', async () => {
   const off = await parent(acme), gone = await parent(acme, { deleted_at: new Date() }), held = { held: SHA }, closed = { ...SAID, open: false };
+  const lastWent = (ms: number) => ({ comment: { hash: '', at: ago(ms).toISOString(), went: ago(ms).toISOString() } });
   await pg`UPDATE apps SET previews = jsonb_set(previews, '{on_since}', 'null') WHERE id = ${off.id}`;
   const cases: [string, 'goes' | 'stays', NonNullable<Parameters<typeof row>[1]>][] = [
     ['nothing became of it', 'goes', {}],
@@ -293,6 +294,8 @@ dbTest('a row goes a day after its last message, unless there is something it st
     ['held for an app that has no previews now', 'goes', { apps: { [off.id]: held } }],
     ['held for one that was deleted', 'goes', { apps: { [gone.id]: held } }],
     ['held for one nobody knows', 'goes', { apps: { app_nowhere: held } }],
+    ['its last preview went today', 'stays', lastWent(23 * HOUR)],
+    ['and the day before', 'goes', lastWent(25 * HOUR)],
   ];
   for (const [i, [, , over]] of cases.entries()) await row(i, over);
   home = false;

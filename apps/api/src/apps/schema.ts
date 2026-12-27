@@ -129,8 +129,12 @@ export type PullRequestFacts = { open: boolean; fork: boolean; base: string; def
  * (apps/previewPass.ts). `held`: the commit that is not started again unless a person asks, and `asked`: one did.
  */
 export type PullRequestApp = { preview?: string; waits?: string; held?: string; asked?: true };
-/** Our one comment on a pull request: its number, a hash of its text as last written, and when that was. */
-export type PullRequestComment = { id?: number; hash: string; at: string };
+/**
+ * Our one comment on a pull request (apps/previewComment.ts): its number, a hash of what it was last made from, and when
+ * that was. No `id`: it is not known, or not whether there is one. `gone`: somebody deleted it. `went`: when a preview
+ * went that it can name.
+ */
+export type PullRequestComment = { id?: number; hash: string; at: string; gone?: true; went?: string };
 
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;

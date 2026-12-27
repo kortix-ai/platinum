@@ -53,7 +53,7 @@ export async function mintInstallationToken(installationId: number): Promise<str
 /** A repository the App was given: its number at GitHub, which a rename does not change, and the installation it came with. */
 export type AppRepo = { repositoryId: number; installationId: number };
 /** What a token may do to its one repository, by what it is for. */
-const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, comment: { pull_requests: 'write' } } as const;
+const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, pull: { pull_requests: 'read' }, comment: { pull_requests: 'write' } } as const;
 export type RepoPurpose = keyof typeof PURPOSES;
 
 /** Nothing more can go to GitHub for an installation before `until`: it said so, or too many writes are in line already. */

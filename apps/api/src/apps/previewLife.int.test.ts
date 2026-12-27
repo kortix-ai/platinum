@@ -11,12 +11,16 @@ import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
 const pg = intPg(4), rig = new Rig(pg), REPO = 700, INSTALLED = 90, ADDRESS = 'https://github.com/acme/web', A = 'a'.repeat(40), B = 'b'.repeat(40);
-/** What GitHub says of each pull request. */
-const pulls = new Map<number, { sha: string; state: string }>(), real = globalThis.fetch;
+/** What GitHub says of each pull request, and the comments that were made on them. */
+const pulls = new Map<number, { sha: string; state: string }>(), comments: { n: number; body: string }[] = [], real = globalThis.fetch;
 const github = spyOn(globalThis, 'fetch').mockImplementation((async (to: any, init: any) => {
   const u = new URL(String(to?.url ?? to)), n = Number(/^\/repositories\/700\/pulls\/(\d+)$/.exec(u.pathname)?.[1]), pull = pulls.get(n);
   if (u.hostname !== 'api.github.com') return real(to, init);
   if (u.pathname.endsWith('/access_tokens')) return Response.json({ token: `token-for-${JSON.parse(init.body).repository_ids}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+  const [, on, id] = /^\/repositories\/700\/issues\/(?:(\d+)\/comments|comments\/(\d+))$/.exec(u.pathname) ?? [], body = init.body && JSON.parse(init.body).body;
+  if (on && init.method === 'GET') return Response.json([]);
+  if (on) return Response.json({ id: comments.push({ n: Number(on), body }) }, { status: 201 });
+  if (id) { comments[Number(id) - 1]!.body = body; return Response.json({ id: Number(id) }); }
   return pull ? Response.json({ number: n, state: pull.state, title: 'Faster', user: { login: 'ada' }, head: { ref: 'feature', sha: pull.sha, repo: { id: REPO } }, base: { ref: 'main', repo: { id: REPO, default_branch: 'main' } } })
     : Response.json({ message: 'Not Found' }, { status: 404 });
 }) as any);
@@ -30,8 +34,8 @@ beforeAll(async () => {
   for (const k of [K.GITHUB_APP_ID, K.GITHUB_APP_SLUG, K.GITHUB_APP_CLIENT_ID, K.GITHUB_APP_CLIENT_SECRET]) set(k, 'previews');
   set(K.GITHUB_APP_PRIVATE_KEY, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
   ({ previewMessage } = await import('./previews'));
-  const { PASS, startPreviews } = await import('./previewPass');
-  PASS.everyMs = 60;
+  const { PASS, startPreviews } = await import('./previewPass'), { COMMENT } = await import('./previewComment');
+  PASS.everyMs = COMMENT.stayMs = 60;
   startPreviews(() => leads);
 });
 afterEach(async () => {
@@ -61,6 +65,12 @@ async function app(): Promise<{ id: string; slug: string }> {
   await pg`UPDATE apps SET source = ${pg.json(source)}, previews = ${pg.json(on)} WHERE id = ${id}`;
   return { id, slug };
 }
+/** The one comment on a pull request, once it says this. */
+const says = (n: number, what: string) => rig.until(`the comment to say ${what}`, async () => {
+  const its = comments.filter((c) => c.n === n);
+  expect(its.length).toBeLessThan(2);
+  return its[0]?.body.includes(what) && its[0].body;
+});
 const releases = (of: string, n: number) => pg`SELECT d.* FROM app_deployments d JOIN apps p ON p.id = d.app_id WHERE p.preview_of = ${of} AND p.preview_number = ${n} ORDER BY d.created_at, d.seq`;
 /** The VM that answers at an address, once it is another than `than`. */
 const servedBy = (slug: string, than = '') => rig.until(`${slug} to be served`, async () => {
@@ -77,16 +87,21 @@ dbTest('a pull request is served at an address of its own, follows its commits, 
   // Built from its commit with a token for the one repository, and with the variables of previews.
   expect(rig.built.get(d!.template_id)).toMatchObject({ op: 'template.build_from_git', repo: ADDRESS, commit: A, token: 'token-for-700', buildEnv: { ...about, STAGE: 'preview' } });
   expect((await pg`SELECT env_vars FROM sandboxes WHERE id = ${first}`)[0]!.env_vars).toEqual({ PORT: '8080', ...about, RELEASE: 'preview' });
+  // The pull request links it.
+  const link = /\[Open\]\(https:\/\/([^.]+)\.apps\.sbx\.test\)/.exec(await says(7, '| `aaaaaaa` | Deployed | [Open]'));
+  expect((await rig.visit(link![1]!)).body).toBe(`sandbox ${first}`);
 
   await does(7, 'synchronize', B);
   const second = await servedBy(slug, first);
   await rig.settled(d!.app_id);
   expect((await releases(web.id, 7)).map((r) => [r.app_id, r.status, r.commit.sha, r.sandbox_id])).toEqual([[d!.app_id, 'superseded', A, first], [d!.app_id, 'live', B, second]]);
   expect((await rig.vms()).map((v) => `sandbox ${v.id}`)).toEqual([its, `sandbox ${second}`]);
+  await says(7, '| `bbbbbbb` | Deployed | [Open]');
 
   await does(7, 'closed', B);
   await rig.until('the preview to be gone', async () => (await rig.visit(slug)).status === 404);
   await rig.settled(d!.app_id);
+  await says(7, 'This pull request is closed, so it has no previews.');
   // Its app is as it was, and is all that is left.
   expect([await rig.app(web.id), (await rig.visit(web.slug)).body]).toEqual([before, its]);
   expect([(await rig.vms()).length, (await rig.templates()).length]).toEqual([1, 1]);

@@ -118,8 +118,9 @@ export async function record(tx: Tx, pr: PullRequest, now: Partial<Pick<PullRequ
 
 /**
  * Delete the rows that no message has come for in a day (PREVIEWS.rowKeepMs): the next one makes another. Never a row
- * that names a preview, which is there or still to be deleted. Nor one that holds a commit back, while the pull request
- * is open and the app has previews on, or the next message would start it again. Returns how many went.
+ * that names a preview, which is there or still to be deleted, nor within a day of when that went: its comment is still
+ * to say so. Nor one that holds a commit back, while the pull request is open and the app has previews on, or the next
+ * message would start it again. Returns how many went.
  */
 export async function dropPullRequests(): Promise<number> {
   if (!previewsHere()) return 0;
@@ -127,7 +128,8 @@ export async function dropPullRequests(): Promise<number> {
   return (await dbGlobal.execute(sql`
     DELETE FROM app_pull_requests WHERE ctid = ANY (ARRAY(
       SELECT p.ctid FROM app_pull_requests p
-       WHERE COALESCE(p.event_at, p.created_at) < now() - ${`${PREVIEWS.rowKeepMs} milliseconds`}::interval AND NOT jsonb_path_exists(p.apps, '$.*.preview')
+       WHERE GREATEST(COALESCE(p.event_at, p.created_at), (p.comment->>'went')::timestamptz) < now() - ${`${PREVIEWS.rowKeepMs} milliseconds`}::interval
+         AND NOT jsonb_path_exists(p.apps, '$.*.preview')
          AND (p.gone OR NOT COALESCE((p.said->>'open')::boolean, true) OR NOT EXISTS (
            SELECT 1 FROM jsonb_each(p.apps) e JOIN apps a ON a.id = e.key
             WHERE e.value ? 'held' AND a.deleted_at IS NULL AND a.previews->>'on_since' IS NOT NULL))
@@ -268,7 +270,9 @@ export async function disconnected(tx: Tx, of: AppRow): Promise<boolean> {
 /** The pull request's row names no preview of app `of` any more. `held`: a commit that is not started again by itself. */
 async function forget(tx: Tx, pr: PullRequest, of: string, held?: string): Promise<void> {
   const { [of]: _, ...rest } = pr.apps;
-  await tx.update(appPullRequests).set({ apps: held ? { ...rest, [of]: { held } } : rest }).where(at(pr));
+  await tx.update(appPullRequests).set({
+    apps: held ? { ...rest, [of]: { held } } : rest, ...(pr.comment && { comment: { ...pr.comment, went: new Date().toISOString() } }),
+  }).where(at(pr));
 }
 
 /** `first` is done in the delete's own transaction, before anything else is written: what it throws ends the delete. */

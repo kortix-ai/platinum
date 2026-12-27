@@ -1,5 +1,6 @@
 // What becomes of each pull request whose apps have previews: the leader of the home region asks GitHub about it, and
-// makes, updates and deletes the previews. previews.ts says what one is, how many there may be, and when one goes.
+// makes, updates and deletes the previews. previews.ts says what one is, how many there may be, and when one goes, and
+// previewComment.ts tells the pull request.
 //
 // Nothing is remembered here. A message has made the pull request's row due, and all that is decided is written in it, so
 // another leader goes on where this one stopped. Every few seconds it
@@ -25,6 +26,7 @@ import { APP_ACCESS_CHANGED } from './access';
 import { accessChanged } from './accessChange';
 import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type Tx } from './deploys';
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
+import { writeComments } from './previewComment';
 import {
   admission, at, claimed, disconnected, dropPreview, erasePreviews, given, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
   type Claim, type Key, type NoPreview, type NoRoom, type OfApp, type PullRequest,
@@ -37,8 +39,8 @@ const HOUR = 3_600_000;
 /** Its times and limits; tests change them. */
 export const PASS = {
   everyMs: 5_000,
-  /** Every how many of those it goes through all the previews. */
-  cleanUpEvery: 12,
+  /** Every how many of those it goes through all the previews, and writes the comments that are not right any more. */
+  cleanUpEvery: 12, commentEvery: 2,
   /** The most pull requests looked at at once, and when another leader may look at one that this one has left. */
   atOnce: 8, leaseMs: 120_000,
   /** When GitHub is asked again though no message came: while there is a preview, or a commit in line, and else. */
@@ -138,7 +140,7 @@ function factsOf(p: any, repositoryId: number): PullRequestFacts | null {
 }
 async function askGitHub(pr: PullRequest): Promise<PullRequestFacts> {
   const { repositoryId, installationId, number } = pr;
-  const facts = factsOf(await callRepo({ repositoryId, installationId }, 'comment', `pulls/${number}`), repositoryId);
+  const facts = factsOf(await callRepo({ repositoryId, installationId }, 'pull', `pulls/${number}`), repositoryId);
   if (!facts) throw new GitHubError(502, "GitHub's answer does not say all of it");
   return facts;
 }
@@ -374,7 +376,10 @@ export function startPreviews(isLeader: () => boolean): void {
   let n = 0;
   setInterval(() => {
     if (!isLeader()) return;
-    if (n++ % PASS.cleanUpEvery === 0) void cleanUp().catch(failed);
-    if (cfgBool(K.APPS_ENABLED) && githubAppConfigured()) void pass().catch(failed);
+    const tick = n++;
+    if (tick % PASS.cleanUpEvery === 0) void cleanUp().catch(failed);
+    if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return;
+    void pass().catch(failed);
+    if (tick % PASS.commentEvery === 0) void writeComments().catch(failed);
   }, PASS.everyMs).unref?.();
 }
