@@ -11364,6 +11364,10 @@
                     "logs": {
                       "type": "string"
                     },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "The app printed more than this: earlier lines, or part of the first."
+                    },
                     "exit_code": {
                       "type": "integer"
                     },
@@ -11378,6 +11382,7 @@
                   },
                   "required": [
                     "logs",
+                    "truncated",
                     "vm",
                     "other_vms"
                   ]
@@ -11541,6 +11546,10 @@
                     "logs": {
                       "type": "string"
                     },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "The app printed more than this: earlier lines, or part of the first."
+                    },
                     "exit_code": {
                       "type": "integer"
                     },
@@ -11555,6 +11564,7 @@
                   },
                   "required": [
                     "logs",
+                    "truncated",
                     "vm",
                     "other_vms"
                   ]

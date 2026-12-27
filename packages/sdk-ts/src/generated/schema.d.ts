@@ -7572,6 +7572,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;
@@ -7659,6 +7661,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;
