@@ -283,8 +283,10 @@ export class LogReader {
     }
     const moved = t.next > from;
     if (moved) v.waiting = !full && at + r.bytes.length > t.next ? began : 0;
-    v.want = full && !moved ? READ_MAX : Math.min(READ_MAX, Math.max(READ_MIN, r.size - t.next));
-    this.later(v, grant, began, moved, moved && r.size - t.next >= READ_MIN);
+    // What is left, as its lines will count: like those of this read, of which a short one counts many times its bytes (LINE_COST).
+    const rest = (r.size - t.next) * (moved ? Math.max(1, t.cost / (t.next - from)) : 1);
+    v.want = full && !moved ? READ_MAX : Math.min(READ_MAX, Math.max(READ_MIN, rest));
+    this.later(v, grant, began, moved, moved && rest >= READ_MIN);
     if (!moved) return null;
 
     did.cost = t.cost;

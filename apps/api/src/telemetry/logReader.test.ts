@@ -237,6 +237,18 @@ test('one VM that prints a little less than an org may have a second loses no li
   expect(w.lines('s')).toHaveLength(70_000);
 }, 30_000);
 
+test('an app that prints many short lines is read as fast as it prints them', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), burst = new Guest(w, 't', 'p', 'b');
+  let n = 0;
+  await w.pass(r, 90_000, () => { g.print(text(numbered(n, 40))); n += 40; });
+  // 160 a second. The last ones of a few seconds are on their way.
+  expect(n - w.lines('s').length).toBeLessThan(5 * 160);
+  expect(w.lines('s')).toEqual(numbered(0, w.lines('s').length));
+  burst.print(text(numbered(0, 1000)));
+  await w.pass(r, 11_000);
+  expect(w.lines('t')).toEqual(numbered(0, 1000));
+});
+
 test('another box goes on from what the store has without a gap, while a batch still waits on the first', async () => {
   const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
   g.print(text(numbered(0, 100)));
