@@ -55,7 +55,12 @@ export function storeUrl(raw: string): { origin: string; database: string; user:
 }
 
 /** Runs one statement and returns the answer's text. Throws StoreError, or the caller's abort reason. */
-export async function statement(url: string, sql: string, o: StatementOptions): Promise<string> {
+export async function statement(url: string, sql: string, o: StatementOptions): Promise<string> { return (await send(url, sql, o)).text; }
+
+/** Inserts `body` and returns how many rows of it could be read, or null when the store does not say. */
+export async function insert(url: string, sql: string, o: StatementOptions & { body: Bun.BodyInit }): Promise<number | null> { return (await send(url, sql, o)).written; }
+
+async function send(url: string, sql: string, o: StatementOptions): Promise<{ text: string; written: number | null }> {
   const { origin, database, user, password } = storeUrl(url);
   // The answer is held back until the statement ended, so a failure half way is a failed answer, never a cut one.
   const q = new URLSearchParams({ database, wait_end_of_query: '1' });
@@ -78,7 +83,10 @@ export async function statement(url: string, sql: string, o: StatementOptions): 
     throw new StoreError(timeout.aborted ? `the telemetry store did not answer in ${o.timeoutMs} ms` : `the telemetry store cannot be reached (${e?.code ?? e?.name ?? 'error'})`, null);
   }
   const code = Number(res.headers.get('x-clickhouse-exception-code') ?? (res.ok ? 0 : /^Code: (\d+)/.exec(text)?.[1] ?? 0));
-  if (res.ok && !code) return text;
+  if (res.ok && !code) {
+    const n = /"written_rows":"(\d+)"/.exec(res.headers.get('x-clickhouse-summary') ?? '')?.[1];
+    return { text, written: n === undefined ? null : Number(n) };
+  }
   const name = /\(([A-Z][A-Z0-9_]+)\)\s*(?:\(version|$)/.exec(text)?.[1];
   throw new StoreError(`the telemetry store refused a statement (HTTP ${res.status}${code ? `, code ${code}` : ''}${name ? ` ${name}` : ''})`, code || null, /\((total|for user)\)|\bUser memory limit/.test(text));
 }

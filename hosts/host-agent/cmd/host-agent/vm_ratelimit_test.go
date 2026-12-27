@@ -401,6 +401,8 @@ func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 			if flag == `"--disk"` {
 				// ch-remote resize-disk --disk <id> names a device; it builds no spec.
 				n -= strings.Count(src, `"--disk", diskID, "--size"`)
+				// The GPU scrub VM runs no tenant code; its one disk is our own image, read-only.
+				n -= strings.Count(src, `"--disk", "path=" + gpuScrubImage() + ",readonly=on,`)
 			}
 			if n > 0 {
 				t.Errorf("%s builds a CH %s argv outside startVMAt: route it through chNetSpec/withDiskRateLimits", f, flag)
