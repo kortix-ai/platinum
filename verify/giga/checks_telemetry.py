@@ -1,7 +1,8 @@
 """The telemetry store: where an installation has one, this control plane may read it and the process beside it keeps it
 current; where it has none, nothing is on.
 
-All read GET /internal/admin/runtime's `telemetry` (apps/api/src/telemetry/store.ts telemetryStatus) with the
+The second is asked of a copy of the control plane (cp_copy.py) where there is a store: with the same settings and none of
+the store's. All read GET /internal/admin/runtime's `telemetry` (apps/api/src/telemetry/store.ts telemetryStatus) with the
 operator key. `ready` is the process's own proof, at most 20 minutes old, made against the live store with its read
 login: an org sees its own rows in every table and no other org's, a query that names no org is refused, and a
 query's own SQL cannot name another. So a store whose row policy was dropped fails here.
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 
 from checks_agents import _operator_key
 from core import Fail, Skip, check
+from cp_copy import refuse_production, with_copy
 
 
 def _telemetry(ctx):
@@ -26,6 +28,14 @@ def _telemetry(ctx):
     if not isinstance(t, dict) or not isinstance(t.get("on"), bool):
         raise Fail(f"telemetry in /internal/admin/runtime has no on/off: {str(t)[:160]}")
     return t
+
+
+# On the control plane's own box: its operator key is read there, and stays there.
+WITHOUT_STORE = r"""
+A['key'] = env['ADMIN_TOKEN']
+code, b = call('GET', '/internal/admin/runtime')
+seen['telemetry'] = b['telemetry'] if code == 200 else 'HTTP %d' % code
+"""
 
 
 @check("telemetry.store_ready", "apps", kind="correctness", cost="light")
@@ -48,11 +58,13 @@ def telemetry_store_ready(ctx):
 def telemetry_off_without_store(ctx):
     """Without a store configured the control plane says off and nothing else: no proof, no schema, no fault."""
     t = _telemetry(ctx)
-    if t["on"]:
-        raise Skip("a telemetry store is configured on this target: telemetry.store_ready judges it")
+    copied = t["on"]
+    if copied:
+        refuse_production(ctx)
+        t = with_copy(ctx, "", WITHOUT_STORE, without=["PT_TELEMETRY_"])["telemetry"]
     if t != {"on": False}:
         raise Fail(f"telemetry is off but says more than that: {t}")
-    return "no store configured; telemetry is off"
+    return "without the store's settings, a copy of this control plane has telemetry off" if copied else "no store configured; telemetry is off"
 
 
 def _age_s(at):
