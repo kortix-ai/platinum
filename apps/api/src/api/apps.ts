@@ -40,7 +40,7 @@ import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace,
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
-import { deletePreview } from '../apps/previews';
+import { deletePreview, previewMessage } from '../apps/previews';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -553,11 +553,11 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
 }
 
 /**
- * A delivery's payload. Of one longer than is kept, what comes before its commits: the ref, both ends of the push, the
+ * A delivery's payload. Of one longer than is kept, what comes before its long list: of a push the ref, both ends, the
  * repository, and not its message. (Inside a string the quotes would be escaped, so the first match is the key.)
  */
-export function pushPayload(read: { head: string; complete: boolean }): any {
-  const cut = read.complete ? -1 : read.head.indexOf('"commits":[');
+export function pushPayload(read: { head: string; complete: boolean }, list = '"commits":['): any {
+  const cut = read.complete ? -1 : read.head.indexOf(list);
   if (!read.complete && cut < 0) return null;
   try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
 }
@@ -575,7 +575,8 @@ async function appsOfPush(installationId: number, fullName: string): Promise<App
 
 // PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
 // given, so an app connected that way deploys on push with nothing to set up in the repository. Signed with
-// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs.
+// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs. It is also told of
+// pull requests, and of an installation that is no more (apps/previews.ts).
 export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const secret = githubWebhookSecret();
@@ -585,12 +586,15 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature', code: 'bad_signature' }, 401);
   const event = c.req.header('x-github-event') || '';
   if (event === 'ping') return c.json({ ok: true, pong: true });
+  const saysTooLittle = () => read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
+  if (event === 'pull_request' || event === 'installation') {
+    const payload = pushPayload(read, '"repositories":[');
+    return payload ? c.json({ ok: true, ...await previewMessage(event, payload) }) : saysTooLittle();
+  }
   if (event !== 'push') return c.json({ ok: true, ignored: event });
   const payload = pushPayload(read);
   const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
-  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
-    return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
-  }
+  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') return saysTooLittle();
   const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
   const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
     try {

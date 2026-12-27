@@ -1,14 +1,19 @@
 // Previews: an app of its own for each pull request of another app's repository. The app says that it is one
 // (apps.preview_of), and app_pull_requests what there is to do for a pull request (schema.ts). Nothing makes one yet:
-// here is when one is to go, and how one is deleted.
+// here is what is written down of GitHub's messages, when a preview is to go, and how one is deleted.
 //
 // Who holds more than one of these takes them in this order: the preview's app lock, its row, the row of the app it is
-// of, the pull request's row, a release's row, app_vms. Whoever holds the row of an app asks for none of its previews.
-import { and, eq } from 'drizzle-orm';
+// of, the admission lock, the pull request's row, a release's row, app_vms. Whoever holds the row of an app asks for
+// none of its previews.
+import { and, count, eq, isNull, sql } from 'drizzle-orm';
 import { auditRaw } from '../audit';
+import { appsEnabled } from '../config';
 import { isHomeRegion } from '../cpRegion';
-import { GLOBAL_DB_IS_SEPARATE } from '../db/global';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { withRetry } from '../db/retry';
+import { isTransientDbConnectionError } from '../dbErrors';
 import { AppGone, PreviewRefused, newestRelease, type Acting, type Tx } from './deploys';
+import type { AppRepo } from './github';
 import { deleteApp } from './remove';
 import { appPullRequests, apps, gitConnections } from './schema';
 import { PENDING, type AppRow, type DeploymentRow } from './state';
@@ -16,6 +21,8 @@ import { PENDING, type AppRow, type DeploymentRow } from './state';
 export const PREVIEWS = {
   /** A preview goes when nothing was deployed to it for so long. */
   keepMs: 14 * 24 * 3_600_000,
+  /** The most pull requests that have a row, of one organization and of all of them together. */
+  rows: 1_000, allRows: 20_000,
 };
 
 export type PullRequest = typeof appPullRequests.$inferSelect;
@@ -28,6 +35,63 @@ export type Claim = Key & { token: string; gen: number };
  * its release and its pull request's row written in one transaction.
  */
 export const previewsHere = (): boolean => isHomeRegion() && !GLOBAL_DB_IS_SEPARATE;
+
+// ── what GitHub tells ───────────────────────────────────────────────────────
+
+/** What is written of a message: that there is something to do now. */
+const heard = { gen: sql`${appPullRequests.gen} + 1`, eventAt: sql`now()`, nextAt: sql`now()`, attempts: 0 };
+/** What can change whether a pull request has a preview, or of which commit. */
+const MOVES = ['opened', 'reopened', 'synchronize', 'closed'];
+const isId = (v: unknown): v is number => Number.isSafeInteger(v);
+
+/**
+ * Write down a message that GitHub sent the App, before it is answered: GitHub sends none again by itself. Of a pull
+ * request it is no more than that one came. It can be late, a second time, or older than the one before, so whoever does
+ * the work asks GitHub. A pull request that has a row takes every message, whatever else is so.
+ */
+export async function previewMessage(event: 'pull_request' | 'installation', p: any): Promise<{ ignored: string } | { rows: number }> {
+  const { action, number, changes, pull_request: pr } = p, repo = { repositoryId: p.repository?.id, installationId: p.installation?.id };
+  const gone = event === 'installation' && action === 'deleted';
+  // An edit counts when the pull request goes to another branch now: `changes` has what there was before.
+  const moved = event === 'pull_request' && isId(repo.repositoryId) && isId(number) && (MOVES.includes(action) || (action === 'edited' && !!changes?.base));
+  if (!previewsHere() || !isId(repo.installationId) || !(gone || moved)) return { ignored: event };
+  // A fork gets no preview, and neither does a branch whose repository GitHub does not name: that one is gone.
+  const mayHaveOne = moved && pr?.state === 'open' && pr.head?.repo?.id === repo.repositoryId;
+  // Again after a dropped connection, or when two messages wanted the same rows in another order. Twice does no harm.
+  return withRetry(async () => {
+    const had = await dbGlobal.update(appPullRequests).set(gone ? { ...heard, gone } : heard)
+      .where(gone ? eq(appPullRequests.installationId, repo.installationId) : and(eq(appPullRequests.repositoryId, repo.repositoryId), eq(appPullRequests.number, number)))
+      .returning({ orgId: appPullRequests.orgId, installationId: appPullRequests.installationId });
+    return { rows: had.length + (mayHaveOne ? await newRows(repo, number, had.filter((r) => r.installationId === repo.installationId).map((r) => r.orgId)) : 0) };
+  }, { alsoRetry: isTransientDbConnectionError });
+}
+
+/**
+ * While there is room, a row for each organization that has previews on for the repository through that installation, and
+ * is not in `had`. One that names another, as from before the App was installed again, takes this one. Returns how many.
+ */
+async function newRows(repo: AppRepo, number: number, had: string[]): Promise<number> {
+  const on = await dbGlobal.selectDistinct({ orgId: apps.orgId }).from(apps).where(and(isNull(apps.deletedAt), sql`${apps.previews}->>'on_since' IS NOT NULL`,
+    sql`${apps.previews}->'repo'->>'repositoryId' = ${String(repo.repositoryId)}`, sql`${apps.previews}->'repo'->>'installationId' = ${String(repo.installationId)}`));
+  const orgs = on.map((a) => a.orgId).filter((id) => !had.includes(id) && appsEnabled(id));
+  if (!orgs.length) return 0;
+  return dbGlobal.transaction(async (tx) => {
+    await admission(tx);
+    const rows = new Map((await tx.select({ orgId: appPullRequests.orgId, n: count() }).from(appPullRequests).groupBy(appPullRequests.orgId)).map((r) => [r.orgId, r.n]));
+    const all = [...rows.values()].reduce((sum, n) => sum + n, 0);
+    const room = orgs.filter((id) => (rows.get(id) ?? 0) < PREVIEWS.rows).slice(0, Math.max(0, PREVIEWS.allRows - all));
+    if (room.length < orgs.length) console.warn(`[apps] pull request ${number} of repository ${repo.repositoryId}: no room for its row in ${orgs.length - room.length} organization(s)`);
+    if (!room.length) return 0;
+    await tx.insert(appPullRequests).values(room.map((orgId) => ({ ...repo, number, orgId, eventAt: heard.eventAt, nextAt: heard.nextAt })))
+      .onConflictDoUpdate({ target: [appPullRequests.repositoryId, appPullRequests.number, appPullRequests.orgId], set: { ...heard, installationId: repo.installationId, gone: false } });
+    return room.length;
+  });
+}
+
+/** One at a time on the whole platform, for what has a limit on the whole platform. Held for milliseconds, until the transaction ends. */
+const admission = (tx: Tx) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('app-previews'))`);
+
+// ── when a preview goes, and how ────────────────────────────────────────────
 
 export type NoPreview = 'app_deleted' | 'off' | 'moved' | 'disconnected' | 'uninstalled' | 'closed' | 'fork' | 'other_base' | 'idle';
 /**
