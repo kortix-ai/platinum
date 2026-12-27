@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd",
+  "pr": 5132,
+  "commit": "58ae06271378",
+  "claim": "An app starts with the command set for it: 2 of 2 starts on real VMs ran its 13 words exactly as given, as the image's user and in its folder, where main drops start_cmd without a word.",
+  "metrics": [
+    {
+      "name": "starts of an app with start_cmd set whose program got all 13 words as given",
+      "unit": "starts",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps.start_cmd on this commit: when it was set, and after a restart. On main 2bf537394 the check ends as it is set"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_start_cmd.py::apps.start_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.start_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 2bf537394, same stack, 68 s: \"setting start_cmd left it None and deployed None\""
+    },
+    {
+      "id": "apps/api/src/api/apps.startcmd.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/api/apps.startcmd.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/apps.ts of 7f9213d87, the change before this one: 0 pass, 2 fail. A create and an edit with start_cmd are refused with a 400: not available yet."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "58ae06271378",
+      "result": "pass",
+      "detail": "apps.start_cmd passed on real VMs, one run of 93 s, one app, 4 starts: its image's command, start_cmd with an empty word, quotes, a newline and $(id), a restart, and a rollback to the release without start_cmd. It went on serving beside a release whose image names no command and one whose image has no /bin/sh; the build of both failed and said why. No image was built when start_cmd was set. apps.deploys passed on the same commit in 57 s.",
+      "source": "the giga command in tests[], on a local stack with real VMs, 2026-12-27 02:44 to 02:48 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "start_cmd beside a control plane that does not know it",
+      "why": "that one starts the image's own command, which is why the change before this one has to be everywhere first"
+    },
+    {
+      "what": "start_cmd in the SDKs, the CLI, the MCP server and the dashboard",
+      "why": "each comes in a change of its own"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. An app that has a start_cmd keeps it, in the database and in its releases, until it is cleared or the change before this one is reverted."
+}
