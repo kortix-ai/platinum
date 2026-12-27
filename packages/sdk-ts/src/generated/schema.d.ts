@@ -7598,6 +7598,11 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                         }[];
+                        /**
+                         * Format: date-time
+                         * @description Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.
+                         */
+                        uncertain_before: string | null;
                         /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too. */
                         vms: {
                             id: string;
@@ -7815,6 +7820,11 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                         }[];
+                        /**
+                         * Format: date-time
+                         * @description Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.
+                         */
+                        uncertain_before: string | null;
                         /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on. */
                         capped: {
                             /** Format: date-time */
