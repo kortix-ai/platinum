@@ -42,6 +42,8 @@ export type LogLine = {
   /** Bytes left out at the end of a line that was too long to keep. */
   cut: number;
 };
+/** One time without a gap, as in every list of what was left out. */
+export type Capped = { since: string; until: string; bytes: number };
 export type LogSearch = {
   lines: LogLine[];
   /** Goes on where this answer stopped. Null: that is all. */
@@ -50,7 +52,7 @@ export type LogSearch = {
   searched_to: string;
   kept_since: string;
   /** Log text of the range asked for that was left out, over a daily limit: `until` is still ahead while that goes on. */
-  capped: { since: string; until: string; bytes: number } | null;
+  capped: Capped[];
 };
 
 type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot: string; place: string; event: string; release_seq: number; said_by: 'app' | 'platform'; tone: string; trace: string; body: string; cut: number };
@@ -134,10 +136,15 @@ export function redactLines(lines: string[], secrets: string[]): string[] {
 /** A text that holds a whole secret of the app's finds nothing, and does not reach the store. A part of one is asked for like any text: shown() drops what it finds only there. */
 export const asksForSecret = (q: string, secrets: string[] | null): boolean => !!secrets?.some((s) => s.trim().length >= 4 && q.includes(s.trim()));
 
-async function cappedIn(app: AppRow, { since, until }: { since: number; until: number }, signal: AbortSignal): Promise<LogSearch['capped']> {
-  const [r] = await query<{ first_s: number; last_s: number; left_out: number; seen: number }>(app.orgId, 'logs_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
-  // What is over a day's limit is left out until the day ends.
-  return r?.seen ? { since: isoOf(Math.max(r.first_s * 1000, since)), until: isoOf(nextDay(r.last_s * 1000)), bytes: r.left_out } : null;
+async function cappedIn(app: AppRow, { since, until }: { since: number; until: number }, signal: AbortSignal): Promise<Capped[]> {
+  const days = await query<{ first_s: number; left_out: number }>(app.orgId, 'logs_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
+  const all: [from: number, to: number, bytes: number][] = [];
+  for (const d of days) {
+    // What is over a day's limit is left out until the day ends.
+    const from = Math.max(d.first_s * 1000, since), to = nextDay(d.first_s * 1000), last = all.at(-1);
+    if (last && from <= last[1]) { last[1] = to; last[2] += d.left_out; } else all.push([from, to, d.left_out]);
+  }
+  return all.map(([from, to, bytes]) => ({ since: isoOf(from), until: isoOf(to), bytes }));
 }
 
 /** Out of time, and not because whoever asked has left: to them that is a store that is too slow. */
@@ -155,7 +162,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
   const time = AbortSignal.timeout(LOOK_MS.max), by = AbortSignal.any([signal, time]);
-  const capped = p.cursor ? null : await inTime(time, signal, () => cappedIn(app, { since, until }, by));
+  const capped = p.cursor ? [] : await inTime(time, signal, () => cappedIn(app, { since, until }, by));
   let looked = false, span = SPAN, spanMax = DAY, page = CHUNK;
   if (!asksForSecret(filters.q, secrets)) while (!full && !all()) {
     const from = Math.max(since, at[0] - span), limit = Math.min(page, p.limit - lines.length);
