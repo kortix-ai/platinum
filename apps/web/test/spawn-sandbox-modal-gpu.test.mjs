@@ -167,6 +167,19 @@ test('a suggestion stays within the plan, and a typed size past it is refused be
   expect(f.posts).toEqual([]);
 });
 
+test('a size that is not a whole number stays refused once its field is gone', async () => {
+  const f = await open();
+  await f.gpuMode();
+  await f.press(f.button('Edit size'));
+  await f.type(f.field('CPU'), '4.5');
+  await f.press(f.button('CPU'));
+  await f.gpuMode();
+  expect(f.button('Edit size')).toBeDefined();   // closed again: no field left for the browser to refuse
+  expect(f.node.querySelector('[role=alert]')?.textContent).toBe('CPU must be a whole number.');
+  await f.create();
+  expect(f.posts).toEqual([]);
+});
+
 test('a plan too small for the GPU image blocks the create and says what it takes', async () => {
   const f = await open({ gpuQuota: { gpus: { used: 0, cap: 8 }, perSandbox: { maxCpu: 4, maxRamMb: 8192, maxDiskGb: 20 } } });
   await f.gpuMode();

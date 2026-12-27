@@ -110,7 +110,8 @@ export function gpuSizeProblem(size: Size, min: Size, max: Size): string {
   }
   for (const f of FIELDS) {
     const v = size[f.key];
-    if (!(v >= min[f.key])) return `${f.name} must be at least ${f.text(min[f.key])} for this image.`;
+    if (!Number.isInteger(v)) return `${f.name} must be a whole number.`;
+    if (v < min[f.key]) return `${f.name} must be at least ${f.text(min[f.key])} for this image.`;
     if (v > max[f.key]) return `${f.name} can be at most ${f.text(max[f.key])} per sandbox on your plan.`;
   }
   return '';
