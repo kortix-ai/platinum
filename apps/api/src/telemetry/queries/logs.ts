@@ -45,17 +45,31 @@ WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime6
 GROUP BY id`,
   },
   /**
-   * How many lines, by level, in each step of time, and in one more row (`whole`) all of them. Counted by what a line
-   * is, so that one stored twice counts once, in memory that does not grow with them: exact to about 100,000 lines a
-   * number, and within 1 % beyond.
+   * How many lines, by level, in each step of time. A line is in the step it was first read in, however often it was
+   * stored after that, and in none when that was before `since` (looked for back to `from`).
+   *
+   * Of each boot, level and step the lines are kept as a bitmap of their places, about two bytes a line. How many more
+   * there are with a step than with all steps before it is how many are first seen there: exact, and 10 million lines
+   * fit where a table of them would not.
    */
   logs_counted: {
-    sql: `SELECT toUInt32(intDiv(toUnixTimestamp(ts), {step:UInt32}) * {step:UInt32}) AS t_s, toUInt8(grouping(t_s)) AS whole,
-  uniqCombinedIf(${ID}, level NOT IN ('warn', 'error')) AS info, uniqCombinedIf(${ID}, level = 'warn') AS warn, uniqCombinedIf(${ID}, level = 'error') AS error, uniqCombined(${ID}) AS total
-FROM app_logs
-WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
-GROUP BY GROUPING SETS ((t_s), ())
-ORDER BY whole, t_s`,
+    sql: `SELECT t_s, sumIf(n, tone = 'info') AS info, sumIf(n, tone = 'warn') AS warn, sumIf(n, tone = 'error') AS error
+FROM (
+  SELECT t_s, tone, upto - lagInFrame(upto, 1, 0) OVER (PARTITION BY sandbox_id, boot, tone ORDER BY t_s ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n
+  FROM (
+    SELECT sandbox_id, boot, tone, t_s, groupBitmapMerge(places) OVER (PARTITION BY sandbox_id, boot, tone ORDER BY t_s ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS upto
+    FROM (
+      SELECT sandbox_id, boot, multiIf(level = 'warn', 'warn', level = 'error', 'error', 'info') AS tone,
+        if(ts < {since:DateTime64(3, 'UTC')}, 0, toUInt32(intDiv(toUnixTimestamp(ts), {step:UInt32}) * {step:UInt32})) AS t_s, groupBitmapState(if(event_key = '', pos, cityHash64(pos, event_key))) AS places
+      FROM app_logs
+      WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
+      GROUP BY sandbox_id, boot, tone, t_s
+    )
+  )
+)
+WHERE t_s > 0
+GROUP BY t_s
+ORDER BY t_s`,
   },
   /** The VMs that printed them. */
   logs_vms: {
@@ -66,10 +80,12 @@ GROUP BY sandbox_id
 ORDER BY last_ms DESC, vm
 LIMIT {limit:UInt32}`,
   },
-  /** Log text left out because the app, or its organization, had used up its day. */
+  /** Log text left out because the app, or its organization, had used up its day: a row for each day. */
   logs_capped: {
-    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, sum(bytes) AS left_out, count() AS seen
+    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, sum(bytes) AS left_out
 FROM app_usage FINAL
-WHERE ${OF_APP} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'logs' AND reason IN ('app_day', 'org_day')`,
+WHERE ${OF_APP} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'logs' AND reason IN ('app_day', 'org_day')
+GROUP BY toDate(minute)
+ORDER BY first_s`,
   },
 } satisfies Record<string, Query>;

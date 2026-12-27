@@ -3623,16 +3623,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     searched_to: { type: 'string', format: 'date-time' },
     tail: { type: ['string', 'null'], description: 'Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`.' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
-    capped: { type: ['object', 'null'], description: 'What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.', properties: {
+    capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
-    }, required: ['since', 'until', 'bytes'] },
+    }, required: ['since', 'until', 'bytes'] } },
   }, required: ['lines', 'older', 'searched_to', 'tail', 'kept_since', 'capped'] }, { type: 'object', description: 'With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
     tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
     more: { type: 'boolean', description: 'There are others already: ask again at once.' },
-    skipped: { type: 'boolean', description: 'It was more than 30 s behind and goes on from now: lines before these were left out. The search has them.' },
+    skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
-  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters. A line that was stored twice counts once. Exact to about 100,000 lines a number, and within 1 % beyond.', properties: {
+  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters. Each line counts once, when it was first read, however often it was stored.', properties: {
     step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
     buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too.', items: { type: 'object', properties: {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
@@ -3656,9 +3656,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
     releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
     missing: TELEMETRY_MISSING,
-    capped: { type: ['object', 'null'], description: 'Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on.', properties: {
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
-    }, required: ['since', 'until', 'requests'] },
+    }, required: ['since', 'until', 'requests'] } },
   }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
