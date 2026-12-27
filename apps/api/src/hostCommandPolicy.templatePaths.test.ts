@@ -40,3 +40,17 @@ test('the compatibility mapping preserves boundary values and unrelated fields',
     }
   } finally { __setConfigValueForTest(flag, false); }
 });
+
+
+test('restore cold fallback keeps translated paths when promoted to a create retry', async () => {
+  const { coldPayloadFromRestore } = await import('./restoreColdFallback');
+  __setConfigValueForTest(flag, true);
+  try {
+    let inserted: { payload?: unknown } = {};
+    const tx = { insert: () => ({ values: async (row: { payload?: unknown }) => { inserted = row; } }), execute: async () => [] };
+    const coldFallback = { kernelPath: legacy + '_kernel/vmlinux', rootfsPath: legacy + 'base/rootfs.ext4', diskGb: 10 };
+    await enqueueHostCommand({ hostId: 'host_synthetic', op: 'sandbox.restore_clone', payload: { sandboxId: 'sbx_synthetic', coldFallback }, visibilityTimeoutS: 180 }, tx);
+    expect(coldPayloadFromRestore(inserted.payload)).toEqual({ sandboxId: 'sbx_synthetic', kernelPath: current + '_kernel/vmlinux', rootfsPath: current + 'base/rootfs.ext4', diskGb: 10 });
+    expect(coldFallback.kernelPath).toBe(legacy + '_kernel/vmlinux');
+  } finally { __setConfigValueForTest(flag, false); }
+});
