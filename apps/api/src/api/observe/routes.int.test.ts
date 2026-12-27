@@ -20,7 +20,11 @@ afterAll(async () => { if (READY) await on.down(); await pg.end(); });
 test.skipIf(!READY)('an app that was deleted is not found, though its rows are still there', async () => {
   const app = await on.app();
   await on.store.insert('logs', [{ org_id: on.orgs[0]!, app_id: app, ts: new Date().toISOString(), sandbox_id: 'sbx_01A', boot: 'b', pos: 0, release: 1, source: 'app', level: 'info', line: 'still here' }]);
-  const asked = async () => Promise.all(ROUTES.map(async ([path, params]) => { const r = await on.get(`${app}/${path}`, params); return [path, r.status, r.body.error]; }));
+  const asked = async () => {
+    const all = [];
+    for (const [path, params] of ROUTES) { const r = await on.get(`${app}/${path}`, params); all.push([path, r.status, r.body.error]); }
+    return all;
+  };
   expect(await asked()).toEqual(ROUTES.map(([path]) => [path, 200, undefined]));
   await pg`UPDATE apps SET deleted_at = now() WHERE id = ${app}`;
   expect(await asked()).toEqual(ROUTES.map(([path]) => [path, 404, 'app not found']));
