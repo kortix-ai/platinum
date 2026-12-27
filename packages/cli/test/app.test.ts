@@ -259,6 +259,11 @@ describe('pt app', () => {
     expect(asked()).toMatchObject({ min_ms: '250', errors: 'true', route: 'GET /orders/:id', sort: 'slow' });
     traced = { traces: [], older: null };
     expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', '--errors')).err).toContain('no requests with traces in the last 1h match');
+    const capped = { since: '2026-12-26T10:00:00.000000Z', until: '2026-12-27T00:00:00.000000Z' };
+    traced = { capped };
+    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toContain('only some requests are kept from 2026-12-26 10:00:00 to 2026-12-27 00:00:00');
+    traced = { capped: { ...capped, until: '2999-01-01T00:00:00Z' } };
+    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toMatch(/only some requests are kept since 2026-12-26 10:00:00\n/);
   }, 30_000);
 
   test('trace shows the steps under each other, what failed and what has not arrived', async () => {
@@ -273,14 +278,23 @@ describe('pt app', () => {
 
   test('traces refuses a time it cannot read before any call, and says when the server has none', async () => {
     for (const flags of [['--since', 'yesterday'], ['--slow', '0s'], ['--slow', '5']]) expect([flags, (await pt('traces', 'app_1', ...flags)).err.includes('must be a time')]).toEqual([flags, true]);
+    // The API takes whole milliseconds, eight digits of them, and 31 days.
+    for (const [flag, v, why] of [['--slow', '0.5ms', 'whole milliseconds'], ['--slow', '1.5ms', 'whole milliseconds'], ['--slow', '0.0001ms', 'whole milliseconds'], ['--slow', '2d', 'under 28 hours'], ['--slow', `${'9'.repeat(400)}s`, 'under 28 hours'], ['--since', '31d', 'less than 31 days'], ['--since', '60d', 'less than 31 days']]) expect([v, (await pt('traces', 'app_1', flag, v)).err.includes(why)]).toEqual([v, true]);
     expect(calls).toEqual([]);
+    for (const [v, ms] of [['1.001s', '1001'], ['0.29s', '290'], ['99999.999s', '99999999']]) { await pt('traces', 'app_1', '--slow', v, '--since', '30d'); expect(new URL(last('GET').path, 'http://x').searchParams.get('min_ms')).toBe(ms); }
     old = true;
     for (const args of [['traces', 'app_1'], ['trace', 'app_1', 'abc1']]) { const r = await pt(...args); expect([r.code, r.err.includes('this server has no traces for apps yet')]).toEqual([1, true]); }
   }, 30_000);
 
   test('steps that ran again and again are one line, and none is lost when its parent is', () => {
-    const lines = traceLines([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 5)), step('in', 'q2', 'parse', 21, 1), step('o', 'gone', 'orphan', 50, 1), step('x', 'y', 'x', 60, 1), step('y', 'x', 'y', 61, 1)]);
-    expect(lines.map((l) => [l.step, l.at, l.ms])).toEqual([['root', 0, 100], ['  SELECT ×3', 10, 15], ['    parse', 21, 1], ['orphan', 50, 1], ['x', 60, 1], ['  y', 61, 1]]);
+    const lines = traceLines([step('r', null, 'root', 0, 100), ...[1, 2, 3, 4].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 5)), step('in', 'q2', 'parse', 21, 1), step('o', 'gone', 'orphan', 50, 1), step('x', 'y', 'x', 60, 1), step('y', 'x', 'y', 61, 1)]);
+    expect(lines.map((l) => [l.step, l.at, l.ms])).toEqual([['root', 0, 100], ['  SELECT ×3', 10, 15], ['  SELECT', 20, 5], ['    parse', 21, 1], ['orphan', 50, 1], ['x', 60, 1], ['  y', 61, 1]]);
+  });
+
+  test('steps that ran at the same time took the time they cover, and requests are never one line', () => {
+    const said = (spans: any[]) => traceLines(spans).map((l) => [l.step, l.ms]);
+    expect(said([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 50))])).toEqual([['root', 100], ['  SELECT ×3', 70]]);
+    expect(said([1, 2, 3].map((n) => step(`r${n}`, null, 'GET /', n * 10, 5)))).toEqual([['GET /', 5], ['GET /', 5], ['GET /', 5]]);
   });
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
