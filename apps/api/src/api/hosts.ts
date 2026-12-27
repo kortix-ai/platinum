@@ -77,7 +77,7 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs, snapshotWarmCaptureAnyOrg } from '../config';
 import { templatePresenceSql } from '../hostTemplatePresence';
 import { bootHintIsHot, takeBootHint } from '../bootOrgHint';
 import { takeStopCommand } from '../stopCompletionHint';
@@ -3948,7 +3948,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // flags.guest_kvm: the guest baseline loads the CPU's kvm module, so /dev/kvm exists where svm or vmx does.
       guestKvm: cfgBool(K.GUEST_KVM),
       // flags.snapshot_warm_capture: a user snapshot gets a memory image of its disk, and a create from it restores that.
+      // The flag alone: an agent that predates warmCapture/warmRestore on the commands follows only this.
       snapshotWarmCapture: cfgBool(K.SNAPSHOT_WARM_CAPTURE),
+      // The flag, or any org's snapshotWarmCapture override: the host keeps its warm builder's address claimed. Which
+      // snapshot is captured and which create restores warm is each command's own field, by the snapshot's org.
+      snapshotWarmCaptureAny: snapshotWarmCaptureAnyOrg(),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),

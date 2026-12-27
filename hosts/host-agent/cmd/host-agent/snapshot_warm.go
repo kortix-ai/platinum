@@ -93,9 +93,20 @@ package main
 // CH uid, which a builder's or a clone's uid cannot write into or traverse. Such
 // a host captures nothing and restores nothing warm.
 //
-// ROLLBACK. Flag off: no capture starts and no create reads warm/ (the next
-// heartbeat). An agent without this file ignores warm/ (a cold boot reads only
-// snap-meta.json and rootfs.ext4) and removes it with its snapshot.
+// PER ORG. The control plane decides by the SNAPSHOT's org (its
+// snapshotWarmCapture override, else the flag) and says so on each command:
+// sandbox.snapshot's warmCapture, sandbox.clone's warmRestore. A command that
+// carries its field is followed whatever the flag says; one from a control
+// plane that predates the fields follows the flag (warmWanted). Either way a
+// capture runs and a warm image is restored only while the builder address is
+// claimed (warmCaptureOn): the flag, or the heartbeat's snapshotWarmCaptureAny
+// (the flag or any org's override on). An org's snapshot without the setting
+// is never captured, and no create of it reads warm/.
+//
+// ROLLBACK. Flag and every org's override off: no capture starts and no create
+// reads warm/ (the next heartbeat; a command already says so). An agent
+// without this file ignores warm/ (a cold boot reads only snap-meta.json and
+// rootfs.ext4) and removes it with its snapshot.
 
 import (
 	"context"
@@ -154,8 +165,27 @@ var (
 
 // snapshotWarmCapture is the CP's flags.snapshot_warm_capture, as the last
 // heartbeat answer carried it. Off until a CP says otherwise, and off from a
-// CP that predates the field.
+// CP that predates the field. What a command without its own warmCapture or
+// warmRestore follows (warmWanted).
 var snapshotWarmCapture atomic.Bool
+
+// snapshotWarmCaptureAny is the heartbeat's snapshotWarmCaptureAny: the flag,
+// or any org's snapshotWarmCapture override on. Off from a CP that predates it.
+var snapshotWarmCaptureAny atomic.Bool
+
+// warmCaptureOn: may this host capture or restore a warm image at all? Only
+// while the builder address is claimed (noteSnapshotWarmCapture,
+// refreshTemplateIPClaims): the flag, or some org's override.
+func warmCaptureOn() bool { return snapshotWarmCapture.Load() || snapshotWarmCaptureAny.Load() }
+
+// warmWanted is a command's own answer (the control plane's, by the snapshot's
+// org), else the flag: a control plane that predates the field.
+func warmWanted(v *bool) bool {
+	if v != nil {
+		return *v
+	}
+	return snapshotWarmCapture.Load()
+}
 
 // PT_SNAPSHOT_WARM_CAPTURE=1 in host.env starts the agent with it on, for a
 // host whose control plane predates the field (a proof before the control
@@ -167,18 +197,29 @@ func init() {
 	}
 }
 
-// noteSnapshotWarmCapture applies the heartbeat's field. nil: the CP did not
-// send it, and the setting stays as it was.
-func noteSnapshotWarmCapture(v *bool) {
-	if v == nil {
-		return
+// noteSnapshotWarmCapture applies the heartbeat's fields: flag is
+// snapshotWarmCapture, anyOrg snapshotWarmCaptureAny. nil: the CP did not send
+// it, and that setting stays as it was.
+func noteSnapshotWarmCapture(flag, anyOrg *bool) {
+	next := func(v *bool, cur *atomic.Bool) bool {
+		if v == nil {
+			return cur.Load()
+		}
+		return *v
 	}
-	if *v {
+	if next(flag, &snapshotWarmCapture) || next(anyOrg, &snapshotWarmCaptureAny) {
 		// Before the first capture can run: from here allocIP skips the builder's address.
 		claimTemplateIP(encodeIP(warmBuilderIPIdx()))
 	}
-	if old := snapshotWarmCapture.Swap(*v); old != *v {
-		log.Printf("[host-agent] snapshot warm capture = %v (flags.snapshot_warm_capture; builder address %s)", *v, encodeIP(warmBuilderIPIdx()))
+	if flag != nil {
+		if old := snapshotWarmCapture.Swap(*flag); old != *flag {
+			log.Printf("[host-agent] snapshot warm capture = %v (flags.snapshot_warm_capture; builder address %s)", *flag, encodeIP(warmBuilderIPIdx()))
+		}
+	}
+	if anyOrg != nil {
+		if old := snapshotWarmCaptureAny.Swap(*anyOrg); old != *anyOrg {
+			log.Printf("[host-agent] snapshot warm capture for some org = %v (snapshotWarmCaptureAny; builder address %s)", *anyOrg, encodeIP(warmBuilderIPIdx()))
+		}
 	}
 }
 
@@ -508,12 +549,19 @@ func chInfoKernel(out []byte) (string, error) {
 }
 
 // startWarmCapture starts a capture of a user snapshot that was just taken,
-// in the background. A no-op with the flag off, while a delete is removing
-// the snapshot, or when one is already queued or running for it. copyRamMb:
-// the RAM a create from the snapshot boots at when it is not the snapshot's
-// own (the snapshot command's copyRamMb), 0 for the snapshot's.
-func startWarmCapture(sandboxID, snapshotID string, copyRamMb int) {
-	if !snapshotWarmCapture.Load() {
+// in the background. A no-op when its command says no (want: its warmCapture,
+// the control plane's answer for the snapshot's org; nil from a control plane
+// that predates it: the flag), while a delete is removing the snapshot, or
+// when one is already queued or running for it. copyRamMb: the RAM a create
+// from the snapshot boots at when it is not the snapshot's own (the snapshot
+// command's copyRamMb), 0 for the snapshot's.
+func startWarmCapture(sandboxID, snapshotID string, copyRamMb int, want *bool) {
+	if !warmWanted(want) {
+		return
+	}
+	if !warmCaptureOn() {
+		// Asked for before this host heard that any org has it (the next heartbeat).
+		log.Printf("[snapshot-warm] %s/%s: not captured, the builder address is not claimed yet (its creates cold-boot)", sandboxID, snapshotID)
 		return
 	}
 	if validateIdentifier("sandboxId", sandboxID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
@@ -551,7 +599,7 @@ func startWarmCapture(sandboxID, snapshotID string, copyRamMb int) {
 			log.Printf("[snapshot-warm] %s/%s: not captured: source kernel: %v", sandboxID, snapshotID, kerr)
 			return
 		}
-		res, err := runWarmCapture(ctx, snapDir, kernel, copyRamMb)
+		res, err := runWarmCapture(ctx, snapDir, kernel, copyRamMb, want)
 		switch {
 		case err != nil:
 			log.Printf("[snapshot-warm] %s/%s: not captured (%dms): %v; its creates cold-boot", sandboxID, snapshotID, time.Since(t0).Milliseconds(), err)
@@ -591,8 +639,9 @@ func warmCaptureRam(sm snapDiskMeta, copyRamMb int) int {
 }
 
 // runWarmCapture waits for the host's capture slot and captures snapDir's warm
-// image. Returns the capture's timing line.
-func runWarmCapture(ctx context.Context, snapDir, kernel string, copyRamMb int) (string, error) {
+// image. want: the snapshot command's warmCapture (startWarmCapture). Returns
+// the capture's timing line.
+func runWarmCapture(ctx context.Context, snapDir, kernel string, copyRamMb int, want *bool) (string, error) {
 	sm, err := readSnapDiskMeta(snapDir)
 	if err != nil {
 		return "", fmt.Errorf("read snapshot meta: %w", err)
@@ -618,9 +667,10 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string, copyRamMb int) 
 	}
 	defer func() { <-warmCaptureSlot }()
 	queued := time.Since(tQueue)
-	// Again with the slot: the flag may have gone off (and the builder
-	// address's claim with it) while this capture queued.
-	if !snapshotWarmCapture.Load() {
+	// Again with the slot: the flag (for a command without warmCapture) or
+	// every org's setting may have gone off, and the builder address's claim
+	// with it, while this capture queued.
+	if !warmWanted(want) || !warmCaptureOn() {
 		return "", fmt.Errorf("%w: flags.snapshot_warm_capture went off while it queued", errWarmSkip)
 	}
 	if chPerVMEnabled() {
@@ -936,13 +986,19 @@ func guestSRSOAsked(id string) bool {
 }
 
 // warmSnapshotClone starts childID from the warm image of sourceID's snapshot
-// when it has one that fits (sandbox.clone, a disk copy). used=false: nothing
-// was started and why says why (empty with the flag off); the caller
-// cold-boots. used=true with err: the warm restore failed and cleaned up after
-// itself; the caller cold-boots.
-func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire) (ip string, used bool, why string, err error) {
-	if !snapshotWarmCapture.Load() {
+// when it has one that fits (sandbox.clone, a disk copy). want: the command's
+// warmRestore, the control plane's answer for the snapshot's org (nil from one
+// that predates it: the flag). used=false: nothing was started and why says
+// why (empty when the command or the flag says no); the caller cold-boots.
+// used=true with err: the warm restore failed and cleaned up after itself; the
+// caller cold-boots.
+func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire, want *bool) (ip string, used bool, why string, err error) {
+	if !warmWanted(want) {
 		return "", false, "", nil
+	}
+	if !warmCaptureOn() {
+		// A restore wakes holding the builder address, which only its claim keeps from a new sandbox.
+		return "", false, "the builder address is not claimed yet (no org's snapshots are captured here)", nil
 	}
 	if validateIdentifier("sourceSandboxId", sourceID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
 		return "", false, "invalid snapshot path", nil

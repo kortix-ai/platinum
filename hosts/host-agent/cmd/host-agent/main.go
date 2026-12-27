@@ -2343,6 +2343,10 @@ func heartbeatLoop(ctx context.Context) {
 			// that predates it: user snapshots stay disk-only, creates from
 			// them cold-boot.
 			SnapshotWarmCapture *bool `json:"snapshotWarmCapture"`
+			// The flag or any org's snapshotWarmCapture override
+			// (snapshot_warm.go warmCaptureOn). Absent from a CP that predates
+			// it: only the flag counts.
+			SnapshotWarmCaptureAny *bool `json:"snapshotWarmCaptureAny"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2450,7 +2454,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
-		noteSnapshotWarmCapture(resp.SnapshotWarmCapture)
+		noteSnapshotWarmCapture(resp.SnapshotWarmCapture, resp.SnapshotWarmCaptureAny)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -3630,6 +3634,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// ask: the control plane's diskCopyRam), named only while
 			// flags.snapshot_warm_capture is on. Its warm image is captured at it.
 			CopyRamMb int `json:"copyRamMb,omitempty"`
+			// WarmCapture: is this user snapshot warm-captured? The control
+			// plane's answer for its org (snapshotWarmCaptureEnabled); absent
+			// from one that predates it: flags.snapshot_warm_capture decides.
+			WarmCapture *bool `json:"warmCapture,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3646,11 +3654,11 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 		} else {
 			result = res
-			// With flags.snapshot_warm_capture, a memory image of this
+			// With warm capture on for its org (warmCapture, else the flag), a memory image of this
 			// snapshot's disk, built in the background by a VM of its own
 			// (snapshot_warm.go). The user's VM is not touched again.
 			if p.SnapshotKind == "user" {
-				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)
+				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb, p.WarmCapture)
 			}
 		}
 
@@ -3768,6 +3776,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// cold boot gets in place of the snapshot's (restoreVM diskRamMb).
 			RamMb   int               `json:"ramMb,omitempty"`
 			EnvVars map[string]string `json:"envVars,omitempty"`
+			// WarmRestore: may a disk copy restore its snapshot's warm image?
+			// The control plane's answer for the snapshot's org; absent from
+			// one that predates it: flags.snapshot_warm_capture decides.
+			WarmRestore *bool `json:"warmRestore,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if p.Memory {
@@ -3782,12 +3794,12 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			break
 		}
-		// With flags.snapshot_warm_capture: the snapshot's warm image, when it has
+		// With warm restores on for the snapshot's org (warmRestore, else the flag): the snapshot's warm image, when it has
 		// one captured at the cpu, RAM and kernel of the cold boot below
 		// (snapshot_warm.go). restoreCloneFrom returns with the guest answering on
 		// its new address and the clone hygiene done. A miss, or a warm restore
 		// that failed (it cleans up after itself), cold-boots as before.
-		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress); used && werr == nil {
+		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore); used && werr == nil {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": wip}
 			break
 		} else if werr != nil {

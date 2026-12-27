@@ -185,6 +185,7 @@ import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening, setResumeOpeningReader } from '../sandboxStartOpening';
 import { hotResumeFastEnabled, resumeViaStartEnabled } from '../config';
 import { filesReadGzipEnabled } from '../config';
+import { snapshotWarmCaptureEnabled } from '../config';
 import { acceptsGzip } from '../fileReadGzip';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
@@ -3250,8 +3251,11 @@ async function restoreSnapshotAsNewSandbox(
     ...(cloneParent ? { parentId: cloneParent } : {}),
     metadata: { ...meta, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
   });
+  // warmRestore: may the host restore the snapshot's warm image (host-agent warmSnapshotClone)? By the SNAPSHOT's org,
+  // sbx's (an operator's create from another org's snapshot follows that org), as its capture was decided.
+  const warmRestore = snapshotWarmCaptureEnabled(sbx.orgId);
   const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath, ...ramPayload });
+    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath, ...ramPayload, warmRestore });
   // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
   // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
   // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
@@ -13327,7 +13331,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (diskCopyRam: prod us-east 2026-12-24, images of a 1 GiB ask under a 16 GiB burst would be captured at
     // 16384 MiB for creates that boot at 1024). Read only for a burst RAM sandbox, and only with the flag on: every
     // other snapshot command is what it was.
-    const copyRamMb = cfgBool(K.SNAPSHOT_WARM_CAPTURE) && sbx.hostId
+    // Decided once, here, by the snapshot's org (the sandbox's; never an operator's own): its override, else the flag.
+    // The command carries the answer either way (warmCapture), so an agent that has the field captures exactly the
+    // snapshots of orgs with it on, whatever the flag says; an older agent ignores it and follows the flag.
+    const warmCapture = snapshotWarmCaptureEnabled(sbx.orgId);
+    const copyRamMb = warmCapture && sbx.hostId
       ? (await diskCopyRam(sbx, sbx.hostId)).payload.ramMb : undefined;
 
     const snapId = `snap_${ulid()}`;
@@ -13374,6 +13382,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // (hosts.ts), which also inserts the row, can tell the two apart.
             snapshotKind: 'user',
             durable: capturedDurable ? true : undefined,
+            warmCapture,
             copyRamMb,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
@@ -13997,8 +14006,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...copiedLifecycle(sbx),
       metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
     });
+    // A fork's own snapshot is never warm-captured; its copy still says so by its snapshot's org, as every disk copy does.
     const forkPayload = (cid: number) => ({ sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload });
+      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload, warmRestore: snapshotWarmCaptureEnabled(sbx.orgId) });
     try {
       // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined).
       // The pool re-check is still the first thing it does, under the spawn lock.

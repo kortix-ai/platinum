@@ -20,7 +20,7 @@ import (
 func TestWarmCaptureBootsAtTheRAMItsCopiesBootAt(t *testing.T) {
 	r := newWarmRig(t) // the rig's builder boots only at cpu 1, 512 MiB
 	r.write(filepath.Join(r.snapDir, "snap-meta.json"), `{"diskOnly":true,"cpu":1,"ramMb":16384}`)
-	startWarmCapture(r.src, r.snap, 512)
+	startWarmCapture(r.src, r.snap, 512, nil)
 	warm := filepath.Join(r.snapDir, warmDirName)
 	deadline := time.Now().Add(5 * time.Second)
 	for !exists(filepath.Join(warm, warmDurableName)) {
@@ -43,11 +43,11 @@ func TestWarmCaptureBootsAtTheRAMItsCopiesBootAt(t *testing.T) {
 		return "10.42.5.5", nil
 	}
 	// The create from the snapshot names the ask (sandbox.clone ramMb): warm.
-	if _, used, why, err := warmSnapshotClone("sbx_C1", r.src, r.snap, "/k/vmlinux", 512, nil); !used || err != nil {
+	if _, used, why, err := warmSnapshotClone("sbx_C1", r.src, r.snap, "/k/vmlinux", 512, nil, nil); !used || err != nil {
 		t.Fatalf("a create at the copy's RAM: used=%v why=%q err=%v", used, why, err)
 	}
 	// One that boots at the snapshot's own RAM (an agent-less host, no ramMb): cold.
-	if _, used, why, _ := warmSnapshotClone("sbx_C2", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "16384") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C2", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "16384") {
 		t.Fatalf("a create at the snapshot's RAM: used=%v why=%q", used, why)
 	}
 	if restored != 1 {
@@ -66,7 +66,7 @@ func TestWarmCaptureRam(t *testing.T) {
 	r := newWarmRig(t)
 	r.write(filepath.Join(r.snapDir, "snap-meta.json"), `{"diskOnly":true,"cpu":1,"ramMb":16384}`)
 	warmOps.memAvailable = func() int64 { return 3 << 30 } // above 512 MiB + 2 GiB headroom, far under 16 GiB
-	if _, err := runWarmCapture(t.Context(), r.snapDir, "/k/vmlinux", 512); err != nil {
+	if _, err := runWarmCapture(t.Context(), r.snapDir, "/k/vmlinux", 512, nil); err != nil {
 		t.Fatalf("a 512 MiB builder of a 16 GiB snapshot: %v", err)
 	}
 }
@@ -198,7 +198,7 @@ func TestAnEvictedWarmImageIsNeverRestored(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 512, nil)
+		_, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 512, nil, nil)
 		if !used || err != nil {
 			err = fmt.Errorf("used=%v why=%q err=%v", used, why, err)
 		}
@@ -219,7 +219,7 @@ func TestAnEvictedWarmImageIsNeverRestored(t *testing.T) {
 		t.Fatal("an evicted image was restored")
 		return "", nil
 	}
-	if _, used, why, _ := warmSnapshotClone("sbx_C2", r.src, r.snap, "/k/vmlinux", 512, nil); used || why != "no warm image" {
+	if _, used, why, _ := warmSnapshotClone("sbx_C2", r.src, r.snap, "/k/vmlinux", 512, nil, nil); used || why != "no warm image" {
 		t.Fatalf("after the eviction: used=%v why=%q", used, why)
 	}
 	// An eviction between a restore's unlocked reads of the image and its hold:
@@ -228,7 +228,7 @@ func TestAnEvictedWarmImageIsNeverRestored(t *testing.T) {
 		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx())})
 	evicted := false
 	warmBeforeHold = func(snapDir string) { evicted = unpublishWarmImage(snapDir) }
-	if _, used, why, _ := warmSnapshotClone("sbx_C3", r.src, r.snap, "/k/vmlinux", 512, nil); !evicted || used || why != "warm image evicted" {
+	if _, used, why, _ := warmSnapshotClone("sbx_C3", r.src, r.snap, "/k/vmlinux", 512, nil, nil); !evicted || used || why != "warm image evicted" {
 		t.Fatalf("an eviction before the hold: evicted=%v used=%v why=%q", evicted, used, why)
 	}
 }
@@ -282,7 +282,7 @@ func TestWarmImageCarriesTheDiskItsPageCacheBelongsTo(t *testing.T) {
 		img = i
 		return "10.42.8.8", nil
 	}
-	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); !used || err != nil {
 		t.Fatalf("used=%v why=%q err=%v", used, why, err)
 	}
 	if img.snapDir != warm || img.rootfs != filepath.Join(warm, "rootfs.ext4") || !img.thawFS {
@@ -306,7 +306,7 @@ func TestDiskPressureEvictsWarmImagesAfterGarbageBeforeCaches(t *testing.T) {
 	main := readSource(t, "main.go")
 	snap := main[strings.Index(main, `case "sandbox.snapshot":`):]
 	snap = snap[:strings.Index(snap, `case "sandbox.restore":`)]
-	if !strings.Contains(snap, "CopyRamMb int `json:\"copyRamMb,omitempty\"`") || !strings.Contains(snap, "startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)") {
+	if !strings.Contains(snap, "CopyRamMb int `json:\"copyRamMb,omitempty\"`") || !strings.Contains(snap, "startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb, p.WarmCapture)") {
 		t.Fatal("sandbox.snapshot must hand the command's copyRamMb to the warm capture")
 	}
 }
