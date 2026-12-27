@@ -574,13 +574,14 @@ export class LogReader {
     this.dirty = true;
     void this.putAll([key]);
   }
-  /** One that is not taken waits for the next settle. */
+  /** One that is not taken waits for the next settle, and one that the day has no room for until there is some. Each goes by itself, so it is known which were taken. */
   private async putAll(keys: Iterable<string>): Promise<void> {
-    const mine = [...keys].filter((key) => !this.saying.has(key)).map((key) => [key, this.unsaid.get(key)!] as const);
-    await Promise.all([...Map.groupBy(mine, ([, row]) => row.org_id).values()].map(async (some) => {
-      for (const [key] of some) this.saying.add(key);
-      try { await this.d.ship(some.map(([, row]) => row)); this.dirty = true; for (const [key] of some) this.unsaid.delete(key); } catch {}
-      for (const [key] of some) this.saying.delete(key);
+    await Promise.all([...keys].map(async (key) => {
+      const row = this.unsaid.get(key);
+      if (!row || this.saying.has(key) || this.d.left(row.org_id, row.app_id).bytes <= Buffer.byteLength(JSON.stringify(row))) return;
+      this.saying.add(key);
+      try { if (await this.d.ship([row])) { this.unsaid.delete(key); this.dirty = true; } } catch {}
+      this.saying.delete(key);
     }));
   }
   /** Once a day for each app, as its allowance is used up. */

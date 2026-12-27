@@ -40,7 +40,9 @@ export const SHIP_BYTES = 16 * MiB, SHIP_ROWS = 50_000;
 export const NOTE_BYTES = 16 * KiB;
 
 /** What one app and one org may store in a UTC day, in a region: whatever restarts, and however many control planes hand
- *  it over. A box hears what the others took within ten minutes, so two boxes can go over it by as much as that long. */
+ *  it over. A box hears what the others took within ten minutes, so two boxes can go over it by as much as that long. While
+ *  the store does not say what was used, each of two boxes goes by its own count, so together they can store twice this
+ *  in a day: of logs 4 GiB an app and 12 GiB an org. */
 export type Allowance = { rows: number; bytes: number };
 export const DAY: Record<Kind, { app: Allowance; org: Allowance }> = {
   // The log reader keeps inside this by itself, and thins an app's lines out as it comes near (TRICKLE_MS).

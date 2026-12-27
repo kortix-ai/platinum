@@ -49,7 +49,7 @@ class World {
         // As process.ts does it: what the day has no room for is counted there, and then the note does not come back.
         const taken = rows.filter((x) => {
           const size = JSON.stringify(x).length + 1, left = this.left.get(x.app_id);
-          if (x.source !== 'app' || left === undefined) return true;
+          if (left === undefined) return true;
           if (size > left) { this.count(x.app_id, 'app_day', 1, size); return false; }
           this.left.set(x.app_id, left - size);
           return true;
@@ -501,6 +501,39 @@ test('a gap at the end of a file that is read no more is said, also when the pro
   expect(w.lines('s').at(-1)).toBe('booted');
 });
 
+test('why lines are missing is kept until the day has room for it, and is not counted as left out each time it is tried', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), old = g.boot, flood = `${'x'.repeat(1023)}\n`.repeat((BEHIND + 2 * MiB) / 1024);
+  const said = () => w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform').map((x) => [x.boot, x.pos, x.line.replace(/\d+\.\d MiB|\d+ s/, 'N')]);
+  const behind = 'platinum: N of lines are left out here: they came faster than they are read';
+  g.print('first\n');
+  await w.pass(r, 40_000);
+  // It goes on near the end. Before what was read there is handed on, others of the app use up its day.
+  g.print(flood);
+  g.before = () => { if (w.used('a', 'behind').bytes) w.left.set('a', 0); };
+  await w.pass(r, 20_000);
+  expect(said()).toEqual([]);
+  // Then its VM boots anew. The next process finds that out: with nothing left today nobody asks the VM.
+  g.restart(); g.print('booted\n');
+  await w.pass(r, 30_000);
+  expect(said()).toEqual([]);
+  const tried = w.used('a', 'app_day').rows;
+  await w.pass(r, 60_000);
+  expect(w.used('a', 'app_day').rows).toBe(tried);
+  // The process is killed, and the next day begins.
+  (r as any).dirty = true;
+  const saved = r.state()!;
+  g.before = () => {};
+  w.now = (Math.floor(w.now / 86_400_000) + 1) * 86_400_000;
+  w.left.delete('a');
+  await w.pass(w.reader(saved), 30_000);
+  expect(said().sort((a, b) => (a[1] as number ?? 1e12) - (b[1] as number ?? 1e12))).toEqual([
+    [old, 6, behind],
+    [old, expect.any(Number), 'platinum: N of lines are left out here: today\'s stored logs of this app are used up'],
+    [undefined, undefined, 'platinum: this VM restarted; earlier lines may be missing'],
+  ]);
+  expect(w.lines('s').at(-1)).toBe('booted');
+}, 20_000);
+
 test('lines over an allowance that another box used up meanwhile are said to be missing', async () => {
   const w = new World();
   let room = 5;
@@ -605,11 +638,10 @@ test('lines the day has no room for once they are handed on are left out, and ho
     // All of it was left out, and that is written down: there is nothing to wait for.
     if (!room) { await one.settle(true); expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length); }
     w.left.delete('a');
-    // A read that brings nothing to store does not say that the store has what was taken before it.
-    const known = w.stored.get(`s ${g.boot}`);
+    // Nothing new to store. What says why lines are missing goes there, after all that was taken before it.
     g.print('GET / platinum-health-check\n');
     await w.pass(one, 60_000);
-    expect(w.stored.get(`s ${g.boot}`)).toBe(room ? known : g.file.length);
+    expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
     g.print(text(numbered(20, 10)));
     // For the rest of its day it is looked at every ten minutes.
     await w.pass(one, TRICKLE_MS + 60_000);

@@ -237,6 +237,7 @@ storeTest('lines that a day has no room for are counted, and the next day\'s are
   await p.call('test-ahead', 86_400_000);
   vm.print('the next day');
   await until('the next day', async () => { await p.feed(vm); return (await lines('app_i')).length === kept + 1; });
+  expect((await store.rows(`SELECT line FROM app_logs WHERE app_id = 'app_i' AND event_key = 'left_out:app_day'`)).map((x) => x.line)).toEqual([expect.stringMatching(/^platinum: [\d.]+ [KM]iB of lines are left out here: today's stored logs of this app are used up$/)]);
   await p.stop();
   expect(await progressOf(vm.f, vm.boot, undefined, Date.now() + 86_400_000)).toEqual({ boot: vm.boot, to: vm.file.length, was: 0 });
   vm.gone();
