@@ -9,7 +9,7 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 const offered: any[] = [];
 const realStore = { ...(await import('./store')) };
 mock.module('./store', () => ({ ...realStore, telemetryOn: () => true }));
-mock.module('./client', () => ({ offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
+mock.module('./client', () => ({ markLost: () => true, offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
 const { haveStore, storeTest, testStore } = await import('./testStore');
 const { Rig } = await import('../apps/testRig');
 const { flushRequestCounts } = await import('./requests');
@@ -29,29 +29,29 @@ beforeAll(async () => {
   Object.assign((await import('../apps/worker')).TUNING, { pollMs: 60, drainMs: 200, healthMaxMs: 1500, leaseMs: 3000 });
 });
 afterAll(async () => { if (DB_READY) await rig.down(); __setSiteStorageForTests(null); await pg.end(); });
-beforeEach(() => { flushRequestCounts(); offered.length = 0; });
+beforeEach(async () => { await flushRequestCounts(); offered.length = 0; });
 
-const counted = () => { offered.length = 0; flushRequestCounts(); return offered; };
+const counted = async () => { offered.length = 0; await flushRequestCounts(); return offered; };
 
 dbTest('each release under its own number and VM; the checks that let it go live are no visits', async () => {
   const a = await rig.create('web:1', 'v1');
   const first = await rig.ended(a.d);
   expect(first.status).toBe('live');
-  expect(counted()).toEqual([]);
+  expect(await counted()).toEqual([]);
   for (let i = 0; i < 40; i++) expect((await rig.visit(a.slug)).status).toBe(200);
   rig.answers.set('v1', { status: 500 });
   for (let i = 0; i < 10; i++) expect((await rig.visit(a.slug)).status).toBe(500);
   rig.answers.clear();
   const of = { org_id: rig.org, app_id: a.id, kind: 'http', answered_by: 'app' };
-  expect(counted()).toMatchObject([
+  expect(await counted()).toMatchObject([
     { ...of, sandbox_id: first.sandbox_id, release: 1, status: 200, requests: 40 },
     { ...of, sandbox_id: first.sandbox_id, release: 1, status: 500, requests: 10 },
   ]);
   const second = await rig.ended(await rig.deploy(a.id, 'web:2'));
   expect(second.status).toBe('live');
-  counted();
+  await counted();
   expect((await rig.visit(a.slug)).status).toBe(200);
-  expect(counted()).toMatchObject([{ ...of, sandbox_id: second.sandbox_id, release: 2, status: 200, requests: 1 }]);
+  expect(await counted()).toMatchObject([{ ...of, sandbox_id: second.sandbox_id, release: 2, status: 200, requests: 1 }]);
   await rig.call('DELETE', `/${a.id}`);
 });
 
@@ -65,8 +65,8 @@ dbTest('of two VMs, a visit the first did not take is one visit, of the one that
   rig.edgeSays.set(vms[0]!, 'not-running');
   // Until the one that is gone is picked first; then this process sends nobody there for a while.
   const { isShunned } = await import('../apps/spread');
-  await rig.until('a visit to the VM that is gone', async () => { counted(); expect((await rig.visit(a.slug)).status).toBe(200); return isShunned(vms[0]!); });
-  expect(counted()).toMatchObject([{ app_id: a.id, sandbox_id: vms[1], status: 200, answered_by: 'app', requests: 1 }]);
+  await rig.until('a visit to the VM that is gone', async () => { await counted(); expect((await rig.visit(a.slug)).status).toBe(200); return isShunned(vms[0]!); });
+  expect(await counted()).toMatchObject([{ app_id: a.id, sandbox_id: vms[1], status: 200, answered_by: 'app', requests: 1 }]);
   rig.edgeSays.clear();
   await rig.call('DELETE', `/${a.id}`);
 });
@@ -76,12 +76,12 @@ dbTest('a visit that wakes the app is a wake, and the next one is not', async ()
   const { sandbox_id: vm } = await rig.ended(a.d);
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${vm}`;
   (await import('../previewRouteCache')).routeCache.clear();
-  counted();
+  await counted();
   expect((await rig.visit(a.slug)).status).toBe(200);
-  expect(counted()).toMatchObject([{ app_id: a.id, kind: 'wake', status: 200, requests: 1 }]);
+  expect(await counted()).toMatchObject([{ app_id: a.id, kind: 'wake', status: 200, requests: 1 }]);
   (await import('../previewRouteCache')).routeCache.clear();
   expect((await rig.visit(a.slug)).status).toBe(200);
-  expect(counted()).toMatchObject([{ kind: 'http', requests: 1 }]);
+  expect(await counted()).toMatchObject([{ kind: 'http', requests: 1 }]);
   await rig.call('DELETE', `/${a.id}`);
 });
 
@@ -92,12 +92,12 @@ dbTest('a static site has no VM, and its bytes are those its answers say they ha
   const r = await rig.call('POST', '/', { slug, source: { kind: 'static', bundle_s3_key: key } });
   expect(r.status).toBe(201);
   expect((await rig.ended(r.body.deployment.id)).status).toBe('live');
-  counted();
+  await counted();
   expect(await (await rig.request(slug, '/')).text()).toBe('hello');
   await rig.request(slug, '/', { method: 'HEAD' });
   expect((await rig.request(slug, '/none')).status).toBe(404);
   const of = { app_id: r.body.id, sandbox_id: '', release: 1, kind: 'static', answered_by: 'app', bytes_in: 0 };
-  expect(counted()).toMatchObject([{ ...of, status: 200, requests: 2, bytes_out: 5 }, { ...of, status: 404, requests: 1 }]);
+  expect(await counted()).toMatchObject([{ ...of, status: 200, requests: 2, bytes_out: 5 }, { ...of, status: 404, requests: 1 }]);
   await rig.call('DELETE', `/${r.body.id}`);
 });
 
@@ -108,7 +108,7 @@ storeTest('the rows add up in the store: visits, bytes, and latency within a ten
     const { bucketMs, Visit } = await import('./requests');
     const to = { orgId: 'org_a', sbxId: 'sbx_1', state: 'running', autoResume: false, release: 3, appAccess: { appId: 'app_a' } };
     const real = performance.now;
-    counted();
+    await counted();
     for (let flush = 1; flush <= 2; flush++) {
       for (let ms = 1; ms <= 100; ms++) {
         const v = new Visit();
@@ -119,7 +119,7 @@ storeTest('the rows add up in the store: visits, bytes, and latency within a ten
         v.answered(v.byApp ? 200 : 503);
         performance.now = real;
       }
-      const rows = counted().map((r, row) => ({ ...r, writer: 'w', flush, row }));
+      const rows = (await counted()).map((r, row) => ({ ...r, writer: 'w', flush, row }));
       await store.insert('requests', rows);
       await store.insert('requests', rows.map((r) => ({ ...r }))); // its answer was lost: sent again
     }
