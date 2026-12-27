@@ -10,9 +10,10 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
+import type { AppRepo } from './github';
 
 // A deploy source is a tagged union. image + source (build-from-context) +
 // git (clone). Either is built from its Dockerfile, or without one by Railpack.
@@ -96,6 +97,29 @@ export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
 export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
 
+/**
+ * What an owner chose for the previews of an app's pull requests. `on_since`: since when they are made, null = not
+ * now; the rest outlives that. `repo`, `address` and `connection_id` are what the app built from at that moment: once
+ * it builds from anything else, its previews go. A preview gets these variables and none of the app's own.
+ */
+export type AppPreviews = {
+  on_since: string | null; on_by: string | null;
+  repo: AppRepo; address: string; connection_id: string;
+  runtime_env: Record<string, AppEnvValue>; build_env: Record<string, AppEnvValue>;
+};
+/**
+ * What the code host said of a pull request, all of it from one answer: half an answer is not kept. `fork`: its branch
+ * is not in the repository itself.
+ */
+export type PullRequestFacts = { open: boolean; fork: boolean; base: string; default_branch: string; branch: string; sha: string };
+/**
+ * What became of a pull request for one app: its preview, or why it has none. `held`: the commit that is not started
+ * again unless a person asks, and `asked`: one did.
+ */
+export type PullRequestApp = { preview?: string; waits?: string; held?: string; asked?: true };
+/** Our one comment on a pull request: its number, a hash of its text as last written, and when that was. */
+export type PullRequestComment = { id?: number; hash: string; at: string };
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -154,6 +178,14 @@ export const apps = pgTable('apps', {
   accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
   // Which alerts the owner changed, one entry per kind; none = every default (apps/alertRules.ts).
   alerts: jsonb('alerts').$type<AppAlertSettings>().notNull().default({}),
+  // A preview is an app of its own, for one pull request of another app. Nothing writes these yet.
+  // On the app that has previews: what its owner chose. Null = never turned on.
+  previews: jsonb('previews').$type<AppPreviews>(),
+  // On a preview: the app it is of, and its pull request. Written as its row is made and never after, so a preview
+  // never becomes an ordinary app. No foreign key: erasing an organization deletes its apps in no order.
+  previewOf: text('preview_of'),
+  previewRepository: bigint('preview_repository', { mode: 'number' }),
+  previewNumber: integer('preview_number'),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -165,6 +197,9 @@ export const apps = pgTable('apps', {
   // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
   // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
   replicasCk: check('apps_replicas_ck', sql`${t.replicas} between 1 and 10`),
+  // A preview names all three, and has no previews of its own. One live preview per app and pull request:
+  // apps_live_preview_uniq, built in migrations/2026-12-27-apps-previews-indexes.sql.
+  previewCk: check('apps_preview_ck', sql`num_nonnulls(${t.previewOf}, ${t.previewRepository}, ${t.previewNumber}) in (0, 3) and (${t.previewOf} is null or ${t.previews} is null)`),
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 
@@ -359,6 +394,44 @@ export const appAlertState = pgTable('app_alert_state', {
   since: timestamp('since', { withTimezone: true }).notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.appId, t.kind] }),
+}));
+
+// A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the
+// code host last said of it, and what became of it. Nothing writes it yet.
+//
+// A message adds 1 to `gen` and makes the row due, no more. The work is done after, by who holds the lease, and is over
+// once `done_gen` has caught up: two messages at once are one piece of work, and one that comes meanwhile is not lost.
+//
+// Global, and read and written through dbGlobal only, so a preview and its row here are made in one transaction. No
+// foreign key, as for a preview (above).
+//
+// What will write it holds it to 1,000 rows an organization, 20,000 in all and 8 KiB of `apps` each, and deletes a row
+// at most a day after its pull request has closed.
+export const appPullRequests = pgTable('app_pull_requests', {
+  // The code host's own numbers: a repository can be renamed, and its address given to another.
+  repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),
+  number: integer('number').notNull(),
+  orgId: text('org_id').notNull(),
+  // The installation that reaches it. `gone`: the code host said that it is no more.
+  installationId: bigint('installation_id', { mode: 'number' }).notNull(),
+  gone: boolean('gone').notNull().default(false),
+  gen: integer('gen').notNull().default(1),
+  doneGen: integer('done_gen').notNull().default(0),
+  eventAt: timestamp('event_at', { withTimezone: true }),   // when the last message came; null = none did
+  nextAt: timestamp('next_at', { withTimezone: true }),     // when it next needs work; null = never
+  leaseToken: text('lease_token'),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  said: jsonb('said').$type<PullRequestFacts>(),            // null = it was not asked yet, or never answered
+  saidAt: timestamp('said_at', { withTimezone: true }),
+  // By the id of the app whose previews are on.
+  apps: jsonb('apps').$type<Record<string, PullRequestApp>>().notNull().default({}),
+  comment: jsonb('comment').$type<PullRequestComment>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Repository first: a message names that and the pull request, and not whose apps they are.
+  pk: primaryKey({ columns: [t.repositoryId, t.number, t.orgId] }),
+  dueIdx: index('app_pull_requests_due_idx').on(t.nextAt).where(sql`${t.nextAt} is not null`),
 }));
 
 // A reusable git provider connection, per org. Two kinds:
