@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-slow-requests-chart",
   "pr": 5096,
-  "commit": "5bbd878a545507ea9672ef64ae1185b2bca2c9ca",
-  "claim": "The latency chart shows each slow request as a dot that opens it: 50 for a fixture app and 1 of 1 stored, where before it showed none.",
+  "commit": "bdadfa798ca1e13b4da31c66def50b87ddcfcf91",
+  "claim": "The latency chart shows each slow request as a dot that opens it: up to 50, 50 for a fixture app with three VMs, where before it showed none.",
   "metrics": [
     {
       "name": "slow requests that can be opened from the latency chart, for a fixture app with three VMs",
@@ -12,7 +12,7 @@
       "after": 50,
       "n": 1,
       "where": "local",
-      "source": "the dashboard over a fixture API in headless Chromium: open the page, count the dots, click the last one and read the drawer's title; before: the parent's chart has lines only"
+      "source": "the dashboard over a fixture API in headless Chromium: open the page, count the dots, go to one with Tab and the arrow keys, press Enter and read the drawer's title; before: the parent's chart has lines only"
     }
   ],
   "tests": [
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "5bbd878a545507ea9672ef64ae1185b2bca2c9ca",
+      "commit": "bdadfa798ca1e13b4da31c66def50b87ddcfcf91",
       "result": "pass",
-      "detail": "web.apps_pages passed in 94.4 s on a production build of this commit's pages. It was built before the branch took the last fix of the request charts; the unit tests ran after it.",
+      "detail": "web.apps_pages passed in 49.8 s on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
