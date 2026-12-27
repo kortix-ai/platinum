@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostA_CERT, hostA_KEY } from './orgSecrets/testCerts';
 
-let lookup = async (): Promise<void> => {};
-mock.module('./db/client', () => ({ db: { execute: async () => { await lookup(); return [{ public_ip: '127.0.0.1', internal_ip: null, region: null, host_alive: true }]; } }, sql: {}, url: '' }));
+const HOST = { public_ip: '127.0.0.1', internal_ip: null, region: null, host_alive: true };
+let lookup = async (): Promise<void> => {}, queries = 0;
+mock.module('./db/client', () => ({ db: { execute: async () => { queries++; await lookup(); return [HOST]; } }, sql: {}, url: '' }));
 
 let agent: typeof import('./invmAgent'), server: Server, dir = '', served = 0;
 let answer = async (): Promise<unknown> => ({ ok: true, exit_code: 0 });
@@ -63,6 +64,15 @@ test('a host that takes too long to find ends it at its deadline, and nothing is
   lookup = async () => {};
   await Bun.sleep(200);
   expect(served).toBe(n);
+});
+
+test('a caller that knows the host has it asked with no lookup, and nobody else is sent there', async () => {
+  const n = queries, m = served;
+  expect(await agent.upkeepInvm('sbx_e', op, 5_000, HOST)).toMatchObject({ exit_code: 0 });
+  expect([queries, served, agent.proxyRouteCached('sbx_e')]).toEqual([n, m + 1, false]);
+  await expect(agent.upkeepInvm('sbx_e', op, 1_000, { ...HOST, public_ip: '127.0.0.2' })).rejects.toThrow();
+  await agent.execInvm('sbx_e', op.cmd, 5_000);
+  expect([queries, served]).toEqual([n + 1, m + 2]);
 });
 
 test('a guest that hangs ends it at its deadline', async () => {

@@ -7,6 +7,7 @@
 // Run: DATABASE_URL=<a migrated test database> bun test src/apps/logTrim.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, mock, setDefaultTimeout, setSystemTime, spyOn, test } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import type { ReadinessProxyRow } from '../invmAgent';
 import { APP_LOG } from '../sandboxLogs';
 import { Rig } from './testRig';
 
@@ -37,11 +38,14 @@ const vmTest = why ? (name: string, _fn: () => Promise<void>) => test.skip(`SKIP
 type Said = { ok: boolean; size?: number; exit_code?: number };
 const containers = new Map<string, string>(), stats = new Map<string, () => Promise<Said>>();
 let asked: string[] = [], punches: string[] = [];
+/** Where each VM asked was said to be. */
+let hosts: [string, ReadinessProxyRow | undefined][] = [];
 /** What happens in the VM just before a line of the command. */
 let meanwhile: { line: string; run: string } | null = null;
 const agent = { ...(await import('../invmAgent')) };
 mock.module('../invmAgent', () => ({ ...agent,
-  upkeepInvm: async (id: string, op: { op: string; path: string; cmd: string[] }): Promise<Said> => {
+  upkeepInvm: async (id: string, op: { op: string; path: string; cmd: string[] }, _ms: number, host?: ReadinessProxyRow): Promise<Said> => {
+    hosts.push([id, host]);
     if (op.op === 'exec') {
       punches.push(id);
       const cmd = op.cmd.map((a) => (meanwhile ? a.replace(meanwhile.line, () => `${meanwhile!.run}\n${meanwhile!.line}`) : a));
@@ -62,16 +66,16 @@ mock.module('../regions', () => ({ ...regions, myDatacenters: () => mine }));
 
 const pg = intPg(4);
 const rig = new Rig(pg);
-const { LOG_TRIM, logTrimTick, looking } = await import('./logTrim');
-/** A tick, and every look it leads to. */
-const pass = async (isLeader?: () => boolean) => { await logTrimTick(isLeader); while (looking.size) await Promise.all(looking); };
+const { LOG_TRIM, logTrimTick, underWay } = await import('./logTrim');
+/** A tick, and every look and trim it leads to. */
+const pass = async (isLeader?: () => boolean) => { await logTrimTick(isLeader); while (underWay.size) await Promise.all(underWay); };
 
 beforeAll(async () => {
   if (!DB_READY || why) return;
   await rig.up();
   Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
   // Every pass looks at every VM, however long `docker exec` took.
-  Object.assign(LOG_TRIM, { everyMs: 0, rest: 0, maxBytes: 16 * MIB, keepBytes: 8 * MIB });
+  Object.assign(LOG_TRIM, { rest: 0, maxBytes: 16 * MIB, keepBytes: 8 * MIB });
 });
 afterEach(async () => { for (const id of made.splice(0)) { await rig.call('DELETE', `/${id}`); await rig.settled(id); } });
 afterAll(async () => {
@@ -168,7 +172,9 @@ for (const redirect of ['>', '>>'] as const) {
     await vm.hold();
     punches = [];
     await pass();
-    expect(punches).toEqual([]); // the hole of the file before is not this one's
+    expect(punches).toEqual([vm.id]); // asked which file it is now
+    const fresh = await vm.size();
+    expect(fresh.disk).toBeGreaterThanOrEqual(fresh.size); // the hole of the file before is not this one's
     expect((await vm.logs(2000)).logs.split('\n')).toHaveLength(2001);
     await vm.in('rm -f /hold');
     past = 0;
@@ -204,12 +210,12 @@ vmTest('a link in its place, or a file with another name as well, is left alone'
 });
 
 // The owner rotates the log while it is trimmed: just before one of the command's lines, 20 MiB is moved away and
-// another file of 10 MiB, all of it shorter than the hole that was due, is in its place.
+// another file is in its place: one too short to be due for a trim, or a link to one of the owner's that is long enough.
 for (const line of ['exec 3<', 'f=/proc', '[ "$(stat', '[ "$n"']) {
   for (const put of ['mv', 'ln -s']) {
     vmTest(`a log rotated before \`${line}\`, by ${put}: the file in its place keeps every byte`, async () => {
       const vm = await Vm.live(DEBIAN);
-      await vm.in(`head -c ${20 * MIB} /dev/urandom >${APP_LOG}; head -c ${10 * MIB} /dev/urandom >/new`);
+      await vm.in(`head -c ${20 * MIB} /dev/urandom >${APP_LOG}; head -c ${(put === 'mv' ? 10 : 24) * MIB} /dev/urandom >/new`);
       const was = await vm.in('sha256sum </new; stat -c %b /new');
       punches = [];
       meanwhile = { line, run: `mv ${APP_LOG} /old; ${put} /new ${APP_LOG}` };
@@ -221,6 +227,51 @@ for (const line of ['exec 3<', 'f=/proc', '[ "$(stat', '[ "$n"']) {
   }
 }
 
+vmTest('a log replaced on the same boot by a longer one: what was trimmed of the one before says nothing of it', async () => {
+  const vm = await Vm.live(DEBIAN);
+  await vm.in(`head -c ${20 * MIB} /dev/urandom >${APP_LOG}`);
+  await pass();
+  expect((await vm.size()).disk).toBeLessThan(9 * MIB);
+  // Longer than the one before, and by less than a trim is due for.
+  await vm.in(`head -c ${26 * MIB} /dev/urandom >/new; tail -c ${LOG_TRIM.keepBytes} /new | sha256sum >/kept; mv /new ${APP_LOG}`);
+  await pass();
+  const { size, disk } = await vm.size();
+  expect(size).toBe(26 * MIB);
+  expect(disk).toBeLessThan(9 * MIB);
+  expect(await vm.in(`tail -c ${LOG_TRIM.keepBytes} ${APP_LOG} | sha256sum`)).toBe(await vm.in('cat /kept'));
+});
+
+vmTest('an app that moves or deletes its log and writes on is counted and named, until its VM starts again', async () => {
+  const [rotates, moves, deletes, well] = [await Vm.live(DEBIAN), await Vm.live(DEBIAN), await Vm.live(DEBIAN), await Vm.live(DEBIAN)];
+  const said = spyOn(console, 'log');
+  const line = async () => {
+    said.mockClear();
+    setSystemTime(Date.now() + 3600_000);
+    await pass();
+    return said.mock.calls.flat().find((l) => String(l).startsWith('[apps] logs: ')) as string;
+  };
+  try {
+    for (const v of [rotates, moves, deletes, well]) await v.in(`echo one >${APP_LOG}`);
+    await pass(); await pass();
+    expect(await line()).toContain(', 0 had their log moved or deleted');
+    await rotates.in(`mv ${APP_LOG} /old; : >${APP_LOG}`); // a shorter one shows at the next look
+    await pass();
+    expect(await line()).toContain(', 1 had their log moved or deleted');
+    await moves.in(`mv ${APP_LOG} /old; seq 1 100 >${APP_LOG}`); // a longer one at the next check
+    await deletes.in(`rm ${APP_LOG}`);
+    await well.in(`: >${APP_LOG}`); // started over, and still the one the app writes to
+    await pass();
+    setSystemTime(Date.now() + LOG_TRIM.checkMs);
+    await pass();
+    const named = await line();
+    expect(named).toContain(', 3 had their log moved or deleted');
+    for (const [v, is] of [[rotates, true], [moves, true], [deletes, true], [well, false]] as const) expect(named.includes(v.id)).toBe(is);
+    for (const v of [rotates, moves, deletes]) { await v.stop(); await v.in(`echo one >${APP_LOG}`); }
+    await pass(); await pass();
+    expect(await line()).toContain(', 0 had their log moved or deleted');
+  } finally { said.mockRestore(); setSystemTime(); }
+});
+
 vmTest('only the VMs of this control plane\'s regions are asked', async () => {
   const [here, elsewhere, unsaid] = [await live(), await live(), await live()];
   for (const [vm, region] of [[here, 'fra-1'], [elsewhere, 'ash-1'], [unsaid, null]] as const) {
@@ -228,8 +279,11 @@ vmTest('only the VMs of this control plane\'s regions are asked', async () => {
     await pg`UPDATE sandboxes SET region = ${region} WHERE id = ${vm.id}`;
   }
   mine = ['fra-1'];
-  try { asked = []; await pass(); } finally { mine = null; }
+  try { asked = []; hosts = []; await pass(); } finally { mine = null; }
   expect(asked.sort()).toEqual([here.id, unsaid.id].sort());
+  const [host] = await pg`SELECT public_ip, internal_ip, region, proxy_via FROM hosts WHERE id = ${rig.host}`;
+  expect(hosts).toHaveLength(4); // a look and an opening of each; none has to look up where its VM is
+  for (const [, at] of hosts) expect([at, typeof at?.host_alive]).toMatchObject([host, 'boolean']);
 });
 
 vmTest('a VM that hangs is asked less often, one that lies is asked for no more, and one that is not running is not asked', async () => {
@@ -243,37 +297,36 @@ vmTest('a VM that hangs is asked less often, one that lies is asked for no more,
   LOG_TRIM.rest = 20;
   await pass(() => false);
   expect(asked).toEqual([]); // another control plane leads
-  await pass();
-  await Bun.sleep(200);
-  await pass();
+  for (let i = 0; i < 4; i++) { await pass(); await Bun.sleep(100); }
   const times = (v: { id: string }) => asked.filter((id) => id === v.id).length;
-  expect([times(hangs), times(asleep), times(lies) > 1, times(well) > 1]).toEqual([1, 0, true, true]);
-  expect(punches).toEqual([]);
+  expect([hangs, asleep, lies, well].map(times)).toEqual([2, 0, 4, 4]); // to fail once can happen to any
+  expect(punches).not.toContain(lies.id);
   expect((await pg`SELECT state FROM sandboxes WHERE id = ${asleep.id}`)[0]!.state).toBe('stopped');
   // Absurdly long, and longer at every look: one command a look, no more.
   let n = 1;
+  punches = [];
   stats.set(lies.id, async () => ({ ok: true, size: 1e12 * n++ }));
-  for (let i = 0; i < 2; i++) { await Bun.sleep(200); await pass(); }
-  expect(punches).toEqual([lies.id, lies.id]);
+  for (let i = 0; i < 2; i++) await pass();
+  expect(punches.filter((id) => id === lies.id)).toHaveLength(2);
+  LOG_TRIM.rest = 0;
 });
 
-vmTest('a file that grows fast is looked at at every tick, another once a minute, and each hour says what was printed', async () => {
-  const [fast, slow] = [await live(), await live()];
+vmTest('each hour one line says how much the apps printed', async () => {
+  const [much, little] = [await live(), await live()];
   let n = 1;
-  stats.set(fast.id, async () => ({ ok: true, size: 100 * MIB * n++ }));
-  stats.set(slow.id, async () => ({ ok: true, size: 5 }));
-  LOG_TRIM.rest = 0;
+  stats.set(much.id, async () => ({ ok: true, size: 100 * MIB * n++ }));
+  stats.set(little.id, async () => ({ ok: true, size: 5 }));
   const said = spyOn(console, 'log');
   try {
     await pass();
-    LOG_TRIM.everyMs = 60_000;
-    await Bun.sleep(5); await pass(); // from here on it is known which of them grows fast
-    asked = [];
-    await Bun.sleep(5); await pass();
-    expect(asked).toEqual([fast.id]);
+    setSystemTime(Date.now() + 3600_000);
+    await pass(); // what was printed before goes into this one
+    said.mockClear(); n = 1;
+    await pass(); await pass(); await pass();
     setSystemTime(Date.now() + 3600_000);
     await pass();
-    expect(said.mock.calls.flat().filter((l) => String(l).startsWith('[apps] logs: '))).toHaveLength(1);
-    expect(said.mock.calls.flat().join('\n')).toContain(`${fast.app} 200`);
-  } finally { said.mockRestore(); setSystemTime(); LOG_TRIM.everyMs = 0; }
+    const lines = said.mock.calls.flat().filter((l) => String(l).startsWith('[apps] logs: '));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`300 MiB printed in the last hour (most: ${much.app} 300)`);
+  } finally { said.mockRestore(); setSystemTime(); }
 });
