@@ -37,6 +37,8 @@ export class TooMany extends Error {
 
 const PER_ORG = 2;
 const PER_PROCESS = 8;
+/** Of those, the last ones are only for an org that has none running: a few busy ones do not keep the others out. */
+const FOR_OTHERS = 2;
 /** A thousand lines, and one more that says there is a next page. */
 export const MAX_ROWS = 1_001;
 /** Of the answer as it arrives (http.ts); the store stops at the same number of its own bytes, which are fewer. */
@@ -163,7 +165,7 @@ export async function query<T>(orgId: string, name: QueryName, params: Record<st
   o.signal?.throwIfAborted();
   const q: Query = QUERIES[name];
   const mine = running.get(orgId) ?? 0;
-  if (mine >= PER_ORG || runningAll >= PER_PROCESS) throw new TooMany();
+  if (mine >= PER_ORG || runningAll >= PER_PROCESS - (mine && FOR_OTHERS)) throw new TooMany();
   running.set(orgId, mine + 1); runningAll++;
   try {
     const { schema, tables } = await proven();
