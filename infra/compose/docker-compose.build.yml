@@ -19,6 +19,7 @@ x-server-build: &server-build
 services:
   migrate: *server-build
   server: *server-build
+  metad: *server-build
   console:
     image: platinum-web:local
     build:

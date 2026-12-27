@@ -10,9 +10,10 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
+import type { AppRepo } from './github';
 
 // A deploy source is a tagged union. image + source (build-from-context) +
 // git (clone). Either is built from its Dockerfile, or without one by Railpack.
@@ -44,7 +45,11 @@ export type DeployStep = {
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
 export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
-export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+export type DeployCommit = {
+  sha: string; branch: string | null; message: string | null; author: string | null;
+  /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */
+  repo?: AppRepo;
+};
 /**
  * A volume an app mounts, keyed by its guest path. `volume` is the volume's id,
  * never its name: a rename must not move what a release or a rollback mounts.
@@ -68,6 +73,8 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
+  start_cmd?: string[] | null;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -85,16 +92,40 @@ export type AppAlertKind = 'app_down' | 'deploy_failed';
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
  */
-export type AppAlertSetting = { on?: boolean; on_since?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
+export type AppAlertSetting = { on?: boolean; on_since?: string; changed_at?: string; threshold?: number; for_minutes?: number; email?: boolean; webhook?: boolean };
 export type AppAlertSettings = Partial<Record<AppAlertKind, AppAlertSetting>>;
-/** Why an alert is over. Only `recovered` is told: the owner knows of the others, or there is nothing left to tell of. */
-export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
+/** Why an alert is over. Only `recovered` is mailed: the owner knows of the others. */
+export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off' | 'deleted';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ * `untold`: how many alerts like it nobody was told of. `via`: by whom, which mail provider gave no clear answer.
  */
-export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string; untold?: number; via?: Record<string, string> };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
+
+/**
+ * What an owner chose for the previews of an app's pull requests. `on_since`: since when they are made, null = not
+ * now; the rest outlives that. `repo`, `address` and `connection_id` are what the app built from at that moment: once
+ * it builds from anything else, its previews go. A preview gets these variables and none of the app's own.
+ */
+export type AppPreviews = {
+  on_since: string | null; on_by: string | null;
+  repo: AppRepo; address: string; connection_id: string;
+  runtime_env: Record<string, AppEnvValue>; build_env: Record<string, AppEnvValue>;
+};
+/**
+ * What the code host said of a pull request, all of it from one answer: half an answer is not kept. `fork`: its branch
+ * is not in the repository itself.
+ */
+export type PullRequestFacts = { open: boolean; fork: boolean; base: string; default_branch: string; branch: string; sha: string };
+/**
+ * What became of a pull request for one app: its preview, or why it has none. `held`: the commit that is not started
+ * again unless a person asks, and `asked`: one did.
+ */
+export type PullRequestApp = { preview?: string; waits?: string; held?: string; asked?: true };
+/** Our one comment on a pull request: its number, a hash of its text as last written, and when that was. */
+export type PullRequestComment = { id?: number; hash: string; at: string };
 
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
@@ -126,6 +157,8 @@ export const apps = pgTable('apps', {
   // A command each release runs before it serves, in a VM of its own that is
   // deleted after (database migrations). Null = none. Changing it never rebuilds.
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
+  // What starts the app in place of the image's own command (apps/startCmd.ts). Null = the image's. Changing it never rebuilds.
+  startCmd: jsonb('start_cmd').$type<string[] | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
   // The live release + its VM. app_vms says what serves; this names one of them
@@ -154,6 +187,14 @@ export const apps = pgTable('apps', {
   accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
   // Which alerts the owner changed, one entry per kind; none = every default (apps/alertRules.ts).
   alerts: jsonb('alerts').$type<AppAlertSettings>().notNull().default({}),
+  // A preview is an app of its own, for one pull request of another app. Nothing writes these yet.
+  // On the app that has previews: what its owner chose. Null = never turned on.
+  previews: jsonb('previews').$type<AppPreviews>(),
+  // On a preview: the app it is of, and its pull request. Written as its row is made and never after, so a preview
+  // never becomes an ordinary app. No foreign key: erasing an organization deletes its apps in no order.
+  previewOf: text('preview_of'),
+  previewRepository: bigint('preview_repository', { mode: 'number' }),
+  previewNumber: integer('preview_number'),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -165,6 +206,9 @@ export const apps = pgTable('apps', {
   // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
   // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
   replicasCk: check('apps_replicas_ck', sql`${t.replicas} between 1 and 10`),
+  // A preview names all three, and has no previews of its own. One live preview per app and pull request:
+  // apps_live_preview_uniq, built in migrations/2026-12-27-apps-previews-indexes.sql.
+  previewCk: check('apps_preview_ck', sql`num_nonnulls(${t.previewOf}, ${t.previewRepository}, ${t.previewNumber}) in (0, 3) and (${t.previewOf} is null or ${t.previews} is null)`),
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 
@@ -316,13 +360,15 @@ export const appVms = pgTable('app_vms', {
 // each kind. A failed deploy names its release in ref, and has one row ever,
 // open or over. Both are held by an index, so of two control planes one writes it.
 //
-// Bounded: an app's newest 200 rows and 30 days. Deleted with the app.
+// Bounded: an app's newest 200 rows and 30 days, and the deploys that failed within 2 hours. Deleted with the app.
 export const appAlertEvents = pgTable('app_alert_events', {
   id: text('id').primaryKey(),                    // ale_<ulid>
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   orgId: text('org_id').notNull(),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   ref: text('ref'),
+  // The number of the release in ref: which one is newer goes by it, also when the release's own row is gone.
+  refSeq: integer('ref_seq'),
   // What was measured, and the limit it went past; null for a kind without a number.
   value: doublePrecision('value'),
   threshold: doublePrecision('threshold'),
@@ -355,10 +401,48 @@ export const appAlertState = pgTable('app_alert_state', {
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
   kind: text('kind').$type<AppAlertKind>().notNull(),
   orgId: text('org_id').notNull(),
-  state: text('state').$type<'ok' | 'bad'>().notNull(),
+  state: text('state').$type<'ok' | 'bad' | 'unsure'>().notNull(),
   since: timestamp('since', { withTimezone: true }).notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.appId, t.kind] }),
+}));
+
+// A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the
+// code host last said of it, and what became of it. Nothing writes it yet.
+//
+// A message adds 1 to `gen` and makes the row due, no more. The work is done after, by who holds the lease, and is over
+// once `done_gen` has caught up: two messages at once are one piece of work, and one that comes meanwhile is not lost.
+//
+// Global, and read and written through dbGlobal only, so a preview and its row here are made in one transaction. No
+// foreign key, as for a preview (above).
+//
+// What will write it holds it to 1,000 rows an organization, 20,000 in all and 8 KiB of `apps` each, and deletes a row
+// at most a day after its pull request has closed.
+export const appPullRequests = pgTable('app_pull_requests', {
+  // The code host's own numbers: a repository can be renamed, and its address given to another.
+  repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),
+  number: integer('number').notNull(),
+  orgId: text('org_id').notNull(),
+  // The installation that reaches it. `gone`: the code host said that it is no more.
+  installationId: bigint('installation_id', { mode: 'number' }).notNull(),
+  gone: boolean('gone').notNull().default(false),
+  gen: integer('gen').notNull().default(1),
+  doneGen: integer('done_gen').notNull().default(0),
+  eventAt: timestamp('event_at', { withTimezone: true }),   // when the last message came; null = none did
+  nextAt: timestamp('next_at', { withTimezone: true }),     // when it next needs work; null = never
+  leaseToken: text('lease_token'),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  said: jsonb('said').$type<PullRequestFacts>(),            // null = it was not asked yet, or never answered
+  saidAt: timestamp('said_at', { withTimezone: true }),
+  // By the id of the app whose previews are on.
+  apps: jsonb('apps').$type<Record<string, PullRequestApp>>().notNull().default({}),
+  comment: jsonb('comment').$type<PullRequestComment>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Repository first: a message names that and the pull request, and not whose apps they are.
+  pk: primaryKey({ columns: [t.repositoryId, t.number, t.orgId] }),
+  dueIdx: index('app_pull_requests_due_idx').on(t.nextAt).where(sql`${t.nextAt} is not null`),
 }));
 
 // A reusable git provider connection, per org. Two kinds:

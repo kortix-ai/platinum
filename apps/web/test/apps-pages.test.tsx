@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
+import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
@@ -511,6 +512,22 @@ test('an alert that is on says so with its number, and its history leads to the 
   });
 });
 
+test('an app without alerts, like a preview, says so, with no empty list and no history', async () => {
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [], events: [], channels: { email: true, webhook: true } } : undefined)) }, page('alerts'), async ({ node, settle, text }) => {
+    await settle();
+    assert.match(text(), /This app has no alerts/);
+    assert.deepEqual([node.querySelectorAll('.ap-alert').length, node.querySelectorAll('.ap-rows').length, /History|No alert has gone off/.test(text())], [0, 0, false]);
+  });
+});
+
+test('a static site has one alert, a failed deploy', async () => {
+  const site = { ...APP, source: { kind: 'static', bundle_s3_key: 'x' } }, failed = { ...DOWN, kind: 'deploy_failed', for_minutes: null };
+  await mount({ get: reads(() => site, (p) => (p.endsWith('/alerts') ? { alerts: [failed], events: [] } : undefined)) }, page('alerts'), async ({ node, settle }) => {
+    await settle();
+    assert.deepEqual([...node.querySelectorAll('.ap-alert .ap-alert-rule')].map((x: any) => x.textContent), ['Deploy failed']);
+  });
+});
+
 test('an API from before alerts is not an error, and can be asked again', async () => {
   let there = false;
   await mount({ get: reads(() => APP, (p) => { if (!p.endsWith('/alerts')) return undefined; if (there) return { alerts: [DOWN], events: [] }; throw Object.assign(new Error('x'), { status: 404 }); }) }, page('alerts'), async ({ node, press, settle, text }) => {
@@ -564,5 +581,28 @@ test('history says who was told that an alert fired, or why nobody was', async (
   await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [DOWN], events } : undefined)) }, page('alerts'), async ({ node, settle }) => {
     await settle();
     assert.deepEqual([...node.querySelectorAll('.ap-event')].map((x: any) => [...x.querySelectorAll('.ap-meta-item')].map((m: any) => m.textContent).join('|')), said.map(([, words]) => words));
+  });
+});
+
+test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
+  const late = held(), asked: string[] = []; let org = 'org_a';
+  const api = { get: async (p: string) => {
+    asked.push(`${org} ${p}`);
+    if (p === '/v1/apps') return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
+    return p === '/v1/apps/app_1' ? (asked.length > 1 ? late.promise : APP) : p.includes('/metrics') ? { points: [] } : [];
+  } };
+  const ui: any = { confirm: null, toast: {}, fmtDate: String, SearchInput: () => null };
+  const pages = () => <OfOrg org={org}><AppsTab api={api} ui={ui} login="" /></OfOrg>;
+  await mount({}, null, async ({ text, show, settle }) => {
+    window.location.hash = '#apps/app_1';
+    await show(pages());
+    assert.match(text(), /shop/);
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    org = 'org_b'; await show(pages()); await settle();
+    assert.equal(window.location.hash, '#apps');
+    assert.match(text(), /blog/); assert.doesNotMatch(text(), /shop/);
+    await late.answer(APP); await settle();
+    assert.doesNotMatch(text(), /shop/);
+    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps'], 'the old app is not asked for again');
   });
 });

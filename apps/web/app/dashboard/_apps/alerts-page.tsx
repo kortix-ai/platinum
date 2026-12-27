@@ -30,6 +30,8 @@ export function Alerts({ app }: { app: App }) {
       ? <Blank icon={<BellSimple size={28} />} title="Alerts are not available right now" action={<Button onClick={reload}>Try again</Button>} />
       : <LoadError what="the alerts" error={error} retry={reload} />;
   }
+  // A preview has none: it comes and goes with its pull request.
+  if (!data.alerts.length) return <Blank icon={<BellSimple size={28} />} title="This app has no alerts" />;
   return (
     <div className="ap-stack ap-form-wide">
       <section>

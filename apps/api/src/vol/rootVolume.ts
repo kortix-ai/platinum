@@ -404,15 +404,15 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // The volume row of every single-writer mount (exclusive or root), held to
   // the end of the create: the lock a commit moves head under (commits.ts
   // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
-  // not block). A commit that locked first is seen below (a queued merge
-  // refuses the create); one that comes after waits for the create and then
-  // meets the new writer's mount. Same order as a delete: advisory, then row.
+  // not block). A commit that locked first is seen below (a queued merge or a
+  // moved head refuses the create); one that comes after waits for the create
+  // and then meets the new writer's mount. Same order as a delete: advisory, then row.
   // Shared mounts take none, so they never wait on a commit.
   const sole = [...new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id))].sort();
   if (sole.length) {
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
-  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string }>>));
+  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode, head_commit_id FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string; head_commit_id: string | null }>>));
   // Whether the volume has a live root or exclusive mount, and whether it has more than one live
   // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
   // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
@@ -477,6 +477,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
     if (heads[i]) await heads[i];
+    if (exclusiveIds.has(p.vol.id) && (await live[i])[0]!.head_commit_id !== p.baseCommitId) throw headMoved(p.vol.name);
   }
   if (imagesRead) mountedImagesCheck(images, await imagesRead);
   await Promise.all(sent);
@@ -503,6 +504,12 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
 // when the drain (or rollback) won the lock first.
 function syncModeChanged(name: string): VolConflict {
   return new VolConflict(409, 'base_changed', `volume ${name} changed sync mode while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
+}
+
+// A volume's one writer saves only onto the head (commits.ts checkRootWriter).
+// Opened on the version before it, every save of the sandbox would be refused.
+function headMoved(name: string): VolConflict {
+  return new VolConflict(409, 'base_changed', `volume ${name} got a new version while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
 }
 
 /**

@@ -17,6 +17,11 @@ MARKERS = (
     "Folder in the volume",
     "Release command",
     "Search everything kept",
+    "Show new lines as they come in",
+    "Lines over time",
+    "Show only the logs",
+    "Nothing is kept that this release printed.",
+    "No samples in this time.",
     "No alert has gone off.",
     "No recent data",
 )

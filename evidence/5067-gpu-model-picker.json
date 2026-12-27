@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-model-picker",
+  "pr": 5067,
+  "commit": "89135e5283d8a73fa9c30684bfbedc2ec0b27b7e",
+  "claim": "New sandbox offers each GPU model with its free count and price: 3 of 3 models listed, where it had a bare number field and listed 0.",
+  "metrics": [
+    {
+      "name": "GPU models New sandbox lists with free count and price",
+      "unit": "models",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on the form, in one build of the four GPU dashboard branches, against a local stand-in API that offers 3 models, 1 of them sold out; the form on the parent commit has one GPUs number field"
+    },
+    {
+      "name": "size fields whose number is cut off at 320 px",
+      "unit": "fields",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_gpu.py::web.dashboard_gpu",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.dashboard_gpu",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run on the released dashboard, which lacks this change: /dashboard ships no styles for GPU model picker of New sandbox, GPU column of the Sandboxes list"
+    },
+    {
+      "id": "apps/web/test/gpu-spawn-wiring.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/gpu-spawn-wiring.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "(fail) with GPU access the form gets both; (fail) the plan's size limits reach the form, and hold no platform admin"
+    },
+    {
+      "id": "apps/web/test/spawn-sandbox-modal-gpu.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/spawn-sandbox-modal-gpu.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the first version of this form, with its limit prop renamed, 16 of 25 fail, among them: a model with fewer free takes the most that fits (no number selected, 3 sent); on the parent commit the model choice does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "89135e5283d8a73fa9c30684bfbedc2ec0b27b7e",
+      "result": "pass",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live capacity answer with models and prices",
+      "why": "that API is not on main yet; without it the form offers one Any GPU choice, which a unit test and a browser both covered"
+    },
+    {
+      "what": "a real GPU sandbox in the dashboard",
+      "why": "GPUs are off on Dev, so the data was a local stand-in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Nothing is stored and no setting was added."
+}

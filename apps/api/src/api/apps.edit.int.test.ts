@@ -64,6 +64,20 @@ dbTest('an app and the list leave its alert settings to their own route', async 
   }
 });
 
+dbTest('no answer shows what an app keeps for previews: its variables for them, or what a preview is of', async () => {
+  const { id } = (await call('POST', '/', { slug: uniq(), port: 80 })).body;
+  const shown = (x: any) => [x.id, Object.keys(x).filter((k) => /preview/i.test(k))];
+  try {
+    await pg`UPDATE apps SET previews = ${pg.json({ on_since: null, repo: { repositoryId: 700, installationId: 90 }, runtime_env: { KEY: { value: 'plain' } } })} WHERE id = ${id}`;
+    const list = (await call('GET', '/')).body;
+    for (const x of [(await call('GET', `/${id}`)).body, list.find((r: any) => r.id === id), (await call('PATCH', `/${id}`, { name: 'n' })).body]) expect(shown(x)).toEqual([id, []]);
+    await pg`UPDATE apps SET previews = NULL, preview_of = 'app_parent', preview_repository = 700, preview_number = 12 WHERE id = ${id}`;
+    expect(shown((await call('GET', `/${id}`)).body)).toEqual([id, []]);
+  } finally {
+    await pg`DELETE FROM apps WHERE id = ${id}`;
+  }
+});
+
 dbTest('a 63-character slug is accepted and names a template the build accepts; a longer or dash-ended one is refused', async () => {
   const slug = `${uniq()}-`.padEnd(63, 'x');
   const a = await call('POST', '/', { slug, port: 80 });
