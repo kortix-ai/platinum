@@ -42,9 +42,9 @@
       "name": "peak memory of a scrub VM's scope, of the 2560 MiB it may use and the host keeps for it",
       "unit": "MiB",
       "after": 2088,
-      "n_after": 16,
+      "n_after": 20,
       "where": "local",
-      "source": "memory.peak of each pt-gpu-scrub scope on that rig, highest of 16 VMs in four runs of four at once (2066 to 2088), oom_kill 0: 8 at 03bd06e44 (highest 2085), 8 at 67fdff6dc, where four had the real image and got as far as loading the driver"
+      "source": "memory.peak of each pt-gpu-scrub scope on that rig, highest of 20 VMs in five runs of four at once (2066 to 2088), oom_kill 0: 12 at 03bd06e44 (highest 2086), 8 at 67fdff6dc, where four had the real image and got as far as loading the driver"
     },
     {
       "name": "devices let go of when four devices answer with one card's UUID",
@@ -78,7 +78,7 @@
       "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'GPU|CHPerVM|CHUID|Scope|LaunchCH|RateLimits': pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the scrub call taken out of the reset TestGPUIsScrubbedInAVMBeforeItIsFree fails, the device is already state:free; with scrubs four at a time TestEightGPUsAreHandedOverInOneClaim fails: 'gpu_unavailable: 8 GPU(s) requested, 4 of this host's 8 usable ones are free'; with the scrub VM's code of 67fdff6dc TestGPUIsNotScrubbedWithoutAScope fails (the device is free after a VM without limits), TestGPUScrubReceiptIsForThisCard fails (another card's receipt frees the device) and TestGPUScrubReceipt fails (no uuid, no ms and no end of line all pass)"
+      "without_change": "with the scrub VM's code of 67fdff6dc: TestGPUIsNotScrubbedWithoutAScope fails (free after a VM without limits), TestGPUScrubReceiptIsForThisCard fails (another card's receipt frees the device), TestGPUScrubReceipt fails (no uuid, no ms, no end of line pass). With no scrub call in the reset TestGPUIsScrubbedInAVMBeforeItIsFree fails: already state:free"
     },
     {
       "id": "infra/test/deploy-hosts-gpu-scrub.test.sh",
