@@ -1669,6 +1669,21 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
+  // Host data moved from dnah to platinum (infra/_migrate_steps.sh), but
+  // persisted templates still carry the old absolute paths. Translate only
+  // these two template fields at the common enqueue boundary, including retries.
+  if (cfgBool('flags.legacy_template_paths') && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const fields = { ...payload } as Record<string, unknown>;
+    for (const key of ['kernelPath', 'rootfsPath']) {
+      const path = fields[key];
+      const prefix = '/var/dnah/data/templates/';
+      if (typeof path !== 'string' || !path.startsWith(prefix)) continue;
+      const suffix = path.slice(prefix.length);
+      if (suffix.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      fields[key] = '/var/platinum/data/templates/' + suffix;
+    }
+    payload = fields;
+  }
   payload = withDiskLimits(args, payload, replay.orgId);
   payload = withGuestSrso(args, payload, replay);
   return {
