@@ -1154,7 +1154,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
            AND s.id <> ${args.commitId}`);
     }
     if (args.mountId) {
-      writes.push(tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
+      // A save kept aside is not what its mount left the volume at: the row goes on naming that one (gc.ts pinnedCommitIds).
+      writes.push(tx.update(volumeMounts).set({ ...(keptWhy ? {} : { baseCommitId: args.commitId }), lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
         .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id))));
       const saved = saveAfterQuery(args);
       if (saved) writes.push(saved);

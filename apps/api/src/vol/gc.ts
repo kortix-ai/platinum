@@ -141,11 +141,14 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 // on a request connection at 11:05. On the sweep client only the sweep waits (see
 // sweepDb).
 
+/** What one-writer mounts left is pinned this long after each ended (pinnedCommitIds), and for this many of a volume's at most. */
+export const LEFT_PIN_DAYS = 7, LEFT_PINS = 20;
+
 export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean; ex?: typeof db } = {}): Promise<Set<string>> {
   const ex = opts.ex ?? db;
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
-  const [tags, mounts, jobs, subs, intents] = await Promise.all([
+  const [tags, mounts, left, jobs, subs, intents] = await Promise.all([
     ex.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
     // Every row not ended, whatever its state: a mount marked lost with its
     // host (markHostMountsLost) is not ended, and the host may come back with
@@ -163,6 +166,13 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
         OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
         OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days')
         OR (${volumeMounts.lastCommitAt} > ${volumeMounts.unmountedAt} AND ${volumeMounts.lastCommitAt} > now() - interval '14 days'))`)),
+    // The save an ended one-writer mount left the volume at: the way back from
+    // what the next writer makes of it. That one can save every few seconds, so
+    // within the hour the save is neither among the newest nor the newest of its
+    // ten minutes. An ended row is never re-pointed, and names it for good.
+    ex.execute(sql`SELECT base_commit_id AS c FROM volume_mounts
+        WHERE volume_id = ${volumeId} AND exclusive AND unmounted_at > now() - make_interval(days => ${LEFT_PIN_DAYS})
+        GROUP BY base_commit_id ORDER BY max(unmounted_at) DESC LIMIT ${LEFT_PINS}`) as unknown as Promise<Array<{ c: string | null }>>,
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job
     // row reaches its end of life (reapEndedRows). Superseded included: the
@@ -196,6 +206,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   // prev_*: what a generation a memory resume may still run was given; its
   // commits are merged against them (commits.ts givenBase).
   for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
+  for (const l of left) add(l.c);
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
