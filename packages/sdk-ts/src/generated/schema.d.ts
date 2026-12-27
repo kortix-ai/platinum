@@ -7560,7 +7560,9 @@ export interface operations {
                     "application/json": {
                         /** @description Seconds a bucket lasts. */
                         step_s: number;
-                        /** @description At most 48, the oldest first, empty ones too. */
+                        /** @description Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted. */
+                        not_counted: string | null;
+                        /** @description At most 48, the oldest first, empty ones too. None when nothing is counted. */
                         buckets: {
                             /**
                              * Format: date-time
@@ -7571,7 +7573,8 @@ export interface operations {
                             warn: number;
                             error: number;
                         }[];
-                        total: number;
+                        /** @description Null when nothing is counted. */
+                        total: number | null;
                         /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
                         missing: {
                             /** Format: date-time */
@@ -7579,7 +7582,7 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                         }[];
-                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. */
+                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too. */
                         vms: {
                             id: string;
                             /** @description The number of the release it ran. */

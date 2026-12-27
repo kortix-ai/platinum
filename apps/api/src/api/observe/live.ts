@@ -31,9 +31,12 @@ const seenOf = (l: Line): Seen => [l.arrived_ms, BigInt(l.id)];
 export const begin = (lines: Line[], p: Place, now: number): Live => next({ from: startOf(now - OVERLAP_MS), seen: lines.map(seenOf), older: { at: now, p } }, [], false, now);
 export const fromNow = (now: number): Live => ({ from: startOf(now - OVERLAP_MS), seen: [], older: null });
 
+const goingOn = (v: Live, from: Arrival, seen: Seen[]): Live => ({ from, seen, older: v.older && from[0] <= v.older.at ? v.older : null });
+/** The view once everything up to this line is looked at, and nothing more of it is kept in mind. */
+export const past = (v: Live, l: Line): Live => goingOn(v, [l.arrived_ms, l.at_ms, l.vm, l.vm_boot, l.place, l.event], v.seen.filter(([ms]) => ms >= l.arrived_ms));
+
 /** The view once `lines`, the first of those still to come, are seen. `more`: there are others after them. */
 export function next(v: Live, lines: Line[], more: boolean, now: number): Live {
-  const at = (from: Arrival, seen: Seen[]): Live => ({ from, seen, older: v.older && from[0] <= v.older.at ? v.older : null });
   const last = lines.at(-1);
   let ms = Math.max(v.from[0], now - OVERLAP_MS);
   if (more && last) ms = Math.min(ms, Math.max(v.from[0], last.arrived_ms));
@@ -43,9 +46,9 @@ export function next(v: Live, lines: Line[], more: boolean, now: number): Live {
     ms = seen[seen.length - SEEN_MAX - 1]![0] + 1;
     seen = seen.filter(([at]) => at >= ms);
     // So many at one moment that they do not fit: go on right after the last of them.
-    if (last && ms > last.arrived_ms) return at([last.arrived_ms, last.at_ms, last.vm, last.vm_boot, last.place, last.event], v.seen.filter(([ms]) => ms >= last.arrived_ms));
+    if (last && ms > last.arrived_ms) return past(v, last);
   }
-  return at(ms > v.from[0] ? startOf(ms) : v.from, seen);
+  return goingOn(v, ms > v.from[0] ? startOf(ms) : v.from, seen);
 }
 
 /** How far the clock of the server that made a cursor may be ahead of this one's. */
