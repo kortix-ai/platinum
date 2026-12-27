@@ -18,7 +18,7 @@ const newDir = () => { const d = mkdtempSync(join(tmpdir(), 'telemetry-int-')); 
 const until = async (f: () => boolean | Promise<boolean>, ms = 10_000) => { for (const end = Date.now() + ms; !await f(); await Bun.sleep(10)) if (Date.now() > end) throw new Error('it did not happen'); };
 async function start(o: Partial<Options> = {}) {
   const dir = o.dir ?? newDir();
-  const t = await openTelemetry({ writeUrl: store.writeUrl, dir, lingerMs: 5, paceMs: 0, backoffMs: 5, ...o });
+  const t = await openTelemetry({ writeUrl: store.writeUrl, dir, lingerMs: 5, paceMs: 0, backoffMs: 5, saveMs: 20, ...o });
   await until(() => t.status().accepting);
   return { t, dir, socket: join(dir, 's'), [Symbol.asyncDispose]: () => t.stop() };
 }
