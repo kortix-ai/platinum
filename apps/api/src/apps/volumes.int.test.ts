@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { cleanupOrg, makeOrg } from '../test/factories';
+import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -610,6 +610,63 @@ dbTest('more block mounts than a VM may have are refused when they are saved', a
   const blk = await volume(rig.org, 'block');
   const r = await rig.call('POST', '/', bare(Object.fromEntries(Array.from({ length: max + 1 }, (_, i) => [`/m${i}`, { volume: blk.id, read_only: true }]))));
   expect([r.status, r.body.code, r.body.max]).toEqual([403, 'quota_exceeded', max]);
+});
+
+describe('a volume another sandbox holds exclusively', () => {
+  /** A block volume, and the sandbox that is its one writer: there, or deleted and not yet closed by its host. */
+  async function held(deleted: boolean): Promise<{ id: string; name: string; by: string }> {
+    const blk = await volume(rig.org, 'block'), templateId = await makeTemplate(pg);
+    await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${templateId}`; // rig.down deletes it with the sandbox
+    const by = await makeSandbox(pg, { orgId: rig.org, templateId, hostId: rig.host }, { state: deleted ? 'deleted' : 'running' });
+    if (deleted) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${by}`;
+    // Parked: its last save has landed, so a create does not wait 15 s for that first (vol/mounts.ts DEPARTING_WAIT_MS).
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, exclusive)
+             SELECT ${`vm_${ulid()}`}, id, org_id, ${by}, ${rig.host}, '/data', 1, head_commit_id, head_commit_id, 'parked', true FROM volumes WHERE id = ${blk.id}`;
+    return { ...blk, by };
+  }
+  /** The create is asked again when the volume said, not when this test does. */
+  const again = async (d: string) => { await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${d}`; (await import('./worker')).kickApps(); };
+  const refusedOnce = (d: string) => rig.until('a create to be refused', async () => {
+    const [r] = await pg`SELECT status, EXTRACT(EPOCH FROM run_at - now())::float8 AS wait FROM app_deployments WHERE id = ${d} AND status = 'booting' AND lease_owner IS NULL AND run_at > now() + interval '5 seconds'`;
+    return r;
+  }, 10_000);
+  const reads = (v: { id: string }) => ({ volumes: { '/data': { volume: v.id, read_only: true } } });
+
+  for (const cmd of [null, ['migrate']]) {
+    dbTest(`deleted and still closing: the deploy waits as long as the volume says, then mounts it${cmd ? ', its release command first' : ''}`, async () => {
+      const v = await held(true), ran = rig.ran.length;
+      const a = cmd ? await rig.createWithCmd('web:vol-closing-cmd', 'closing-cmd', cmd, reads(v)) : await rig.create('web:vol-closing', 'closing', reads(v));
+      // EXCLUSIVE_RELEASE_RETRY_S; a refusal that says nothing is asked again after 5.
+      expect((await refusedOnce(a.d)).wait).toBeGreaterThan(8);
+      const waiting = await rig.release(a.d);
+      expect([waiting.sandbox_id, waiting.release_sandbox_id, rig.ran.length - ran]).toEqual([null, null, 0]);
+      await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE sandbox_id = ${v.by}`;
+      await again(a.d);
+      const d = await rig.ended(a.d);
+      expect([d.status, rig.ran.length - ran]).toEqual(['live', cmd ? 1 : 0]);
+      expect(await mountsOf(d.sandbox_id)).toEqual([{ volume_id: v.id, mount_path: '/data', sub_path: '', read_only: true, needs_shared: false }]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+  }
+  dbTest('closing for longer than a VM may take to boot: the deploy ends, and says who holds the volume', async () => {
+    const v = await held(true), was = TUNING.bootMaxMs;
+    try {
+      const a = await rig.create('web:vol-stuck', 'stuck', reads(v));
+      await refusedOnce(a.d);
+      TUNING.bootMaxMs = 1;
+      await again(a.d);
+      const d = await rig.ended(a.d);
+      expect([d.status, d.error.code, d.error.message, d.error.hint]).toEqual(['failed', 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${v.by}`), expect.stringContaining('Deploy again in a few minutes')]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    } finally { TUNING.bootMaxMs = was; }
+  });
+  dbTest('one that lives: refused at once, naming it', async () => {
+    const v = await held(false);
+    const a = await rig.create('web:vol-held', 'held', reads(v));
+    const d = await rig.ended(a.d, 9_000);
+    expect([d.status, d.error.code, d.error.message]).toEqual(['failed', 'boot_failed', expect.stringContaining(`mounted exclusively by sandbox ${v.by}; it has one writer`)]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
 });
 
 describe('a writable mount is only ever of a shared volume', () => {
