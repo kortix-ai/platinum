@@ -22,6 +22,7 @@ import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { checkedGpuPrices } from './gpuPriceTable';
 import { SUPPORTED_COUNTRIES } from './browsers/fingerprint';
 import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
@@ -301,6 +302,10 @@ const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', '
 // entry only (a tier never carries them). Stored values above the clamp are
 // accepted here and clamped by the resolver; the admin PATCH refuses them.
 const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
+// One org's own guest NIC cap (orgNetMbps), Mb/s each way: a whole number, the
+// org's entry only, typed like the disk fields; the resolver clamps it into
+// ORG_VM_NET_MBPS_MIN..ORG_VM_NET_MBPS_MAX and the admin PATCH refuses outside.
+const ORG_NET_LIMIT_FIELDS = new Set(['vmNetMbps']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -445,6 +450,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
   'vmDiskMBps', 'vmDiskIOPS',
+  // One org's own guest NIC cap in place of each host's PT_VM_NET_MBPS: orgNetMbps().
+  'vmNetMbps',
   // One org's creates may place past a host's sellable RAM, up to this factor: orgRamOvercommit().
   'ramOvercommit',
   // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
@@ -710,7 +717,7 @@ export function validateOrgOverrides(v: unknown): string | null {
         if (typeof raw !== 'boolean') return `${at}.spawnBurstQueue must be a boolean, got ${j(raw)}`;
         continue;
       }
-      if (ORG_DISK_LIMIT_FIELDS.has(field)) {
+      if (ORG_DISK_LIMIT_FIELDS.has(field) || ORG_NET_LIMIT_FIELDS.has(field)) {
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
           return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
         }
@@ -1207,11 +1214,22 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   // name (gpuModels.ts), or by PCI id for one board of a name; `default` is for
   // a model not listed and for a host that does not say. 0 = not priced: the
   // GPU-seconds are recorded and cost nothing. All 0 until the rates are set.
-  'pricing.gpu_hour_micros': {
-    default: 0,
-    t4: 0, a10: 0, a40: 0, a100: 0, 'a100-80gb': 0, h100: 0, h200: 0, l4: 0, l40: 0, l40s: 0,
-    'rtx-3090': 0, 'rtx-4090': 0, 'rtx-5090': 0, 'rtx-a6000': 0, 'rtx-6000-ada': 0, 'rtx-pro-4500': 0, 'rtx-pro-6000': 0,
-  },
+  //
+  // TO CHANGE A PRICE, append a whole table with a later `from` (UTC); never edit
+  // or remove one. Time is charged at the table in force when it was used, so an
+  // unsettled interval is split at `from`. Set it after the deploy is live on
+  // every control plane: what an older one settled past it keeps the old price.
+  //
+  // MINIMUM VERSION. Once any price here has been above 0, no control plane may
+  // run code older than the one that introduced `from`. Older code reads a GPU
+  // row without its hour divisor ($10,800 for $3) and leaves the GPU part out
+  // of priced segments. Pricing is rolled back by appending a table of zeros,
+  // never by going back past that version (docs/billing-rollout-internal.md).
+  'pricing.gpu_hour_micros': checkedGpuPrices([
+    { from: '2026-01-01T00:00:00Z', default: 0,
+      t4: 0, a10: 0, a40: 0, a100: 0, 'a100-80gb': 0, h100: 0, h200: 0, l4: 0, l40: 0, l40s: 0,
+      'rtx-3090': 0, 'rtx-4090': 0, 'rtx-5090': 0, 'rtx-a6000': 0, 'rtx-6000-ada': 0, 'rtx-pro-4500': 0, 'rtx-pro-6000': 0 },
+  ]),
   // LLM inference, per token (input and output priced separately, as providers
   // do). 0 = free until priced, exactly like requests. At 0 the billing_events
   // rows the proxy writes are recorded but financially inert; a non-zero price
@@ -1541,6 +1559,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.deletion_diagnostics': { type: 'boolean', default: false, category: 'flags', description: 'Admin-only bounded aggregate deletion-ledger diagnostics. Returns statement-shape candidates and backup presence, never identifiers or raw queries. Does not change deletion, recovery or alerts.' },
   'flags.memory_clone': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/fork {memory: true} on a STOPPED sandbox starts new sandboxes from its stop snapshot (host op sandbox.clone with memory: true): processes continue from the stop. OFF by default; same host only.' },
   'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
   'flags.regional_create_idempotency': { type: 'boolean', default: false, category: 'flags', description: 'Restricted public native create canary: keyed plain non-waiting microVM creates from an explicit ready template use durable org-wide regional fences. Runner, compat, image, mount, profile and credential-bearing creates are refused while enabled. Drain every old receipt writer before enabling; disabling does not release existing reservations. Per-org regionalCreateIdempotency overrides this flag.' },
@@ -1558,7 +1577,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.restore_net_fast_verify': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a warm fork\'s network move (restoreClone net=: from its TAP joining the bridge until the sandbox may be reported running) stops waiting on fixed host timers (host-agent restore_net_fast.go). The IP verify asks for the guest\'s new address itself while its dial waits, an ARP request on the clone\'s own TAP every 2-10 ms, instead of waiting for the kernel\'s next request (every 100 ms on the bridge) and, past a 150 ms dial, a 50 ms sleep; and the link settle (a guest exec) starts as soon as reconfigure_net replies and waits in the guest for the move to complete (the new address local, the default route back on eth0), instead of starting after the verify. Dev main 2026-12-17 (node:22 stateful template, 1 vCPU, 24 lone restores): net p50 123 / p90 210 ms, of which the verify 94 / 158 and the settle exec 67 / 116. Most of what remains is the guest\'s own move (its agent applies the address after replying): on Prod us-node1 attach= + net= was 51-93 ms whatever the attach took. Unchanged: the same proof (a dial the guest answered, else a resolved neighbour entry), the same 8 s deadline after which a guest that never took its address fails the restore, and no sandbox reported running before its link has settled: when the early settle did not see the move complete, or reconfigure_net went out more than once (a verify re-send, or a retry of the first send), the settle runs after the verify as before. Reaches hosts within about 25 s (the 20 s config refresh, then the next 5 s heartbeat); an older agent ignores the field; each restore logs a net-fast line (how its verify passed, probes sent, which settle held it). OFF: the verify and the settle as before, from the next restore. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
   'flags.guest_tmp_no_flush': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a guest\'s /tmp (pt-init\'s ext4 image on a loop device, recreated empty on every boot) no longer flushes the host\'s disk on fsync (host-agent guest_tmp_flush.go). Before, each /tmp fsync went through the loop device to a journal commit on the guest\'s root ext4 and two flushes of its virtio disk, which Cloud Hypervisor turns into fsyncs of the sandbox\'s disk file on the host\'s shared disk: a 4 KiB write + fdatasync on /tmp 3.1 ms on a Prod us-east 1 vCPU guest, 17.5 ms on Dev (2026-12-15). On: the guest baseline remounts that /tmp with nobarrier after every boot, restore and resume, so an fsync there returns once the data is in the loop device: 0.08 ms on the same us-east guest, 0.22 ms on Dev; a SQLite suite on /tmp (synchronous=FULL, no WAL) 1,686 -> 1,194 ms on Dev. What a boot can see does not change: every boot recreates /tmp empty, and a memory snapshot keeps /tmp\'s pages with the guest\'s RAM. Only that mount (ext4 on /dev/loopN backed by /var/lib/pt-tmp.ext4): a tmpfs /tmp or a volume on /tmp is never touched. Reaches hosts within about 25 s (the 20 s config refresh, then the next 5 s heartbeat); a guest takes it at its next boot, restore or resume, and a running one keeps its /tmp until then; an older agent ignores the field. OFF: new guests\' /tmp flushes as before. A guest remounted while it was on keeps nobarrier until its next restore, resume or boot, and a template captured while it was on carries nobarrier in its memory image, so each create from it is remounted back (one remount) until the template is recaptured; on an older agent, or one that has not had its first heartbeat since it started, such creates keep nobarrier. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
   'flags.guest_kvm': { type: 'boolean', default: false, category: 'flags', description: 'GUEST: /dev/kvm in every guest whose CPU advertises virtualization (host-agent guest_kvm.go). A guest\'s CPU shows svm (AMD hosts) or vmx (Intel hosts) in /proc/cpuinfo, but nothing in a microVM boot loads the kvm module, so there was no /dev/kvm and anything that starts its own VMs (a nested microVM, QEMU with KVM, an Android emulator) failed or fell back to emulation; sandbox preflight scripts warn "no /dev/kvm although cpu has vmx/svm". Any root in a guest could already load it (Prod us-east 2026-12-16: modprobe kvm_amd rc 0 on the EPYC 7452 and Ryzen 9950X3D hosts, nested virtualization enabled), so this adds no attack surface. On: the guest baseline loads kvm_amd (svm) or kvm_intel (vmx) after every cold boot, restore and resume when /dev/kvm is missing, with pt-modprobe when the host\'s module disk is mounted, else the kernel\'s own loader (kernel.modprobe), else modprobe on PATH; /dev/kvm is root only (0600), the kernel\'s default. A CPU without either flag, a guest that has /dev/kvm already, or a load that fails is left as it is, and the baseline never fails on it. The guest kernel (6.8) enables virtualization in a CPU only when a VM is created, so a loaded module changes nothing a snapshot holds beyond its memory (1.9 MB for kvm_intel, kvm and irqbypass on Dev). Cost when on: a load takes 120-185 ms of the guest\'s CPU (1 vCPU Dev guests, n=22, median 126) in the background baseline, beside the create\'s first commands, once per boot, restore or resume of a guest without the module, so every create from a template captured without it pays it; once loaded the step is one test. A guest up for less than 120 s whose module disk is attached but not yet mounted with pt-modprobe linked (a cold boot, where the guest agent sets it up beside its listener) waits for it, at most 1 s; so does a create from a template captured that soon after its boot whose agent never mounts the disk. A nested VM still does not survive a stop and start or a restore (docs/LIMITATIONS.md, Nested virtualization does not survive a restore). Reaches hosts within about 25 s (the 20 s config refresh, then the next 5 s heartbeat); a guest takes it at its next boot, restore or resume; an older agent ignores the field. Proof: the host-agent journal logs <sbx> guest baseline exit=0 out="kvm on: kvm_amd"; giga check guest.kvm. OFF: nothing is loaded and nothing is unloaded: a guest that has the module keeps /dev/kvm until its next cold boot, and a template captured while it was loaded keeps it in its memory image until recaptured. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
-  'flags.snapshot_warm_capture': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create from a user snapshot (POST /v1/sandboxes/from-snapshot, POST /:id/clone) restores a memory image instead of cold-booting the snapshot\'s disk (host-agent snapshot_warm.go). A user snapshot stays exactly what it was: pause, reflink the rootfs, resume; the user\'s VM is never CH-snapshotted. On: after a user snapshot is done, its host builds the image in the background: a hidden builder VM cold-boots a copy of the snapshot\'s disk (the same startVM path a cold create takes, at the snapshot\'s cpu and at the RAM a create from it boots at, every egress denied: a burst RAM sandbox\'s copies boot at the RAM it asked for, diskCopyRam, which its snapshot command names as copyRamMb, not at the burst RAM its snapshot records), and when its agent first answers its root filesystem is frozen, it is paused, CH-snapshotted into snapshots/<sbx>/<snap>/warm/ with its rootfs, its zero page runs punched to holes, and killed. A create from the snapshot then restores warm/ like a template fork (new IP/MAC/TAP, root fs thawed, CRNG reseeded, new machine-id and host keys) when it is complete and was captured at the cpu, RAM and kernel the cold boot would use; otherwise, or when the restore fails, it cold-boots as before. A create that arrives while the capture is still running waits for it, at most 250 ms, only once its image is written (the capture\'s last ~0.2 s); one that arrives while the builder still boots cold-boots at once, as without the flag. What the sandbox sees is the cold boot\'s: the snapshot\'s disk booted fresh (no process of the source survives), as it stood when its agent first answered. Builders are bounded per host, not reserved by placement: one at a time, guests of at most 4096 MiB, only while MemAvailable covers the RAM plus 2 GiB and the data disk is under 80% used, killed within 120 s; an image goes with its snapshot, and first, oldest first, when the host\'s disk-pressure valve runs (85% used, until under 80%); all on one pool address per host that no sandbox is given while this is on. A fork\'s own snapshot is never captured, and a host with PT_CH_UID_PER_VM captures and restores nothing warm. Prod us-east before: a create from a snapshot took ~525 ms at the client, its guest ready 164-340 ms after the boot started, against ~110-150 ms for a warm restore. Reaches hosts within about 25 s (the 20 s config refresh, then the next 5 s heartbeat); an older agent ignores the field and its snapshots stay disk-only. Each capture logs [perf] snapshot-warm capture, each warm create [perf] <sbx> snapshot-warm restore, each miss its reason. OFF: no capture starts and no create reads warm/ (images already captured stay on disk with their snapshots until deleted). An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
+  'flags.snapshot_warm_capture': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create from a user snapshot (POST /v1/sandboxes/from-snapshot, POST /:id/clone) restores a memory image instead of cold-booting the snapshot\'s disk (host-agent snapshot_warm.go). A user snapshot stays exactly what it was: pause, reflink the rootfs, resume; the user\'s VM is never CH-snapshotted. On: after a user snapshot is done, its host builds the image in the background: a hidden builder VM cold-boots a copy of the snapshot\'s disk (the same startVM path a cold create takes, at the snapshot\'s cpu and at the RAM a create from it boots at, every egress denied: a burst RAM sandbox\'s copies boot at the RAM it asked for, diskCopyRam, which its snapshot command names as copyRamMb, not at the burst RAM its snapshot records), and when its agent first answers its root filesystem is frozen, it is paused, CH-snapshotted into snapshots/<sbx>/<snap>/warm/ with its rootfs, its zero page runs punched to holes, and killed. A create from the snapshot then restores warm/ like a template fork (new IP/MAC/TAP, root fs thawed, CRNG reseeded, new machine-id and host keys) when it is complete and was captured at the cpu, RAM and kernel the cold boot would use; otherwise, or when the restore fails, it cold-boots as before. A create that arrives while the capture is still running waits for it, at most 250 ms, only once its image is written (the capture\'s last ~0.2 s); one that arrives while the builder still boots cold-boots at once, as without the flag. What the sandbox sees is the cold boot\'s: the snapshot\'s disk booted fresh (no process of the source survives), as it stood when its agent first answered. Builders are bounded per host, not reserved by placement: one at a time, guests of at most 4096 MiB, only while MemAvailable covers the RAM plus 2 GiB and the data disk is under 80% used, killed within 120 s; an image goes with its snapshot, and first, oldest first, when the host\'s disk-pressure valve runs (85% used, until under 80%); all on one pool address per host that no sandbox is given while this is on. A fork\'s own snapshot is never captured, and a host with PT_CH_UID_PER_VM captures and restores nothing warm. Prod us-east before: a create from a snapshot took ~525 ms at the client, its guest ready 164-340 ms after the boot started, against ~110-150 ms for a warm restore. Reaches hosts within about 25 s (the 20 s config refresh, then the next 5 s heartbeat); an older agent ignores the field and its snapshots stay disk-only. Each capture logs [perf] snapshot-warm capture, each warm create [perf] <sbx> snapshot-warm restore, each miss its reason. OFF: no capture starts and no create reads warm/ (images already captured stay on disk with their snapshots until deleted). An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change. Per org: limits.org_overrides[org].snapshotWarmCapture (true/false) wins over this (snapshotWarmCaptureEnabled), always by the SNAPSHOT\'s org: its sandbox.snapshot carries warmCapture and every create from it (from-snapshot, clone, fork) carries warmRestore, and an agent that has them follows the command, not this flag; the heartbeat\'s snapshotWarmCaptureAny (this flag, or any org\'s override true) keeps the builder address claimed. An agent that predates those fields follows this flag alone, so with it off an org\'s override does nothing on that host, and with it on an org\'s override false is not honoured there.' },
   'flags.net_locks_create_first': { type: 'boolean', default: false, category: 'flags', description: 'PERF: on every host, a VM start\'s two host-wide network critical sections (the egress meter bind and the anti-spoof bridge staging, ~1 ms each as native netlink) go ahead of queued TAP teardowns (host-agent netlocks_create_first.go). A teardown (a delete, a stop, a failed start) holds the same two locks for its nft processes, ~34 ms and ~31 ms per teardown on prod us-node1\'s ruleset, so when a burst\'s early sandboxes are deleted while later ones start, every start waited for the whole queue: Prod us-east c100 burst 2026-12-14 06:33Z, restoreClone attach= 2-10 ms before the first deletes reached the hosts and 250-1235 ms after (p90 914 ms over 100, restoreClone TOTAL p90 1,519 ms against ~220 ms alone). On: a teardown step lets queued starts take the lock first and stops yielding after 2 s; every critical section and every other holder is unchanged. Reaches hosts on the next heartbeat (5 s); an older agent ignores the field. The restoreClone TOTAL line says which order its attach ran under (netlocks=first|fifo). OFF = the plain lock order, as before.' },
   'flags.restore_attach_fast': { type: 'boolean', default: false, category: 'flags', description: 'PERF: on every host, a restore\'s attach step stops repeating per-VM work in a burst (host-agent restore_attach_fast.go): the runner cache relay\'s firewall check reads the host ruleset once per refresh and evaluates each VM outside its mutex (prod us-east 57 KB ruleset: ~0.97 ms parse per start under one lock, ~0.25 ms evaluate after), and the bridge join is one rtnetlink request instead of an `ip link set master` process (falls back to ip on any error). Prod us-east 2026-12-24 09:02Z burst: attach 3 ms alone, 129 ms p50 / 248 ms p90 over 50 restores on one host. Sent on every heartbeat answer; no host roll to toggle once the agent has it. NOT behind this flag (on with the agent): rcrelay.FirewallAdmits is now Compile + Admits (same verdicts), and every restore logs a [perf] attach-steps line. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
   'flags.l2_bind_group_commit': { type: 'boolean', default: false, category: 'flags', description: 'PERF: on every host, VM starts that queue on the host-wide anti-spoof lock commit their TAP bindings together (host-agent l2_bind_group.go): the lock holder declares every queued TAP and commits all their tap_ip/tap_mac/tap_ip6 elements in ONE nftables transaction, in the same critical section, then wakes each start; one start alone, and every start of a batch that fails, commits the way it always did (native, nft script, per element). Prod us-east 2026-12-25 09:02Z burst: attach-steps l2= p90 681 ms (max 853) of attach p90 814 ms with 50 restores on one host, one transaction each behind the lock. Sent on every heartbeat answer; no host roll to toggle once the agent has it. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
@@ -1566,6 +1585,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.root_disk_direct': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a sandbox\'s root disk (the reflink clone of its template\'s ext4 image, a file on the host\'s XFS data root) is opened by Cloud Hypervisor with direct I/O (direct=on, O_DIRECT) instead of through the host page cache (host-agent root_disk_direct.go). Buffered, everything a guest wrote waited in the host page cache until its next flush, and that flush (an fsync of the file) wrote it all before returning: a 256 MiB write + sync on a Prod us-east guest (Ryzen host, 2x Micron 7450 RAID0) took ~300 ms, ~145 ms of it the host fsync (2026-12-15). Direct, the guest\'s writes reach the device while it is still writing. Durability is unchanged: every guest flush is still an fsync of the file, which forces the XFS log and the device cache as before; writes not yet flushed wait in the device instead of the host page cache (XFS still sends a write smaller than its 4 KiB block to a reflinked file through the page cache). The guest sees the same disk (512-byte sectors): direct I/O is only used where the file\'s O_DIRECT alignment is 512 bytes or less (every Dev and Prod host on 2026-12-15), else the disk stays buffered. Measured on a Dev host with hot-plugged clones and the rootfs bench\'s exact commands (n=4-5 a side): 256 MiB write + sync 232 -> 289 MB/s with the data root\'s XFS over a direct-I/O loop on SATA RAID1, 479 -> 615 on RAM, unchanged (168 -> 166) on Dev\'s own data root (a buffered loop file); 100 x 64 KiB write + sync 49 -> 44 ops/s over SATA, 128 -> 141 on RAM. Not measured on a Prod host, nor on a drive with a volatile write cache (us-node1\'s KC3000). Reaches hosts on the next heartbeat (5 s); a sandbox takes it at its next cold boot, restore (a create from a stateful template, a warm fork) or resume, and a running one keeps its mode; an older agent ignores the field. No snapshot or template stores it: each capture writes its root disk back as buffered, and only the restore decides. OFF: root disks are buffered again from their next boot, restore or resume. An agent keeps the last value it was told when a CP stops sending the field: turn this OFF, and let it reach the hosts, before reverting the change.' },
   'flags.git_clone_failure_reason': { type: 'boolean', default: false, category: 'flags', description: 'KRTX-3840: failed Git template clones add a fixed gitFailureReason tag to the existing host-command alert (ref_missing, repository_missing_or_denied, authentication, dns, connect, tls, disk_full, no_output or unrecognized). No raw output, repo URL, ref or token leaves the host. Does not change paging, build results or retry classification. Each newly enqueued template.build_from_git command, including a retry, takes the current value; older hosts ignore it. Off by default.' },
   'flags.ch_exit_evidence': { type: 'boolean', default: false, category: 'flags', description: 'Carry a hypervisor exit wait status from the host death watcher into the ch_died host event and its grouped error (KRTX-3466). No guest log text is sent. Global: hosts learn it on their next heartbeat; older hosts omit the detail and older control planes ignore it. Clean exit status 0 is always reported as cleanExit and recorded at warn (non-paging) whichever way this flag is set; OFF omits only the wait-status context and completion payload.' },
+  'flags.legacy_template_paths': { type: 'boolean', default: false, category: 'flags', description: 'Translate persisted /var/dnah/data/templates/ kernelPath and rootfsPath fields to /var/platinum/data/templates/ when enqueuing host commands (KRTX-6199). Off preserves the original paths. Custom paths and paths with dot or empty components are unchanged; no database rows or existing commands are rewritten.' },
   'flags.template_eviction_serialized': { type: 'boolean', default: false, category: 'flags', description: 'Template cache eviction never unlinks a directory that a CAS materialization is writing (KRTX-4556). On: a template.evict command (DELETE /v1/templates/:id) waits up to 100 s for the writer, then moves the directory to vms-trash, whose worker deletes it; a wait is recorded as a template_evict_deferred host event (info), and a writer still busy after 100 s fails the command as deferred (a warning, no page; one retry). The heartbeat\'s orphan reap skips a busy directory and tries again on a later heartbeat. Off (the default): both unlink at once, as before. Global: template directories on a host are shared by every org. Hosts read it from the next command or heartbeat; older host agents ignore it.' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. A single writer commits without its file index. Dormant; per-org volAsyncIndex stays.', internal: true },
@@ -5641,21 +5661,57 @@ export function orgDiskLimits(orgId: string | null | undefined): OrgDiskLimits |
   } catch { return undefined; }
 }
 
-// anyOrgDiskLimits' answer for the overrides map it last saw (the cached
-// object is replaced on every config load, so identity is its version).
-let diskLimitsSeen: { map: unknown; any: boolean } | undefined;
+/**
+ * The bounds of one org's own guest NIC cap (orgNetMbps), Mb/s each way. The
+ * floor keeps a typo from starving the org's sandboxes (a guest at a few Mb/s
+ * cannot install a package); the ceiling is ten 1 Gb/s links, past any one
+ * guest NIC on the fleet.
+ */
+export const ORG_VM_NET_MBPS_MIN = 100;
+export const ORG_VM_NET_MBPS_MAX = 10_000;
 
 /**
- * Does any org have its own disk limits? Lets the enqueue path skip looking up
- * a sandbox's org while no org uses the setting (the default). Never throws.
+ * One org's own guest NIC cap in place of each host's PT_VM_NET_MBPS
+ * (host-agent vm_disklimits.go, netLimits): its vmNetMbps, Mb/s each way
+ * (guest RX and TX), from limits.org_overrides. Only the org's own entry
+ * counts, never its tier. A whole number clamps into
+ * ORG_VM_NET_MBPS_MIN..ORG_VM_NET_MBPS_MAX; 0, a fraction or a non-number is
+ * unset (the host's own cap). undefined when the org sets none, so its
+ * commands are unchanged. Never throws.
+ *
+ * The cap is per sandbox, so it is not a share of the host's link: on a host
+ * without fair sharing every guest's bucket is its own, and N of this org's
+ * sandboxes downloading at once may ask for N x vmNetMbps of one link (the
+ * host's own traffic then shares what is left with them through TCP). It is
+ * both directions' bucket, as the host's is. On a host with fair sharing
+ * active (vm_fairshare.go) it can only lower a guest's bucket: the tc classes
+ * there already let one guest use the whole guest budget.
  */
-export function anyOrgDiskLimits(): boolean {
+export function orgNetMbps(orgId: string | null | undefined): number | undefined {
+  if (!orgId) return undefined;
+  try {
+    const v = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.vmNetMbps;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) return undefined;
+    return Math.min(Math.max(v, ORG_VM_NET_MBPS_MIN), ORG_VM_NET_MBPS_MAX);
+  } catch { return undefined; }
+}
+
+// anyOrgVmLimits' answer for the overrides map it last saw (the cached object
+// is replaced on every config load, so identity is its version).
+let vmLimitsSeen: { map: unknown; any: boolean } | undefined;
+
+/**
+ * Does any org have its own guest NIC cap or disk limits? Lets the enqueue path
+ * skip looking up a sandbox's org while no org uses either setting (the
+ * default). Never throws.
+ */
+export function anyOrgVmLimits(): boolean {
   let map: unknown;
   try { map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES); } catch { return false; }
-  if (diskLimitsSeen && diskLimitsSeen.map === map) return diskLimitsSeen.any;
+  if (vmLimitsSeen && vmLimitsSeen.map === map) return vmLimitsSeen.any;
   const any = !!map && typeof map === 'object'
-    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined);
-  diskLimitsSeen = { map, any };
+    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined || orgNetMbps(org) !== undefined);
+  vmLimitsSeen = { map, any };
   return any;
 }
 
@@ -5736,6 +5792,41 @@ export function hotResumeFastEnabled(orgId: string | null | undefined): boolean 
   if (override === false) return false;
   try { return cfgBool(K.HOT_RESUME_FAST); } catch { return false; }
 }
+
+// One org's user snapshots are warm-captured, and creates from them restore the image: a boolean, patchable per org.
+ORG_BOOL_FIELDS.add('snapshotWarmCapture');
+ORG_OVERRIDE_PATCH_FIELDS.add('snapshotWarmCapture');
+/**
+ * Is a user snapshot of this org warm-captured, and does a create from it restore that image (flags.snapshot_warm_capture,
+ * host-agent snapshot_warm.go)? The org's own `snapshotWarmCapture` override (true/false), else the flag (default off).
+ * `orgId` is always the SNAPSHOT's org (its sandbox's), never the caller's: the snapshot command carries it as
+ * warmCapture, and every sandbox.clone of the snapshot as warmRestore. Never throws.
+ */
+export function snapshotWarmCaptureEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { snapshotWarmCapture?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.snapshotWarmCapture; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.SNAPSHOT_WARM_CAPTURE); } catch { return false; }
+}
+
+/**
+ * Could any org's snapshot be warm-captured (the flag, or one org's snapshotWarmCapture override)? The heartbeat
+ * answer's snapshotWarmCaptureAny: while it is true a host keeps its warm builder's pool address out of allocIP's
+ * hands, which every capture and every warm restore needs. It says nothing about which org: each command carries its
+ * snapshot's org's own answer. Never throws.
+ */
+export function snapshotWarmCaptureAnyOrg(): boolean {
+  try { if (cfgBool(K.SNAPSHOT_WARM_CAPTURE)) return true; } catch { /* fall through to the overrides */ }
+  try {
+    const o = cfgJson<Record<string, { snapshotWarmCapture?: unknown }>>(K.ORG_OVERRIDES) || {};
+    for (const v of Object.values(o)) if (v?.snapshotWarmCapture === true) return true;
+  } catch { /* none */ }
+  return false;
+}
+// PATCH /internal/admin/org-overrides/:orgId {"set":{"snapshotWarmCapture":true}}; {"unset":["snapshotWarmCapture"]} takes it back.
 
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
@@ -6108,6 +6199,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // An org's own NIC cap: a whole number in range. A value outside would be
+  // clamped by orgNetMbps, so an operator would see one number stored and get another.
+  if (set.vmNetMbps !== undefined) {
+    const v = set.vmNetMbps;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < ORG_VM_NET_MBPS_MIN || v > ORG_VM_NET_MBPS_MAX) {
+      throw new Error(`set.vmNetMbps must be a whole number from ${ORG_VM_NET_MBPS_MIN} to ${ORG_VM_NET_MBPS_MAX} Mb/s (unset it to use each host's own PT_VM_NET_MBPS), got ${JSON.stringify(v)}`);
     }
   }
   // sandboxPreferHostsFor reads a value under the floor as the floor, so an operator would see one number stored

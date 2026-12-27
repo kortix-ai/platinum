@@ -104,7 +104,7 @@ export type ResidentReady = {
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
   heldMounts: unknown; noScratch: boolean; secretsEpoch: number; gpus: number;
-  // The org: its own disk limits ride on the start (hostCommandPolicy withDiskLimits).
+  // The org: its own disk limits and NIC cap ride on the start (hostCommandPolicy withVmLimits).
   orgId?: string | null;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read

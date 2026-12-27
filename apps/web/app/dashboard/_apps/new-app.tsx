@@ -4,13 +4,13 @@
 // deploying lands on the deployment's page.
 
 import { useEffect, useState, type FormEvent } from 'react';
-import { CaretRight, Rocket } from '@phosphor-icons/react';
+import { Rocket } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Field, InputGroup } from '@/components/ui/field';
 import { afterDeployHref, envProblem, envValues, errText, fmtSleep, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type App, type EnvRow } from '@/lib/apps';
-import { go, hostOf, LinkButton, useApps } from './parts';
+import { go, hostOf, LinkButton, More, useApps } from './parts';
 import { Crumbs } from './app-page';
 import { EnvEditor } from './env-editor';
 import { BuildFields, Fields, healthPath, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
@@ -90,15 +90,5 @@ export function NewApp() {
       <InlineError msg={err} busy={busy} alert className="" />
       <div className="ap-submit"><LinkButton variant="ghost" href="#apps">Cancel</LinkButton><Button type="submit" variant="accent" loading={busy}><Rocket aria-hidden />Deploy</Button></div>
     </form>
-  );
-}
-
-/** A group most people can leave alone: one line, opened when wanted. */
-function More({ label, count, hint, children }: { label: string; count?: number; hint?: string; children: React.ReactNode }) {
-  return (
-    <details className="ap-more">
-      <summary><CaretRight size={12} weight="bold" aria-hidden />{label}{(!!count || hint) && <span className="ap-more-hint">{count || hint}</span>}</summary>
-      <div className="ap-more-body">{children}</div>
-    </details>
   );
 }

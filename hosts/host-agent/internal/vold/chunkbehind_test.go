@@ -311,6 +311,7 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 	}
 	pending := r.cp.reqs[0].PendingBlocks
 	m.d.cancel() // the old process is gone
+	rebootHost(t, m.d.l1.dir)
 	l1, err := newL1(filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir))
 	if err != nil {
 		t.Fatal(err)

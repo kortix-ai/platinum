@@ -698,10 +698,10 @@ fi
 
 # The telemetry process, only where a store is configured to write to (PT_TELEMETRY_WRITE_URL; node.env wins, as in the
 # control plane's unit). After the swap, so it runs the release that serves. It gets a file of its own with the few lines it
-# needs, as they are written in the control plane's. The control plane never waits for it, and the deploy no longer than a
-# minute: a step that fails is said, the unit goes on trying, and the deploy is done. Where the store was removed, the
-# process goes too.
-TELEMETRY_LINES=\$(cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null | grep -E '^(PT_TELEMETRY_WRITE_URL|PT_SOURCE_VERSION|PT_REGION|PT_ENV|PT_SENTRY_DSN|PT_SENTRY_ENV)=' || true)
+# needs, as they are written in the control plane's; with the PT_V ones it reads apps' logs out of their VMs. The control plane
+# never waits for it, and the deploy no longer than a minute: a step that fails is said, the unit goes on trying, and the
+# deploy is done. Where the store was removed, the process goes too.
+TELEMETRY_LINES=\$(cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null | grep -E '^(PT_TELEMETRY_WRITE_URL|PT_SOURCE_VERSION|PT_REGION|PT_ENV|PT_SENTRY_DSN|PT_SENTRY_ENV|PT_VSOCK_PROXY_(TOKEN|CA|CLIENT_CERT|CLIENT_KEY)|PT_VM_DATA_ROOT)=' || true)
 if printf '%s\n' "\$TELEMETRY_LINES" | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
   echo "▶ restarting the telemetry process"
   { (umask 077; rm -f /etc/platinum/telemetry.env; printf '%s\n' "\$TELEMETRY_LINES" > /etc/platinum/telemetry.env) \

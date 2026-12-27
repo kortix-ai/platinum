@@ -10,13 +10,27 @@ import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 const A = 'org_a', B = 'org_b', now = Date.now();
 const minute = new Date(Math.floor(now / 60_000) * 60_000).toISOString();
 const range = { app: 'app_1', since: new Date(now - 3600_000), until: new Date(now + 3600_000) };
+const spans = { ...range, received_from: range.since, received_until: range.until, kept_from: range.since, kept_until: range.until }, all = { ...spans, vm: '', release: 0, route: '', min_us: 0, errors: 0, at_us: (now + 3600_000) * 1000, at_trace: '', at_span: '', limit: 10 };
+const TRACE = 'a'.repeat(32), SPAN = 'b'.repeat(16);
 /** Parameters with which each question finds the rows below. A question that is not here fails the first test. */
 const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
+  left_out_by_time: { ...range, signal: 'logs', most: 9 },
   logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
+  logs_after: {
+    ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ts: new Date(0), older_vm: '', older_boot: '', older_pos: '0', older_event: '', limit: 10, ...any,
+  },
   logs_copies: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_counted: { ...range, from: range.since, step: 60, piece: 60, ...any },
+  logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
+  requests_by_time: { ...range, step: 60, vm: '', release: 0 },
+  samples_by_time: { ...range, step: 60, vm: '' },
+  usage_by_signal: range,
+  traces_new: { ...all, with_open: 1 }, traces_slow: { ...all, at_took: 1e12 },
+  traces_beside: { ...spans, ids: [TRACE], first: 1, join_s: 60 },
+  trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;
@@ -31,7 +45,12 @@ beforeAll(async () => {
     await store.insert('logs', [0, 1].slice(0, org === A ? 1 : 2).map((pos) => ({ ...of, ts: new Date(now + pos).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos, release: 1 + pos, line: `line of ${org}` })));
     await store.insert('requests', [{ ...of, minute, release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: n, bytes_in: n, bytes_out: n, writer: 'w', flush: 1, row: 0 }]);
     await store.insert('samples', [{ ...of, minute, sandbox_id: 'sbx_1', release: 1, cpu_pct: n % 7 }]);
-    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
+    // One request each, and of B one more step and one more trace whose request is still to come.
+    const span = { ...of, received: new Date(now).toISOString(), started: new Date(now).toISOString(), trace_id: TRACE, span_id: SPAN, entry: true, name: `GET /${org}`, route: `GET /${org}`, kind: 'server' as const, status: 200, duration_us: n, sandbox_id: 'sbx_1', release: 1 };
+    const step = { ...span, parent_id: SPAN, entry: false, route: '', status: 0 };
+    await store.insert('spans', [span, { ...step, span_id: 'c'.repeat(16) }, { ...step, span_id: 'd'.repeat(16), trace_id: 'e'.repeat(32) }].slice(0, org === A ? 1 : 3));
+    await store.insert('usage', [{ ...of, minute, signal: 'spans', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 1 }, { ...of, minute, signal: 'spans', reason: 'sampled_4', rows: n, bytes: 0, writer: 'w', flush: 1, row: 2 }]);
+    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }, { ...of, minute, signal: 'requests', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 3 }]);
   }
   ASK.logs_copies!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });

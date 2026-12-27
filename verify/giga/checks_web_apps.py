@@ -18,6 +18,17 @@ MARKERS = (
     "Release command",
     "Search everything kept",
     "Show new lines as they come in",
+    "Lines over time",
+    "Show only the logs",
+    "Nothing is kept that this release printed.",
+    "No traces received.",
+    "Its first step has not arrived. These are the steps so far.",
+    "Slow requests",
+    "No samples in this time.",
+    "No alert has gone off.",
+    "No recent data",
+    "An open pull request gets one with its next push.",
+    "There is no monthly maximum.",
 )
 
 

@@ -38,6 +38,7 @@ import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
+import type { AskHost } from './rootVolume';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type BrokenRoot, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
@@ -140,11 +141,14 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 // on a request connection at 11:05. On the sweep client only the sweep waits (see
 // sweepDb).
 
+/** What one-writer mounts left is pinned this long after each ended (pinnedCommitIds), and for this many of a volume's at most. */
+export const LEFT_PIN_DAYS = 7, LEFT_PINS = 20;
+
 export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean; ex?: typeof db } = {}): Promise<Set<string>> {
   const ex = opts.ex ?? db;
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
-  const [tags, mounts, jobs, subs, intents] = await Promise.all([
+  const [tags, mounts, left, jobs, subs, intents] = await Promise.all([
     ex.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
     // Every row not ended, whatever its state: a mount marked lost with its
     // host (markHostMountsLost) is not ended, and the host may come back with
@@ -162,6 +166,13 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
         OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
         OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days')
         OR (${volumeMounts.lastCommitAt} > ${volumeMounts.unmountedAt} AND ${volumeMounts.lastCommitAt} > now() - interval '14 days'))`)),
+    // The save an ended one-writer mount left the volume at: the way back from
+    // what the next writer makes of it. That one can save every few seconds, so
+    // within the hour the save is neither among the newest nor the newest of its
+    // ten minutes. An ended row is never re-pointed, and names it for good.
+    ex.execute(sql`SELECT base_commit_id AS c FROM volume_mounts
+        WHERE volume_id = ${volumeId} AND exclusive AND unmounted_at > now() - make_interval(days => ${LEFT_PIN_DAYS})
+        GROUP BY base_commit_id ORDER BY max(unmounted_at) DESC LIMIT ${LEFT_PINS}`) as unknown as Promise<Array<{ c: string | null }>>,
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job
     // row reaches its end of life (reapEndedRows). Superseded included: the
@@ -195,6 +206,7 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   // prev_*: what a generation a memory resume may still run was given; its
   // commits are merged against them (commits.ts givenBase).
   for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
+  for (const l of left) add(l.c);
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
@@ -2361,6 +2373,11 @@ async function reapAll(): Promise<void> {
  * Waited on for an hour: a delete queued to a host that never polls again
  * must not keep the rows open for good.
  *
+ * A root disk or an exclusive mount never ends by its age: its open row is
+ * what keeps a second writer off the volume, and a delete that failed leaves
+ * the first one running. Its host is asked (rootVolume.ts
+ * endDeletedSoleMounts), or is lost (mounts.ts endSoleMountsOnLostHosts).
+ *
  * Each minute reads only the sandboxes deleted in the last 3 hours
  * (sandboxes_deleted_at_idx), then their mounts: the hour's wait for a
  * queued delete fits in that with room. Walking every open mount instead,
@@ -2371,7 +2388,7 @@ async function reapAll(): Promise<void> {
  */
 const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
 let deletedMountsFullAt = 0;
-export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
+export async function reapDeletedSandboxMounts(opts: { full?: boolean; ask?: AskHost } = {}): Promise<void> {
   const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
   const pending = sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`;
@@ -2380,7 +2397,7 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM sandboxes s
        WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+         AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
          AND ${pending}
     `);
   } else {
@@ -2393,9 +2410,10 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
            AND ${pending})
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM gone g
-       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
     `);
   }
+  await (await import('./rootVolume')).endDeletedSoleMounts({ full, ask: opts.ask });
   if (full) deletedMountsFullAt = Date.now();
 }
 

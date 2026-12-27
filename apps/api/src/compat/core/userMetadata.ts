@@ -32,6 +32,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'envUnset',            // keys PATCH /env removed (sandboxEnvExec.ts)
   'migratingSince',      // migration.ts
   'autoRestoredAt',      // reconciler.ts
+  'gpuLimitEndedFor',    // a recovery ended at the org's GPU limit (reconciler.ts)
   'restoreFailedHosts',  // a restore from backup being retried (reconciler.ts reconcileRestoringFailures)
   'restoreFailedSince',
   'snapshotBuilder',     // seed baker VMs
@@ -43,6 +44,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'residentialProviderMovedAt',
   'residentialSession',  // which exit of its residential session a sandbox has (residentialGrants.ts)
   'platinum_app_id',     // the app a sandbox is a VM of (apps/charges.ts)
+  'platinum_app_pull_request',
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any

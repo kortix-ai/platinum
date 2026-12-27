@@ -12,10 +12,12 @@ import urllib.parse
 from chaos import cp_run
 from core import Fail, Skip
 
-# Bun loads this before the server: every listener is put on loopback, unshared.
+# Bun loads this before the server: every listener is put on loopback, unshared. Bun.listen is that of the public ports of
+# sandboxes (tcpIngress.ts): there the control plane listens already, so the copy gets none of their visitors.
 LOOPBACK = r"""
-const serve = Bun.serve;
+const serve = Bun.serve, listen = Bun.listen;
 Bun.serve = ((o: any) => serve.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
+Bun.listen = ((o: any) => listen.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
 """
 
 # On the control plane's box: start the copy, run the check's `body` against it, print what it left in `seen`, end it.
@@ -42,7 +44,7 @@ d = tempfile.mkdtemp(prefix='giga-copy-')
 log, token = d + '/asked', 'giga-' + secrets.token_hex(16)
 open(log, 'w').close()
 open(d + '/github.ts', 'w').write(A['standin'])
-for k in ('NOTIFY_SOCKET', 'WATCHDOG_USEC', 'WATCHDOG_PID', 'PT_WORKER_STORAGE_PORT'): env.pop(k, None)
+for k in ('NOTIFY_SOCKET', 'WATCHDOG_USEC', 'WATCHDOG_PID', 'PT_WORKER_STORAGE_PORT', *[k for k in env if k.startswith(tuple(A.get('without', ())))]): env.pop(k, None)
 env.update(PORT=str(port), PT_HEALTH_PORT=str(health), BUN_OPTIONS='--preload=' + d + '/github.ts', GIGA_GITHUB_TOKEN=token, GIGA_GITHUB_LOG=log, **A.get('env', {}))
 out = open(d + '/log', 'w')
 p = subprocess.Popen(['timeout', '-k', '5', '120'] + read('cmdline'), cwd=os.readlink('/proc/%s/cwd' % pid), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
@@ -59,7 +61,7 @@ try:
     for _ in range(120):
         if p.poll() is not None: end('the copy exited with %s' % p.returncode)
         try:
-            if call('GET', '/v1/apps/connections')[0] == 200: break
+            if call('GET', '/v1/auth/me')[0] == 200: break
         except OSError: pass
         time.sleep(.5)
     else: end('the copy did not answer')
@@ -83,7 +85,8 @@ def refuse_production(ctx):
 
 
 def with_copy(ctx, standin, body, **given):
-    """What `body` left in `seen`, run against a copy that loaded `standin` (TypeScript) first."""
+    """What `body` left in `seen`, run against a copy that loaded `standin` (TypeScript) first. It may be given `env`, which the
+    copy gets on top, and `without`, the beginnings of the settings it does not get."""
     ask = {"unit": ctx.t.meta.get("cp_unit") or "platinum-bench-cp", "port": urllib.parse.urlparse(ctx.t.api).port or 3000, "key": ctx.t.key,
            "standin": LOOPBACK + standin, "body": body, **given}
     out = cp_run(ctx, f"python3 -c {shlex.quote(DRIVE)}", timeout=150, stdin=json.dumps(ask))

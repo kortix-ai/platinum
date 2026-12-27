@@ -13,6 +13,8 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
 class Kind(Enum):
     app_down = 'app_down'
     deploy_failed = 'deploy_failed'
+    cpu = 'cpu'
+    disk = 'disk'
 
 
 class State(Enum):
@@ -50,6 +52,25 @@ class Resolution(Enum):
     NoneType_None = None
 
 
+class Channel(Enum):
+    email = 'email'
+    webhook = 'webhook'
+
+
+class Of(Enum):
+    fired = 'fired'
+    resolved = 'resolved'
+
+
+class Notice(BaseModel):
+    channel: Channel
+    of: Of
+    at: AwareDatetime
+    to: int = Field(..., description='How many it is for.')
+    sent: int = Field(..., description='How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.')
+    skipped: str | None = Field(..., description='Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.')
+
+
 class AppAlertEvent(BaseModel):
     id: str
     kind: Kind
@@ -57,9 +78,10 @@ class AppAlertEvent(BaseModel):
     fired_at: AwareDatetime
     resolved_at: AwareDatetime | None
     resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
-    value: float | None
+    value: float | None = Field(..., description='For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
     limit: float | None
     detail: str | None
+    notices: list[Notice] = Field(..., description='What was told of it.')
 
 
 class Size(Enum):
@@ -1133,6 +1155,7 @@ class App(BaseModel):
     """
     id: str
     slug: str
+    pull_request: int | None = Field(None, description='Only when the VM ran a preview of the app: the number of the pull request it was for.')
 
 
 class BillingEvent(BaseModel):
@@ -1143,7 +1166,7 @@ class BillingEvent(BaseModel):
     cursor: str = Field(..., description='Pass back as `?cursor=` to read the events after this one.')
     sandbox_id: str | None
     event_type: str = Field(..., description='The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.')
-    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.')
+    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.')
     quantity: float = Field(..., description='Units of size_class. GiB-hours for `volume.storage`.')
     unit_price_micros: float = Field(..., description='µ$ per unit (per GiB-hour for `volume.storage`).')
     amount_micros: int = Field(..., description='The metered charge in µ$.')
@@ -1432,6 +1455,26 @@ class Region(BaseModel):
     label: str | None = None
     gpuAvailable: bool | None = None
     api_url: str | None = Field(None, description='The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.')
+
+
+class Model1(BaseModel):
+    type: str = Field(..., description='What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.')
+    total: int
+    allocated: int
+    free: int
+    price_usd_hour: float | None = Field(..., description='USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.')
+    price_usd_hour_min: float = Field(..., description='The lowest price of a board of this type.')
+    price_usd_hour_max: float = Field(..., description='The highest price of a board of this type.')
+
+
+class GpuCapacity(BaseModel):
+    """
+    GPUs a sandbox can be placed on in this region now.
+    """
+    gpuTotal: int
+    gpuAllocated: int
+    gpuFree: int
+    models: list[Model1]
 
 
 class TemplateInfo(BaseModel):
@@ -2403,6 +2446,91 @@ class GithubAllowed(Enum):
     unknown = 'unknown'
 
 
+class PausedBy(Enum):
+    """
+    Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.
+    """
+    moved = 'moved'
+    disconnected = 'disconnected'
+    NoneType_None = None
+
+
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Missing(BaseModel):
+    """
+    The variables of the app itself that its previews are not given, by name.
+    """
+    runtime_env: list[str]
+    build_env: list[str]
+
+
+class Estimate(BaseModel):
+    """
+    What one preview costs, at today's prices and the size that the app has.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+    running_usd_per_hour: float = Field(..., description='While it is awake.')
+    asleep_usd_per_day: float = Field(..., description='Its disk only.')
+    build_usd_per_minute: float = Field(..., description='While its commit is built.')
+    note: str = Field(..., description='What these numbers do not say, to be shown with them.')
+
+
+class Limits(BaseModel):
+    at_once: int = Field(..., description='The most previews of this app, while no other app of the organization has any. 0: it is too large to have one.')
+    organization_at_once: int = Field(..., description="The most of all the organization's apps together.")
+    deploys_per_day: int = Field(..., description='In 24 hours, of the organization.')
+    build_minutes_per_day: int = Field(..., description='In 24 hours, of the organization. A build that is going on is not ended for it.')
+    minutes_per_build: int = Field(..., description='A build that takes longer is ended.')
+    sleep_after_minutes: int = Field(..., description='A preview that nobody visits sleeps after so long, whatever the app does.')
+    keep_days: int = Field(..., description='One that nothing was deployed to for so long is deleted.')
+
+
+class Preview(BaseModel):
+    """
+    The app that is its preview; its routes take the `id` as those of any app.
+    """
+    id: str
+    slug: str
+    url: str
+    state: str = Field(..., description="As an app's.")
+    health: str = Field(..., description="As an app's.")
+    live_sha: str | None = Field(..., description='The commit that its address serves; null before the first.')
+    deployment: dict[str, Any] | None = Field(..., description='Its newest release, as `GET /v1/apps/{id}/deployments` lists it.')
+
+
+class Waits(BaseModel):
+    """
+    Its newest commit is to be deployed, and waits.
+    """
+    code: str = Field(..., description='For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.')
+    message: str = Field(..., description='The same in words, to be shown as it is.')
+    until: AwareDatetime | None = Field(..., description='After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview.')
+
+
+class AppPullRequest(BaseModel):
+    number: int
+    url: str = Field(..., description='Its page on GitHub.')
+    title: str | None = Field(..., description='As GitHub said last, as are its author, its branch and its newest commit. Null until it has.')
+    author: str | None
+    branch: str | None
+    sha: str | None
+    updated_at: AwareDatetime | None = Field(..., description='When GitHub last told of a change to it, or somebody last had it deployed.')
+    preview: Preview | None = Field(..., description='The app that is its preview; its routes take the `id` as those of any app.')
+    waits: Waits | None = Field(..., description='Its newest commit is to be deployed, and waits.')
+    held: bool = Field(..., description='Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.')
+
+
 class OidcTrust(BaseModel):
     id: str
     name: str | None = None
@@ -2628,6 +2756,21 @@ class AppGithubAccess(BaseModel):
     approve_url: str | None = Field(..., description='Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.')
 
 
+class AppPreviews(BaseModel):
+    """
+    A preview is an app of its own for one pull request of the repository that an app is built from.
+    """
+    enabled: bool = Field(..., description='Its pull requests get previews.')
+    paused_by: PausedBy | None = Field(..., description='Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.')
+    runtime_env: dict[str, RuntimeEnv] = Field(..., description="What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.")
+    build_env: dict[str, BuildEnv] = Field(..., description='The same, for its build.')
+    missing: Missing = Field(..., description='The variables of the app itself that its previews are not given, by name.')
+    estimate: Estimate = Field(..., description="What one preview costs, at today's prices and the size that the app has.")
+    limits: Limits
+    total: int = Field(..., description='How many pull requests there are to list.')
+    pull_requests: list[AppPullRequest] = Field(..., description='Those that have a preview, then those that wait for one, in the order in which they start, then those that are held.', max_length=200)
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -2647,6 +2790,7 @@ class SandboxState(BaseModel):
     diskGb: int
     gpus: int | None = Field(None, description='GPUs held while it runs.')
     gpuType: str | None = Field(None, description='The gpu_type it was created with, kept for every later start; null = any model, or no GPU.')
+    gpu_model: str | None = Field(None, description='The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.')
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
     pool: str | None = Field(None, description="Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only.")

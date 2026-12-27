@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, termLines, type Column } from '../output';
+import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
@@ -561,6 +561,259 @@ const domain = defineCommand({
   subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
 });
 
+/* ── traces ─────────────────────────────────────────────────────────────── */
+
+type SpanStep = { id: string; parent: string | null; name: string; start_ms: number; ms: number; error?: boolean; message?: string | null; /** A request of its own. */ entry?: boolean };
+const MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+/** `1h` or `250ms` in ms: whole ones, and no more than the API takes. */
+const msOf = (flag: string, v: string, most: number, said: string): number => {
+  const [, whole, part = '', unit] = /^(\d+)(?:\.(\d+))?(ms|s|m|h|d)$/.exec(v) ?? [];
+  // In whole numbers: as a fraction 1000000.5 is as good as 1000000, and 1.001s is not exactly 1001ms.
+  const one = BigInt(10) ** BigInt(part.length), all = whole ? BigInt(whole + part) * BigInt(MS[unit]) : BigInt(0);
+  if (!all) throw new CliError(`${flag} must be a time, like 1h, 1s or 250ms`);
+  if (all % one) throw new CliError(`${flag} must be whole milliseconds, 1ms at least`);
+  if (all / one > BigInt(most)) throw new CliError(`${flag} must be ${said}`);
+  return Number(all / one);
+};
+/** A range that began 31 days ago is a moment too long by the time it is there. */
+const LONGEST = 31 * MS.d - MS.m, SLOWEST = 99_999_999;
+const clock = (t: unknown) => String(t).slice(0, 19).replace('T', ' ');
+const took = (ms: unknown): string => (typeof ms !== 'number' ? '-' : ms < 999.5 ? `${ms < 9.95 ? Number(ms.toFixed(1)) : Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`);
+/** `from A to B, since C`: three times at most. The API ends one that goes on in the future. */
+const during = (all: Array<{ since: string; until: string }>, said: (one: any) => string = () => ''): string =>
+  all.slice(0, 3).map((s) => said(s) + (Date.parse(s.until) < Date.now() ? `from ${clock(s.since)} to ${clock(s.until)}` : `since ${clock(s.since)}`)).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
+const orNoTraces = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no traces for apps yet', 'update the server') : e; };
+const TRACE_COLS: Column[] = [
+  { key: 't', header: 'time', get: (r) => clock(r.t) },
+  { key: 'name', header: 'request', get: (r) => r.name || '-' },
+  { key: 'status', get: (r) => (r.partial ? 'partial' : r.status || (r.error ? 'failed' : '-')), color: (r) => (r.error ? paint.red : undefined) },
+  { key: 'ms', header: 'took', get: (r) => took(r.ms) },
+  { key: 'spans', header: 'steps', get: (r) => (r.incomplete ? `${r.spans} or more` : r.spans) },
+  { key: 'id', header: 'trace' },
+];
+
+const traces = defineCommand({
+  meta: { name: 'traces', description: 'List the requests the app sent traces of, the newest first.' },
+  args: {
+    ...GLOBAL_ARGS, ...APP_ID,
+    since: { type: 'string', description: 'How far back, like 30m, 6h or 7d (default 1h)' },
+    slow: { type: 'string', description: 'Only those that took this long, like 1s or 250ms, the slowest first' },
+    errors: { type: 'boolean', description: 'Only those that failed' },
+    route: { type: 'string', description: 'Only this route, e.g. "GET /orders/:id"' },
+    cursor: { type: 'string', description: 'The next page, as the last one gave it (`older` in -o json). It keeps the time and the order; give the filters again' },
+  },
+  run: handler(async (ctx, args) => {
+    const since = msOf('--since', args.since ?? '1h', LONGEST, 'less than 31 days'), slow = args.slow === undefined ? undefined : msOf('--slow', args.slow, SLOWEST, 'under 28 hours');
+    const from = Date.now() - since, match = slow || args.errors || args.route ? ' match' : '';
+    const r = await ctx.client.get(`/v1/apps/${args.id}/traces`, {
+      ...(args.cursor === undefined ? { since: new Date(from).toISOString(), sort: slow === undefined ? 'new' : 'slow' } : { cursor: args.cursor }),
+      min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, limit: 50,
+    }).catch(orNoTraces);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (r.capped?.length) note(ctx, paint.yellow('•') + ` the daily limit was used up ${during(r.capped)}: requests of that time can be missing`);
+    // On purpose: whole traces are left out while the app is very busy.
+    if (r.sampled?.length) note(ctx, paint.dim(during(r.sampled, (s) => `1 in ${s.one_of} traces kept `)));
+    const kept = Date.parse(r.kept_since) > from && clock(r.kept_since);
+    if (!r.traces.length) return note(ctx, args.cursor !== undefined ? `no more requests${match}` : `no requests with traces ${kept ? `since ${kept}` : `in the last ${args.since ?? '1h'}`}${match}${kept ? ': older ones are not kept' : ''}`);
+    if (kept) note(ctx, paint.dim(`kept since ${kept}`));
+    render(r.traces, ctx.output, TRACE_COLS);
+    if (r.older) note(ctx, paint.dim(`more: the same command with --cursor ${termSafe(r.older)}`));
+  }),
+});
+
+const grouped = (steps: SpanStep[], by: (s: SpanStep) => string): Map<string, SpanStep[]> => {
+  const m = new Map<string, SpanStep[]>();
+  for (const s of steps) { const k = by(s), g = m.get(k); if (g) g.push(s); else m.set(k, [s]); }
+  return m;
+};
+/** As many steps as this, side by side, of one name and with none under them, are one line. */
+const SAME = 3;
+/** Steps deeper than this are not moved further in: a trace can be a chain of thousands. */
+const DEEP = 20;
+/** The time at least one of them ran: at once, they did not take the sum. */
+const covered = (steps: SpanStep[]): number => {
+  let sum = 0, end = -Infinity;
+  for (const s of steps) { const to = s.start_ms + s.ms; if (to > end) { sum += to - Math.max(s.start_ms, end); end = to; } }
+  return sum;
+};
+/** The steps as lines, each under the one that began it. One whose parent has not arrived stands on its own. */
+export function traceLines(spans: SpanStep[]): Array<{ step: string; at: number; ms: number; error: string | null }> {
+  const all = [...spans].sort((a, b) => a.start_ms - b.start_ms), ids = new Set(all.map((s) => s.id)), start = all[0]?.start_ms ?? 0;
+  const under = grouped(all, (s) => (s.parent && s.parent !== s.id && ids.has(s.parent) ? s.parent : ''));
+  const lines: ReturnType<typeof traceLines> = [], seen = new Set<string>();
+  // The last is the next: a function that calls itself would run out of stack in a long chain.
+  const todo: Array<{ s: SpanStep; depth: number; named: Map<string, SpanStep[]> }> = [];
+  const put = (steps: SpanStep[], depth: number) => {
+    // Not a request, and not at the top, where steps are that lost theirs.
+    const named = grouped(depth ? steps.filter((s) => !s.entry && !under.has(s.id)) : [], (s) => s.name);
+    for (const s of [...steps].reverse()) todo.push({ s, depth, named });
+  };
+  put(all, 0);   // steps that name each other as their parent hang from nothing
+  put(under.get('') ?? [], 0);
+  for (let next; (next = todo.pop());) {
+    const { s, depth, named } = next;
+    if (seen.has(s.id)) continue;
+    const same = s.entry || under.has(s.id) ? [] : named.get(s.name) ?? [], folded = same.length >= SAME, of = folded ? same : [s];
+    for (const x of of) seen.add(x.id);
+    const bad = of.find((x) => x.error);
+    lines.push({ step: `${'  '.repeat(Math.min(depth, DEEP))}${s.name}${folded ? ` ×${same.length}` : ''}`, at: s.start_ms - start, ms: covered(of), error: bad ? bad.message || 'failed' : null });
+    put(under.get(s.id) ?? [], depth + 1);
+  }
+  return lines;
+}
+const trace = defineCommand({
+  meta: { name: 'trace', description: 'Show one request step by step. Steps that ran again and again are one line; -o json has each.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, trace: { type: 'positional', required: true, description: 'Trace id, from `pt app traces`' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/traces/${resourceIdSegment(args.trace, 'trace id')}`).catch(orNoTraces);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (r.partial) note(ctx, paint.yellow('•') + ' partial: its first step has not arrived, these are the steps so far');
+    if (r.incomplete) note(ctx, paint.yellow('•') + ' some of its steps may be missing');
+    if (r.truncated) note(ctx, paint.yellow('•') + ` it has more steps than fit here, ${r.spans.length} are shown`);
+    render(traceLines(r.spans), ctx.output, [
+      { key: 'step' }, { key: 'at', header: 'starts', get: (l) => took(l.at) }, { key: 'ms', header: 'took', get: (l) => took(l.ms) }, { key: 'error', get: (l) => l.error ?? '', color: () => paint.red },
+    ]);
+  }),
+});
+
+/* ── alerts ─────────────────────────────────────────────────────────────── */
+
+type Alert = { kind: string; on: boolean; threshold?: number | null; unit?: string | null; for_minutes?: number | null; email?: boolean; webhook?: boolean; state?: string };
+/** What sets an alert off: `above 90%, 10m`. Nothing for one that goes off at once. */
+const alertRule = (a: Alert): string => [a.threshold != null && `above ${a.threshold}${a.unit === '%' ? '%' : a.unit ? ` ${a.unit}` : ''}`, a.for_minutes != null && `${a.for_minutes}m`].filter(Boolean).join(', ');
+const alertTold = (a: Alert): string => [a.email && 'email', a.webhook && 'webhook'].filter(Boolean).join(', ');
+/** Why the last one is over, in words; a reason from a newer server as it is. */
+const ALERT_ENDED: Record<string, string> = { recovered: 'recovered', asleep: 'app fell asleep', stopped: 'app stopped', off: 'alert turned off', deleted: 'app deleted' };
+const ALERT_COLS: Column[] = [
+  { key: 'kind' },
+  { key: 'state', get: (a) => (a.state === 'no_data' ? 'no recent data' : a.state), color: (a) => (a.state === 'firing' ? paint.red : a.state === 'ok' ? paint.green : paint.dim) },
+  { key: 'when', get: (a) => alertRule(a) || '-' },
+  { key: 'tells', get: (a) => alertTold(a) || 'nobody' },
+  { key: 'last', header: 'last fired', get: (a) => (a.last ? String(a.last.fired_at).slice(0, 19).replace('T', ' ') : '-') },
+  { key: 'ended', get: (a) => (a.last?.resolved_at ? ALERT_ENDED[a.last.resolution] ?? a.last.resolution ?? 'yes' : '-') },
+];
+const ALERT_KIND = { kind: { type: 'positional', required: true, description: 'Which one, from `pt app alert ls`, e.g. app_down' } } as const;
+const alertPath = (args: { id?: string; kind?: string }): string => `/v1/apps/${args.id}/alerts/${resourceIdSegment(String(args.kind).replaceAll('-', '_'), 'alert kind')}`;
+/** Only an address the server does not know is "no such route"; an app or an alert that is not there has its own words. */
+const orNoAlerts = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no alerts for apps yet', 'update the server') : e; };
+const onOff = (flag: string, v: unknown): boolean | undefined => {
+  if (v === undefined || v === 'on' || v === 'off') return v === undefined ? undefined : v === 'on';
+  throw new CliError(`${flag} is on or off`);
+};
+
+const alertList = defineCommand({
+  meta: { name: 'ls', description: 'List the app\'s alerts: how each one stands, what sets it off, when it last did and how that ended.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/alerts`).catch(orNoAlerts);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (!r.alerts.length) return note(ctx, 'this app has no alerts');   // a preview
+    // Mail that is not set up tells nobody, and neither does a webhook that is not there.
+    render(r.alerts.map((a: Alert) => ({ ...a, email: a.email && r.channels.email, webhook: a.webhook && r.channels.webhook, last: r.events.find((e: any) => e.kind === a.kind) })), ctx.output, ALERT_COLS);
+  }),
+});
+const alertSet = defineCommand({
+  meta: { name: 'set', description: 'Turn an alert on or off, or change what sets it off and who is told.' },
+  args: {
+    ...GLOBAL_ARGS, ...APP_ID, ...ALERT_KIND,
+    on: { type: 'boolean', description: 'Turn it on' }, off: { type: 'boolean', description: 'Turn it off' },
+    above: { type: 'string', description: 'Go off above this many percent' },
+    for: { type: 'string', description: 'Only when it lasts this long: 1m, 2m, 5m, 10m, 15m or 30m' },
+    email: { type: 'string', description: 'on or off: email the organization\'s owners and admins' },
+    webhook: { type: 'string', description: 'on or off: send it to the organization\'s webhooks' },
+  },
+  run: handler(async (ctx, args) => {
+    if (args.on && args.off) throw new CliError('--on and --off: give one');
+    const above = args.above === undefined ? undefined : Number(args.above), minutes = args.for === undefined ? undefined : /^(\d+)m?$/.exec(args.for)?.[1];
+    if (above !== undefined && !Number.isFinite(above)) throw new CliError('--above must be a number');
+    if (args.for !== undefined && !minutes) throw new CliError('--for must be minutes, like 5m');
+    const body = Object.fromEntries(Object.entries({
+      on: args.on ? true : args.off ? false : undefined, threshold: above, for_minutes: minutes && Number(minutes), email: onOff('--email', args.email), webhook: onOff('--webhook', args.webhook),
+    }).filter(([, v]) => v !== undefined));
+    if (!Object.keys(body).length) throw new CliError('nothing to change', 'give --on, --off, --above, --for, --email or --webhook');
+    sayAlert(ctx, await ctx.client.put(alertPath(args), body).catch(orNoAlerts));
+  }),
+});
+const alertReset = defineCommand({
+  meta: { name: 'reset', description: 'Put an alert back to its default.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...ALERT_KIND },
+  run: handler(async (ctx, args) => sayAlert(ctx, await ctx.client.del(alertPath(args)).catch(orNoAlerts))),
+});
+/** The alert as it is now. */
+function sayAlert(ctx: Ctx, a: Alert): void {
+  const rule = alertRule(a), told = alertTold(a);
+  note(ctx, paint.green('✓') + ` ${a.kind} is ${a.on ? 'on' : 'off'}${a.on ? `${rule && ` (${rule})`}, ${told ? `tells by ${told}` : 'tells nobody'}` : ''}`);
+  if (ctx.output !== 'table') render(a, ctx.output);
+}
+const alert = defineCommand({
+  meta: { name: 'alert', description: 'See and set the app\'s alerts.' },
+  subCommands: { ls: alertList, list: alertList, set: alertSet, reset: alertReset },
+});
+
+/* ── previews of pull requests ──────────────────────────────────────────── */
+
+type PullRequest = {
+  number: number; title?: string | null; sha?: string | null; waits?: { message: string } | null;
+  preview?: { id: string; url: string; state: string; live_sha?: string | null; deployment?: { status: string; error?: { message: string } | null } | null } | null;
+};
+/** How its last deployment stands, and once that is live how the app does. One without a preview waits, or had it deleted. */
+const pullState = ({ preview: p, waits }: PullRequest): string => (!p ? (waits ? 'waiting' : 'deleted') : p.deployment && p.deployment.status !== 'live' ? p.deployment.status : p.state);
+/** Every row of a table is as wide as its longest. */
+const cutTitle = (s?: string | null) => { const all = [...(s ?? '')]; return all.length > 50 ? `${all.slice(0, 49).join('')}…` : s; };
+const PULL_COLS: Column[] = [
+  { key: 'number', header: 'pr', get: (r) => `#${r.number}` },
+  { key: 'state', get: pullState, color: (r) => tone(pullState(r)) },
+  { key: 'sha', header: 'commit', get: (r) => r.sha?.slice(0, 7) },
+  { key: 'serves', get: (r) => r.preview?.live_sha?.slice(0, 7) },
+  { key: 'url', get: (r) => r.preview?.url?.replace(/^https?:\/\//, '').replace(/\/$/, '') },
+  { key: 'id', get: (r) => r.preview?.id },
+  { key: 'title', get: (r) => cutTitle(r.title) },
+];
+/** Why there are none though they were turned on; a reason from a newer server is not known here. */
+const PAUSED: Record<string, string> = {
+  moved: ': the app is built from another repository, or through another connection, than when they were turned on',
+  disconnected: ': the connection that they were turned on for was removed',
+};
+/** An older server and an organization that has no apps give the same answer. */
+const orNoPreviews = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no previews of pull requests yet, or this organization has no apps') : e; };
+
+const previewList = defineCommand({
+  meta: { name: 'ls', description: 'List the pull requests that have a preview, wait for one, or had theirs deleted. A preview is an app: `pt app logs`, `open` and `rm` take its id.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/previews`).catch(orNoPreviews), all: PullRequest[] = r.pull_requests;
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (!r.enabled) note(ctx, paint.yellow('•') + (r.paused_by ? ` previews are paused${PAUSED[r.paused_by] ?? ''}` : ' previews are not turned on for this app'));
+    else if (!all.length) note(ctx, 'no pull request has a preview, or waits for one');
+    if (!all.length) return;
+    render(all, ctx.output, PULL_COLS);
+    if (r.total > all.length) note(ctx, paint.dim(`the first ${all.length} of ${r.total}`));
+    // Many wait for the same: said once.
+    const why = new Map<string, string[]>();
+    for (const p of all) {
+      const said = p.waits?.message ?? p.preview?.deployment?.error?.message;
+      if (said) why.set(said, [...(why.get(said) ?? []), `#${p.number}`]);
+    }
+    for (const [said, of] of why) note(ctx, `${paint.yellow('•')} ${of.join(', ')}: ${termLines(said)}`);
+  }),
+});
+const previewDeploy = defineCommand({
+  meta: { name: 'deploy', description: 'Deploy the newest commit of an open pull request, also when its preview was deleted.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, number: { type: 'positional', required: true, description: 'The number of the pull request, e.g. 7' } },
+  run: handler(async (ctx, args) => {
+    const n = /^#?([1-9]\d{0,8})$/.exec(args.number)?.[1];
+    if (!n) throw new CliError('NUMBER is the number of a pull request, like 7');
+    const r = await ctx.client.post(`/v1/apps/${args.id}/previews/${n}/deploy`, {}).catch(orNoPreviews);
+    note(ctx, paint.green('✓') + ` #${n} is in line to be deployed`);
+    note(ctx, paint.dim(`  how it goes: pt app preview ls ${args.id}`));
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const preview = defineCommand({
+  meta: { name: 'preview', description: 'See the previews of the app\'s pull requests, and deploy one.' },
+  subCommands: { ls: previewList, list: previewList, deploy: previewDeploy },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -578,7 +831,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, rm, delete: rm,
+    domain, traces, trace, alert, preview, rm, delete: rm,
   },
 });
 

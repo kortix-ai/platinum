@@ -81,11 +81,14 @@ func volShareSupported() bool {
 	return err == nil
 }
 
-// guestCaps is agent_info's caps: vol1.nodefs only where FUSE works.
+// guestCaps is agent_info's caps: vol1.nodefs only where FUSE works, vol1.await only where the image's launcher waits.
 func guestCaps() []string {
-	caps := []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.refreeze", "vol1.roview", "vol1.stage", "clock_set", "cpu_online", scrubCap, "run_env", reseedCap, restoreInitCap}
+	caps := []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.refreeze", "vol1.roview", "vol1.stage", swapCap, "clock_set", "cpu_online", scrubCap, "run_env", reseedCap, restoreInitCap}
 	if volShareSupported() {
 		caps = append(caps, volShareCap)
+	}
+	if launcherAwaitsVolumes() {
+		caps = append(caps, volAwaitCap)
 	}
 	return caps
 }

@@ -65,7 +65,7 @@ import { noteCreateRequest } from '../createStorm';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { bucketKey, claimMayFind, claimPooledSandbox, claimSlot, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
-import { APP_VM_KEY } from '../apps/charges';
+import { APP_PREVIEW_KEY, APP_VM_KEY } from '../apps/charges';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -185,6 +185,7 @@ import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening, setResumeOpeningReader } from '../sandboxStartOpening';
 import { hotResumeFastEnabled, resumeViaStartEnabled } from '../config';
 import { filesReadGzipEnabled } from '../config';
+import { snapshotWarmCaptureEnabled } from '../config';
 import { acceptsGzip } from '../fileReadGzip';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
@@ -243,7 +244,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
 import { CPU_MAX_WITHOUT_GPU, GPU_TEMPLATE_UNAVAILABLE, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
-import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
+import { GPU_TYPE_RE, gpuTypeOf, hostServesGpuType } from '../gpuModels';
 import { GPU_TEMPLATE_NAME } from '../gpuTemplate';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
@@ -541,8 +542,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  // gpuModel is what billing prices the GPUs by, a PCI id.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, gpuModel: _gpuModel, ...s } = row as T & {
+  // gpu_model is the model it was last placed on, by the name a create asks for
+  // it with; gpuType is only what the create asked for.
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, gpuModel, ...s } = row as T & {
     envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
     gpuModel?: string | null;
   };
@@ -562,7 +564,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, gpu_model: gpuModel ? gpuTypeOf(gpuModel) : null, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -824,10 +826,10 @@ const GPU_RAM_MAX_MB = 262144;
 // outside its country; residentialExitKey is the session an exit race gave it (and
 // residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
 // browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
-// is handed out (billingHold.ts): a caller's would buy unbilled compute. APP_VM_KEY is the app a
-// sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill.
+// is handed out (billingHold.ts): a caller's would buy unbilled compute. APP_VM_KEY and APP_PREVIEW_KEY are the
+// app a sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, [APP_PREVIEW_KEY]: _appPr, ...rest } = m;
   return rest;
 }
 
@@ -2938,7 +2940,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'restoreFailedSince', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'autoRestoredAt', 'gpuLimitEndedFor', 'restoreFailedHosts', 'restoreFailedSince', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
@@ -2947,7 +2949,7 @@ const UNCARRIED_METADATA = new Set([
   // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
   'runner', 'runner_size', 'runner_image',
   // Nor the app's VM: a copy of one is its caller's own sandbox.
-  APP_VM_KEY,
+  APP_VM_KEY, APP_PREVIEW_KEY,
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -3249,8 +3251,11 @@ async function restoreSnapshotAsNewSandbox(
     ...(cloneParent ? { parentId: cloneParent } : {}),
     metadata: { ...meta, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
   });
+  // warmRestore: may the host restore the snapshot's warm image (host-agent warmSnapshotClone)? By the SNAPSHOT's org,
+  // sbx's (an operator's create from another org's snapshot follows that org), as its capture was decided.
+  const warmRestore = snapshotWarmCaptureEnabled(sbx.orgId);
   const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath, ...ramPayload });
+    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath, ...ramPayload, warmRestore });
   // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
   // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
   // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
@@ -5373,8 +5378,11 @@ export async function revokeTokenVerdict(
 }
 
 type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; clientRequest?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner;
-  /** The app this sandbox is made to be a VM of (apps/platform.ts makeVm; no request can set it). */
-  appId?: string };
+  /** What says that this sandbox is a VM of an app (apps/charges.ts chargedTo; no request can set it). */
+  appMarks?: Record<string, string | number>;
+  /** The id of the audit row that says there was no room for this sandbox: whoever asks again until there is gives the
+   *  same one each time, and it is written once (apps/platform.ts; no request can set it). */
+  noRoomAuditId?: string };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -7950,10 +7958,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // ssh_keys are not stored here: the injection after boot takes them from
       // the request, and nothing reads them back from the row. Kept here they
       // also escaped the 16 KiB metadata cap, which ran before this merge.
-      const appId = c.get('appId');
       const sbxMetadata = {
         ...body.metadata,
-        ...(appId ? { [APP_VM_KEY]: appId } : {}),
+        ...c.get('appMarks'),
         // Persisted so the policy can be REPLAYED byte-identically on every
         // later transition that hands the sandbox a fresh TAP (start, resume,
         // unarchive, host migration). Without this a stop→start silently
@@ -11111,6 +11118,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       sandbox_id: id,
       state: sbx.state,
       cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb, gpus: sbx.gpus,
+      gpu_model: sbx.gpuModel ? gpuTypeOf(sbx.gpuModel) : null,
       created_at: sbx.createdAt,
       uptime_seconds: uptimeSeconds,
       uptime_hours: +(uptimeSeconds / 3600).toFixed(3),
@@ -11479,6 +11487,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           vsockCid: cid,
           internalIp: null,
           state: 'restoring',
+          lifecycleClaimedAt: sqlExpr`NOW()`,
           errorMessage: null,
           // The last restore's failed hosts and retry window are not this one's (reconcileRestoringFailures).
           metadata: sqlExpr`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`,
@@ -13325,7 +13334,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (diskCopyRam: prod us-east 2026-12-24, images of a 1 GiB ask under a 16 GiB burst would be captured at
     // 16384 MiB for creates that boot at 1024). Read only for a burst RAM sandbox, and only with the flag on: every
     // other snapshot command is what it was.
-    const copyRamMb = cfgBool(K.SNAPSHOT_WARM_CAPTURE) && sbx.hostId
+    // Decided once, here, by the snapshot's org (the sandbox's; never an operator's own): its override, else the flag.
+    // The command carries the answer either way (warmCapture), so an agent that has the field captures exactly the
+    // snapshots of orgs with it on, whatever the flag says; an older agent ignores it and follows the flag.
+    // copyRamMb also while the flag is on: an agent that predates warmCapture captures by the flag alone, and must
+    // still capture at the copies' RAM.
+    const warmCapture = snapshotWarmCaptureEnabled(sbx.orgId);
+    const copyRamMb = (warmCapture || cfgBool(K.SNAPSHOT_WARM_CAPTURE)) && sbx.hostId
       ? (await diskCopyRam(sbx, sbx.hostId)).payload.ramMb : undefined;
 
     const snapId = `snap_${ulid()}`;
@@ -13372,6 +13387,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // (hosts.ts), which also inserts the row, can tell the two apart.
             snapshotKind: 'user',
             durable: capturedDurable ? true : undefined,
+            warmCapture,
             copyRamMb,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
@@ -13995,8 +14011,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...copiedLifecycle(sbx),
       metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
     });
+    // A fork's own snapshot is never warm-captured (its sandbox.snapshot is not a user one): its copy says no, so no
+    // agent looks for an image, whatever the flag.
     const forkPayload = (cid: number) => ({ sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload });
+      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload, warmRestore: false });
     try {
       // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined).
       // The pool re-check is still the first thing it does, under the spawn lock.
@@ -16202,10 +16220,12 @@ async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any,
   // An org at its own pool cap is the limit working, not a platform fault: a
   // denial the admin Capacity page counts, never a page.
   const denied = action.endsWith('.pool_exceeded');
+  const once: string | undefined = action === 'sandbox.create.no_capacity' ? c.get('noRoomAuditId') : undefined;
   await writeAudit(c, action, {
+    id: once,
     resourceType: 'sandbox', resourceId,
     status: failed ? 'error' : denied ? 'denied' : 'ok',
     metadata,
-    sync: !BUFFERED_ACTIONS.has(action),
+    sync: !!once || !BUFFERED_ACTIONS.has(action),
   });
 }

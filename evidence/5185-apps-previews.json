@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-previews",
+  "pr": 5185,
+  "commit": "2df3441c0b3d80e5f481b5d3b6a3a0ba2bc6637a",
+  "claim": "A pull request of a repository whose app has previews on gets 1 app of its own with its newest commit, and 0 are left once it is closed.",
+  "metrics": [
+    {
+      "name": "previews that a pull request has once it is opened",
+      "unit": "apps",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on this commit and on its parent (metric previews_made)"
+    },
+    {
+      "name": "previews that a pull request has once it is closed",
+      "unit": "apps",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on this commit (metric previews_left)"
+    },
+    {
+      "name": "one round of the leader's loop with 20,000 pull requests in the table and none of them due, median",
+      "unit": "ms",
+      "after": 12.5,
+      "n": 10,
+      "where": "local",
+      "source": "10 calls of pass() (previewPass.ts) timed in a bun test process, against Postgres 16 with 20,000 rows in app_pull_requests (12.6 MB): 12.0 to 14.1 ms"
+    },
+    {
+      "name": "one round of the leader's loop with 40,000 deploys in line that all have to wait, median",
+      "unit": "ms",
+      "after": 251,
+      "n": 10,
+      "where": "local",
+      "source": "10 calls of pass() (previewPass.ts) timed in a bun test process, against Postgres 16 with 20,000 rows in app_pull_requests that name two apps each: 235 to 352 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of the parent commit: a pull request was opened, and no preview was there"
+    },
+    {
+      "id": "apps/api/src/apps/previewPass.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewPass.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with one rule of the change broken at a time, 47 runs of this file or of previewDelete.int.test.ts and previewRelease.int.test.ts: 1 or more tests fail in each"
+    },
+    {
+      "id": "apps/api/src/apps/previewLife.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewLife.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2df3441c0b3d80e5f481b5d3b6a3a0ba2bc6637a",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 50.0 s against a local control plane on Postgres with no real host, with GitHub stood in for: a pull request was opened and had 1 preview, with the variables chosen for previews and none of the app's own; its next commit was deployed to the same preview; it was closed, and the preview was gone and answered 404.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, run 20261227T110733-57b7f2"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "github.com itself",
+      "why": "no test target has a GitHub App installed"
+    },
+    {
+      "what": "a preview that a real host builds and serves",
+      "why": "nothing turns previews on yet; previewLife.int.test.ts shows it with a stand-in for the host, and a run on a real one comes before the switch"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration, and no app can have previews yet."
+}
