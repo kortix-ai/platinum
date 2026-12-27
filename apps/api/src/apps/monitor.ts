@@ -30,14 +30,20 @@ import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { AppVolumeRefusal } from './volumes';
 import type { AppMetricPoint } from './schema';
 import { sleepMinutesOf } from './sleep';
-import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
+import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
 import { appRouteChanged } from '../previewRouteCache';
 
 export const HEALTH = {
   everyMs: 10_000,
-  /** Checks at once. */
-  width: 8,
+  /** Apps looked at at once: nearly all of that is waiting for an answer, up to 11 s for one that hangs. */
+  asks: 256,
+  /** Of those, how many are at work in the database at once. */
+  width: 16,
+  /** From one app to the next in a pass: 125 a second and no more, whatever they answer, so 5,000 take 40 s. */
+  apartMs: 8,
+  /** How long an app's state waits to be written along with others'. */
+  stateMs: 250,
   unhealthyMs: 60_000,
   firstBackoffMs: 120_000,
   maxBackoffMs: 30 * 60_000,
@@ -129,28 +135,38 @@ export const NOTHING_ANSWERS = 'neither the app nor its VM answered';
 /** The app was not asked, so a bad answer from before does not go on. One waiting for a cold restart keeps it: visitors go by it (well). */
 const notAsked = (v: Vm) => (v.restart === 'cold' ? {} : { unhealthySince: null });
 
-/** Looks at VMs under way, over all apps: each is a probe and a few queries. */
-let looking = 0;
+/** Looks under way that are at work, over all apps. */
+let working = 0;
 const waiting: (() => void)[] = [];
+const take = async (): Promise<void> => { if (working >= HEALTH.width) await new Promise<void>((go) => { waiting.push(go); }); else working++; };
+const give = (): void => { const next = waiting.shift(); if (next) next(); else working--; };
 async function inTurn<T>(work: () => Promise<T>): Promise<T> {
-  if (looking >= HEALTH.width) await new Promise<void>((go) => { waiting.push(go); });
-  else looking++;
-  try { return await work(); }
-  finally { const next = waiting.shift(); if (next) next(); else looking--; }
+  await take();
+  try { return await work(); } finally { give(); }
+}
+/** Within a turn: another look has it while this one waits for an answer. */
+async function meanwhile<T>(ask: () => Promise<T>): Promise<T> {
+  give();
+  try { return await ask(); } finally { await take(); }
 }
 
 /** One look at one app: each VM that serves it, and whether it has as many as it should. */
 export async function checkApp(app: AppRow, clock = () => new Date()): Promise<void> {
-  const d = await liveRelease(app);
-  if (!d) return;
-  let { rows, sampledAt } = await vmsAndSample(app.id);
-  // What a control plane from before app_vms did to it.
-  if (!agree(rows, app)) rows = await withVms(app.id, vmsOf) ?? [];
-  if (await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
+  const read = await inTurn(async () => {
+    const d = await liveRelease(app);
+    if (!d) return null;
+    let { rows, sampledAt } = await vmsAndSample(app.id);
+    // What a control plane from before app_vms did to it.
+    if (!agree(rows, app)) rows = await withVms(app.id, vmsOf) ?? [];
+    if (await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
+    return { d, rows, sampledAt };
+  });
+  if (!read) return;
+  const { d, rows, sampledAt } = read;
   // Only the live release's: a row another left behind says nothing about the app (apps/worker.ts tend deletes it).
   const vms = serving(rows).filter((v) => v.deploymentId === d.id);
   await Promise.all(vms.map((v) => inTurn(() => checkVm(app, d, v, rows, clock))));
-  if (!app.stoppedAt) await sample(app, vms, clock(), sampledAt);
+  if (!app.stoppedAt) await inTurn(() => sample(app, vms, clock(), sampledAt));
 }
 
 /** One look at one VM that serves. */
@@ -177,9 +193,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     const cfg = releaseConfig(d, app);
     // It runs, so what was asked is done but for the answer. One still waiting for its turn is an app like any other meanwhile.
     const restart = rt.restart === 'start' ? 'check' : rt.restart;
-    const answer = await on.probe(id, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
+    const answer = await meanwhile(() => on.probe(id, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) }));
     const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
-    const silent = answer.kind === 'no_answer' && (answer.asked === false || !await on.vmAnswers(id)), now = clock();
+    const silent = answer.kind === 'no_answer' && (answer.asked === false || !await meanwhile(() => on.vmAnswers(id))), now = clock();
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!ok && (await on.vmState(id)).state !== 'running') return;
     if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
@@ -459,7 +475,7 @@ async function due(): Promise<AppRow[]> {
       AND (s.id = ${apps.currentSandboxId} OR s.id IN (SELECT v.sandbox_id FROM app_vms v WHERE v.app_id = ${apps.id}))))`,
     sql`EXISTS (SELECT 1 FROM ${appDeployments} d WHERE d.id = ${apps.currentDeploymentId}
       AND (d.site_id IS NULL OR EXISTS (SELECT 1 FROM app_vms v WHERE v.app_id = ${apps.id}) OR EXISTS (SELECT 1 FROM app_runtime r WHERE r.app_id = ${apps.id} AND r.per_vm)))`,
-  ));
+  )).orderBy(apps.id); // the same in every pass, so that no app waits for two of them
 }
 
 let passing = false, passedAt: Date | null = null;
@@ -473,12 +489,23 @@ export async function monitorPass(at?: Date): Promise<void> {
   try {
     // An organization whose grant was taken back can no longer see its apps: nothing brings their VMs back.
     const rows = (await due()).filter((a) => appsEnabled(a.orgId));
-    await Promise.all(Array.from({ length: Math.min(HEALTH.width, rows.length) }, async () => {
+    const looked: string[] = [];
+    let next = 0, over = false;
+    const looks = Promise.all(Array.from({ length: Math.min(HEALTH.asks, rows.length) }, async () => {
       for (let a = rows.shift(); a; a = rows.shift()) {
-        try { await checkApp(a, clock); await refreshAppState(a.id); }
+        const now = performance.now();
+        next = Math.max(next + HEALTH.apartMs, now);
+        if (next > now) await Bun.sleep(next - now);
+        try { await checkApp(a, clock); looked.push(a.id); }
         catch (e: any) { console.warn(`[apps] health of ${a.id}: ${e?.message ?? e}`); }
       }
-    }));
+    })).then(() => { over = true; });
+    // Their states meanwhile, for all those looked at since the last time together.
+    while (!over || looked.length) {
+      if (!over) await Promise.race([looks, Bun.sleep(HEALTH.stateMs)]);
+      const ids = looked.splice(0, 200);
+      if (ids.length) await inTurn(() => refreshAppStates(ids)).catch((e) => console.warn(`[apps] state of ${ids.length} apps: ${e?.message ?? e}`));
+    }
     passedAt = clock();
   } finally { passing = false; }
 }
