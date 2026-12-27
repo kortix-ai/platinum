@@ -7,7 +7,7 @@
 // a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
 // To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
-import { logSummary, MockReply, requestCounts, savedLogs, type Observed } from './devtools-observe';
+import { down, logSummary, MockReply, requestCounts, STEP, savedLogs, type Observed } from './devtools-observe';
 import { mockTraces } from './devtools-traces';
 
 export { MockReply };
@@ -333,15 +333,19 @@ function runtimeLog(a: MockApp, now: number): string {
   return lines.join('\n');
 }
 
-function metrics(a: MockApp, range: string, now: number) {
-  const span = range === '24h' ? DAY : HOUR, step = span / 60, end = Math.floor(now / step) * step, points = [];
-  for (let k = 60; k >= 0; k--) {
-    const t = end - k * step;
-    if (t < a.booted || a.stopped) continue;
+function metrics(a: MockApp, q: URLSearchParams, now: number) {
+  const range = q.get('range') || '1h', o = observed(a, now), [span, step] = STEP[range], vms = o.vms.filter((v) => !q.get('vm') || v.id === q.get('vm')), points = [];
+  if (a.saved === 'down' && range !== '1h' && range !== '24h') return down();
+  const limit = a.ramMb * (q.get('vm') ? 1 : a.vms ?? 1), disk = (a.diskGb ?? 10) * 1024;
+  for (let t = Math.ceil((now - span) / step) * step; t <= now; t += step) {
+    if (t > (o.asleepSince ?? now) || !vms.some((v) => t >= v.from && t < (v.to ?? Infinity))) continue;
     const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
-    points.push({ t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(a.ramMb * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)) });
+    points.push({
+      t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(limit * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)), mem_limit_mb: limit,
+      disk_used_mb: Math.round(disk * (0.34 + 0.0004 * ((t - (now - span)) / HOUR))), disk_limit_mb: disk,
+    });
   }
-  return { points, mem_limit_mb: a.ramMb };
+  return { points, mem_limit_mb: limit, step_s: step / S };
 }
 
 /* ── git connections ──────────────────────────────────────────────────────── */
@@ -441,7 +445,7 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
     const live = liveOf(a, now);
     return { ...base, deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
   }
-  if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
+  if (m[2] === 'metrics') return metrics(a, url.searchParams, now);
   if (m[2] === 'logs') {
     if (base.state === 'sleeping') return new MockReply(409, { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' });
     return base.currentSandboxId ? { logs: runtimeLog(a, now), exit_code: 0 } : refuse(409, 'no_live_vm', 'app has no live VM');
