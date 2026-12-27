@@ -695,6 +695,21 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TR
   bash /opt/platinum/infra/cp-tree.sh restore || echo "✗ deploy: the proven tree could not be put back (see above)"
   exit 1
 fi
+
+# The telemetry process, only where a store is configured to write to (PT_TELEMETRY_WRITE_URL; node.env wins, as in the
+# unit). After the swap, so it runs the release that serves. The control plane never waits for it: a restart that fails
+# is said, the unit goes on trying, and the deploy is done. Where the store was removed, the process goes too.
+if { cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null || true; } | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
+  echo "▶ restarting the telemetry process"
+  { install -m 0644 /opt/platinum/infra/systemd/platinum-telemetry.service /etc/systemd/system/platinum-telemetry.service \
+      && systemctl daemon-reload && systemctl enable --quiet platinum-telemetry.service \
+      && timeout 60 systemctl restart platinum-telemetry.service; } \
+    || echo "WARNING: the telemetry process did not restart; apps are not affected, their saved logs and charts fall behind"
+elif [ -e /etc/systemd/system/platinum-telemetry.service ]; then
+  echo "▶ no telemetry store any more: removing the telemetry process"
+  { timeout 60 systemctl disable --now platinum-telemetry.service && rm -f /etc/systemd/system/platinum-telemetry.service && systemctl daemon-reload; } \
+    || echo "WARNING: the telemetry process could not be removed"
+fi
 EOF
 T_SWAP=$(since "$t")
 ok "deployed $VERSION to $CP_HOST in $(since "$node_t0")s (render ${T_RENDER}s, stage ${T_STAGE}s, install ${T_INSTALL}s,${T_WAIT:+ waited for subscribers ${T_WAIT}s,} migrate ${T_MIGRATE}s, swap ${T_SWAP}s)"

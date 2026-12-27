@@ -1,10 +1,14 @@
-"""The telemetry store: where an installation has one, this control plane may read it; where it has none, nothing is on.
+"""The telemetry store: where an installation has one, this control plane may read it and the process beside it keeps it
+current; where it has none, nothing is on.
 
-Both read GET /internal/admin/runtime's `telemetry` (apps/api/src/telemetry/store.ts telemetryStatus) with the
+All read GET /internal/admin/runtime's `telemetry` (apps/api/src/telemetry/store.ts telemetryStatus) with the
 operator key. `ready` is the process's own proof, at most 20 minutes old, made against the live store with its read
 login: an org sees its own rows in every table and no other org's, a query that names no org is refused, and a
 query's own SQL cannot name another. So a store whose row policy was dropped fails here.
 """
+import time
+from datetime import datetime, timezone
+
 from checks_agents import _operator_key
 from core import Fail, Skip, check
 
@@ -49,3 +53,43 @@ def telemetry_off_without_store(ctx):
     if t != {"on": False}:
         raise Fail(f"telemetry is off but says more than that: {t}")
     return "no store configured; telemetry is off"
+
+
+def _age_s(at):
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(str(at).replace("Z", "+00:00"))).total_seconds()
+
+
+@check("telemetry.process_current", "apps", kind="correctness", cost="light")
+def telemetry_process_current(ctx):
+    """The telemetry process answers, takes rows, and has every signal in the store up to the last five minutes."""
+    t = _telemetry(ctx)
+    if not t["on"]:
+        raise Skip("no telemetry store is configured on this target (PT_TELEMETRY_READ_URL)")
+    if "process" not in t:
+        raise Skip("this API is from before the telemetry process")
+    if t["process"] is None:
+        raise Skip("this target reads a telemetry store and writes to none (PT_TELEMETRY_WRITE_URL)")
+    # One that has just started tells how far it is within 20 s, and the control plane asks every 15.
+    until = time.time() + 45
+    while True:
+        p, wrong = t["process"], []
+        if p.get("reachable") is not True:
+            wrong.append(f"it does not answer (last at {p.get('as_of')})")
+        else:
+            if p.get("accepting") is not True:
+                wrong.append("it takes no rows")
+            behind = {k: at for k, at in (p.get("stored_until") or {}).items() if not at or _age_s(at) > 300}
+            if behind or not p.get("stored_until"):
+                errors = {k: v.get("error") for k, v in (p.get("lanes") or {}).items() if v.get("error")}
+                wrong.append(f"stored only up to {behind or 'nobody knows when'}; {errors or 'no error said'}")
+        if not wrong:
+            break
+        if time.time() > until:
+            raise Fail("the telemetry process: " + "; ".join(wrong))
+        time.sleep(3)
+        t = _telemetry(ctx)
+    lag = max(_age_s(at) for at in p["stored_until"].values())
+    ctx.metric("stored_lag_s", round(lag, 1))
+    ctx.metric("waiting_bytes", sum(v["bytes"] for v in p["lanes"].values()) + p["waiting_bytes"])
+    ctx.metric("lost_at", {k: at for k, at in p["lost_at"].items() if at})
+    return f"every signal is stored up to {lag:.0f} s ago"

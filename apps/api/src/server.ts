@@ -180,6 +180,7 @@ import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startTelemetrySelfTest } from './telemetry/store';
+import { startTelemetryClient, stopTelemetryClient } from './telemetry/client';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
 import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
@@ -3966,6 +3967,8 @@ startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Mat
 // The telemetry store proves that it keeps orgs apart, now and every 10 minutes, or nobody reads it
 // (telemetry/store.ts). Every process, for its own reads. Nothing without a store.
 startTelemetrySelfTest();
+// ... and what it is given to store goes to the process beside it (telemetry/client.ts). Nothing without a store.
+startTelemetryClient();
 // The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
@@ -4967,6 +4970,9 @@ async function gracefulShutdown(signal: string) {
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
   try { await flushRequestCounts(); } catch {}
+  // Then nothing offers telemetry any more. What waits goes to the process beside this one, or is marked as lost: 3 s at
+  // most, and nothing without a store.
+  await stopTelemetryClient(3_000);
   // Shadow delivery drains after native settlement, never before: an abandoned
   // export lease is reclaimed by the next worker, but unsettled usage is money.
   try { await drainUsageExport(5_000); } catch {}
