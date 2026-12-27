@@ -16,6 +16,9 @@
 // It applies to EVERY org and every role, internal orgs and platform admins
 // included — an operator's own org can take the fleet down as easily as anyone.
 //
+// GPUs have only the configured limit (maxTotalGpus); the share does not apply to them.
+// Like the other three it is counted per region.
+//
 // The supply is this region's (sandboxes, hosts and the pool count are regional,
 // db/ownership.ts), read from the hosts table and cached for 30 s.
 
@@ -107,6 +110,7 @@ export function effectiveOrgPool(orgId: string, supply: Supply | null): PoolLimi
     maxTotalCpu: min(configured.maxTotalCpu, ceiling.cpu),
     maxTotalRamMb: min(configured.maxTotalRamMb, ceiling.ramMb),
     maxTotalDiskGb: min(configured.maxTotalDiskGb, ceiling.diskGb),
+    maxTotalGpus: configured.maxTotalGpus, // no share ceiling: a region has few, a share would undercut the plan
     configured, ceiling,
   };
 }
