@@ -69,18 +69,3 @@ dbTest('a control plane that dies as the VM is made leaves one VM: the create is
   expect([d.status, await startedWith(d.sandbox_id), (await vmsEver(a.id)).length]).toEqual(['live', ptAppCmd(CMD), 2]);
   await remove(a.id);
 });
-
-dbTest('the API does not take one yet, and says so: on create, edit and deploy', async () => {
-  const a = await rig.create('web:sc-api', 'api');
-  await rig.ended(a.d);
-  const made = async () => (await pg`SELECT id FROM apps WHERE org_id = ${rig.org}`).length, had = await made();
-  const slug = rig.slug();
-  for (const [method, path, body] of [['POST', '/', { slug, port: 8080 }], ['PATCH', `/${a.id}`, { health_path: '/up' }], ['POST', `/${a.id}/deploy`, {}]] as const) {
-    const r = await rig.call(method, path, { ...body, start_cmd: CMD });
-    expect([method, path, r.status, JSON.stringify(r.body)]).toEqual([method, path, 400, expect.stringContaining('start_cmd: not available yet')]);
-  }
-  expect([await made(), (await rig.app(a.id)).health_path, (await pg`SELECT id FROM app_deployments WHERE app_id = ${a.id}`).length]).toEqual([had, '/', 1]);
-  // Without one is how every app starts now.
-  expect((await rig.call('PATCH', `/${a.id}`, { start_cmd: null })).body.redeploy_queued).toBe(false);
-  await remove(a.id);
-});
