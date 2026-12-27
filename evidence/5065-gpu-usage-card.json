@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-usage-card",
   "pr": 5065,
-  "commit": "01927ca996a77e38bf4ad937c7e53547683dcec8",
+  "commit": "39b5ad6b10b5a9e8c8fe62295873c22e9c6c5b0c",
   "claim": "Billing names what GPUs cost and which sandboxes used them: 3 of 3 GPU sandboxes carry model and hours, where the table named 0.",
   "metrics": [
     {
@@ -48,13 +48,13 @@
       "command": "cd apps/web && bun test ./test/gpu-usage.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit there is no card; on the version before this one 4 of 11 fail: 200 CPU-only sandboxes of a longer list read as 0 h, and 16 blocks push their count off a 375 px screen"
+      "without_change": "on the parent commit there is no card; without the review fixes 5 of 12 fail, among them: hovering a day that could not be counted reads 0 GPU-hours, 200 CPU-only sandboxes of a longer list read as 0 h, and 16 blocks push their count off a 375 px screen"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "01927ca996a77e38bf4ad937c7e53547683dcec8",
+      "commit": "39b5ad6b10b5a9e8c8fe62295873c22e9c6c5b0c",
       "result": "pass",
       "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
