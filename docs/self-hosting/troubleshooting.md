@@ -80,7 +80,7 @@ Fix the reason it names, then run `sudo systemctl restart platinum-host-agent`.
 |---|---|
 | The host never appears | From the host, run `curl -sv https://api.example.com/health`. |
 | `hb_age_s` keeps growing | The host cannot reach the API. Check `CONTROL_PLANE_URL` in `/etc/platinum/host.env`. |
-| `ready`, but no sandbox is placed on it | The control plane cannot reach `:18048`. The control plane logs `[host-health] CP->…:18048 probe failed`. Check that `PT_PRIVATE_IP` or `PT_CP_ADVERTISE_IP` is the address the control plane connects from, then install the host again. |
+| `ready`, but no sandbox is placed on it | The control plane cannot reach `:18048`. The control plane logs `[host-health] CP->…:18048 probe failed`. Check that `PT_PRIVATE_IP` or `PT_CP_ADVERTISE_IP` is the address the control plane connects from. Check that the address after `CP->` is one the control plane can reach; if not, add the right one as the fifth argument of the install command. Then install the host again. |
 | `s3: DEGRADED` or `s3: disabled` | See [Check a host](object-storage.md#check-a-host). |
 
 A sandbox stuck in `provisioning` usually means that no host is `ready`.

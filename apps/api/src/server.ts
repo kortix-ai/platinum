@@ -592,8 +592,9 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
     // pt-volfs (the volume helper) and pt-ka (the guest RX keepalive that
     // template builds bake in). Optional so a CP whose dist/ predates them
-    // still serves an installer; a host without pt-volfs takes no volumes.
-    for (const extra of ['pt-volfs', 'pt-ka']) {
+    // still serves an installer; a host without pt-volfs takes no volumes, and
+    // one without pt-sharedfs (the Drive client) takes no Drives.
+    for (const extra of ['pt-volfs', 'pt-ka', 'pt-sharedfs']) {
       const src = p.join(distDir, extra);
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, p.join(binStage, extra));
@@ -661,6 +662,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./bin/host-agent            statically-linked, linux/amd64
 //   ./bin/invm-agent            statically-linked, linux/amd64
 //   ./bin/pt-volfs, ./bin/pt-ka  volume helper + guest keepalive (when the CP has them)
+//   ./bin/pt-sharedfs           the Drive client (when the CP has it)
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
@@ -1043,16 +1045,31 @@ INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 # auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
 # over a tailnet or private network. Used instead of auto-detect for
 # registration, the :18048 cert SAN, and host.env (PUBLIC_IP + PT_INTERNAL_IP,
-# which the CP prefers for :18048). Unset = auto-detect, unchanged.
+# which the CP prefers for :18048). Unset = auto-detect (below).
 PT_HOST_IP="\${5:-\${PT_HOST_IP:-}}"
 if [ -n "\$PT_HOST_IP" ] && ! [[ "\$PT_HOST_IP" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$ ]]; then
   echo "[install] HOST_IP / PT_HOST_IP must be an IPv4 address (got: \$PT_HOST_IP)"; exit 4
+fi
+# A CP on a private address can only be let through this host's firewall from that
+# address, so it reaches the host on the private network too: use the address this
+# host has on the route to it. The public egress IP would register a host that is
+# ready and never gets a sandbox.
+PT_HOST_IP_FROM="explicit; public-IP auto-detect off"
+is_private_ipv4() {
+  [[ "\$1" =~ ^(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01])|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\\. ]]
+}
+if [ -z "\$PT_HOST_IP" ] && [ -z "\${PT_INTERNAL_IP:-}" ] && is_private_ipv4 '${vsockEnabled ? cpIp : ''}'; then
+  PT_ROUTE_IP="\$(ip -4 -o route get '${vsockEnabled ? cpIp : ''}' 2>/dev/null | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p')"
+  if is_private_ipv4 "\$PT_ROUTE_IP"; then
+    PT_HOST_IP="\$PT_ROUTE_IP"
+    PT_HOST_IP_FROM="this host's address on the control plane's private network; a fifth argument overrides it"
+  fi
 fi
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
-[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
+[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (\$PT_HOST_IP_FROM)"
 [ "\$PT_GPU_PREP" != 1 ] || echo "[install]   GPU prep = on (GPUs bound to vfio-pci at the reboot)"
 
 # Pre-flight
@@ -1259,6 +1276,15 @@ if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
 else
   echo "[install] WARNING: bundle has no pt-volfs; this host will not take sandboxes with volumes"
 fi
+# pt-sharedfs: the Drive client. Renamed into place, never written over: on a
+# re-install the running agent hashes this file to move its clients to a new one.
+if [ -s "$INSTALL_DIR/bin/pt-sharedfs" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-sharedfs" /usr/local/bin/.pt-sharedfs.new
+  mv -f /usr/local/bin/.pt-sharedfs.new /usr/local/bin/pt-sharedfs
+  echo "[install] pt-sharedfs installed at /usr/local/bin/pt-sharedfs"
+else
+  echo "[install] WARNING: bundle has no pt-sharedfs; this host will not serve Drives"
+fi
 
 cd "$INSTALL_DIR"
 
@@ -1452,6 +1478,9 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
+  // Where this host's Drive clients reach the metadata service (host:7600, a
+  // comma list). Unset, the host reports no Drive support and gets none.
+  ['PT_SHAREDFS_METAD', process.env.PT_SHAREDFS_METAD?.trim()],
   // Observability, forwarded from the CP so a whole fleet inherits one config
   // (host-install.sh does the same). Without PT_SENTRY_ENV every prod host
   // reported errors as env=dev until 2026-09-16, because only the manual
