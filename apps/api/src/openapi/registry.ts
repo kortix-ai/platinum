@@ -56,6 +56,38 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  AppAlert: {
+    type: 'object',
+    properties: {
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      on: { type: 'boolean' },
+      is_default: { type: 'boolean', description: 'Nothing about it was changed, or it was changed back.' },
+      threshold: { type: ['number', 'null'], description: 'The limit, in `unit`; null for a kind that measures no number.' },
+      unit: { type: ['string', 'null'] },
+      for_minutes: { type: ['integer', 'null'], description: 'How long it lasts before it is told of; null for a kind that is a moment.' },
+      email: { type: 'boolean', description: 'Told to the organization\'s owners and admins by mail.' },
+      webhook: { type: 'boolean', description: 'Told to the organization\'s webhooks.' },
+      state: { type: 'string', enum: ['ok', 'firing', 'off', 'no_data'], description: '`no_data`: nothing has been measured yet to judge by.' },
+      since: { type: ['string', 'null'], format: 'date-time', description: 'Since when it is in that state, where that is known.' },
+      value: { type: ['number', 'null'], description: 'What was measured when it fired.' },
+    },
+    required: ['kind', 'on', 'is_default', 'threshold', 'unit', 'for_minutes', 'email', 'webhook', 'state', 'since', 'value'],
+  },
+  AppAlertEvent: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      ref: { type: ['string', 'null'], description: 'For `deploy_failed`, the deployment that failed.' },
+      fired_at: { type: 'string', format: 'date-time' },
+      resolved_at: { type: ['string', 'null'], format: 'date-time' },
+      resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
+      value: { type: ['number', 'null'] },
+      limit: { type: ['number', 'null'] },
+      detail: { type: ['string', 'null'] },
+    },
+    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail'],
+  },
   // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
   RunnerSpec: {
     type: 'object', additionalProperties: false, required: ['size'],
@@ -1048,6 +1080,10 @@ export const COMPONENTS: Record<string, JSON> = {
           required: ['id', 'metadata', 'profile_id'],
         }, { type: 'null' }],
         description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
+      },
+      app: {
+        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'slug'] }, { type: 'null' }],
+        description: 'Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.',
       },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
@@ -2789,6 +2825,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'PUT /v1/apps/{id}/alerts/{kind}': {
+    type: 'object',
+    description: 'Only the fields that are sent change. A field the kind does not have is refused.',
+    properties: {
+      on: { type: 'boolean' },
+      for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
+      email: { type: 'boolean' },
+      webhook: { type: 'boolean' },
+    },
+    additionalProperties: false,
+  },
   'POST /v1/apps/{id}/exec': {
     type: 'object',
     description: 'Runs in one of the app\'s VMs, never in all of them; the answer\'s `vm` says which.',
@@ -3618,6 +3665,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
+    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has no `app_down`.' },
+    events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
+    channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
+      email: { type: 'boolean' }, webhook: { type: 'boolean' },
+    }, required: ['email', 'webhook'] },
+  }, required: ['alerts', 'events', 'channels'] } },
+  'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
+  'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
@@ -4241,7 +4297,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
-    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+    q('include', 'string', false, { description: 'Comma-separated. `app`: each event names the app its sandbox is a VM of (`app`). `browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [

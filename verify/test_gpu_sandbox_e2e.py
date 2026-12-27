@@ -411,7 +411,7 @@ class Script(unittest.TestCase):
             "varies, and the organization pays another": "by what they cost at $0.5 to $2/h", "varies, and only the organization pays": "not charged for it either", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
             "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "another part below nothing": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
             "limit counts nothing": "counts the one GPU", "limit not on create": "one over the limit", "limit not on start": "a start over the limit",
-            "refused start runs": "is still stopped", "limit names cpu": "over the organization's limit of 2", "hosts before the limit": "one over the limit", "hosts before the limit on start": "a start over the limit", "limit counts one": "at its limit of 2", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
+            "refused start runs": "is still stopped", "limit names cpu": "over the organization's limit of 2", "hosts before the limit": "one over the limit", "hosts before the limit on start": "a start over the limit", "limit counts one": "at its limit of 2", "residue": "memory scrub does not work", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
             "stop leaves the vm": "is left after its stop", "delete leaves the vm": "is left after its delete",
             "kill leaks a gpu": "is failed-start", "stop leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",
