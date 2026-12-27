@@ -42,6 +42,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'residentialProvider', // the residential provider a grant came from (residentialGrants.ts)
   'residentialProviderMovedAt',
   'residentialSession',  // which exit of its residential session a sandbox has (residentialGrants.ts)
+  'platinum_app_id',     // the app a sandbox is a VM of (apps/charges.ts)
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any

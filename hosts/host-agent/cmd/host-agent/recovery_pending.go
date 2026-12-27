@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -121,6 +122,13 @@ func pendingIDs() []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+// pendingSnapshot is every held entry by sandbox.
+func pendingSnapshot() map[string]*pendingVM {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	return maps.Clone(pendingVMs)
 }
 
 // pendingCopy returns a value copy of a held entry (nil when absent), so
@@ -692,6 +700,13 @@ func holdBootAgainstStaleReap(id string, until time.Time) (release func()) {
 	sbxBooting[id][tok] = until
 	sbxBootingMu.Unlock()
 	return func() {
+		// Before the hold goes: a stale verdict still on its way was about the
+		// sandbox as it was before this command (applyStaleList).
+		vmsMu.Lock()
+		if v := vms[id]; v != nil {
+			v.commands++
+		}
+		vmsMu.Unlock()
 		sbxBootingMu.Lock()
 		delete(sbxBooting[id], tok)
 		if len(sbxBooting[id]) == 0 {
@@ -727,6 +742,66 @@ func sandboxBooting(id string) bool {
 	return held && !expired
 }
 
+// reportedVM is the VM a heartbeat reports for a sandbox, as it was then: the
+// tracked one with the commands that had ended on it, or the one held for
+// re-adoption. The answer can come after that VM was stopped and another booted,
+// or after a new start was answered with it, and says nothing about either.
+type reportedVM struct {
+	vm       *vmEntry
+	commands uint64
+	pending  *pendingVM
+}
+
+// reportedVMLocked is a sandbox's reportedVM now. Requires vmsMu.
+func reportedVMLocked(id string) reportedVM {
+	if v := vms[id]; v != nil {
+		return reportedVM{vm: v, commands: v.commands}
+	}
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	return reportedVM{pending: pendingVMs[id]}
+}
+
+// staleReapWireVersion (heartbeat staleReapV) tells the control plane that this
+// agent reaps the VM the heartbeat reported and no later one, and syncs a GPU
+// guest first. Only then does it name a stopped sandbox with GPUs as stale
+// (api/hosts.ts staleAmong): an older agent goes by the sandbox id alone.
+const staleReapWireVersion = 1
+
+// stillStale reports whether a stale verdict on what the heartbeat reported
+// still holds: the sandbox has the same VM, and no boot or teardown is on it.
+func stillStale(id string, reported reportedVM) bool {
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	return stillStaleLocked(id, reported)
+}
+
+// stillStaleLocked is stillStale with vmsMu held. A start holds the sandbox
+// before it looks for a VM to answer with, and that look needs vmsMu: one that
+// is not seen here finds no VM once the caller has untracked it. The hold is
+// read first, because its release counts the command before it lets go.
+func stillStaleLocked(id string, reported reportedVM) bool {
+	return !sandboxBooting(id) && reportedVMLocked(id) == reported
+}
+
+// staleReapFence takes the sandbox's lifecycle fence (lockSnapLifecycle) for a
+// reap, so a start that comes meanwhile waits until the VM's TAP, address and
+// volumes are done with. It never waits for the fence itself: whoever has it
+// is working on the sandbox, and the next beat asks again. Except a command
+// past its deadline: it may be wedged with the fence in hand, and killing its
+// VM is what frees it (bootHoldUntil).
+func staleReapFence(id string) (unlock func(), ok bool) {
+	mu := getSnapStagingLock(id)
+	if mu.TryLock() {
+		return mu.Unlock, true
+	}
+	if _, expired := bootHold(id, time.Now()); expired {
+		return func() {}, true
+	}
+	log.Printf("[host-agent] %s: NOT reaping, its lifecycle fence is taken (re-checked next beat)", id)
+	return nil, false
+}
+
 // staleReap is volReapStaleVM; a variable so the stale-list guard can be tested
 // without a VM.
 var staleReap = volReapStaleVM
@@ -741,7 +816,10 @@ var staleReap = volReapStaleVM
 // row stale (a delete accepted mid-start, a failed-start flip) is answered after
 // the boot by the boot's own completion or the queued command, and the control
 // plane names the sandbox again on the next beat, so skipping is a deferral.
-func applyStaleList(ids []string) {
+//
+// reported is what the beat this list answers said of each: one that has
+// changed since waits for the next beat too.
+func applyStaleList(ids []string, reported map[string]reportedVM) {
 	now := time.Now()
 	for _, sid := range ids {
 		switch held, expired := bootHold(sid, now); {
@@ -753,8 +831,12 @@ func applyStaleList(ids []string) {
 			captureErr(errStaleReapWedgedBoot,
 				"stale-reap-wedged-boot", map[string]string{"host": hostID, "sandbox": sid})
 		}
+		if !stillStale(sid, reported[sid]) {
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, it was booted or torn down since this beat was sent (re-checked next beat)", sid)
+			continue
+		}
 		log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-		staleReap(sid)
+		staleReap(sid, reported[sid])
 	}
 }
 

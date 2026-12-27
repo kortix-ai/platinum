@@ -11,15 +11,25 @@ import type { App } from '@/lib/apps';
 import { ObserveLogs, useLogSearch } from './observe-logs';
 import './observe.css';
 
-export function ObservePage({ app, vmLog }: { app: App; vmLog: ReactNode }) {
+/** What is looked for in the log, and when. */
+function useView() {
   const [range, setRange] = useState<Range>('1h');
   const [span, setSpan] = useState<Span | null>(null);
   const [filter, setFilter] = useState<LogFilter>(NO_FILTER);
-  const [inVm, setInVm] = useState(false);
-  const q = useSettled(filter.q);
-  const search = useLogSearch(app.id, { ...filter, q }, range, span);
+  const [live, setLive] = useState(false);
+  return { range, setRange, span, setSpan, filter, setFilter, live, setLive };
+}
 
-  if (inVm) return <><Button className="mb-4" onClick={() => setInVm(false)}><ArrowLeft aria-hidden />Saved logs</Button>{vmLog}</>;
+export function ObservePage({ app, vmLog }: { app: App; vmLog: ReactNode }) {
+  const view = useView(), [inVm, setInVm] = useState(false);
+  // Behind the VM's own log nothing saved is read.
+  return inVm ? <><Button className="mb-4" onClick={() => setInVm(false)}><ArrowLeft aria-hidden />Saved logs</Button>{vmLog}</> : <Saved app={app} view={view} vmLog={vmLog} onVmLog={() => setInVm(true)} />;
+}
+
+function Saved({ app, view: { range, setRange, span, setSpan, filter, setFilter, live, setLive }, vmLog, onVmLog }: { app: App; view: ReturnType<typeof useView>; vmLog: ReactNode; onVmLog: () => void }) {
+  const q = useSettled(filter.q);
+  const search = useLogSearch(app.id, { ...filter, q }, range, span, live && !span);
+
   if (search.problem?.kind === 'off' && !search.page) return vmLog;
   const pick = (r: Range) => { setRange(r); setSpan(null); };
   return (
@@ -28,8 +38,8 @@ export function ObservePage({ app, vmLog }: { app: App; vmLog: ReactNode }) {
         <Segmented name="observe-range" label="Time range" value={span ? '' : range} onChange={(v) => pick(v as Range)} options={Object.keys(RANGES).map((r) => ({ value: r, label: r }))} />
         {span && <span className="ob-chip tabular-nums">{fmtSpan(span, Date.now())}<button type="button" aria-label="Clear the picked time" onClick={() => setSpan(null)}><X size={14} aria-hidden /></button></span>}
       </div>
-      <ObserveLogs app={app} filter={filter} onFilter={setFilter} range={range} span={span} search={search} onRange={pick} onVmLog={() => setInVm(true)}
-        onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); setSpan([l.t - 30_000, l.t + 30_000]); }} />
+      <ObserveLogs app={app} filter={filter} onFilter={setFilter} range={range} span={span} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={pick} onVmLog={onVmLog}
+        onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); setSpan([l.t - 30_000, l.t + 30_000]); setLive(false); }} />
     </div>
   );
 }

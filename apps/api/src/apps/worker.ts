@@ -319,8 +319,8 @@ async function step(c: Claim): Promise<Next> {
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
-    case 'booting': return bringUp(c, app);
-    case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUp(c, app);
+    case 'booting': return bringUpInTurn(c, app);
+    case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUpInTurn(c, app);
     case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
     default: return giveBack(c, app);
   }
@@ -520,12 +520,14 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
+    const refused = (why: string) => end(c, 'failed', { code: 'release_failed', message: `the release command's VM could not start: ${why}`, hint: notStarted });
+    if (late && c.d.errorMessage) return refused(c.d.errorMessage);
     let id: string;
     try { id = await on.createReleaseVm(app, c.d, cfg); }
     catch (e) {
       if (e instanceof VmNotWanted) throw new NotOurs();
-      if (e instanceof NotYet && late) return end(c, 'failed', { code: 'release_failed', message: `the release command's VM could not start: ${e.message}`, hint: notStarted });
-      throw e;
+      if (e instanceof NotYet && late) return refused(e.message);
+      throw within(e, TUNING.bootMaxMs - since(c.d, 'release'));
     }
     await pause('release:created', c.d);
     c.d.releaseSandboxId = id; // written with the VM (platform.ts makeVm)
@@ -629,13 +631,15 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (v.state === 'starting') {
     const late = () => spent() > TUNING.bootMaxMs;
     if (!v.sandboxId) {
+      // No capacity for this long, or a volume that never closed: say so, rather than wait without end.
+      const refused = (why: string): Look => ({ v, failed: { code: 'boot_failed', message: why, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } });
+      if (late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
       try { sandboxId = await on.createVm(app, c.d, cfg, v); }
       catch (e) {
-        // No capacity for this long: say so, rather than wait without end.
-        if (e instanceof NotYet && late()) return { v, failed: { code: 'boot_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } };
-        throw e;
+        if (e instanceof NotYet && late()) return refused(e.message);
+        throw within(e, TUNING.bootMaxMs - spent());
       }
       await pause('boot:created', c.d);
       // Written with the VM, but for one a control plane from before app_vms made.
@@ -681,6 +685,27 @@ async function mayRun(c: Claim, app: AppRow, vm: string): Promise<boolean> {
   catch (e) { if (volumes) throw e; return true; }
   await recordGuestCaps(c.d.templateId!, caps);
   return !volumes || caps.includes(GUEST_AWAIT_CAP);
+}
+
+/** Refused for now: asked again when it said, but not later than the time to start is over. That ends the release. */
+const within = (e: unknown, leftMs: number) => (e instanceof NotYet ? new NotYet(e.message, Math.max(0, Math.min(e.retryMs, leftMs))) : e);
+
+/**
+ * bringUp, for a release that may be waiting: one of its VMs was refused for now, and `error_message` says why until
+ * that one is made. It gives way to a newer release, which has to wait for it and may not need what it waits for.
+ */
+async function bringUpInTurn(c: Claim, app: AppRow): Promise<Next> {
+  // With its release VM there it waits for nothing, and its command may have been sent.
+  const newest = c.d.errorMessage && !c.d.releaseSandboxId ? await pendingRelease(app.id, db) : null;
+  if (newest && newest.seq > c.d.seq) return end(c, 'cancelled', { code: 'cancelled', message: `a newer deploy took its place while it waited: ${c.d.errorMessage}` });
+  try {
+    const next = await bringUp(c, app);
+    if (c.d.errorMessage && (ACTIVE as string[]).includes(c.d.status)) await c.write({ errorMessage: null });
+    return next;
+  } catch (e) {
+    if (e instanceof NotYet) await c.write({ errorMessage: storable(e.message, c.d) });
+    throw e;
+  }
 }
 
 /** Bring up every VM of a release on its way, beside those that serve. It switches once all of them passed; one that cannot ends it. */

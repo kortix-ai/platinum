@@ -9,6 +9,7 @@
 // (ts, id) with ts as exact microseconds, so one cursor walks both.
 
 import { sql } from 'drizzle-orm';
+import { appsOfSandboxes } from './apps/charges';
 import { db } from './db/client';
 import { usageMicros } from './usageSource';
 
@@ -79,15 +80,16 @@ export async function browsersOfSandboxes(orgId: string, sandboxIds: string[]): 
  * back: a settlement stamps ts inside its transaction, so one committing late
  * could otherwise land behind a cursor that already passed it. `browser`: each
  * event also names the browser its sandbox runs (`browser: {id, metadata, profile_id}`, null
- * for any other sandbox), so a platform bills a browser's charges to its user.
+ * for any other sandbox), so a platform bills a browser's charges to its user. `app`: likewise the
+ * app its sandbox is a VM of (`app: {id, slug}`).
  */
-export async function listBillingEvents(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null; browser?: boolean }) {
+export async function listBillingEvents(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null; browser?: boolean; app?: boolean }) {
   const { limit } = opts;
   const rows = await db.execute(billingEventsQuery(orgId, opts)) as unknown as any[];
   const page = rows.slice(0, limit);
-  const byBrowser = opts.browser
-    ? await browsersOfSandboxes(orgId, page.map((r) => r.sandbox_id).filter((s): s is string => typeof s === 'string'))
-    : null;
+  const sandboxIds = page.map((r) => r.sandbox_id).filter((s): s is string => typeof s === 'string');
+  const byBrowser = opts.browser ? await browsersOfSandboxes(orgId, sandboxIds) : null;
+  const byApp = opts.app ? await appsOfSandboxes(orgId, sandboxIds) : null;
   return {
     events: page.map((r) => ({
       id: String(r.id),
@@ -101,6 +103,7 @@ export async function listBillingEvents(orgId: string, opts: { eventType?: strin
       ts: new Date(r.ts).toISOString(),
       resource: r.resource ? resourceOf(typeof r.resource === 'string' ? JSON.parse(r.resource) : r.resource) : null,
       ...(byBrowser ? { browser: (r.sandbox_id && byBrowser.get(r.sandbox_id)) || null } : {}),
+      ...(byApp ? { app: (r.sandbox_id && byApp.get(r.sandbox_id)) || null } : {}),
     })),
     next_cursor: rows.length > limit ? encodeEventCursor(page[page.length - 1].ts_us, page[page.length - 1].id) : null,
   };
