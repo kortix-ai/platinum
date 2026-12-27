@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-org-limit-row",
   "pr": 5068,
-  "commit": "5e3e83df2bbf3539865d2d3ac7f4df8c91c34537",
+  "commit": "7448e430465b709b3de1e86569325f48dee73f78",
   "claim": "The Organization page shows GPUs in use out of the limit, one block per GPU: 8 blocks for a limit of 8, where the page had 0.",
   "metrics": [
     {
@@ -13,6 +13,15 @@
       "n": 1,
       "where": "local",
       "source": "a browser on the Organization page, in one build of the four GPU dashboard branches, against a local stand-in API that answers pool.gpus with 3 used of 8; the page on the parent commit has no GPU row"
+    },
+    {
+      "name": "right edge of the count beside 16 blocks, 375 px screen",
+      "unit": "px",
+      "before": 448,
+      "after": 332,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
     }
   ],
   "tests": [
@@ -30,15 +39,15 @@
       "command": "cd apps/web && bun test ./test/gpu-org-limit.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "4 of 5 fail, among them: one block per GPU, filled for each in use"
+      "without_change": "on the parent commit no organization has the row; on its first version 2 of 6 fail: over the limit the meter reads 3 of a maximum of 2, and 16 blocks push the count off a 320 px screen"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "5e3e83df2bbf3539865d2d3ac7f4df8c91c34537",
+      "commit": "7448e430465b709b3de1e86569325f48dee73f78",
       "result": "pass",
-      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
     }
   ],
