@@ -567,11 +567,13 @@ type SpanStep = { id: string; parent: string | null; name: string; start_ms: num
 const MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 /** `1h` or `250ms` in ms: whole ones, and no more than the API takes. */
 const msOf = (flag: string, v: string, most: number, said: string): number => {
-  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(v), exact = m ? Number(m[1]) * MS[m[2]] : 0, ms = Math.round(exact);
-  if (!exact) throw new CliError(`${flag} must be a time, like 1h, 1s or 250ms`);
-  if (Math.abs(exact - ms) > 1e-6 * ms) throw new CliError(`${flag} must be whole milliseconds, 1ms at least`);   // 1.001s is not exactly 1001
-  if (ms > most) throw new CliError(`${flag} must be ${said}`);
-  return ms;
+  const [, whole, part = '', unit] = /^(\d+)(?:\.(\d+))?(ms|s|m|h|d)$/.exec(v) ?? [];
+  // In whole numbers: as a fraction 1000000.5 is as good as 1000000, and 1.001s is not exactly 1001ms.
+  const one = BigInt(10) ** BigInt(part.length), all = whole ? BigInt(whole + part) * BigInt(MS[unit]) : BigInt(0);
+  if (!all) throw new CliError(`${flag} must be a time, like 1h, 1s or 250ms`);
+  if (all % one) throw new CliError(`${flag} must be whole milliseconds, 1ms at least`);
+  if (all / one > BigInt(most)) throw new CliError(`${flag} must be ${said}`);
+  return Number(all / one);
 };
 /** A range that began 31 days ago is a moment too long by the time it is there. */
 const LONGEST = 31 * MS.d - MS.m, SLOWEST = 99_999_999;
@@ -616,6 +618,8 @@ const grouped = (steps: SpanStep[], by: (s: SpanStep) => string): Map<string, Sp
 };
 /** As many steps as this, side by side, of one name and with none under them, are one line. */
 const SAME = 3;
+/** Steps deeper than this are not moved further in: a trace can be a chain of thousands. */
+const DEEP = 20;
 /** The time at least one of them ran: at once, they did not take the sum. */
 const covered = (steps: SpanStep[]): number => {
   let sum = 0, end = -Infinity;
@@ -627,20 +631,24 @@ export function traceLines(spans: SpanStep[]): Array<{ step: string; at: number;
   const all = [...spans].sort((a, b) => a.start_ms - b.start_ms), ids = new Set(all.map((s) => s.id)), start = all[0]?.start_ms ?? 0;
   const under = grouped(all, (s) => (s.parent && s.parent !== s.id && ids.has(s.parent) ? s.parent : ''));
   const lines: ReturnType<typeof traceLines> = [], seen = new Set<string>();
+  // The last is the next: a function that calls itself would run out of stack in a long chain.
+  const todo: Array<{ s: SpanStep; depth: number; named: Map<string, SpanStep[]> }> = [];
   const put = (steps: SpanStep[], depth: number) => {
     // Not at the top: those are requests, or steps that lost theirs.
     const named = grouped(depth ? steps.filter((s) => !under.has(s.id)) : [], (s) => s.name);
-    for (const s of steps) {
-      if (seen.has(s.id)) continue;
-      const same = under.has(s.id) ? [] : named.get(s.name) ?? [], folded = same.length >= SAME, of = folded ? same : [s];
-      for (const x of of) seen.add(x.id);
-      const bad = of.find((x) => x.error);
-      lines.push({ step: `${'  '.repeat(depth)}${s.name}${folded ? ` ×${same.length}` : ''}`, at: s.start_ms - start, ms: covered(of), error: bad ? bad.message || 'failed' : null });
-      put(under.get(s.id) ?? [], depth + 1);
-    }
+    for (const s of [...steps].reverse()) todo.push({ s, depth, named });
   };
-  put(under.get('') ?? [], 0);
   put(all, 0);   // steps that name each other as their parent hang from nothing
+  put(under.get('') ?? [], 0);
+  for (let next; (next = todo.pop());) {
+    const { s, depth, named } = next;
+    if (seen.has(s.id)) continue;
+    const same = under.has(s.id) ? [] : named.get(s.name) ?? [], folded = same.length >= SAME, of = folded ? same : [s];
+    for (const x of of) seen.add(x.id);
+    const bad = of.find((x) => x.error);
+    lines.push({ step: `${'  '.repeat(Math.min(depth, DEEP))}${s.name}${folded ? ` ×${same.length}` : ''}`, at: s.start_ms - start, ms: covered(of), error: bad ? bad.message || 'failed' : null });
+    put(under.get(s.id) ?? [], depth + 1);
+  }
   return lines;
 }
 const trace = defineCommand({
@@ -650,7 +658,7 @@ const trace = defineCommand({
     const r = await ctx.client.get(`/v1/apps/${args.id}/traces/${resourceIdSegment(args.trace, 'trace id')}`).catch(orNoTraces);
     if (ctx.output !== 'table') return render(r, ctx.output);
     if (r.partial) note(ctx, paint.yellow('•') + ' partial: its first step has not arrived, these are the steps so far');
-    if (r.truncated) note(ctx, paint.yellow('•') + ` it has more steps than are shown: the first ${r.spans.length} are here`);
+    if (r.truncated) note(ctx, paint.yellow('•') + ` showing ${r.spans.length} steps, some were left out`);
     render(traceLines(r.spans), ctx.output, [
       { key: 'step' }, { key: 'at', header: 'starts', get: (l) => took(l.at) }, { key: 'ms', header: 'took', get: (l) => took(l.ms) }, { key: 'error', get: (l) => l.error ?? '', color: () => paint.red },
     ]);

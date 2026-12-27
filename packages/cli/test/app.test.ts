@@ -271,7 +271,7 @@ describe('pt app', () => {
     expect(out).toMatch(/GET \/orders\/:id +0ms +2\.04s +failed *\n {2}pool\.acquire +3\.4ms +2\.00s +no connection free/);
     traced = { partial: true, truncated: true };
     const part = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
-    expect(part.err).toContain('its first step has not arrived'); expect(part.err).toContain('the first 2 are here');
+    expect(part.err).toContain('its first step has not arrived'); expect(part.err).toContain('showing 2 steps, some were left out');
     const gone = await pt('trace', 'app_1', 'gone');
     expect([gone.code, gone.err.includes('this trace is not kept')]).toEqual([1, true]);
   }, 30_000);
@@ -279,9 +279,9 @@ describe('pt app', () => {
   test('traces refuses a time it cannot read before any call, and says when the server has none', async () => {
     for (const flags of [['--since', 'yesterday'], ['--slow', '0s'], ['--slow', '5']]) expect([flags, (await pt('traces', 'app_1', ...flags)).err.includes('must be a time')]).toEqual([flags, true]);
     // The API takes whole milliseconds, eight digits of them, and 31 days.
-    for (const [flag, v, why] of [['--slow', '0.5ms', 'whole milliseconds'], ['--slow', '1.5ms', 'whole milliseconds'], ['--slow', '0.0001ms', 'whole milliseconds'], ['--slow', '2d', 'under 28 hours'], ['--slow', `${'9'.repeat(400)}s`, 'under 28 hours'], ['--since', '31d', 'less than 31 days'], ['--since', '60d', 'less than 31 days']]) expect([v, (await pt('traces', 'app_1', flag, v)).err.includes(why)]).toEqual([v, true]);
+    for (const [flag, v, why] of [['--slow', '0.5ms', 'whole milliseconds'], ['--slow', '1.5ms', 'whole milliseconds'], ['--slow', '0.0001ms', 'whole milliseconds'], ['--slow', '1000000.5ms', 'whole milliseconds'], ['--slow', `1.${'0'.repeat(30)}1s`, 'whole milliseconds'], ['--since', '604800.0001s', 'whole milliseconds'], ['--slow', '2d', 'under 28 hours'], ['--slow', `${'9'.repeat(400)}s`, 'under 28 hours'], ['--since', '31d', 'less than 31 days'], ['--since', '60d', 'less than 31 days']]) expect([v, (await pt('traces', 'app_1', flag, v)).err.includes(why)]).toEqual([v, true]);
     expect(calls).toEqual([]);
-    for (const [v, ms] of [['1.001s', '1001'], ['0.29s', '290'], ['99999.999s', '99999999']]) { await pt('traces', 'app_1', '--slow', v, '--since', '30d'); expect(new URL(last('GET').path, 'http://x').searchParams.get('min_ms')).toBe(ms); }
+    for (const [v, ms] of [['1.001s', '1001'], ['0.29s', '290'], ['99999.999s', '99999999'], ['1.50000s', '1500']]) { await pt('traces', 'app_1', '--slow', v, '--since', '30d'); expect(new URL(last('GET').path, 'http://x').searchParams.get('min_ms')).toBe(ms); }
     old = true;
     for (const args of [['traces', 'app_1'], ['trace', 'app_1', 'abc1']]) { const r = await pt(...args); expect([r.code, r.err.includes('this server has no traces for apps yet')]).toEqual([1, true]); }
   }, 30_000);
@@ -296,6 +296,15 @@ describe('pt app', () => {
     expect(said([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 50))])).toEqual([['root', 100], ['  SELECT ×3', 70]]);
     expect(said([1, 2, 3].map((n) => step(`r${n}`, null, 'GET /', n * 10, 5)))).toEqual([['GET /', 5], ['GET /', 5], ['GET /', 5]]);
   });
+
+  test('a chain as deep as an answer is long is printed whole, and no wider for it', async () => {
+    const chain = (n: number) => Array.from({ length: n }, (_, i) => step(`s${i}`, i ? `s${i - 1}` : null, `step ${i}`, i / 10, 1000 - i / 5)), deep = chain(2000);
+    expect(traceLines(chain(50_000))).toHaveLength(50_000);   // nowhere near where a stack ends
+    traced = { spans: deep };
+    const { code, out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1'), rows = out.trimEnd().split('\n').slice(-2000);
+    expect([code, rows[0].startsWith('step 0 '), rows[1].startsWith('  step 1 '), rows[1999].trimStart().split(/ {2,}/)[0]]).toEqual([0, true, true, 'step 1999']);
+    expect(Math.max(...rows.map((r) => r.length))).toBeLessThan(100);
+  }, 30_000);
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
     const bad = await pt('domain', 'verify', 'app_1', 'dom_1');
