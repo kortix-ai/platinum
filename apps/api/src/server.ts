@@ -4367,7 +4367,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -4413,7 +4413,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
