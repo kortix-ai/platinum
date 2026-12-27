@@ -2,16 +2,16 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "deploy-failed-alert",
  "pr": 5089,
- "commit": "d32ce1a3d82109749b80469d5261568fbb4a2c75",
- "claim": "A deploy of an image that does not exist got one alert that names the release and why, 4.1 s after it failed, and the alert ended once a good release was live.",
+ "commit": "28c468d0e0c3aa24ff5b1e88b149298465af3184",
+ "claim": "A deploy of an image that does not exist got one alert that names the release and why, 18.1 s after it failed, and the alert ended once a good release was live.",
  "metrics": [
   {
    "name": "time from a deploy failing to its alert",
    "unit": "s",
-   "after": 4.1,
+   "after": 18.1,
    "n": 1,
    "where": "local",
-   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy, metric alert_after_s; run 20261227T011014-cbdbe9 on a single-server install with real VMs. No before: there was no alert"
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy, metric alert_after_s; run 20261227T024348-86dcad on a single-server install with real VMs. No before: there was no alert"
   },
   {
    "name": "alerts for one failed release, 65 s and one good release later",
@@ -38,15 +38,15 @@
    "command": "cd apps/api && bun test src/apps/alerts.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "on this branch's source as it was before the review fixes \"two that failed between two looks are both told of\" and \"those not to be told of never keep another waiting\" (600 silenced apps) fail"
+   "without_change": "on this branch's source as it was pushed before the second review its 2 new tests fail, with 5 more of the commit below: \"newer goes by the number alone, also once the record of the release that failed is gone\" and \"one that was told of is not told again within its hour, however many alerts come after it\""
   }
  ],
  "eval": [
   {
    "kind": "giga",
-   "commit": "d32ce1a3d82109749b80469d5261568fbb4a2c75",
+   "commit": "28c468d0e0c3aa24ff5b1e88b149298465af3184",
    "result": "pass",
-   "detail": "apps.alert_deploy_failed passed in 171.9 s against a single-server install of this commit with real VMs (run 20261227T011014-cbdbe9).",
+   "detail": "apps.alert_deploy_failed passed in 172.7 s against a single-server install of this commit with real VMs (run 20261227T024348-86dcad).",
    "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_deploy_failed --cost heavy"
   }
  ],
@@ -60,5 +60,5 @@
    "why": "it takes 45 minutes to be called abandoned; alerts.int.test.ts runs it with the release made that old"
   }
  ],
- "rollback": "Revert the commit. The rows in app_alert_events stay as history."
+ "rollback": "Revert the commit. The rows in app_alert_events and the column ref_seq stay as history."
 }
