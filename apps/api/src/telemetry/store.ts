@@ -14,7 +14,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { PT_REGION } from '../cpRegion';
 import { type Param, RESULT_TOO_LARGE, StoreError, statement } from './http';
 import { QUERIES, type Query, type QueryName } from './queries';
-import { TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
+import { MY_POLICIES, ONE_ORG, TEST_DAY, VERSION_TABLE, selfTest } from './selfTest';
 
 /** No answer to be had now: no store, a store that is down or slow, or one that failed its self-test. */
 export class TelemetryUnavailable extends Error {
@@ -131,15 +131,17 @@ const LIMITS = {
 };
 
 /**
- * Whether the store still keeps other orgs' rows from `orgId`, in every table `sql` names: the self-test's rows are two
- * other orgs', and must not be seen. Asked after the answer has come, and not in the same statement: the store reads its
- * policies when a statement starts, so only a later one can tell that they were not gone by then.
+ * Whether the store still keeps other orgs' rows from `orgId`, in every table `sql` names: its one policy says so word for
+ * word, and the self-test's rows, two other orgs', are not seen. Asked after the answer has come, and not in the same
+ * statement: the store reads its policies when a statement starts, so only a later one can tell that they had not changed
+ * by then.
  */
 async function keptApart(orgId: string, sql: string, tables: readonly string[], signal?: AbortSignal): Promise<boolean> {
   const read = tables.filter((t) => new RegExp(`\\b${t}\\b`).test(sql));
   if (!read.length) return false;
+  const right = `(SELECT countIf(table != '' AND NOT is_restrictive AND replaceRegexpAll(select_filter, '[\\\\s()]', '') = {filter:String}) = ${read.length} AND count() = ${read.length} FROM ${MY_POLICIES} AND table IN ('', '${read.join("', '")}'))`;
   const seen = read.map((t) => `(SELECT countIf(org_id != {org:String}) FROM ${t} WHERE _partition_id = '${TEST_DAY.replaceAll('-', '')}')`).join(' + ');
-  try { return (await statement(process.env.PT_TELEMETRY_READ_URL!, `SELECT ${seen} FORMAT TSVRaw`, { params: { org: orgId }, settings: { SQL_org_id: orgId, ...LIMITS }, signal, timeoutMs: WAIT_MS })).trim() === '0'; }
+  try { return (await statement(process.env.PT_TELEMETRY_READ_URL!, `SELECT ${right}, ${seen} FORMAT TSVRaw`, { params: { org: orgId, filter: ONE_ORG }, settings: { SQL_org_id: orgId, ...LIMITS }, signal, timeoutMs: WAIT_MS })).trim() === '1\t0'; }
   catch (e) { if (e instanceof StoreError) throw new TelemetryUnavailable(); throw e; }
 }
 

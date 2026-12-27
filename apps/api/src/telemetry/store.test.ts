@@ -12,8 +12,8 @@ const exception = (code: number, text = 'x') => new Response(`Code: ${code}. DB:
 /** A store that passes the self-test, region '', schema 1. */
 const healthy: Answer = (q, sql) => {
   if (sql.includes('schema_version')) return sql.includes('system.tables') ? new Response('app_usage\n') : new Response('1\t\n');
+  if (isGuard(sql)) return new Response('1\t0\n');
   if (sql.includes('system.row_policies')) return new Response("app_usage\t0\t(org_id = getSetting('SQL_org_id'))\n");
-  if (isGuard(sql)) return new Response('0\n');
   if (sql.includes('_partition_id')) return !q.has('SQL_org_id') ? exception(115) : sql.includes('SETTINGS') ? exception(164) : new Response(`app_usage\t${TEST_ORGS[0]}\n`);
   return undefined;
 };
@@ -137,18 +137,20 @@ test('a store that is away says nothing about isolation, so a fresh proof stands
 });
 
 test('an answer is given out only after the store showed, asked again, that it still keeps orgs apart', async () => {
-  // Rows of others are seen: 503, and the store is asked to prove itself.
-  use((_q, sql) => (isGuard(sql) ? new Response('2\n') : undefined));
-  await proveStore(); asked = [];
-  await expect(ask()).rejects.toThrow(TelemetryUnavailable);
-  expect(asked.slice(0, 2).map((a) => [isQuestion(a.sql), isGuard(a.sql)])).toEqual([[true, false], [false, true]]);
-  expect(telemetryStatus().ready).toBe(false);
-  await proveStore();
-  expect(asked.length).toBeGreaterThan(2);
+  // Its policy is not the one, or rows of others are seen: 503, and the store is asked to prove itself.
+  for (const says of ['0\t0\n', '1\t2\n']) {
+    use((_q, sql) => (isGuard(sql) ? new Response(says) : undefined));
+    await proveStore(); asked = [];
+    await expect(ask()).rejects.toThrow(TelemetryUnavailable);
+    expect(asked.slice(0, 2).map((a) => [isQuestion(a.sql), isGuard(a.sql)])).toEqual([[true, false], [false, true]]);
+    expect(telemetryStatus().ready).toBe(false);
+    await proveStore();
+    expect(asked.length).toBeGreaterThan(2);
+  }
   // Away in that moment: the proof from before is not taken up again.
-  use((_q, sql) => (isGuard(sql) ? new Response('2\n') : undefined));
+  use();
   await proveStore();
-  answer = (_q, sql) => (isQuestion(sql) ? undefined : isGuard(sql) ? new Response('2\n') : exception(210));
+  answer = (_q, sql) => (isQuestion(sql) ? undefined : isGuard(sql) ? new Response('1\t2\n') : exception(210));
   await expect(ask()).rejects.toThrow(TelemetryUnavailable);
   asked = [];
   await expect(ask()).rejects.toThrow(TelemetryUnavailable);
