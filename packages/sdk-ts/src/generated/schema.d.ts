@@ -592,6 +592,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/traces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTraces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -7624,6 +7640,7 @@ export interface operations {
                 trace?: string;
                 limit?: number;
                 cursor?: string;
+                tail?: string;
             };
             header?: never;
             path: {
@@ -7671,6 +7688,8 @@ export interface operations {
                         older: string | null;
                         /** Format: date-time */
                         searched_to: string;
+                        /** @description Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`. */
+                        tail: string | null;
                         /**
                          * Format: date-time
                          * @description Nothing from before this is kept.
@@ -7685,6 +7704,41 @@ export interface operations {
                             /** @description Bytes of log text left out. */
                             bytes: number;
                         }[];
+                    } | {
+                        /** @description One can come twice; its `id` is then the same. */
+                        lines: {
+                            /** @description The same for one line however often it is asked for. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it was read from the VM, usually within seconds of being printed.
+                             */
+                            t: string;
+                            /**
+                             * @description As the line says it; one that says nothing is info.
+                             * @enum {string}
+                             */
+                            level: "info" | "warn" | "error";
+                            /**
+                             * @description `platform`: said about the app, not printed by it.
+                             * @enum {string}
+                             */
+                            source: "app" | "platform";
+                            text: string;
+                            /** @description Null when it is about the app and not one VM. */
+                            vm: string | null;
+                            /** @description The release's number. */
+                            release: number | null;
+                            trace: string | null;
+                            /** @description Bytes left out at the end of a line too long to keep. */
+                            cut: number;
+                        }[];
+                        /** @description For the next time. Ask every two seconds or so. */
+                        tail: string;
+                        /** @description There are others already: ask again at once. */
+                        more: boolean;
+                        /** @description It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them. */
+                        skipped: boolean;
                     };
                 };
             };
@@ -7778,6 +7832,138 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdTraces: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                min_ms?: number;
+                errors?: "true" | "false";
+                route?: string;
+                vm?: string;
+                release?: number;
+                sort?: "new" | "slow";
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        traces: {
+                            /** @description Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it began, by the app's clock, with microseconds.
+                             */
+                            t: string;
+                            /** @description Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at. */
+                            span: string;
+                            name: string | null;
+                            /** @description As the app's framework names it, like `GET /users/:id`. Null where it does not. */
+                            route: string | null;
+                            /** @description Its HTTP status. */
+                            status: number | null;
+                            ms: number | null;
+                            /** @description The app said it failed, or answered 500 or more. */
+                            error: boolean;
+                            /** @description Steps of the whole trace that are here, itself included. */
+                            spans: number;
+                            vm: string;
+                            /** @description The release's number. */
+                            release: number;
+                            /** @description Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial. */
+                            partial: boolean;
+                            /** @description Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own. */
+                            incomplete: boolean;
+                        }[];
+                        /** @description Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all. */
+                        older: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Nothing from before this is kept.
+                         */
+                        kept_since: string;
+                        /** @description When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description When only some traces were kept, because the app sent more than a day holds: one in `one_of`, whole, so that there are some from all of the day. The oldest first; times close together are one. Between two of these every trace is there. It is no error, and the app was not told of one. Empty on the pages after the first. */
+                        sampled: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            /** @description One trace in so many was kept, on average over the spans of that time. */
+                            one_of: number;
+                        }[];
+                        /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
+                        routes: string[];
+                        /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */
+                        sends: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

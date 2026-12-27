@@ -4,10 +4,13 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { haveStore } from '../../telemetry/testStore';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
+import { fromNow, sealLive } from './live';
 
 /** Each of these routes, with what it needs to answer. */
 const ROUTES: [path: string, params?: Record<string, string>][] = [
+  ['traces'],
   ['logs/search'],
+  ['logs/search', { tail: sealLive(fromNow(Date.now())) }],
 ];
 
 setDefaultTimeout(60_000);

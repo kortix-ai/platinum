@@ -11,7 +11,7 @@ Lock down a working install before it runs untrusted code or takes real users. E
 The server refuses to start with an unset or placeholder `ADMIN_TOKEN`. With `PT_PRODUCTION=1`, it also refuses a placeholder `EDGE_HMAC_SECRET` or database password. `setup.sh` writes `PT_PRODUCTION=1` and generates every secret.
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 grep '^PT_PRODUCTION=' .env        # PT_PRODUCTION=1
 ls -l .env admin.env               # -rw------- for both
 ```
@@ -45,7 +45,7 @@ Restrict the other ports in that file, then load it with `sudo nft -f /etc/nftab
 A request sent straight to a host's `:80` skips the control plane's metering and admission checks. Set the control plane's addresses as trusted peers before you enroll hosts:
 
 ```bash
-# in /opt/platinum/infra/compose/.env, then docker compose up -d
+# in /opt/platinum-control-plane/infra/compose/.env, then docker compose up -d
 EDGE_TRUSTED_PEERS=203.0.113.5
 ```
 

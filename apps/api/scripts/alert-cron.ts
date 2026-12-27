@@ -1263,6 +1263,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND created_at > COALESCE(
                 (SELECT (value->>'ts')::timestamptz FROM region_state
                   WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)
+          -- A build that was cancelled did not fail. Only the cancel route writes
+          -- this phase (api/templates.ts). The note it leaves in the log is not
+          -- what is read here: a step can print the same.
+          AND build_phase IS DISTINCT FROM 'cancelled'
           -- A failure INSIDE a tenant RUN step is the tenant's own command
           -- exiting non-zero. That is not an incident, it is Tuesday, and it
           -- must never wake us: on 2026-08-07 a RUN pnpm install step on an image
