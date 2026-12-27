@@ -302,6 +302,10 @@ const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', '
 // entry only (a tier never carries them). Stored values above the clamp are
 // accepted here and clamped by the resolver; the admin PATCH refuses them.
 const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
+// One org's own guest NIC cap (orgNetMbps), Mb/s each way: a whole number, the
+// org's entry only, typed like the disk fields; the resolver clamps it into
+// ORG_VM_NET_MBPS_MIN..ORG_VM_NET_MBPS_MAX and the admin PATCH refuses outside.
+const ORG_NET_LIMIT_FIELDS = new Set(['vmNetMbps']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -446,6 +450,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execLongStream',
   // One org's own guest disk limits in place of each host's: orgDiskLimits().
   'vmDiskMBps', 'vmDiskIOPS',
+  // One org's own guest NIC cap in place of each host's PT_VM_NET_MBPS: orgNetMbps().
+  'vmNetMbps',
   // One org's creates may place past a host's sellable RAM, up to this factor: orgRamOvercommit().
   'ramOvercommit',
   // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
@@ -711,7 +717,7 @@ export function validateOrgOverrides(v: unknown): string | null {
         if (typeof raw !== 'boolean') return `${at}.spawnBurstQueue must be a boolean, got ${j(raw)}`;
         continue;
       }
-      if (ORG_DISK_LIMIT_FIELDS.has(field)) {
+      if (ORG_DISK_LIMIT_FIELDS.has(field) || ORG_NET_LIMIT_FIELDS.has(field)) {
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
           return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
         }
@@ -5655,21 +5661,56 @@ export function orgDiskLimits(orgId: string | null | undefined): OrgDiskLimits |
   } catch { return undefined; }
 }
 
-// anyOrgDiskLimits' answer for the overrides map it last saw (the cached
-// object is replaced on every config load, so identity is its version).
-let diskLimitsSeen: { map: unknown; any: boolean } | undefined;
+/**
+ * The bounds of one org's own guest NIC cap (orgNetMbps), Mb/s each way. The
+ * floor keeps a typo from starving the org's sandboxes (a guest at a few Mb/s
+ * cannot install a package); the ceiling is ten 1 Gb/s links, past any one
+ * guest NIC on the fleet.
+ */
+export const ORG_VM_NET_MBPS_MIN = 100;
+export const ORG_VM_NET_MBPS_MAX = 10_000;
 
 /**
- * Does any org have its own disk limits? Lets the enqueue path skip looking up
- * a sandbox's org while no org uses the setting (the default). Never throws.
+ * One org's own guest NIC cap in place of each host's PT_VM_NET_MBPS
+ * (host-agent vm_disklimits.go, netLimits): its vmNetMbps, Mb/s each way
+ * (guest RX and TX), from limits.org_overrides. Only the org's own entry
+ * counts, never its tier. A whole number clamps into
+ * ORG_VM_NET_MBPS_MIN..ORG_VM_NET_MBPS_MAX; 0, a fraction or a non-number is
+ * unset (the host's own cap). undefined when the org sets none, so its
+ * commands are unchanged. Never throws.
+ *
+ * The cap is per sandbox, so it is not a share of the host's link: on a host
+ * without fair sharing every guest's bucket is its own, and N of this org's
+ * sandboxes downloading at once may ask for N x vmNetMbps of one link (the
+ * host's own traffic then shares what is left with them through TCP). A host
+ * with PT_NET_FAIR_LINK_MBPS (vm_fairshare.go) ignores it: its tc classes
+ * already let one guest use the whole guest budget.
  */
-export function anyOrgDiskLimits(): boolean {
+export function orgNetMbps(orgId: string | null | undefined): number | undefined {
+  if (!orgId) return undefined;
+  try {
+    const v = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.vmNetMbps;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) return undefined;
+    return Math.min(Math.max(v, ORG_VM_NET_MBPS_MIN), ORG_VM_NET_MBPS_MAX);
+  } catch { return undefined; }
+}
+
+// anyOrgVmLimits' answer for the overrides map it last saw (the cached object
+// is replaced on every config load, so identity is its version).
+let vmLimitsSeen: { map: unknown; any: boolean } | undefined;
+
+/**
+ * Does any org have its own guest NIC cap or disk limits? Lets the enqueue path
+ * skip looking up a sandbox's org while no org uses either setting (the
+ * default). Never throws.
+ */
+export function anyOrgVmLimits(): boolean {
   let map: unknown;
   try { map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES); } catch { return false; }
-  if (diskLimitsSeen && diskLimitsSeen.map === map) return diskLimitsSeen.any;
+  if (vmLimitsSeen && vmLimitsSeen.map === map) return vmLimitsSeen.any;
   const any = !!map && typeof map === 'object'
-    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined);
-  diskLimitsSeen = { map, any };
+    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined || orgNetMbps(org) !== undefined);
+  vmLimitsSeen = { map, any };
   return any;
 }
 
@@ -6157,6 +6198,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // An org's own NIC cap: a whole number in range. A value outside would be
+  // clamped by orgNetMbps, so an operator would see one number stored and get another.
+  if (set.vmNetMbps !== undefined) {
+    const v = set.vmNetMbps;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < ORG_VM_NET_MBPS_MIN || v > ORG_VM_NET_MBPS_MAX) {
+      throw new Error(`set.vmNetMbps must be a whole number from ${ORG_VM_NET_MBPS_MIN} to ${ORG_VM_NET_MBPS_MAX} Mb/s (unset it to use each host's own PT_VM_NET_MBPS), got ${JSON.stringify(v)}`);
     }
   }
   // sandboxPreferHostsFor reads a value under the floor as the floor, so an operator would see one number stored
