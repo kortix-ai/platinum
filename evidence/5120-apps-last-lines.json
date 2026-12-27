@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-last-lines",
   "pr": 5120,
-  "commit": "b3aa745a873a37f9af60247b9d5a3748afa9b742",
+  "commit": "8ec51f985d5ef779c86c666a54d90dd218f86eda",
   "claim": "The last line a failed release printed is kept although its VM is deleted: before, it was missing after 90 s. Only the background deploy worker waits for the read, at most 3 s, once.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "apps.last_log_lines, runs before 20261227T001648-06c944 and after 20261227T012351-f5e9db: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+      "source": "apps.last_log_lines, runs before 20261227T001648-06c944 and after 20261227T024742-26fe28: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
     },
     {
       "name": "longest answer to an app stop or an app delete while the telemetry process never answers",
@@ -31,20 +31,20 @@
       "source": "3 runs of lastLines.int.test.ts with its times printed: 3,454, 3,420 and 3,098 ms, of which the question was open for 3,000 each time; when the read is answered at once 612, 622 and 270 ms; on a 16-CPU Linux build machine"
     },
     {
-      "name": "VMs whose last lines were read and safe within 3 s, of 2, with the waits of production and a store that is away",
+      "name": "VMs whose last lines were safe within 3 s, of 2, with the store away and 10,000 of its 20,000 files used",
       "unit": "VMs",
       "before": 0,
       "after": 2,
       "n": 2,
       "where": "local",
-      "source": "logs.int.test.ts, the telemetry process as a program: 105 and 609 ms; before is 3e920921c with the same test, where both reads gave up at 3 s; on a 16-CPU Linux build machine"
+      "source": "logs.int.test.ts, the telemetry process as a program: 156 and 607 ms with no file waiting, 159 and 57 ms with 10,000; before is aa21dda0e, the code before it, with the same test, where both reads gave up at 3,006 ms; on a 16-CPU Linux build machine"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_apps_telemetry.py::apps.last_log_lines",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --match apps.last_log_lines on the stack that eval names: PASS in 229.8 s (run 20261227T012351-f5e9db)",
+      "command": "python3 verify/giga/giga.py run --match apps.last_log_lines on the stack that eval names: PASS in 227.8 s (run 20261227T024742-26fe28)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, the last line the release printed was not kept after 90 s (run 20261227T001648-06c944)"
@@ -52,25 +52,26 @@
     {
       "id": "apps/api/src/telemetry/logReader.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 31 pass. New: only a read that saw the file's end on the same boot, with its lines safe, counts as read to the end",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 36 pass. New: an answer without a byte ends a log only where the log is said to end",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on 3e920921c the test of a file that was emptied, or whose VM booted anew, during the last read fails: it says the end was read, and nothing of the new file was"
+      "without_change": "on aa21dda0e, the code before it, the test of an empty answer fails: both reads say that they saw the end"
     },
     {
       "id": "apps/api/src/telemetry/logs.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 5 pass. The process as a program with the waits of production and a store that is away: the last lines are on the disk after 105 and 609 ms, and in the store after a SIGKILL",
+      "command": "cd apps/api && bun test src/telemetry/logs.int.test.ts: 8 pass. The process as a program with the waits of production and a store that is away, with no file and with 10,000 files waiting: 156 and 607 ms with no file waiting, 159 and 57 ms with 10,000, and all of it in the store after a SIGKILL",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on 3e920921c both reads answer false at 3 s"
+      "without_change": "on aa21dda0e, the code before it, both reads answer false at 3,006 ms with 10,000 files waiting"
     },
     {
       "id": "apps/api/src/telemetry/process.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/telemetry/process.test.ts: 32 pass. New: a batch somebody waits for is written after 50 ms, while its lane has half its files free",
+      "command": "cd apps/api && bun test src/telemetry/process.test.ts: 43 pass. New: once a lane holds half its files, 1,000 more batches still do not linger, also one that somebody else began; after those a batch waits as any other",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "on aa21dda0e, the code before it, the test fails: past half of the files every batch lingers"
     },
     {
       "id": "apps/api/src/apps/lastLines.int.test.ts",
@@ -90,10 +91,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "b3aa745a873a37f9af60247b9d5a3748afa9b742",
+      "commit": "8ec51f985d5ef779c86c666a54d90dd218f86eda",
       "result": "pass",
       "detail": "A release that fails its health check prints one last line; its VM is deleted and the line is found by search.",
-      "source": "python3 verify/giga/giga.py run --match apps.last_log_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T012351-f5e9db"
+      "source": "python3 verify/giga/giga.py run --match apps.last_log_lines against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T024742-26fe28"
     }
   ],
   "not_measured": [
@@ -116,6 +117,10 @@
     {
       "what": "the last lines of a VM that dies with its host",
       "why": "nobody can read them any more; what was known to be unread is said in the log"
+    },
+    {
+      "what": "a last read after 1,000 batches were hurried past half of a lane's files",
+      "why": "that share is used up then, so the read may give up at 3 s; what is missing is said in the app's log"
     }
   ],
   "rollback": "Revert the PR. No setting and no migration."
