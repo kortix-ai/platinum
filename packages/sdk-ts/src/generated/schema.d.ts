@@ -608,6 +608,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdPreviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/requests": {
         parameters: {
             query?: never;
@@ -5312,6 +5328,116 @@ export interface components {
         };
         /** @enum {string} */
         GithubAllowed: "yes" | "no" | "unknown";
+        /** @description A preview is an app of its own for one pull request of the repository that an app is built from. */
+        AppPreviews: {
+            /** @description Its pull requests get previews. */
+            enabled: boolean;
+            /**
+             * @description Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.
+             * @enum {string|null}
+             */
+            paused_by: "moved" | "disconnected" | null;
+            /** @description What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it. */
+            runtime_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /** @description The same, for its build. */
+            build_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /** @description The variables of the app itself that its previews are not given, by name. */
+            missing: {
+                runtime_env: string[];
+                build_env: string[];
+            };
+            /** @description What one preview costs, at today's prices and the size that the app has. */
+            estimate: {
+                cpu: number;
+                ram_mb: number;
+                disk_gb: number;
+                /** @description While it is awake. */
+                running_usd_per_hour: number;
+                /** @description Its disk only. */
+                asleep_usd_per_day: number;
+                /** @description While its commit is built. */
+                build_usd_per_minute: number;
+                /** @description What these numbers do not say, to be shown with them. */
+                note: string;
+            };
+            limits: {
+                /** @description The most previews of this app, while no other app of the organization has any. 0: it is too large to have one. */
+                at_once: number;
+                /** @description The most of all the organization's apps together. */
+                organization_at_once: number;
+                /** @description In 24 hours, of the organization. */
+                deploys_per_day: number;
+                /** @description In 24 hours, of the organization. A build that is going on is not ended for it. */
+                build_minutes_per_day: number;
+                /** @description A build that takes longer is ended. */
+                minutes_per_build: number;
+                /** @description A preview that nobody visits sleeps after so long, whatever the app does. */
+                sleep_after_minutes: number;
+                /** @description One that nothing was deployed to for so long is deleted. */
+                keep_days: number;
+            };
+            /** @description How many pull requests there are to list. */
+            total: number;
+            /** @description Those that have a preview, then those that wait for one, in the order in which they start, then those that are held. */
+            pull_requests: components["schemas"]["AppPullRequest"][];
+        };
+        AppPullRequest: {
+            number: number;
+            /** @description Its page on GitHub. */
+            url: string;
+            /** @description As GitHub said last, as are its author, its branch and its newest commit. Null until it has. */
+            title: string | null;
+            author: string | null;
+            branch: string | null;
+            sha: string | null;
+            /**
+             * Format: date-time
+             * @description When GitHub last told of a change to it.
+             */
+            updated_at: string | null;
+            /** @description The app that is its preview; its routes take the `id` as those of any app. */
+            preview: {
+                id: string;
+                slug: string;
+                url: string;
+                /** @description As an app's. */
+                state: string;
+                /** @description As an app's. */
+                health: string;
+                /** @description The commit that its address serves; null before the first. */
+                live_sha: string | null;
+                /** @description Its newest release, as `GET /v1/apps/{id}/deployments` lists it. */
+                deployment: {
+                    [key: string]: unknown;
+                } | null;
+            } | null;
+            /** @description Its newest commit is to be deployed, and waits. */
+            waits: {
+                /** @description For what: a limit that is reached, its turn, the start of the app, or that the organization can spend. */
+                code: string;
+                /** @description The same in words, to be shown as it is. */
+                message: string;
+                /**
+                 * Format: date-time
+                 * @description After this it waits no more, and needs a new push. Null for one that has a preview.
+                 */
+                until: string | null;
+            } | null;
+            /** @description Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is. */
+            held: boolean;
+        };
         OidcTrust: {
             id: string;
             name?: string | null;
@@ -8095,6 +8221,53 @@ export interface operations {
             };
             /** @description OK */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdPreviews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppPreviews"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

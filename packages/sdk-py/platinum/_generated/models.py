@@ -2446,6 +2446,91 @@ class GithubAllowed(Enum):
     unknown = 'unknown'
 
 
+class PausedBy(Enum):
+    """
+    Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.
+    """
+    moved = 'moved'
+    disconnected = 'disconnected'
+    NoneType_None = None
+
+
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Missing(BaseModel):
+    """
+    The variables of the app itself that its previews are not given, by name.
+    """
+    runtime_env: list[str]
+    build_env: list[str]
+
+
+class Estimate(BaseModel):
+    """
+    What one preview costs, at today's prices and the size that the app has.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+    running_usd_per_hour: float = Field(..., description='While it is awake.')
+    asleep_usd_per_day: float = Field(..., description='Its disk only.')
+    build_usd_per_minute: float = Field(..., description='While its commit is built.')
+    note: str = Field(..., description='What these numbers do not say, to be shown with them.')
+
+
+class Limits(BaseModel):
+    at_once: int = Field(..., description='The most previews of this app, while no other app of the organization has any. 0: it is too large to have one.')
+    organization_at_once: int = Field(..., description="The most of all the organization's apps together.")
+    deploys_per_day: int = Field(..., description='In 24 hours, of the organization.')
+    build_minutes_per_day: int = Field(..., description='In 24 hours, of the organization. A build that is going on is not ended for it.')
+    minutes_per_build: int = Field(..., description='A build that takes longer is ended.')
+    sleep_after_minutes: int = Field(..., description='A preview that nobody visits sleeps after so long, whatever the app does.')
+    keep_days: int = Field(..., description='One that nothing was deployed to for so long is deleted.')
+
+
+class Preview(BaseModel):
+    """
+    The app that is its preview; its routes take the `id` as those of any app.
+    """
+    id: str
+    slug: str
+    url: str
+    state: str = Field(..., description="As an app's.")
+    health: str = Field(..., description="As an app's.")
+    live_sha: str | None = Field(..., description='The commit that its address serves; null before the first.')
+    deployment: dict[str, Any] | None = Field(..., description='Its newest release, as `GET /v1/apps/{id}/deployments` lists it.')
+
+
+class Waits(BaseModel):
+    """
+    Its newest commit is to be deployed, and waits.
+    """
+    code: str = Field(..., description='For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.')
+    message: str = Field(..., description='The same in words, to be shown as it is.')
+    until: AwareDatetime | None = Field(..., description='After this it waits no more, and needs a new push. Null for one that has a preview.')
+
+
+class AppPullRequest(BaseModel):
+    number: int
+    url: str = Field(..., description='Its page on GitHub.')
+    title: str | None = Field(..., description='As GitHub said last, as are its author, its branch and its newest commit. Null until it has.')
+    author: str | None
+    branch: str | None
+    sha: str | None
+    updated_at: AwareDatetime | None = Field(..., description='When GitHub last told of a change to it.')
+    preview: Preview | None = Field(..., description='The app that is its preview; its routes take the `id` as those of any app.')
+    waits: Waits | None = Field(..., description='Its newest commit is to be deployed, and waits.')
+    held: bool = Field(..., description='Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.')
+
+
 class OidcTrust(BaseModel):
     id: str
     name: str | None = None
@@ -2669,6 +2754,21 @@ class AppGithubAccess(BaseModel):
     commit_statuses: GithubAllowed = Field(..., description="The GitHub App may set statuses on the repository's commits.")
     pull_requests: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pull requests here, and may comment on them.")
     approve_url: str | None = Field(..., description='Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.')
+
+
+class AppPreviews(BaseModel):
+    """
+    A preview is an app of its own for one pull request of the repository that an app is built from.
+    """
+    enabled: bool = Field(..., description='Its pull requests get previews.')
+    paused_by: PausedBy | None = Field(..., description='Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.')
+    runtime_env: dict[str, RuntimeEnv] = Field(..., description="What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.")
+    build_env: dict[str, BuildEnv] = Field(..., description='The same, for its build.')
+    missing: Missing = Field(..., description='The variables of the app itself that its previews are not given, by name.')
+    estimate: Estimate = Field(..., description="What one preview costs, at today's prices and the size that the app has.")
+    limits: Limits
+    total: int = Field(..., description='How many pull requests there are to list.')
+    pull_requests: list[AppPullRequest] = Field(..., description='Those that have a preview, then those that wait for one, in the order in which they start, then those that are held.', max_length=200)
 
 
 class SandboxState(BaseModel):

@@ -16,7 +16,7 @@ import { dbGlobal } from '../db/global';
 import { GitHubError } from '../github/client';
 import { linkOf, standing } from './commitStatus';
 import { GitHubWait, callRepo, mayNot, type AppRepo } from './github';
-import { PREVIEWS, record, rowOf, type Key, type NoRoom } from './previews';
+import { PREVIEWS, record, rowOf, type Key, type Waits } from './previews';
 import type { DeployErrorCode, PullRequestComment } from './schema';
 import { PENDING, type DeploymentStatus } from './state';
 
@@ -39,7 +39,7 @@ export const COMMENT = {
 
 /** Fixed words, as those of a commit status: on a public repository everybody can read them. So it is not said which limit it is. */
 const TURN = 'Waiting for its turn', FULL = 'Waiting: there are as many previews as there can be', USED = 'Waiting: the limit of preview deploys for 24 hours is reached';
-const WAITS: Record<NoRoom | 'turn' | 'name_taken' | 'app_stopped', string> = {
+const WAITS: Record<Waits, string> = {
   turn: TURN, old_vm: TURN, at_work: TURN, all_at_work: TURN,
   app_live: FULL, live: FULL, all_live: FULL, made: FULL, all_made: FULL, pool: FULL,
   day_deploys: USED, day_builds: USED,

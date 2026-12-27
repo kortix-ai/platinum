@@ -14,7 +14,7 @@ const region = { ...await import('../cpRegion') };
 mock.module('../cpRegion', () => ({ ...region, isHomeRegion: () => home }));
 const pg = intPg(4), REPO = 700, SHA = 'a'.repeat(40), MINUTE = 60_000, HOUR = 60 * MINUTE;
 const { db } = await import('../db/client');
-const { PREVIEWS, deletePreview, dropPullRequests, noRoom, previewRow, record } = await import('./previews');
+const { PREVIEWS, deletePreview, dropPullRequests, mostAtOnce, noRoom, previewRow, record } = await import('./previews');
 const { appDeployments, appPullRequests, apps } = await import('./schema');
 const { endedSteps, newSteps, withSteps } = await import('./state');
 const { K, cfgJson, __setConfigValueForTest: set } = await import('../config');
@@ -233,6 +233,23 @@ dbTest('the previews that were let in fit in their half when all of them are awa
   while (!await ask() && there < 100) { await preview(docs, { vms: 2 }); there++; }
   // The usual pool, and the usual size: eight, with a VM each and one more while it is replaced.
   expect([there, (await pg`SELECT count(*)::int AS n FROM app_vms v JOIN apps a ON a.id = v.app_id WHERE a.org_id = ${acme}`)[0]!.n]).toEqual([8, 16]);
+});
+
+dbTest('as many as an app is said to have at once are let in, and not one more', async () => {
+  const cases: [Size, Partial<typeof PREVIEWS>, number][] = [
+    [{}, {}, 8], [{ cpu: 4 }, {}, 2], [{ ram_mb: 6144 }, {}, 2], [{ disk_gb: 27 }, {}, 2], [{ disk_gb: 26 }, {}, 3], [{ cpu: 9 }, {}, 0], [{}, { appLive: 3 }, 3], [{}, { live: 4, appLive: 5 }, 4],
+  ];
+  const got: unknown[] = [];
+  for (const [size, limits] of cases) {
+    const of = await parent(acme, size);
+    only(limits, [32, 65_536, 320]);
+    let there = 0;
+    while (!await ask(of) && there < 100) { await preview(of, { size }); there++; }
+    got.push([size, limits, await mostAtOnce(of), there]);
+    await clear();
+    await pg`DELETE FROM apps WHERE id = ${of.id}`;
+  }
+  expect(got).toEqual(cases.map(([size, limits, most]) => [size, limits, most, most]));
 });
 
 /** A row for a pull request that was heard of more than a day ago and is open; what is given is written over that. */

@@ -3,6 +3,8 @@ import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 
+export type SpendCode = 'organization_deleted' | 'organization_suspended' | 'usage_limit_exceeded' | 'user_usage_limit_exceeded' | 'insufficient_credits';
+
 /**
  * Why the organization may not spend on a deploy now, as the caller is told; null: it may. Asked because nothing else on
  * its path does (security review M5). A webhook's route sits before the /v1 middleware, and a pull request's deploy has no
@@ -13,7 +15,7 @@ import { isUserOverLimit } from '../userSpendLimits';
  * for "deploy on push", who turned previews on for a pull request's. Neither could ask for it through POST
  * /v1/apps/:id/deploy once capped. Fail-open like every one of these gates.
  */
-export async function spendRefusal(orgId: string, by: string | null): Promise<{ status: 402 | 403 | 410; body: { error: string; code: string } } | null> {
+export async function spendRefusal(orgId: string, by: string | null): Promise<{ status: 402 | 403 | 410; body: { error: string; code: SpendCode } } | null> {
   // tombstone, suspension and the prepaid-credit check in one round trip
   // (allowlist scoping and the internal-org exemption live inside it).
   const reason = await creditGateBlockReason(orgId);

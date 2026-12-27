@@ -1,5 +1,6 @@
 """An app of its own for each pull request, live: made when one is opened, given its newest commit, gone when it is closed,
-or when the app it is a preview of is deleted while GitHub is away. And the one comment on it that says so.
+or when the app it is a preview of is deleted while GitHub is away. And the one comment on it that says so, and what the
+API lists.
 
 A copy of the control plane (cp_copy.py) gets a GitHub App of its own and a stand-in for GitHub that knows one pull
 request, which the check opens, pushes to and closes by writing that down and sending the message GitHub would. The copy
@@ -93,6 +94,14 @@ def tells(step, words):
         if said and words in said[0]: break
         time.sleep(.25)
     seen['told'][step] = [len(said or []), bool(said) and words in said[0]]
+seen['listed'] = {}
+def lists(step, preview=None):
+    # What the app has of pull requests: each with its newest commit, whether this is its preview, and the commit that was deployed there last.
+    code, its = call('GET', '/v1/apps/%s/previews' % app)
+    seen['listed'][step] = code
+    if code != 200: return
+    seen['listed'][step] = [[p['number'], p['sha'][0], p['preview']['id'] == preview, p['preview']['deployment']['commit']['sha'][0]] for p in its['pull_requests']]
+    seen['said'] = [its[k] for k in ('enabled', 'runtime_env', 'missing', 'estimate')]
 try:
     seen['app'] = call('GET', '/v1/apps/connections')[1]['github_app']['slug'] == token
     if seen['app']:
@@ -109,17 +118,21 @@ try:
             shown = call('GET', its)[1]
             seen['env'], seen['url'] = {k: v.get('value') for k, v in shown['runtime_env'].items()}, shown['url'].rstrip('/')
             tells('opened', '| %s | `aaaaaaa` |' % slug)
+            lists('opened', first[0]['id'])
             does('synchronize', b)
             pushed = until(newest('b'))
             tells('pushed', '| %s | `bbbbbbb` |' % slug)
             seen['pushed'] = [[p['id'] == first[0]['id'], [d[0] for d in p['deploys']], p['deploys'][0][1]] for p in pushed]
+            lists('pushed', first[0]['id'])
             does('closed', b, 'closed')
             seen['closed'] = [[p['id'] == first[0]['id'], p['gone']] for p in until(lambda ps: all(p['gone'] for p in ps))]
             seen['after'] = call('GET', its)[0]
+            lists('closed')
             tells('closed', 'This pull request is closed, so it has no previews.')
             does('reopened', b)
             seen['reopened'] = [p['id'] for p in until(newest('b')) if not p['gone']]
             tells('reopened', '| %s | `bbbbbbb` |' % slug)
+            lists('reopened', seen['reopened'] and seen['reopened'][0])
             says(b, away=True)
             if seen['reopened']:
                 call('PATCH', '/v1/apps/' + app, {'access_mode': 'token', 'access_secret': token})
@@ -140,7 +153,7 @@ finally:
 
 @check("apps.github_previews", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_previews(ctx):
-    """A pull request that is opened gets an app of its own, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One comment on it says which commit is there, from first to last. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
+    """A pull request that is opened gets an app of its own, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. One comment on it says which commit is there, from first to last, and the app lists it with that commit, with what its previews are given, lack and cost. While GitHub answers nothing, the preview is opened by whoever may open the app it is of, and goes with that one."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -163,6 +176,15 @@ def github_previews(ctx):
     ctx.metrics["comments"] = max(n for n, _ in seen["told"].values())
     if any(t != [1, True] for t in seen["told"].values()):
         raise Fail(f"at each step, how many comments there are on the pull request, and whether the first says what is so: {seen['told']}")
+    listed = {"opened": [[7, "a", True, "a"]], "pushed": [[7, "b", True, "b"]], "closed": [], "reopened": [[7, "b", True, "b"]]}
+    ctx.metrics["steps_listed"] = sum(seen["listed"].get(step) == its for step, its in listed.items())
+    if seen["listed"] != listed:
+        raise Fail(f"at each step, the pull requests that the app lists, each with its newest commit, whether its preview is the one there is, and the commit deployed there last: {seen['listed']}")
+    enabled, given, missing, cost = seen["said"]
+    if [enabled, given, missing] != [True, {"STAGE": {"secret": False, "value": "preview"}}, {"runtime_env": ["OWN"], "build_env": []}]:
+        raise Fail(f"of its previews the app says whether they are on, what they are given and what they lack: {[enabled, given, missing]}")
+    if not (cost["running_usd_per_hour"] > cost["asleep_usd_per_day"] / 24 >= 0 and cost["build_usd_per_minute"] >= 0):
+        raise Fail(f"the app says that a preview costs {cost}")
     ctx.metrics["previews_left_without_github"] = seen["away"].count(False)
     if seen["access"] != "token":
         raise Fail(f"GitHub was away and a token was asked for at the app; its preview is still {seen['access']}")

@@ -20,7 +20,7 @@ import type { AppRepo } from './github';
 import { previewSlug } from './previewName';
 import { deleteApp } from './remove';
 import { appDeployments, appPullRequests, apps, gitConnections, type AppPreviews } from './schema';
-import { vmSize } from './size';
+import { vmSize, type Size } from './size';
 import { PENDING, type AppRow, type DeploymentRow } from './state';
 
 const HOUR = 3_600_000;
@@ -153,10 +153,13 @@ export function given(of: AppRow, number: number) {
     runtimeEnv: { ...about, ...on.runtime_env }, buildEnv: { ...about, ...on.build_env },
     port: of.port, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd,
     cpu: of.cpu, ramMb: of.ramMb, diskGb: of.diskGb, region: of.region, accessMode: of.accessMode, accessSecretEnc: of.accessSecretEnc,
-    sleepAfterMinutes: Math.min(of.sleepAfterMinutes || PREVIEWS.sleepMinutes, PREVIEWS.sleepMinutes),
+    sleepAfterMinutes: sleepsAfter(of),
     replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null,
   };
 }
+
+/** After how many idle minutes the previews of an app sleep: as soon as it does itself, and none is always on. */
+export const sleepsAfter = (of: Pick<AppRow, 'sleepAfterMinutes'>): number => Math.min(of.sleepAfterMinutes || PREVIEWS.sleepMinutes, PREVIEWS.sleepMinutes);
 
 /** The row of a new preview. A column that is added to apps does not compile here until somebody says what a preview has of it. */
 export const previewRow = (of: AppRow, pr: Pick<PullRequest, 'repositoryId' | 'number'>, id: string): Required<typeof apps.$inferInsert> => ({
@@ -171,6 +174,23 @@ export const previewRow = (of: AppRow, pr: Pick<PullRequest, 'repositoryId' | 'n
  * reached, or `old_vm`: a VM it had is still to go.
  */
 export type NoRoom = 'app_live' | 'live' | 'all_live' | 'made' | 'all_made' | 'day_deploys' | 'day_builds' | 'pool' | 'old_vm' | 'at_work' | 'all_at_work';
+/**
+ * What a commit in line can wait for (previewPass.ts): that, its turn, another app that has the name of its preview, or
+ * the start of the app it is to be a preview of. And for the organization's money, of which spend.ts has the codes.
+ */
+export type Waits = NoRoom | 'turn' | 'name_taken' | 'app_stopped';
+
+const SIZE = ['cpu', 'ram_mb', 'disk_gb'] as const;
+/** What the previews of an organization may take of its pool, all of them together. */
+async function shareOf(orgId: string, ex: Pick<Tx, 'execute'>): Promise<Size> {
+  const pool = effectiveOrgPool(orgId, await regionSupply(ex)), share = PREVIEWS.poolShare;
+  return { cpu: pool.maxTotalCpu * share, ram_mb: pool.maxTotalRamMb * share, disk_gb: pool.maxTotalDiskGb * share };
+}
+/** How many previews app `of` can have at once, as large as it is now, while no other app of its organization has any. */
+export async function mostAtOnce(of: AppRow): Promise<number> {
+  const share = await shareOf(of.orgId, dbGlobal), size = vmSize(configOf(of));
+  return Math.min(PREVIEWS.appLive, PREVIEWS.live, ...SIZE.map((f) => Math.floor(share[f] / (2 * size[f]))));
+}
 
 /** How long a release has been building. The build of one that was cancelled ended with it. */
 function builtMs({ steps, finishedAt }: Pick<DeploymentRow, 'steps' | 'finishedAt'>): number {
@@ -211,9 +231,8 @@ export async function noRoom(tx: Tx, of: AppRow, id: string): Promise<NoRoom | n
   const kept = releases.filter((d) => !d.vmRetiredAt), its = (p?: { id: string }) => kept.filter((d) => d.appId === p?.id);
   const takes = [{ vms: Math.max(2, own?.vms ?? 0), sizes: [configOf(of), ...its(own).map((d) => d.config)] },
     ...others.map((p) => ({ vms: Math.max(!p.deletedAt && its(p).length ? 2 : 0, p.vms), sizes: [p, ...its(p).map((d) => d.config)] }))];
-  const all = (f: 'cpu' | 'ram_mb' | 'disk_gb') => takes.reduce((sum, t) => sum + t.vms * Math.max(...t.sizes.map((s) => vmSize(s ?? {})[f])), 0);
-  const pool = effectiveOrgPool(of.orgId, await regionSupply(tx)), share = PREVIEWS.poolShare;
-  if (all('cpu') > pool.maxTotalCpu * share || all('ram_mb') > pool.maxTotalRamMb * share || all('disk_gb') > pool.maxTotalDiskGb * share) return 'pool';
+  const share = await shareOf(of.orgId, tx);
+  if (SIZE.some((f) => takes.reduce((sum, t) => sum + t.vms * Math.max(...t.sizes.map((s) => vmSize(s ?? {})[f])), 0) > share[f])) return 'pool';
 
   if ((own?.vms ?? 0) > 1) return 'old_vm';
   if (kept.filter((d) => d.status !== 'live' || made.find((p) => p.id === d.appId)!.deletedAt).length >= PREVIEWS.atWork) return 'at_work';
@@ -233,15 +252,17 @@ export type OfApp = Pick<AppRow, 'id' | 'source' | 'deletedAt'> & { previews: Om
 /**
  * Why app `of` is to have no preview of a pull request, by what is written; null: nothing is against one. The one place
  * that says so. What the code host was not heard to say is no reason: no answer is not a pull request that was closed.
- * `disconnected`: the organization removed the connection. `last`: the newest release of the preview, if there is one.
+ * No `pr`: why it is to have none at all. `disconnected`: the organization removed the connection. `last`: the newest
+ * release of the preview, if there is one.
  */
-export function noPreview({ of, pr, disconnected, last }: { of: OfApp; pr: PullRequest; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
-  const { previews: on, source } = of, { said } = pr;
+export function noPreview({ of, pr, disconnected, last }: { of: OfApp; pr?: PullRequest; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
+  const { previews: on, source } = of, said = pr?.said;
   if (of.deletedAt) return 'app_deleted';
   if (!on?.on_since) return 'off';
   // It builds from something else than when previews were turned on, or they were turned on again for something else.
-  if (source.kind !== 'git' || source.repo !== on.address || source.connection_id !== on.connection_id || pr.repositoryId !== on.repo.repositoryId) return 'moved';
+  if (source.kind !== 'git' || source.repo !== on.address || source.connection_id !== on.connection_id || (pr && pr.repositoryId !== on.repo.repositoryId)) return 'moved';
   if (disconnected) return 'disconnected';
+  if (!pr) return null;
   // The one that reaches the repository now is another: a repository has one installation at a time.
   if (pr.gone || pr.installationId !== on.repo.installationId) return 'uninstalled';
   if (said && !said.open) return 'closed';
@@ -261,7 +282,7 @@ export async function claimed(tx: Tx, claim: Claim): Promise<PullRequest | undef
   return pr?.leaseToken === claim.token && pr.gen === claim.gen ? pr : undefined;
 }
 /** Whether the organization removed the connection that app `of` has previews through. */
-export async function disconnected(tx: Tx, of: AppRow): Promise<boolean> {
+export async function disconnected(tx: Pick<Tx, 'select'>, of: AppRow): Promise<boolean> {
   if (!of.previews) return false;
   const [c] = await tx.select({ deletedAt: gitConnections.deletedAt }).from(gitConnections).where(eq(gitConnections.id, of.previews.connection_id));
   return !!c?.deletedAt;

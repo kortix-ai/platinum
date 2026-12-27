@@ -65,6 +65,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
+import { appPreviews } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
@@ -296,7 +297,7 @@ async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise
 }
 
 /** Apps as the API shows them: stored state, health, and whether each sleeps now. */
-async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
+export async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
   const health = await healthOf(rows.map((a) => a.id));
   const asleep = await sleepStates(rows, health);
   return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
@@ -1192,6 +1193,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!d) return c.json({ error: 'deployment not found' }, 404);
     return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
   })
+
+  // Its previews, the pull requests that wait for one, and what one costs.
+  .get('/:id/previews', (c) => appPreviews(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.

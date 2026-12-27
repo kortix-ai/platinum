@@ -54,6 +54,9 @@ const ImageSpec: JSON = {
   required: ['base_image'],
 };
 
+// An app's variables as they are shown (apps/env.ts maskEnv).
+const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
+
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
   AppAlert: {
@@ -2226,6 +2229,61 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['pushes', 'commit_statuses', 'pull_requests', 'approve_url'],
   },
   GithubAllowed: { type: 'string', enum: ['yes', 'no', 'unknown'] },
+  // api/appPreviews.ts.
+  AppPreviews: {
+    type: 'object',
+    description: 'A preview is an app of its own for one pull request of the repository that an app is built from.',
+    properties: {
+      enabled: { type: 'boolean', description: 'Its pull requests get previews.' },
+      paused_by: { type: ['string', 'null'], enum: ['moved', 'disconnected', null], description: 'Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.' },
+      runtime_env: { ...APP_ENV, description: 'What a preview is given, and nothing of the app\'s own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.' },
+      build_env: { ...APP_ENV, description: 'The same, for its build.' },
+      missing: { type: 'object', description: 'The variables of the app itself that its previews are not given, by name.', properties: {
+        runtime_env: { type: 'array', items: { type: 'string' } }, build_env: { type: 'array', items: { type: 'string' } },
+      }, required: ['runtime_env', 'build_env'] },
+      estimate: { type: 'object', description: 'What one preview costs, at today\'s prices and the size that the app has.', properties: {
+        cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' },
+        running_usd_per_hour: { type: 'number', description: 'While it is awake.' },
+        asleep_usd_per_day: { type: 'number', description: 'Its disk only.' },
+        build_usd_per_minute: { type: 'number', description: 'While its commit is built.' },
+        note: { type: 'string', description: 'What these numbers do not say, to be shown with them.' },
+      }, required: ['cpu', 'ram_mb', 'disk_gb', 'running_usd_per_hour', 'asleep_usd_per_day', 'build_usd_per_minute', 'note'] },
+      limits: { type: 'object', properties: {
+        at_once: { type: 'integer', description: 'The most previews of this app, while no other app of the organization has any. 0: it is too large to have one.' },
+        organization_at_once: { type: 'integer', description: 'The most of all the organization\'s apps together.' },
+        deploys_per_day: { type: 'integer', description: 'In 24 hours, of the organization.' },
+        build_minutes_per_day: { type: 'integer', description: 'In 24 hours, of the organization. A build that is going on is not ended for it.' },
+        minutes_per_build: { type: 'integer', description: 'A build that takes longer is ended.' },
+        sleep_after_minutes: { type: 'integer', description: 'A preview that nobody visits sleeps after so long, whatever the app does.' },
+        keep_days: { type: 'integer', description: 'One that nothing was deployed to for so long is deleted.' },
+      }, required: ['at_once', 'organization_at_once', 'deploys_per_day', 'build_minutes_per_day', 'minutes_per_build', 'sleep_after_minutes', 'keep_days'] },
+      total: { type: 'integer', description: 'How many pull requests there are to list.' },
+      pull_requests: { type: 'array', maxItems: 200, items: ref('AppPullRequest'), description: 'Those that have a preview, then those that wait for one, in the order in which they start, then those that are held.' },
+    },
+    required: ['enabled', 'paused_by', 'runtime_env', 'build_env', 'missing', 'estimate', 'limits', 'total', 'pull_requests'],
+  },
+  AppPullRequest: {
+    type: 'object',
+    properties: {
+      number: { type: 'integer' },
+      url: { type: 'string', description: 'Its page on GitHub.' },
+      title: { type: ['string', 'null'], description: 'As GitHub said last, as are its author, its branch and its newest commit. Null until it has.' },
+      author: { type: ['string', 'null'] }, branch: { type: ['string', 'null'] }, sha: { type: ['string', 'null'] },
+      updated_at: { type: ['string', 'null'], format: 'date-time', description: 'When GitHub last told of a change to it.' },
+      preview: { type: ['object', 'null'], description: 'The app that is its preview; its routes take the `id` as those of any app.', properties: {
+        id: { type: 'string' }, slug: { type: 'string' }, url: { type: 'string' }, state: { type: 'string', description: 'As an app\'s.' }, health: { type: 'string', description: 'As an app\'s.' },
+        live_sha: { type: ['string', 'null'], description: 'The commit that its address serves; null before the first.' },
+        deployment: { type: ['object', 'null'], additionalProperties: true, description: 'Its newest release, as `GET /v1/apps/{id}/deployments` lists it.' },
+      }, required: ['id', 'slug', 'url', 'state', 'health', 'live_sha', 'deployment'] },
+      waits: { type: ['object', 'null'], description: 'Its newest commit is to be deployed, and waits.', properties: {
+        code: { type: 'string', description: 'For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.' },
+        message: { type: 'string', description: 'The same in words, to be shown as it is.' },
+        until: { type: ['string', 'null'], format: 'date-time', description: 'After this it waits no more, and needs a new push. Null for one that has a preview.' },
+      }, required: ['code', 'message', 'until'] },
+      held: { type: 'boolean', description: 'Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.' },
+    },
+    required: ['number', 'url', 'title', 'author', 'branch', 'sha', 'updated_at', 'preview', 'waits', 'held'],
+  },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -3751,6 +3809,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
   }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
   'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
