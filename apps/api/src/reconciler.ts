@@ -85,6 +85,7 @@ import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE, restorable, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
+import { purgeExpiredTokens } from './auth/tokenPurge';
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -2599,6 +2600,13 @@ async function cycle(): Promise<void> {
         }
       } catch (e: any) {
         console.warn(`[reconciler] in-flight admission purge err: ${e?.message ?? e}`);
+      }
+      // Sign-in tokens, 30 days after they expired (auth/tokenPurge.ts).
+      try {
+        const tokens = await purgeExpiredTokens();
+        if (tokens > 0) console.log(`[reconciler] purged ${tokens} sign-in tokens (expired >30d)`);
+      } catch (e: any) {
+        console.warn(`[reconciler] sign-in token purge err: ${e?.message ?? e}`);
       }
     }
 
