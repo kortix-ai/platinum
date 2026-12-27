@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-requests-read",
   "pr": 5079,
-  "commit": "94d6c0dc4519956a0f9e26f9639efee5444a51d9",
+  "commit": "99198262c604e00f2e88e09d25467c0c9241e60d",
   "claim": "The API tells how many visits an app had, how many failed and how long they waited: 136 of 136 stored visits in the test, 0 before; a month of 5,184,002 rows takes 349 ms at the median.",
   "metrics": [
     {
@@ -17,10 +17,10 @@
     {
       "name": "requests of the last hour, app with 10 VMs and a month of counts, median",
       "unit": "ms",
-      "after": 57,
+      "after": 68,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "requests of 30 days, same app, median",
@@ -28,7 +28,7 @@
       "after": 349,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -42,10 +42,10 @@
     {
       "id": "apps/api/src/api/observe/requests.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/requests.int.test.ts: 7 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/requests.int.test.ts: 8 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 6 of 7 tests fail: 404. With requests.ts and missing.ts of 2bb8e347b 3 of 7 fail: percentiles are rounded, and `capped` is no list of times"
+      "without_change": "with the route removed 6 of 7 tests fail: 404. With requests.ts and missing.ts of 2bb8e347b 3 of 7 fail: percentiles are rounded, and `capped` is no list of times. With the files of ca0e24ab8 1 of 8 fails: two losses at 01:00 and 05:00 in one step of six hours are one time of four hours"
     },
     {
       "id": "apps/api/src/telemetry/walls.int.test.ts: each question of this route with the org filter gone, and with the store's own policy gone",
@@ -60,15 +60,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: 5 visits answered 200 and 3 answered 404, each row put in twice, are told as 8 requests, 0 errors, with a latency; a release that never ran has 0.",
-      "source": "giga run 20261227T022130-66f7ef, --target rig --match apps.requests_metrics",
-      "commit": "94d6c0dc4519956a0f9e26f9639efee5444a51d9"
+      "source": "giga run 20261227T031128-82c647, --target rig --match apps.requests_metrics",
+      "commit": "99198262c604e00f2e88e09d25467c0c9241e60d"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every range answered 200 on 5,184,002 rows: slowest 78 ms for 1 hour, 104 ms for 24 hours, 153 ms for 7 days, 383 ms for 30 days.",
+      "detail": "Every range answered 200 on 5,184,002 rows: slowest 82 ms for 1 hour, 116 ms for 24 hours, 150 ms for 7 days, 360 ms for 30 days.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10",
-      "commit": "18221bf59957918b0ebe14e0c3a2b1d3a220bed1"
+      "commit": "4f29626fbdfc717bbb6bae1723aa8f0598eab2ce"
     }
   ],
   "not_measured": [

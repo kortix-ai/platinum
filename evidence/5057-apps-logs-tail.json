@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-tail",
   "pr": 5057,
-  "commit": "da7c8a31d49228696788a5073ef651b8142278b6",
+  "commit": "47ff5222d3d3f4413b38ec36e285371f8580bac8",
   "claim": "A live view of an app's saved logs gets 700 of 700 lines that came in, each once and oldest first; before, the API had no way to ask for them.",
   "metrics": [
     {
@@ -17,18 +17,18 @@
     {
       "name": "one look of a live view with nothing new, app with 10 million lines, median",
       "unit": "ms",
-      "after": 27,
+      "after": 22,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "one look of a live view with 200 new lines, same app, median",
       "unit": "ms",
-      "after": 127,
+      "after": 132,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -42,10 +42,10 @@
     {
       "id": "apps/api/src/api/observe/logs.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts: 31 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts: 36 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit's logs.ts the live tests fail: 400 Unrecognized key: tail. With the files of 5e08b9154 4 of 31 fail, among them: a view away for longer than it can look back does not say that it skipped lines, and a cursor it gave itself is refused"
+      "without_change": "on the parent commit's logs.ts the live tests fail: 400 Unrecognized key: tail. With the files of 5e08b9154 4 of 31 fail, among them: a view away for longer than it can look back does not say that it skipped lines, and a cursor it gave itself is refused. With the files of f01d1c171 5 of 36 fail, among them: a line of the same millisecond as the last one shown comes on the older page and live, and a cursor holds lines that are not shown"
     },
     {
       "id": "apps/api/src/api/observe/live.test.ts",
@@ -68,15 +68,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a line comes in once, a second copy of it does not in the 12 s after, and no line from before the view began does.",
-      "source": "giga run 20261227T022127-2ccab6, --target rig --match apps.logs_tail",
-      "commit": "da7c8a31d49228696788a5073ef651b8142278b6"
+      "source": "giga run 20261227T031025-d122d9, --target rig --match apps.logs_tail",
+      "commit": "47ff5222d3d3f4413b38ec36e285371f8580bac8"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every look answered 200 on 10,000,000 lines: slowest 35 ms with nothing new, 151 ms with 200 new lines.",
+      "detail": "Every look answered 200 on 10,000,000 lines: slowest 27 ms with nothing new, 150 ms with 200 new lines.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 live",
-      "commit": "18221bf59957918b0ebe14e0c3a2b1d3a220bed1"
+      "commit": "4f29626fbdfc717bbb6bae1723aa8f0598eab2ce"
     }
   ],
   "not_measured": [

@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-metrics-history",
   "pr": 5114,
-  "commit": "8223b354f9105f76cf479ccfcbba98bc383fcade",
-  "claim": "The API gives an app's CPU, memory and disk over 6 hours, 7 days and 30 days, and of one VM; before, 24 hours was the most and disk was not told. 30 days of 10 VMs take 66 ms at the median.",
+  "commit": "b19b35550584d619d00644d883ab2e3ffd689407",
+  "claim": "The API gives an app's CPU, memory and disk over 6 hours, 7 days and 30 days, and of one VM; before, 24 hours was the most and disk was not told. 30 days of 10 VMs take 55 ms at the median.",
   "metrics": [
     {
       "name": "longest time the API gives of an app's CPU and memory",
@@ -17,18 +17,18 @@
     {
       "name": "metrics of 30 days, app with 10 VMs, 432,000 samples, median",
       "unit": "ms",
-      "after": 66,
+      "after": 55,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     },
     {
       "name": "metrics of the last hour with the disks beside them, median",
       "unit": "ms",
-      "after": 26,
+      "after": 25,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 18221bf59, the branch apps/metrics-history, that holds all these routes)"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers on a shared 16-CPU build machine, through the route, on commit 4f29626fb, the branch apps/metrics-history, that holds all these routes)"
     }
   ],
   "tests": [
@@ -67,15 +67,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: two VMs at 10 and 30 % CPU, 100 and 200 MB, disks 400 and 700 of 1,000 MB full, each row put in twice, are told as 20 %, 300 MB and 700 MB; one VM alone over 30 days is told alone.",
-      "source": "giga run 20261227T022132-f5c155, --target rig --match apps.metrics_history",
-      "commit": "8223b354f9105f76cf479ccfcbba98bc383fcade"
+      "source": "giga run 20261227T031128-3a8b0c, --target rig --match apps.metrics_history",
+      "commit": "b19b35550584d619d00644d883ab2e3ffd689407"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every range answered 200 on 432,000 samples: slowest 86 ms for the last hour, 35 ms for 6 hours, 41 ms for 7 days, 95 ms for 30 days.",
+      "detail": "Every range answered 200 on 432,000 samples: slowest 32 ms for the last hour, 30 ms for 6 hours, 36 ms for 7 days, 61 ms for 30 days.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10",
-      "commit": "18221bf59957918b0ebe14e0c3a2b1d3a220bed1"
+      "commit": "4f29626fbdfc717bbb6bae1723aa8f0598eab2ce"
     }
   ],
   "not_measured": [
