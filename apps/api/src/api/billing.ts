@@ -1679,14 +1679,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const raw = c.req.query('cursor');
     const after = raw ? decodeEventCursor(raw) : null;
     if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
+    // include=app: each event names the app its sandbox is a VM of.
     // include=browser: each event names the browser its sandbox runs. Browser profile accounts
     // (limits.org_overrides[org].browserAccounts); refused without the grant.
-    const include = c.req.query('include');
-    if (include !== undefined && include !== 'browser') return err(c, 400, 'bad_request', 'include takes browser');
-    if (include === 'browser' && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+    const include = (c.req.queries('include') ?? []).flatMap((s) => s.split(','));
+    if (include.some((s) => s !== 'app' && s !== 'browser')) return err(c, 400, 'bad_request', 'include takes app, browser');
+    const browser = include.includes('browser');
+    if (browser && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
       return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
     }
-    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser: include === 'browser' }));
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser, app: include.includes('app') }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

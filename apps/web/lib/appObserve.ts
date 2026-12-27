@@ -42,8 +42,14 @@ export type LogPage = {
   /** How far back it looked, for a search that stopped before the range did. */
   searchedTo: number | null;
   keptSince: number | null;
-  /** Over the daily limit only some lines are kept, from `since` on. `until` is null while that goes on. */
-  capped: { since: number; until: number | null; bytes: number } | null;
+  /** When the daily limit was passed and only some lines were kept, the oldest first. `until` is null while that goes on. */
+  capped: Array<Stretch & { bytes: number }>;
+  /** Where to ask for what comes in after this. An older API has none. */
+  tail: string | null;
+  /** The oldest line's time, once lines before it were dropped from the page: reading back goes on from there. */
+  cutAt?: number;
+  /** Where the range it was asked for began: following on for hours moves it no further. */
+  from?: number;
 };
 
 const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
@@ -52,24 +58,71 @@ export const logLine = (l: any): LogLine => ({
   id: String(l.id), t: ms(l.t) ?? 0, level: l.level === 'error' || l.level === 'warn' ? l.level : 'info', platform: l.source === 'platform', text: logLines(String(l.text ?? '')).join('\n'), cut: Number(l.cut) || 0,
   vm: l.vm || '', release: typeof l.release === 'number' ? l.release : null, trace: l.trace || null,
 });
+/** A time over a daily limit; `until` is null while it goes on. */
+export type Stretch = { since: number; until: number | null };
+/** An API says one, or a list of them; `of` reads what each left out. */
+const stretches = <T>(raw: any, now: number, of: (c: any) => T): Array<Stretch & T> => [raw ?? []].flat().flatMap((c: any) => {
+  const since = ms(c?.since), until = ms(c?.until);
+  return since == null ? [] : [{ since, until: until != null && until < now ? until : null, ...of(c) }];
+});
+/** When that was, in words: three times at most. */
+export const cappedAt = (all: Stretch[], now: number): string =>
+  all.slice(0, 3).map((c) => (c.until == null ? `since ${fmtAt(c.since, now)}` : `from ${fmtSpan([c.since, c.until], now)}`)).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
 export function logPage(raw: any): LogPage {
-  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until);
   return {
     lines: (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine), older: raw?.older || null, searchedTo: ms(raw?.searched_to), keptSince: ms(raw?.kept_since),
-    capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null, bytes: Number(raw.capped.bytes) || 0 },
+    capped: stretches(raw?.capped, Date.now(), (c) => ({ bytes: Number(c.bytes) || 0 })),
+    tail: raw?.tail || null,
   };
 }
+const DAY = 86_400_000;
+/** What tells a row from the others: a line that was read again after more than a day is there twice, with one id. */
+export const rowOf = (l: LogLine): string => `${l.id} ${l.t}`;
+/** Whether these have a line. Followed, it can have come with a time a little off from the one the search gives it. */
+const holds = (lines: LogLine[]) => {
+  const times = new Map<string, number[]>();
+  const add = (l: LogLine) => { const at = times.get(l.id); if (at) at.push(l.t); else times.set(l.id, [l.t]); };
+  lines.forEach(add);
+  return { add, has: (l: LogLine): boolean => !!times.get(l.id)?.some((t) => Math.abs(t - l.t) <= DAY) };
+};
 /** The next page back, under what is shown. A line that came twice all the same is shown once; only a first page says
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
-  const have = new Set(shown.lines.map((l) => l.id));
-  return { ...next, capped: shown.capped, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+  const have = holds(shown.lines);
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l))] };
 }
 
-/** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back. */
-export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number }): string {
+/** Lines the page holds at most while it follows an app. */
+export const LIVE_MAX = 2000;
+/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. While it is
+ *  followed the same id is the same line, whatever its time. */
+export const newLines = (raw: any, shown: LogLine[]): LogLine[] => {
+  const have = new Set(shown.map((l) => l.id));
+  return (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine).filter((l: LogLine) => !have.has(l.id)).reverse();
+};
+const latest = (lines: LogLine[]) => lines.sort((a, b) => b.t - a.t);
+/** The lines that wait to be shown, with those that came in since. `over`: there are more than the page holds, and the
+ *  oldest of them went. */
+export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX): { fresh: LogLine[]; over: boolean } {
+  const all = latest([...more, ...waiting]);
+  return { fresh: all.slice(0, max), over: all.length > max };
+}
+/** The new lines on top, a late one where its time is. Past `max` the oldest go, to be read again from `cutAt` back
+ *  while that is in the range, or from where the search stopped if that is later. */
+export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
+  // One that waited can have come with an older page since.
+  const have = holds(shown.lines), lines = latest([...fresh.filter((l) => !have.has(l)), ...shown.lines]);
+  if (lines.length <= max) return { ...shown, lines };
+  const cutAt = lines[max - 1].t;
+  return { ...shown, lines: lines.slice(0, max), ...(shown.older && shown.searchedTo != null && shown.searchedTo > cutAt ? { cutAt: undefined } : cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
+}
+
+/** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
+ *  `tail` asks for what came in since. */
+export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
   const p = new URLSearchParams();
   if ('cursor' in at) p.set('cursor', at.cursor);
+  else if ('tail' in at) p.set('tail', at.tail);
   else {
     p.set('since', new Date(at.span ? at.span[0] : at.now - RANGES[at.range]).toISOString());
     if (at.span) p.set('until', new Date(at.span[1]).toISOString());
@@ -115,34 +168,62 @@ export function problemOf(e: any): Problem {
   return { kind: 'failed', again: null, says: errText(e) };
 }
 
+/** How long to wait after so many failures in a row: twice as long each time, a minute at most. */
+export const nextIn = ({ again }: Problem, failures: number): number | null => again && Math.min(60_000, again * 2 ** (failures - 1));
+
 /** Reads of saved data that run at once: as many as the API lets an organization have. The others wait their turn here. */
 export const AT_ONCE = 2;
+/** After this long a read is given up. The API ends its own sooner, so only one that hangs gets here. */
+const READ_MS = 10_000;
+/** Whose turn comes first, before all others. */
+const FIRST = ['/logs/search'];
 let running = 0;
-const waiting: Array<() => void> = [];
-async function inTurn<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+const waiting: Array<{ rank: number; go: () => void }> = [];
+function letIn() {
+  while (running < AT_ONCE && waiting.length) {
+    const rank = Math.min(...waiting.map((w) => w.rank)), [next] = waiting.splice(waiting.findIndex((w) => w.rank === rank), 1);
+    running++;
+    next.go();
+  }
+}
+/** What `p` comes to, unless `signal` ends the wait for it first. */
+const unless = <T>(signal: AbortSignal, p: Promise<T>) => new Promise<T>((go, no) => {
+  const leave = () => no(signal.reason);
+  signal.addEventListener('abort', leave, { once: true });
+  p.then(go, no).finally(() => signal.removeEventListener('abort', leave));
+});
+async function inTurn<T>(path: string, read: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
-  if (running < AT_ONCE) running++;
-  // Who is let in takes over the place of the one that is done.
-  else await new Promise<void>((go, no) => {
-    const enter = () => { signal?.removeEventListener('abort', leave); go(); };
-    const leave = () => { waiting.splice(waiting.indexOf(enter), 1); no(signal!.reason); };
-    waiting.push(enter);
+  await new Promise<void>((go, no) => {
+    const at = FIRST.findIndex((p) => path.includes(p)), mine = { rank: at < 0 ? FIRST.length : at, go: () => { signal?.removeEventListener('abort', leave); go(); } };
+    const leave = () => { waiting.splice(waiting.indexOf(mine), 1); no(signal!.reason); };
+    waiting.push(mine);
     signal?.addEventListener('abort', leave, { once: true });
+    // What a page asks for at the same time is all here before the first of it goes.
+    queueMicrotask(letIn);
   });
-  try { return await read(); } finally { const next = waiting.shift(); if (next) next(); else running--; }
+  // Nobody can tell when the API stops a read it was sent. So it is not cancelled: whoever asked goes, and it keeps its
+  // place until it ends.
+  const time = AbortSignal.timeout(READ_MS), sent = unless(time, (async () => read(time))()), free = () => { running--; letIn(); };
+  sent.then(free, free);
+  return signal ? unless(signal, sent) : sent;
 }
 const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((go, no) => {
   const t = setTimeout(go, ms);
   signal?.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); }, { once: true });
 });
-/** One read of saved data, in its turn. An API that is busy or down is asked again after the time it names, `tries`
- *  times in all; `signal` ends the read, the waiting too. */
+/** How often a busy API is asked before that is told. */
+const BUSY_TRIES = 10;
+/** One read of saved data, in its turn. Busy, the API answers someone else of the organization and is soon free: it is
+ *  asked again after the time it names, and nobody is told. Down, it is asked `tries` times in all. `signal` ends the
+ *  wait for it, in the queue too: an answer that comes later is thrown away. */
 export async function readSaved(api: any, path: string, signal?: AbortSignal, tries = 1): Promise<any> {
-  for (let n = 1; ; n++) {
-    try { return await inTurn(() => api.get(path, { quiet: true, signal }), signal); } catch (e) {
-      const { kind, again } = problemOf(e);
-      if (signal?.aborted || n >= tries || again == null || (kind !== 'busy' && kind !== 'down')) throw e;
-      await pause(again, signal);
+  for (let busy = 0, down = 0; ;) {
+    try { return await inTurn(path, (time) => api.get(path, { quiet: true, signal: time }), signal); } catch (e) {
+      const { kind, again } = problemOf(e), more = kind === 'busy' ? ++busy < BUSY_TRIES : kind === 'down' && ++down < tries;
+      if (signal?.aborted || again == null || !more) throw e;
+      // Two pages that were refused together do not ask together again.
+      await pause(kind === 'busy' ? again * (1 + Math.random() / 2) : again, signal);
     }
   }
 }
@@ -151,15 +232,15 @@ export async function readSaved(api: any, path: string, signal?: AbortSignal, tr
 export const DOWNLOAD = { lines: 10_000, bytes: 20_000_000 };
 /** The newest lines, page by page, until that is all of them or `most` is reached: `cut` says which limit it was. */
 export async function readBack(ask: (cursor: string | null, limit: number) => Promise<LogPage>, most = DOWNLOAD): Promise<{ lines: LogLine[]; cut: keyof typeof DOWNLOAD | null }> {
-  const lines: LogLine[] = [], have = new Set<string>(), size = new TextEncoder();
+  const lines: LogLine[] = [], have = holds([]), size = new TextEncoder();
   for (let bytes = 0, cursor: string | null = null; ;) {
     const page: LogPage = await ask(cursor, Math.min(1000, most.lines - lines.length));
     for (const l of page.lines) {
-      if (have.has(l.id)) continue;
+      if (have.has(l)) continue;
       if (lines.length >= most.lines) return { lines, cut: 'lines' };
       bytes += size.encode(logText([l])).length;
       if (bytes > most.bytes) return { lines, cut: 'bytes' };
-      have.add(l.id); lines.push(l);
+      have.add(l); lines.push(l);
     }
     if (!page.older) return { lines, cut: null };
     if (lines.length >= most.lines) return { lines, cut: 'lines' };

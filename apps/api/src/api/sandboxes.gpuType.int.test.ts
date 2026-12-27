@@ -49,7 +49,7 @@ beforeAll(async () => {
   TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`} WHERE id = ${TPL}`;
   for (const [k] of FLEET) host[k] = await makeHost(pg, { state: 'draining', region: 'fr-par' });
-  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL] } });
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL], maxTotalGpus: 8 } });
 });
 beforeEach(async () => {
   __resetBucketsForTest(); // every create here comes from one IP: a fast run would spend its spawn burst
