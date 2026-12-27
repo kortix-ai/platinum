@@ -52,6 +52,9 @@ export type LogPage = {
   from?: number;
 };
 
+/** The times in an answer's `missing`: something of them was not stored. */
+const spans = (v: unknown): Span[] => (Array.isArray(v) ? v : []).flatMap((x) => { const a = ms(x?.since), b = ms(x?.until); return a == null || b == null ? [] : [[a, b] as Span]; });
+const touches = (all: Span[], from: number, to: number) => all.some(([a, b]) => a < to && b > from);
 const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
 
 export const logLine = (l: any): LogLine => ({
@@ -75,16 +78,27 @@ export function logPage(raw: any): LogPage {
     tail: raw?.tail || null,
   };
 }
+const DAY = 86_400_000;
+/** What tells a row from the others: a line that was read again after more than a day is there twice, with one id. */
+export const rowOf = (l: LogLine): string => `${l.id} ${l.t}`;
+/** Whether these have a line. Followed, it can have come with a time a little off from the one the search gives it. */
+const holds = (lines: LogLine[]) => {
+  const times = new Map<string, number[]>();
+  const add = (l: LogLine) => { const at = times.get(l.id); if (at) at.push(l.t); else times.set(l.id, [l.t]); };
+  lines.forEach(add);
+  return { add, has: (l: LogLine): boolean => !!times.get(l.id)?.some((t) => Math.abs(t - l.t) <= DAY) };
+};
 /** The next page back, under what is shown. A line that came twice all the same is shown once; only a first page says
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
-  const have = new Set(shown.lines.map((l) => l.id));
-  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+  const have = holds(shown.lines);
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l))] };
 }
 
 /** Lines the page holds at most while it follows an app. */
 export const LIVE_MAX = 2000;
-/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. */
+/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. While it is
+ *  followed the same id is the same line, whatever its time. */
 export const newLines = (raw: any, shown: LogLine[]): LogLine[] => {
   const have = new Set(shown.map((l) => l.id));
   return (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine).filter((l: LogLine) => !have.has(l.id)).reverse();
@@ -100,7 +114,7 @@ export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX)
  *  while that is in the range, or from where the search stopped if that is later. */
 export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
   // One that waited can have come with an older page since.
-  const have = new Set(shown.lines.map((l) => l.id)), lines = latest([...fresh.filter((l) => !have.has(l.id)), ...shown.lines]);
+  const have = holds(shown.lines), lines = latest([...fresh.filter((l) => !have.has(l)), ...shown.lines]);
   if (lines.length <= max) return { ...shown, lines };
   const cutAt = lines[max - 1].t;
   return { ...shown, lines: lines.slice(0, max), ...(shown.older && shown.searchedTo != null && shown.searchedTo > cutAt ? { cutAt: undefined } : cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
@@ -108,22 +122,58 @@ export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): Log
 
 /** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
  *  `tail` asks for what came in since. */
-export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
+export function searchPath(app: string, f: LogFilter, at: During & { limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
   const p = new URLSearchParams();
   if ('cursor' in at) p.set('cursor', at.cursor);
   else if ('tail' in at) p.set('tail', at.tail);
-  else {
-    p.set('since', new Date(at.span ? at.span[0] : at.now - RANGES[at.range]).toISOString());
-    if (at.span) p.set('until', new Date(at.span[1]).toISOString());
-  }
+  else setTime(p, at);
+  setFilter(p, f);
+  p.set('limit', String(at.limit ?? 200));
+  return `/v1/apps/${encodeURIComponent(app)}/logs/search?${p}`;
+}
+type During = { span: Span | null; range: Range; now: number };
+function setTime(p: URLSearchParams, { span, range, now }: During) {
+  p.set('since', new Date(span ? span[0] : now - RANGES[range]).toISOString());
+  if (span) p.set('until', new Date(span[1]).toISOString());
+}
+function setFilter(p: URLSearchParams, f: LogFilter) {
   const q = f.q.trim().slice(0, 256);
   if (q) p.set('q', q);
   if (f.level) p.set('level', f.level === 'warn' ? 'warn,error' : 'error');
   if (f.vm) p.set('vm', f.vm);
   if (f.trace) p.set('trace', f.trace);
-  p.set('limit', String(at.limit ?? 200));
-  return `/v1/apps/${encodeURIComponent(app)}/logs/search?${p}`;
 }
+
+/* ── how many lines, and when: GET /v1/apps/:id/logs/summary ──────────────── */
+
+export type LogBar = { t: number; info: number; warn: number; error: number; /** lines of this time were left out: there were more, or some where it has none */ part: boolean };
+export type LogCounts = { step: number; /** why nothing was counted; null: it was */ none: string | null; /** some were lost, last then, and nobody knows whose: a count of an earlier time can be too low */ unsure: number | null; /** the time that was counted */ during: Span; bars: LogBar[]; vms: Array<{ id: string; release: number | null }> };
+/** Counted over every level, so that picking one changes no bar and asks for nothing. `to` null: up to now. */
+export function countsPath(app: string, f: LogFilter, from: number, to: number | null): string {
+  const p = new URLSearchParams({ since: new Date(from).toISOString(), ...(to != null && { until: new Date(to).toISOString() }) });
+  setFilter(p, { ...f, level: '' });
+  return `/v1/apps/${encodeURIComponent(app)}/logs/summary?${p}`;
+}
+/** The bars as the API has them: one for every step of the time it counted, which begins no earlier than what is kept. */
+export function logCounts(raw: any, during: Span): LogCounts {
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const step = (Number(raw?.step_s) || 0) * 1000, missing = spans(raw?.missing);
+  return {
+    step, during, none: raw?.not_counted || null, unsure: raw?.not_counted ? null : ms(raw?.uncertain_before),
+    bars: list(raw?.buckets).flatMap((b) => { const t = ms(b.t); return t == null ? [] : [{ t, info: Number(b.info) || 0, warn: Number(b.warn) || 0, error: Number(b.error) || 0, part: touches(missing, t, t + step) }]; }),
+    vms: list(raw?.vms).map((v) => ({ id: String(v.id), release: typeof v.release === 'number' ? v.release : null })),
+  };
+}
+/** What a bar counted: its step, but for what is before or after the time asked for. */
+export function barSpan({ step, during }: LogCounts, { t }: LogBar): Span {
+  const from = Math.max(t, during[0]), end = t + step - 1, to = Math.min(end, during[1]);
+  // The API's clock can be ahead of this one.
+  return [from, to > from ? to : end];
+}
+export const mayBeLow = (unsure: number, now: number): string => `Counts before ${fmtAt(unsure, now)} may be too low`;
+/** The lines of a bar, or of all, that a level shows. */
+export const linesIn = (bars: LogBar[], level: LogFilter['level']): number =>
+  bars.reduce((n, b) => n + b.error + (level === 'error' ? 0 : b.warn) + (level ? 0 : b.info), 0);
 
 /** The shortest range that goes back to `since`. */
 export const rangeBackTo = (since: number | null, now: number): Range =>
@@ -221,15 +271,15 @@ export async function readSaved(api: any, path: string, signal?: AbortSignal, tr
 export const DOWNLOAD = { lines: 10_000, bytes: 20_000_000 };
 /** The newest lines, page by page, until that is all of them or `most` is reached: `cut` says which limit it was. */
 export async function readBack(ask: (cursor: string | null, limit: number) => Promise<LogPage>, most = DOWNLOAD): Promise<{ lines: LogLine[]; cut: keyof typeof DOWNLOAD | null }> {
-  const lines: LogLine[] = [], have = new Set<string>(), size = new TextEncoder();
+  const lines: LogLine[] = [], have = holds([]), size = new TextEncoder();
   for (let bytes = 0, cursor: string | null = null; ;) {
     const page: LogPage = await ask(cursor, Math.min(1000, most.lines - lines.length));
     for (const l of page.lines) {
-      if (have.has(l.id)) continue;
+      if (have.has(l)) continue;
       if (lines.length >= most.lines) return { lines, cut: 'lines' };
       bytes += size.encode(logText([l])).length;
       if (bytes > most.bytes) return { lines, cut: 'bytes' };
-      have.add(l.id); lines.push(l);
+      have.add(l); lines.push(l);
     }
     if (!page.older) return { lines, cut: null };
     if (lines.length >= most.lines) return { lines, cut: 'lines' };

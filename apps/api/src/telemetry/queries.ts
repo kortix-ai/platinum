@@ -7,6 +7,9 @@
 //   - a table whose rows can arrive twice is read `FINAL`, so nothing is summed twice.
 // Give every time range two ends, and never read past what a table promises to keep: expiry runs late.
 
+import { LOG_QUERIES } from './queries/logs';
+import { TRACE_QUERIES } from './queries/traces';
+
 export type Query = {
   sql: string;
   /** Most rows the answer may have; past it the caller gets TooBroad. Default MAX_ROWS (store.ts). */
@@ -24,6 +27,8 @@ WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= {since:DateT
 GROUP BY signal, reason
 ORDER BY signal, reason`,
   },
+  ...LOG_QUERIES,
+  ...TRACE_QUERIES,
 } satisfies Record<string, Query>;
 
 export type QueryName = keyof typeof QUERIES;

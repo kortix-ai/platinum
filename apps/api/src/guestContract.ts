@@ -122,7 +122,12 @@ export const GUEST_CONTRACT = 6;
  *  it (apps/releaseCmd.ts), and an image without the file is read by its
  *  /sbin/pt-app, which has always named the same folder. Nothing at boot
  *  changes, and no default template runs a release command. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '9936857341b2b4cd8767babe74ba32b1cfbb4f56f6d0515a44b4a74b91b0abfc';
+/* 2026-12-27 (digest only): /sbin/pt-app waits for the volumes a VM names in
+ *  PT_APP_AFTER before it starts the program, and the build links pt-vol, which
+ *  the agent itself links just after it first starts. Only an app's VM will name
+ *  any. Without them the program starts as before
+ *  (infra/test/pt-app-volumes-first.test.sh), and no default template runs an app. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '3563dccec3140baab3c3546ec3f519a4c7ed97c486453e32b348d72daeef8efc';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
