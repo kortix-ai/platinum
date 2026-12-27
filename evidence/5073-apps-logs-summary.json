@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-summary",
   "pr": 5073,
-  "commit": "2942ab68bbfb880885b690e2a1a2807cc8cc8a88",
+  "commit": "45f46d3aea17e761dcfbe91ccb797aea6f71f2c9",
   "claim": "The API counts an app's saved lines by level and names their VMs: 10,000,000 of 10,000,000 counted, a line read again later counts once; before, nothing counted them.",
   "metrics": [
     {
@@ -60,8 +60,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: with no filter, a text, a VM, a level and a release it counts as many lines as the search finds, at the same levels.",
-      "source": "giga run 20261227T005252-b1f090, --target rig --match apps.logs_summary",
-      "commit": "2942ab68bbfb880885b690e2a1a2807cc8cc8a88"
+      "source": "giga run 20261227T022020-39804b, --target rig --match apps.logs_summary",
+      "commit": "45f46d3aea17e761dcfbe91ccb797aea6f71f2c9"
     },
     {
       "kind": "bench",
@@ -83,6 +83,10 @@
     {
       "what": "the pre-prod gate on this commit",
       "why": "not run by this change's author; without a store the check skips there and says so"
+    },
+    {
+      "what": "a line read again more than a day after it was first read",
+      "why": "the count looks one day back for the first copy; past that it counts once and the search shows it twice"
     },
     {
       "what": "a line read again more than a day after it was first read",
