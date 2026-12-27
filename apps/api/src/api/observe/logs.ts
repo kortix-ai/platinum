@@ -20,6 +20,8 @@ const SPAN_MAX = 31 * DAY;
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
+/** How far the clock of the server that made a cursor may be ahead of this one's. */
+export const AHEAD_MS = MIN;
 /** A line read again after this long shows twice. */
 const AGAIN_MS = DAY;
 
@@ -56,7 +58,9 @@ type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot:
 type Place = [ms: number, vm: string, boot: string, pos: string, event: string];
 
 const Ms = z.number().int().min(0).max(8.64e15);
-const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) });
+const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) })
+  // A search ends when it was asked for, looks back no further than one may, and has got to a time in between.
+  .refine(({ s, u, p: [at] }) => s <= u && u - s <= SPAN_MAX && u <= Date.now() + AHEAD_MS && at >= s && at <= u + 1);
 
 /** The filters, which every route over the same lines takes. */
 export const FILTERS = {

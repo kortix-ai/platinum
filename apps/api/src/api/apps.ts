@@ -28,7 +28,7 @@ import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -39,6 +39,7 @@ import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { deleteApp } from '../apps/remove';
 import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
@@ -49,7 +50,7 @@ import { chooseVm } from '../apps/vmChoice';
 import { olderRuns, vmsOf } from '../apps/vms';
 import { orgPoolViolation, poolExceededBody } from '../orgPool';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
-import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
@@ -72,6 +73,7 @@ import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 import { logsSearch } from './observe/logs';
+import { traceRead } from './observe/trace';
 import { tracesList } from './observe/traces';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
@@ -483,7 +485,7 @@ const gitPushTooLarge = (c: any) =>
 export async function handleGitPush(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
@@ -604,10 +606,13 @@ export function gate(c: any): Response | null {
   return null;
 }
 
+/** The database refuses a text with a NUL in it, so no row has such an id. */
+const noRowId = (id: string): boolean => id.includes('\0');
+
 export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(
     eq(apps.id, id), orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`,
   )).limit(1);
   return { app, auth, id };
@@ -987,7 +992,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
-    // DESTROY(app-delete): git_connections, not sandboxes.
+    // DESTROY(git-connection-delete): git_connections, not sandboxes.
     await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
     await audit(auth, 'git_connection.delete', cid, c);
     return c.json({ id: cid, deleted: true });
@@ -1127,22 +1132,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
-    // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
-    // And with its custom domains: a soft delete fires no ON DELETE CASCADE, and a hostname left behind would be held
-    // by an app that no longer exists.
-    const { pending, hostnames } = await act(app.id, async (x) => {
-      await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
-      return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
-    });
-    // The proxy is told once it is committed.
-    accessChanged(app, APP_DELETED);
-    for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
-    // From here no release can go live: the switch refuses a deleted app. Its
-    // releases are cancelled and everything they hold is deleted, retried until
-    // it is gone. A control plane that dies between the two statements leaves
-    // the rest to the worker's sweep.
-    await releaseDeletedApp(app.id);
+    const pending = await deleteApp(app);
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   }))
@@ -1413,6 +1403,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs', (c) => appLogs(c))
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/traces', (c) => tracesList(c))
+  .get('/:id/traces/:trace', (c) => traceRead(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

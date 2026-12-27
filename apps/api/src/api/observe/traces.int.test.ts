@@ -50,10 +50,10 @@ storeTest('newest first, each with what it was and how many spans it has', async
   await put([request(app, 1, t), step(app, 1, 1, t + 1), step(app, 1, 2, t + 2), request(app, 2, t + 1000, { started: `${iso(t + 1000).slice(0, -1)}042Z`, name: 'GET', route: '', status: 503, duration_us: 1500, sandbox_id: 'sbx_01B', release: 2 })]);
   const r = await list(app);
   expect(r.traces).toEqual([
-    { id: id(2), t: `${iso(t + 1000).slice(0, -1)}042Z`, name: 'GET', route: null, status: 503, ms: 1.5, error: true, spans: 1, vm: 'sbx_01B', release: 2, partial: false },
-    { id: id(1), t: `${iso(t).slice(0, -1)}000Z`, name: 'GET /users/:id', route: 'GET /users/:id', status: 200, ms: 1, error: false, spans: 3, vm: 'sbx_01A', release: 1, partial: false },
+    { id: id(2), t: `${iso(t + 1000).slice(0, -1)}042Z`, span: sid(200), name: 'GET', route: null, status: 503, ms: 1.5, error: true, spans: 1, vm: 'sbx_01B', release: 2, partial: false },
+    { id: id(1), t: `${iso(t).slice(0, -1)}000Z`, span: sid(100), name: 'GET /users/:id', route: 'GET /users/:id', status: 200, ms: 1, error: false, spans: 3, vm: 'sbx_01A', release: 1, partial: false },
   ]);
-  expect([r.older, r.capped, r.routes, r.kept_since]).toEqual([null, null, ['GET /users/:id'], iso(Math.floor(Date.now() / DAY) * DAY - 7 * DAY)]);
+  expect([r.older, r.capped, r.routes, r.sends, r.kept_since]).toEqual([null, null, ['GET /users/:id'], false, iso(Math.floor(Date.now() / DAY) * DAY - 7 * DAY)]);
 });
 
 storeTest('a request that is still going on, or whose VM ended first, is there as partial until it comes', async () => {
@@ -63,7 +63,7 @@ storeTest('a request that is still going on, or whose VM ended first, is there a
     step(app, 3, 1, t, { parent_id: '' }), step(app, 3, 2, t + 1, { parent_id: sid(301) })]);
   const r = await list(app);
   expect(ids(r.traces)).toEqual([1, 2]);
-  expect(r.traces[0]).toEqual({ id: id(1), t: `${iso(t).slice(0, -1)}000Z`, name: null, route: null, status: null, ms: null, error: true, spans: 2, vm: 'sbx_01B', release: 3, partial: true });
+  expect(r.traces[0]).toEqual({ id: id(1), t: `${iso(t).slice(0, -1)}000Z`, span: sid(101), name: null, route: null, status: null, ms: null, error: true, spans: 2, vm: 'sbx_01B', release: 3, partial: true });
   // Not where only requests with a known route or time can be.
   for (const p of [{ route: 'GET /users/:id' }, { min_ms: 1 }, { sort: 'slow' }] as Record<string, string | number>[]) expect([p, ids((await list(app, p)).traces)]).toEqual([p, [2]]);
   expect(ids((await list(app, { errors: 'true' })).traces)).toEqual([1]);
@@ -100,6 +100,7 @@ storeTest('two requests of one trace are two, and a span sent again on the next 
   const rows = await all(app, { since: iso(t - HOUR), until: iso(t + 1000), limit: 1 });
   expect(rows.map((r) => [r.id, r.spans])).toEqual([[id(1), 2], [id(1), 2]]);
   expect(new Set(rows.map((r) => r.t)).size).toBe(2);
+  expect(rows.map((r) => r.span)).toEqual([sid(777), sid(100)]);
   expect((await all(app, { since: iso(t - HOUR), sort: 'slow' })).length).toBe(2);
 });
 
@@ -129,6 +130,27 @@ storeTest('a parameter that is wrong or not known is refused, and so is a cursor
   for (const p of [[1, 2, 'a', 'b', 'c'], [1, -2, 'a', 'b'], ['1', 2, 'a', 'b'], [1, 2, 'a'.repeat(99), 'b']]) {
     expect((await on.get(`${app}/traces`, { cursor: Buffer.from(JSON.stringify({ s: 1, u: 2, o: 'new', p })).toString('base64url') })).status).toBe(400);
   }
+});
+
+storeTest('a page asks the store two questions, one after the other, and a cursor cannot ask for the future', async () => {
+  const app = await on.app(), bare = await on.app(), t = Date.now() - MIN;
+  await put([request(app, 1, t), request(app, 2, t + 1)]);
+  let asked: URLSearchParams[] = [], now = 0, most = 0, older = '';
+  const count = async (p: URLSearchParams) => { asked.push(p); most = Math.max(most, ++now); await Bun.sleep(30); now--; };
+  await on.through(count, async () => {
+    for (const [of, params, n] of [[bare, {}, 2], [app, { limit: 1 }, 2], [app, 'older', 2]] as const) {
+      asked = [];
+      const r = await list(of, params === 'older' ? { cursor: older } : params);
+      older = r.older ?? older;
+      expect([of, params, asked.length]).toEqual([of, params, n]);
+    }
+    const far = Buffer.from(JSON.stringify({ s: 0, u: Date.now() + 9 * DAY, o: 'new', p: [1, (Date.now() + 9 * DAY) * 1000, '', ''] })).toString('base64url');
+    asked = [];
+    expect(ids((await list(app, { cursor: far })).traces)).toEqual([2, 1]);
+    const [since, until] = ['since', 'until'].map((k) => Number(asked[0]!.get(`param_${k}`)) * 1000);
+    expect([since! >= Math.floor(Date.now() / DAY) * DAY - 7 * DAY, until! <= Date.now()]).toEqual([true, true]);
+  });
+  expect(most).toBe(1);
 });
 
 storeTest('another organization sees nothing of it: not by the app, a cursor, or the same trace id in its own', async () => {

@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-list",
   "pr": 5078,
-  "commit": "20e06beb43516c61c31bb7ea1861782ed5326c60",
+  "commit": "1772c1d25e6cdad12e189831b9ebad0d864538b5",
   "claim": "Where spans of apps are saved, the API lists the requests they tell of: 300 of 300 stored requests in pages of 7 and of 100, each once, 0 before.",
   "metrics": [
     {
@@ -15,9 +15,18 @@
       "source": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/traces.int.test.ts, the test of paging; before: the same test with the route removed, every call 404"
     },
     {
+      "name": "questions one first page asks the store",
+      "unit": "queries",
+      "before": 4,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/traces.int.test.ts, the test that counts them, one after the other; before: this change as first pushed (86c111131), read from its code"
+    },
+    {
       "name": "newest 50 requests of the last hour, app with 2 million spans in a week, median",
       "unit": "ms",
-      "after": 76,
+      "after": 106,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/traces.bench.ts 2 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work, through the route)"
@@ -25,7 +34,7 @@
     {
       "name": "newest 100 requests of the whole week, same app, median",
       "unit": "ms",
-      "after": 331,
+      "after": 369,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/traces.bench.ts 2 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work, through the route)"
@@ -33,7 +42,7 @@
     {
       "name": "slowest 100 requests of the whole week, same app, median",
       "unit": "ms",
-      "after": 191,
+      "after": 212,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/traces.bench.ts 2 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work, through the route)"
@@ -41,7 +50,7 @@
     {
       "name": "failed requests of one route of 40 over the whole week, same app, median",
       "unit": "ms",
-      "after": 105,
+      "after": 124,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/traces.bench.ts 2 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work, through the route)"
@@ -59,10 +68,17 @@
     {
       "id": "apps/api/src/api/observe/traces.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/traces.int.test.ts: 10 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/traces.int.test.ts: 11 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 0 pass and 10 fail: every list answers 404"
+      "without_change": "with the route removed 0 pass and 11 fail: every list answers 404"
+    },
+    {
+      "id": "apps/api/src/telemetry/walls.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_TELEMETRY_URL=... bun test src/telemetry/walls.int.test.ts: 3 pass; the three questions of this change answer of one organization with the filter gone and with the store's policy gone",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -70,15 +86,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a request whose spans were put in twice is listed once with its route, status 503, 2 spans, VM and release; another route and a longer time find 0; an unknown parameter answers 400.",
-      "source": "giga run 20261226T232612-1bcf95, --target rig --match apps.traces_list",
-      "commit": "20e06beb43516c61c31bb7ea1861782ed5326c60"
+      "source": "giga run 20261227T001232-a7221e, --target rig --match apps.traces_list",
+      "commit": "1772c1d25e6cdad12e189831b9ebad0d864538b5"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "Every list answered 200 on 2,000,002 spans (81 MiB stored): slowest 147 ms for the last hour, 389 ms for the newest 100 of a week.",
+      "detail": "Every list answered 200 on 2,000,002 spans (81 MiB stored): slowest 178 ms for the last hour, 428 ms for the newest 100 of a week.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/traces.bench.ts 2",
-      "commit": "20e06beb43516c61c31bb7ea1861782ed5326c60"
+      "commit": "1772c1d25e6cdad12e189831b9ebad0d864538b5"
     }
   ],
   "not_measured": [

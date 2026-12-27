@@ -189,10 +189,40 @@ def traces_list(ctx):
         t0 = time.monotonic()
         _until(f"trace {trace}", found, STORED_S, 1)
         ctx.metric("apps_trace_found_s", round(time.monotonic() - t0, 1))
-        want = {"id": trace, "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False}
+        want = {"id": trace, "span": f"{1:016x}", "route": "GET /giga/:id", "status": 503, "error": True, "spans": 2, "vm": p.vm, "release": 1, "partial": False}
+        if not p.direct and not apps.call("GET", f"/{p.app['id']}/traces")["sends"]:
+            raise Fail("the app sent a trace, and its list says that it cannot")
         rows = found("route=GET%20/giga/:id&errors=true&min_ms=500&sort=slow")
         if len(rows) != 1 or any(rows[0][k] != v for k, v in want.items()):
             raise Fail(f"the request that was sent: {str(rows)[:300]}, not {want}")
         if found("min_ms=5000") or found("route=GET%20/other"):
             raise Fail("requests were found that do not match what was asked")
+        return p.how
+
+
+@check("apps.traces_read", "lifecycle", kind="correctness", cost="light", serial=True)
+def traces_read(ctx):
+    """One trace of an app gives each of its spans once, under the one that called it; an id the app does not have is 404."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "traces")
+        p = Tracing(ctx, apps, empty)
+        trace = p.request()
+        path = f"/v1/apps/{p.app['id']}/traces/"
+
+        def read():
+            code, b, _ = ctx.req("GET", f"{path}{trace}?span={1:016x}", retry_503=False)
+            if code not in (200, 404) or (code == 404 and b.get("code") != "trace_not_found"):
+                raise Fail(f"GET of one trace -> HTTP {code}: {str(b)[:200]}")
+            return b if code == 200 and len(b["spans"]) >= 2 else None
+        b = _until(f"trace {trace}", read, STORED_S, 1)
+        got = [(s["name"], s["kind"], s["parent"], s["entry"], s["vm"]) for s in b["spans"]]
+        want = [("GET /giga/:id", "server", None, True, p.vm), ("SELECT giga", "client", b["spans"][0]["id"], False, p.vm)]
+        if got != want or b["partial"] or b["truncated"] or b["spans"][1]["attributes"].get("db.system") != "giga":
+            raise Fail(f"the trace that was sent: {str(b)[:400]}, not {want}")
+        other = apps.call("POST", "", {"slug": f"giga-obt-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+        apps.made.append(other["id"])
+        for of, ask in ((p.app["id"], uuid.uuid4().hex), (other["id"], trace)):
+            code, b, _ = ctx.req("GET", f"/v1/apps/{of}/traces/{ask}", retry_503=False)
+            if code != 404 or b.get("code") != "trace_not_found":
+                raise Fail(f"a trace the app does not have -> HTTP {code}: {str(b)[:200]}")
         return p.how

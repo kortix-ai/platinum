@@ -24,7 +24,7 @@ export const TRACE_QUERIES = {
   FROM app_spans FINAL
   WHERE ${OF_APP} AND entry = true AND ${IN_RANGE} AND ${ASKED}
   UNION ALL
-  SELECT min(started) AS began, toUnixTimestamp64Micro(began) AS at_us, trace_id AS trace, '' AS span, '' AS title, '' AS way, 0 AS answer, 0 AS took,
+  SELECT min(started) AS began, toUnixTimestamp64Micro(began) AS at_us, trace_id AS trace, argMin(span_id, (started, span_id)) AS span, '' AS title, '' AS way, 0 AS answer, 0 AS took,
     max(error) AS failed, argMin(sandbox_id, started) AS vm, argMin(release, started) AS release_seq, true AS open_still
   FROM app_spans FINAL
   WHERE ${OF_APP} AND entry = false AND ${IN_RANGE} AND ${OF_VM} AND {with_open:UInt8} = 1
@@ -50,28 +50,55 @@ LIMIT 1 BY started, trace_id, span_id
 LIMIT {limit:UInt32}`,
     schema: 2,
   },
-  /** How many spans these traces have. */
-  traces_size: {
-    sql: `SELECT trace_id AS trace, uniqExact(span_id) AS spans
-FROM app_spans FINAL
-WHERE ${OF_APP} AND trace_id IN {ids:Array(String)}
-GROUP BY trace_id`,
+  /**
+   * What goes with a page of either list: how many spans its traces have and, with `first`, the routes with the most
+   * requests, and when spans were left out because the app, or its organization, had used up its day. One question, as an
+   * organization may ask only two at once.
+   */
+  traces_beside: {
+    sql: `SELECT * FROM (
+  SELECT 'spans' AS what, trace_id AS of, uniqExact(span_id) AS n, 0 AS first_s, 0 AS last_s
+  FROM app_spans FINAL
+  WHERE org_id = {org:String} AND app_id = {app:String} AND received >= {page_from:DateTime('UTC')} AND received < {page_until:DateTime('UTC')} AND trace_id IN {ids:Array(String)}
+  GROUP BY trace_id
+  UNION ALL
+  SELECT 'route' AS what, route AS of, count() AS n, 0 AS first_s, 0 AS last_s
+  FROM app_spans FINAL
+  WHERE ${OF_APP} AND entry = true AND ${IN_RANGE} AND route != '' AND {first:UInt8} = 1
+  GROUP BY route
+  ORDER BY n DESC, of
+  LIMIT 100
+  UNION ALL
+  SELECT 'capped' AS what, '' AS of, count() AS n, toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s
+  FROM app_usage FINAL
+  WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= toStartOfMinute({since:DateTime64(3, 'UTC')}) AND minute < {until:DateTime64(3, 'UTC')} AND signal = 'spans' AND reason IN ('app_day', 'org_day') AND {first:UInt8} = 1
+  HAVING n > 0
+)
+ORDER BY what, n DESC, of`,
     schema: 2,
   },
-  /** The routes with the most requests. */
-  traces_routes: {
-    sql: `SELECT route AS way, count() AS requests
-FROM app_spans FINAL
-WHERE ${OF_APP} AND entry = true AND ${IN_RANGE} AND route != ''
-GROUP BY route
-ORDER BY requests DESC, way
-LIMIT 100`,
+  /**
+   * The spans of one trace, as many as fit in `max_size` of text and in fewer than `limit`, but one at least, and how many
+   * there are. Where not all fit, those from {span} on come first: a trace can hold many requests, and that is the one asked for.
+   */
+  trace_spans: {
+    sql: `SELECT * FROM (
+  SELECT *, row_number() OVER w AS nth, sum(own) OVER w AS size, count() OVER () AS of_all, max(asked) OVER () AS has_request
+  FROM (
+    SELECT span_id AS id, parent_id AS caller, name AS title, toString(kind) AS sort_of, toUnixTimestamp64Micro(started) AS at_us, duration_us AS took, error AS failed, message AS said, entry AS asked,
+      sandbox_id AS vm, release AS release_seq, attributes AS attrs, events AS happened, 200 + length(toJSONString(name)) + length(toJSONString(message)) + length(toJSONString(attributes)) + length(events) AS own,
+      (started, span_id) < ((SELECT min(started) FROM app_spans FINAL WHERE ${OF_APP} AND trace_id = {trace:String} AND span_id = {span:String}), {span:String}) AS earlier
+    FROM app_spans FINAL
+    WHERE ${OF_APP} AND trace_id = {trace:String}
+    ORDER BY earlier, started, span_id
+    LIMIT 1 BY span_id
+    LIMIT {limit:UInt32}
+  )
+  WINDOW w AS (ORDER BY earlier, at_us, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+)
+WHERE nth < {limit:UInt32} AND (size <= {max_size:UInt64} OR nth = 1)
+ORDER BY at_us, id`,
+    rows: 2_000,
     schema: 2,
-  },
-  /** Spans left out because the app, or its organization, had used up its day. */
-  spans_capped: {
-    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, count() AS seen
-FROM app_usage FINAL
-WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'spans' AND reason IN ('app_day', 'org_day')`,
   },
 } satisfies Record<string, Query>;

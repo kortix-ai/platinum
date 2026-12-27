@@ -3316,6 +3316,7 @@ const APP_LOG_LINE: JSON = { type: 'object', properties: {
 const APP_TRACE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart.' },
   t: { type: 'string', format: 'date-time', description: 'When it began, by the app\'s clock, with microseconds.' },
+  span: { type: 'string', description: 'Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at.' },
   name: { type: ['string', 'null'] },
   route: { type: ['string', 'null'], description: 'As the app\'s framework names it, like `GET /users/:id`. Null where it does not.' },
   status: { type: ['integer', 'null'], description: 'Its HTTP status.' },
@@ -3324,7 +3325,21 @@ const APP_TRACE: JSON = { type: 'object', properties: {
   spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
   vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
   partial: { type: 'boolean', description: 'Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null.' },
-}, required: ['id', 't', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial'] };
+}, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial'] };
+
+const APP_SPAN: JSON = { type: 'object', properties: {
+  id: { type: 'string', description: '16 hex digits.' },
+  parent: { type: ['string', 'null'], description: 'The span that called it. Null when that one is not in this answer.' },
+  name: { type: 'string' }, kind: { type: 'string', enum: ['internal', 'server', 'client', 'producer', 'consumer'] },
+  start_ms: { type: 'number', description: 'Milliseconds since 1970, with a fraction.' }, ms: { type: 'number' },
+  error: { type: 'boolean' }, message: { type: ['string', 'null'], description: 'What the app said of the error.' },
+  attributes: { type: 'object', additionalProperties: { type: 'string' } },
+  events: { type: 'array', items: { type: 'object', properties: {
+    at_ms: { type: 'number' }, name: { type: 'string' }, attributes: { type: 'object', additionalProperties: { type: 'string' } },
+  }, required: ['at_ms', 'name', 'attributes'] } },
+  entry: { type: 'boolean', description: 'A request the app served; the others are steps.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+}, required: ['id', 'parent', 'name', 'kind', 'start_ms', 'ms', 'error', 'message', 'attributes', 'events', 'entry', 'vm', 'release'] };
 
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers': {
@@ -3644,7 +3659,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
     }, required: ['since', 'until'] },
     routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
-  }, required: ['traces', 'older', 'kept_since', 'capped', 'routes'] }, ...OBSERVE_REFUSALS },
+    sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
+  }, required: ['traces', 'older', 'kept_since', 'capped', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/traces/{trace}': { '200': { type: 'object', description: 'Every span of one trace that this app sent, in the order they began.', properties: {
+    id: { type: 'string' },
+    partial: { type: 'boolean', description: 'The request these are steps of is not here: it is not over, or its VM ended first.' },
+    truncated: { type: 'boolean', description: 'There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace.' },
+    spans: { type: 'array', items: APP_SPAN },
+  }, required: ['id', 'partial', 'truncated', 'spans'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4223,6 +4245,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 100, description: 'Default 50.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it.' }),
   ],
+  'GET /v1/apps/{id}/traces/{trace}': [q('span', 'string', false, { description: 'The request it is opened at, 16 hex digits: `span` of a row in the list. A trace can hold several. It is here even where not all of the trace is.' })],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),

@@ -560,6 +560,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/traces/{trace}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTracesTrace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -7563,6 +7579,8 @@ export interface operations {
                              * @description When it began, by the app's clock, with microseconds.
                              */
                             t: string;
+                            /** @description Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at. */
+                            span: string;
                             name: string | null;
                             /** @description As the app's framework names it, like `GET /users/:id`. Null where it does not. */
                             route: string | null;
@@ -7595,6 +7613,112 @@ export interface operations {
                         } | null;
                         /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
                         routes: string[];
+                        /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */
+                        sends: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdTracesTrace: {
+        parameters: {
+            query?: {
+                span?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                trace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @description The request these are steps of is not here: it is not over, or its VM ended first. */
+                        partial: boolean;
+                        /** @description There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace. */
+                        truncated: boolean;
+                        spans: {
+                            /** @description 16 hex digits. */
+                            id: string;
+                            /** @description The span that called it. Null when that one is not in this answer. */
+                            parent: string | null;
+                            name: string;
+                            /** @enum {string} */
+                            kind: "internal" | "server" | "client" | "producer" | "consumer";
+                            /** @description Milliseconds since 1970, with a fraction. */
+                            start_ms: number;
+                            ms: number;
+                            error: boolean;
+                            /** @description What the app said of the error. */
+                            message: string | null;
+                            attributes: {
+                                [key: string]: string;
+                            };
+                            events: {
+                                at_ms: number;
+                                name: string;
+                                attributes: {
+                                    [key: string]: string;
+                                };
+                            }[];
+                            /** @description A request the app served; the others are steps. */
+                            entry: boolean;
+                            vm: string;
+                            /** @description The release's number. */
+                            release: number;
+                        }[];
                     };
                 };
             };
