@@ -19,6 +19,7 @@ from core import check
 VIEWS = (
     ("GPU column of the Sandboxes list", re.compile(r"\.gpu-tag\b")),
     ("GPU limit of the Organization page", re.compile(r"\.gpu-pips\b")),
+    ("GPU card of the Usage page", re.compile(r"\.dx-gpu-card\b")),
 )
 
 

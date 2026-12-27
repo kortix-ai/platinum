@@ -32,6 +32,7 @@ import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
+import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
@@ -107,17 +108,18 @@ function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'bo
 
 const onGitHub = (repo: string): boolean => { try { return new URL(repo).origin === 'https://github.com'; } catch { return false; } };
 
-/** The token a private repository is read with, or undefined for a public one. */
-export async function sourceToken(orgId: string, source: AppRow['source']): Promise<string | undefined> {
-  if (source.kind !== 'git') return undefined;
-  if (source.token_enc) return decrypt(source.token_enc);
-  if (!source.connection_id) return undefined;
+/** What a repository is read with: the token of a private one, and the installation that gave it, when the GitHub App did. */
+export type SourceAccess = { token?: string; installationId?: number };
+export async function sourceAccess(orgId: string, source: AppRow['source']): Promise<SourceAccess> {
+  if (source.kind !== 'git') return {};
+  if (source.token_enc) return { token: decrypt(source.token_enc) };
+  if (!source.connection_id) return {};
   // The address is whatever a member types; the token opens every repository the connection was given.
   if (!onGitHub(source.repo)) throw new Refused('build_failed', 'a GitHub connection only reads repositories at https://github.com', 'For another git host, send an access token as source.token.');
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
-  try { return await connectionToken(conn); }
+  try { return { token: await connectionToken(conn), installationId: conn.installationId ?? undefined }; }
   catch (e) {
     // Its installation ended on GitHub's side: asking again does not bring it back.
     if (e instanceof GitHubError && (e.status === 404 || (e.status === 403 && /suspended/i.test(e.message)))) {
@@ -139,7 +141,8 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
     // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
     // and an exposed one would open the VM's preview URL past the app's access rule.
-    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
+    // Its start command last, so no variable can be another one.
+    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot), ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}) },
     skipWarmPool: true,
     ...vmSize(cfg),
     ...(cfg.region ? { region: cfg.region } : {}),
@@ -246,7 +249,7 @@ export const platform = {
     } else if (src.kind === 'static') {
       throw new Refused('internal', 'a static release has no build'); // apps/worker.ts unpacks it
     } else {
-      const token = await sourceToken(d.orgId, src);
+      const { token } = await sourceAccess(d.orgId, src);
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;

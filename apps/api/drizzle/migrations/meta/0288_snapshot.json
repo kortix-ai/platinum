@@ -1,5 +1,5 @@
 {
-  "id": "679d7f5c-81d5-4da1-9ea8-8fd7690dd80d",
+  "id": "39351578-cb67-4236-a4ac-d4c201847123",
   "prevId": "6c39c210-9c4c-4f0c-8dd7-bc773d1b8a1f",
   "version": "7",
   "dialect": "postgresql",
@@ -328,12 +328,6 @@
           "type": "double precision",
           "primaryKey": false,
           "notNull": true
-        },
-        "gpu_seconds": {
-          "name": "gpu_seconds",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -2701,6 +2695,12 @@
         },
         "release_cmd": {
           "name": "release_cmd",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "start_cmd": {
+          "name": "start_cmd",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

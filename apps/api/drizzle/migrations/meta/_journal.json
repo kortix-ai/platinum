@@ -1937,15 +1937,22 @@
     {
       "idx": 288,
       "version": "7",
-      "when": 1798326002000,
-      "tag": "0288_gpu_model_of_one_type",
+      "when": 1798342842047,
+      "tag": "0288_app_start_cmd",
       "breakpoints": true
     },
     {
       "idx": 289,
       "version": "7",
-      "when": 1798326003000,
-      "tag": "0289_usage_hourly_gpu_seconds",
+      "when": 1798343000000,
+      "tag": "0289_gpu_model_of_one_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 290,
+      "version": "7",
+      "when": 1798343001000,
+      "tag": "0290_usage_hourly_gpu_seconds",
       "breakpoints": true
     }
   ]
