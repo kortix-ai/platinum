@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-page",
   "pr": 5094,
-  "commit": "e4a088ea8b9903d0fe9ce634d4bb543912830648",
+  "commit": "1c36a3b093595f26baf349cf74621bcc44adba4d",
   "claim": "The Observability page lists an app's traced requests: 5 of 5 that were stored are shown, where before it listed none.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 5,
       "n": 5,
       "where": "local",
-      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces (branch apps/trace-read, ba61d38f8) and its store: 4 traces with 5 requests were inserted, one of them without its first step, and the rows were read with the order set to newest; before: the parent has no list"
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces (branch apps/trace-read, f4f7f7a4c) and its store: 4 traces with 5 requests were inserted, one of them without its first step, and the rows were read with the order set to newest; before: the parent has no list"
     }
   ],
   "tests": [
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "e4a088ea8b9903d0fe9ce634d4bb543912830648",
+      "commit": "1c36a3b093595f26baf349cf74621bcc44adba4d",
       "result": "pass",
-      "detail": "web.apps_pages passed in 90.7 s on a production build of this commit's pages.",
+      "detail": "web.apps_pages passed in 115.3 s on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
@@ -46,6 +46,10 @@
     {
       "what": "an app that sends its own traces",
       "why": "the endpoint and the address given to apps are other PRs that are not merged; the rows were put into the store by the script"
+    },
+    {
+      "what": "a busy app of which only some traces are kept, by the process that decides it",
+      "why": "that process is another PR that is not merged; the rows that say when and how many were put into the store by a script, and the notes were read from the real answer of the API"
     },
     {
       "what": "pre-prod gate run on this head",
