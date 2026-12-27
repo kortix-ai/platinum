@@ -18,6 +18,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
 import { newCommitId, newMountId, newVolumeId } from './vol/paths';
+import { buildLogsForCompletion, isTenantBuildFault, NO_RAILPACK_HOST } from './buildRetry';
 import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced, trackGuestDiskFull } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -333,6 +334,41 @@ dbTest('THE 14:05 INCIDENT: a tenant\'s broken Dockerfile does NOT page us', asy
   } finally {
     await pg!`DELETE FROM templates WHERE id IN (${theirs}, ${ours})`;
     await pg!`DELETE FROM region_state WHERE key = 'alert.build_failed_watermark'`;
+  }
+});
+
+/** How many more failed builds the alert counts with one that printed this and ended with this error. */
+async function countedWith(error: string, printed = ''): Promise<number> {
+  const count = async () => (await gather(pg!, readConfig({}))).metrics.failedBuilds;
+  const before = await count();
+  const id = await makeTemplate(pg!, { state: 'failed' });
+  try {
+    await pg!`UPDATE templates SET build_logs = ${buildLogsForCompletion(false, printed, error)} WHERE id = ${id}`;
+    return await count() - before;
+  } finally {
+    await pg!`DELETE FROM templates WHERE id = ${id}`;
+  }
+}
+
+dbTest('a build without a Dockerfile that failed by a step of its own does not page', async () => {
+  for (const theirs of ['Railpack build failed: a step exited with status 1', 'Railpack build failed: No start command detected']) {
+    expect(isTenantBuildFault(theirs, null), theirs).toBe(true);
+    expect(await countedWith(theirs, '#9 RUN npm run build\n#9 1.2 sh: 1: vite: not found\n'), theirs).toBe(0);
+    expect(await countedWith(theirs), `${theirs}, and nothing before it`).toBe(0);
+  }
+});
+
+dbTest('a step that prints that a Railpack build failed silences nothing', async () => {
+  const printed = '[build failed] Railpack build failed: a step exited with status 1';
+  expect(await countedWith('railpack build: exit status 125', printed)).toBe(1);
+  // The host ends its own error with the line that says most of what the build printed.
+  expect(await countedWith(`podman build: exit status 125 — ERROR: ${printed}`, `ERROR: ${printed}`)).toBe(1);
+});
+
+dbTest('Railpack failing for a reason of ours still pages', async () => {
+  for (const ours of ['railpack build: exit status 125', 'railpack plan: a download failed: exit status 75', 'railpack: import the image: exit status 125', NO_RAILPACK_HOST]) {
+    expect(isTenantBuildFault(ours, null), ours).toBe(false);
+    expect(await countedWith(ours, '#9 RUN npm run build\n'), ours).toBe(1);
   }
 });
 

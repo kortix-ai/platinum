@@ -20,6 +20,7 @@ import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, execInvm } from '../invmAgent';
+import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -31,6 +32,7 @@ import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
+import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
@@ -85,30 +87,39 @@ const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`
  */
 export const RELEASE_VM_TTL_S = 20 * 60;
 
+/**
+ * What a volume is refused with while it is not free yet, each only when it says when to ask again (retry_after):
+ * its last holder was deleted and is still closing or saving it, a merge is landing, its image was just replaced.
+ * The same code without one is for good: volume_in_use by a sandbox that lives.
+ */
+const VOLUME_NOT_YET = new Set(['volume_in_use', 'volume_flushing', 'volume_busy', 'base_changed']);
+
 /** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
 function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'boot_failed'): never {
   const why = refusalText(r);
   const body = r.body?.code as string | undefined;
   if (body === 'insufficient_credits') throw new Refused('quota', why, 'Add credits under Billing, then deploy again.');
   if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') throw new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
-  // Paced, no capacity right now, the database or a host away: nothing is wrong with the app.
-  if (r.status === 429 || r.status >= 500) throw new NotYet(why, Math.min((r.retryAfterS ?? 5) * 1000, 60_000));
+  // Paced, no capacity right now, the database or a host away, a volume on its way out: nothing is wrong with the app.
+  const volumeFreeInS = r.status === 409 && VOLUME_NOT_YET.has(body ?? '') && r.body.retry_after > 0 ? Number(r.body.retry_after) : null;
+  if (r.status === 429 || r.status >= 500 || volumeFreeInS) throw new NotYet(why, Math.min((r.retryAfterS ?? volumeFreeInS ?? 5) * 1000, 60_000));
   throw new Refused(code, why, sizeHint(r.body));
 }
 
 const onGitHub = (repo: string): boolean => { try { return new URL(repo).origin === 'https://github.com'; } catch { return false; } };
 
-/** The token a private repository is read with, or undefined for a public one. */
-export async function sourceToken(orgId: string, source: AppRow['source']): Promise<string | undefined> {
-  if (source.kind !== 'git') return undefined;
-  if (source.token_enc) return decrypt(source.token_enc);
-  if (!source.connection_id) return undefined;
+/** What a repository is read with: the token of a private one, and the installation that gave it, when the GitHub App did. */
+export type SourceAccess = { token?: string; installationId?: number };
+export async function sourceAccess(orgId: string, source: AppRow['source']): Promise<SourceAccess> {
+  if (source.kind !== 'git') return {};
+  if (source.token_enc) return { token: decrypt(source.token_enc) };
+  if (!source.connection_id) return {};
   // The address is whatever a member types; the token opens every repository the connection was given.
   if (!onGitHub(source.repo)) throw new Refused('build_failed', 'a GitHub connection only reads repositories at https://github.com', 'For another git host, send an access token as source.token.');
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
-  try { return await connectionToken(conn); }
+  try { return { token: await connectionToken(conn), installationId: conn.installationId ?? undefined }; }
   catch (e) {
     // Its installation ended on GitHub's side: asking again does not bring it back.
     if (e instanceof GitHubError && (e.status === 404 || (e.status === 403 && /suspended/i.test(e.message)))) {
@@ -130,7 +141,8 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
     // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
     // and an exposed one would open the VM's preview URL past the app's access rule.
-    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
+    // Its start command last, so no variable can be another one.
+    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot), ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}) },
     skipWarmPool: true,
     ...vmSize(cfg),
     ...(cfg.region ? { region: cfg.region } : {}),
@@ -189,6 +201,8 @@ async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
+      // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
+      appId: d.appId,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -235,7 +249,7 @@ export const platform = {
     } else if (src.kind === 'static') {
       throw new Refused('internal', 'a static release has no build'); // apps/worker.ts unpacks it
     } else {
-      const token = await sourceToken(d.orgId, src);
+      const { token } = await sourceAccess(d.orgId, src);
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
@@ -451,12 +465,11 @@ export const platform = {
     return probeAppVm(sandboxId, o);
   },
 
-  /** The end of what the app itself printed; '' when the VM does not answer. */
+  /** The end of what the app itself printed, or why its VM could not read it; '' when the VM does not answer. */
   async appLog(sandboxId: string, lines = 200): Promise<string> {
     try {
-      const r = await execInvm(sandboxId, ['tail', '-n', String(lines), '/var/log/pt-app.log'], 8000);
-      return String((r as { stdout?: unknown }).stdout ?? '');
-    } catch { return ''; }
+      return (await readAppLog(sandboxId, lines, 8000))?.text ?? '';
+    } catch (e) { return e instanceof AppLogUnreadable ? `${e.message}\n` : ''; }
   },
 };
 export type Platform = typeof platform;
