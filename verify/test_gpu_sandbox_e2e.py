@@ -25,6 +25,13 @@ e2e.lcg_digest = lambda seed, rounds: digest(seed, rounds, 16)   # the full size
 CARDS = ["GPU-00000000-0000-0000-0000-00000000000%d" % i for i in (1, 2)]
 
 BDFS, MODEL, ALL = ["0000:01:00.0", "0000:02:00.0"], "10de:2c3a", {"scrub", "limit", "price", "torch"}
+# what goes wrong → price_usd_hour, its _min and its _max. A sandbox really pays 1.5, or nothing.
+FREE = "unpriced", "unpriced without gpu_hours", "varies, and this one is free", "varies, and only the organization pays"
+PRICES = {"unpriced": (0, 0, 0), "unpriced costs": (0, 0, 0), "unpriced without gpu_hours": (0, 0, 0), "price is text": ("1.50", "1.50", "1.50"),
+          "price varies": (None, 1.25, 2), "varies from nothing": (None, 0, 2), "varies, and this one is free": (None, 0, 2), "varies, and only the organization pays": (None, 0, 2),
+          "varies, and this one costs more": (None, 0.5, 1.25), "varies, and this one costs less": (None, 1.75, 3), "varies, and is free all the same": (None, 0.5, 2),
+          "varies, and the organization pays another": (None, 0.5, 2), "price null, and yet one": (None, 1.5, 1.5), "price of a range": (1.5, 1.5, 2), "price beside its range": (1.5, 2, 2),
+          "range upside down": (None, 2, 1), "price below nothing": (None, -1, 2)}
 THEIRS, NEAR = "sbx_SOMEONEELSES0000000000", "sbx_THEIRSTOONEARNAME00000"
 
 
@@ -88,9 +95,9 @@ class Cloud:
         path, br = path.split("?")[0], self.broken
         if path == "/v1/gpu/capacity":
             up = 2 if br == "drill still counted" else 2 - len(self.drilled)
-            price = {"unpriced": None, "unpriced costs": 0, "unpriced without gpu_hours": None, "price is text": "1.50"}.get(br, 1.5)
-            models = [{"type": "h100" if br == "no price for the model" else "rtx-pro-4500", "price_usd_hour": price}]
-            models = {"models null": None, "models by name": {"rtx-pro-4500": 1.5}, "models without a price": [{"type": "rtx-pro-4500"}]}.get(br, models)
+            price, low, high = PRICES.get(br, (1.5, 1.5, 1.5))
+            models = [{"type": "h100" if br == "no price for the model" else "rtx-pro-4500", "price_usd_hour": price, "price_usd_hour_min": low, "price_usd_hour_max": high}]
+            models = {"models null": None, "models by name": {"rtx-pro-4500": 1.5}, "models without a price": [{"type": "rtx-pro-4500"}], "price without its range": [{"type": "rtx-pro-4500", "price_usd_hour": None}]}.get(br, models)
             return 200, {"gpuTotal": up, "gpuFree": self.idle(), **({"models": models} if "price" in self.has else {})}
         if path == "/v1/auth/orgs/quota":
             used = 0 if br == "limit counts nothing" and self.usage_seen else 2 - len(self.drilled) - self.idle()
@@ -117,8 +124,8 @@ class Cloud:
                 units -= units % 60
             if br == "org charged twice":
                 units *= 2
-            e = {"units": units, "micros": round(units / 3600 * 1.5e6 / (2 if br == "org at half the price" else 1)), "rows": 1}
-            return 200, {} if br == "org has no by_event" else {"by_event": {} if br == "org is not charged" else {"sandbox.uptime/gpu": e}}
+            e = {"units": units, "micros": round(units / 3600 * 1.5e6 / (2 if br in ("org at half the price", "varies, and the organization pays another") else 1)), "rows": 1}
+            return 200, {} if br == "org has no by_event" else {"by_event": {} if br == "org is not charged" or br in FREE[:3] else {"sandbox.uptime/gpu": e}}
         if path == "/internal/admin/hosts.json":
             gpus = [{"bdf": b, "model": MODEL, **({"state": "quarantined", "why": "reset: no" if br == "drill for another reason" else "memory scrub: exit status 1"}
                      if self.drilled and (CARDS[i] in self.drilled or br == "drill marks both") and br != "drill not quarantined" else {"state": "free"})} for i, b in enumerate(BDFS)]
@@ -178,14 +185,14 @@ class Cloud:
             self.n += 1
             secs = 5 if br == "no usage" else 5 + round(clock.now - b["born"])
             cost = {"cpu": .01, "gpu": secs / 3600 * (1.5 if "price" in self.has else 0)}
-            if br == "gpu is free" or br in ("unpriced", "unpriced without gpu_hours"):
+            if br in ("gpu is free", "varies, and is free all the same", *FREE):
                 cost["gpu"] = 0
             if br == "charged, no price published":
                 cost["gpu"] = .02
             if br == "charged twice":
                 cost["gpu"] *= 2
             hours = {"gpu_hours": 0 if br == "no gpu_hours" else round(secs / 3600, 4)} if "price" in self.has and not br.endswith("without gpu_hours") else {}
-            return 200, {"gpu_seconds": secs, **hours, "cost_breakdown_usd": cost, "cost_usd": .01 if br == "gpu not in the total" else sum(cost.values())}
+            return 200, {"gpu_seconds": secs, **hours, "cost_breakdown_usd": {"no breakdown": None, "no gpu cost": {"cpu": .01}}.get(br, cost), "cost_usd": .01 if br == "gpu not in the total" else sum(cost.values())}
         if op == "stop" and not body:
             b["state"] = "stopped"
             if br == "stop leaks a gpu":
@@ -383,12 +390,15 @@ class Script(unittest.TestCase):
             **{b: "at least 90% of the memory nvidia-smi shows" for b in ("scrub half", "one MiB of one", "more than the card")},
             "sandboxes in an object": "could not look for copies",
             **{b: "/v1/templates is not a JSON array" for b in ("templates in a page", "templates under list", "templates as text", "template without a state")}, "pytorch says nothing": "/dev/pt-gpu: not within",
-            "models null": "models is None", "models by name": "models is {", "models without a price": "models is [",
+            "models null": "models is None", "models by name": "models is {", "models without a price": "is 'missing', from",
             "unpriced without gpu_hours": "gpu_hours is", "priced without gpu_hours": "gpu_hours is",
             "org charged only before": "grew by [0.0, 0, ", "org charged twice": "as the sandbox's did", "org at half the price": "by what they cost", "org has no by_event": "no by_event",
             "template not ready": "is not ready: ['building']", "torch sees nothing": "is_available()", "torch sees one": "device_count() is 2",
             "torch stays on the cpu": "multiplied on every one", "torch is wrong": "to the bit", "torch crashes": "no kernel image",
-            "no price for the model": "not one price", "price is text": "is '1.50'", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
+            "no price for the model": "not one price", "price is text": "is '1.50'", "price without its range": "from 'missing' to 'missing'",
+            **{b: "the price of rtx-pro-4500 is" for b in ("price null, and yet one", "price of a range", "price beside its range", "range upside down", "price below nothing")},
+            **{b: "GPU-seconds at $" for b in ("varies, and this one costs more", "varies, and this one costs less", "varies, and is free all the same", "no breakdown", "no gpu cost")},
+            "varies, and the organization pays another": "by what they cost at $0.5 to $2/h", "varies, and only the organization pays": "not charged for it either", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
             "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
             "limit counts nothing": "counts the one GPU", "limit not on create": "one over the limit", "limit not on start": "a start over the limit",
             "refused start runs": "is still stopped", "limit names cpu": "over the organization's limit of 2", "hosts before the limit": "one over the limit", "hosts before the limit on start": "a start over the limit", "limit counts one": "at its limit of 2", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
@@ -584,6 +594,22 @@ class Script(unittest.TestCase):
         rc, _, out, _ = run(without=["torch"], PT_GPU_PYTORCH_TPL="mine")   # one that was asked for by name must be there
         self.assertEqual(rc, 1, out)
         self.assertIn("template mine is not ready: there is none", out)
+
+    def test_a_price_may_vary_by_the_board(self):
+        for broken in ("price varies", "varies from nothing"):
+            rc, r, out, _ = run(broken)
+            self.assertEqual((rc, r.n["NOT HERE"], r.n["SKIPPED"]), (0, 0, 0), out)
+            self.assertRegex(out, r"✓.*GPU-seconds at \$[\d.]+ to \$2/h")
+            self.assertRegex(out, r"✓.*by what they cost at \$[\d.]+ to \$2/h")
+        for strict in (True, False):   # free, or not charged by mistake: that is not proven, and pricing is not absent
+            rc, r, out, _ = run("varies, and this one is free", strict=strict)
+            self.assertEqual((rc, r.n["FAIL"], r.n["NOT HERE"], r.n["SKIPPED"]), (int(strict), 0, 0, 1), out)
+            self.assertIn("this type costs $0 to $2/h", out)
+
+    def test_a_usage_without_a_gpu_cost_does_not_end_the_run(self):
+        for broken in ("no breakdown", "no gpu cost"):
+            rc, _, out, _ = run(broken)
+            self.assertEqual((rc, "STOPPED EARLY" in out), (1, False), out)
 
     def test_what_exists_and_was_not_tested_fails_a_strict_run(self):
         for broken, env, word in (("mixed host", {}, "this host mixes 10de:2330 10de:2c3a"),

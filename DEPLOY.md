@@ -583,7 +583,9 @@ either: those checks are skipped. It checks:
   each as on the CPU;
 - GPU time in usage and, when a price is set, what it costs, on the sandbox and
   in the organization's usage over the same minutes. No other GPU sandbox of the
-  organization may run meanwhile;
+  organization may run meanwhile. If the boards of this type have several prices,
+  the charge must be within them. If one of those is 0 and the sandbox is not
+  charged, that proves nothing: the check is skipped;
 - the organization's GPU limit: a create of one GPU too many, and the start of a
   stopped sandbox while others hold all that the limit allows, answer 429;
 - only with `--drill-quarantine`, which needs `PT_ADMIN_TOKEN`: the scrub of one

@@ -60,7 +60,9 @@ BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 UUID = re.compile(r"^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 FAILED_STATES = {"failed-start", "deleted", "lost"}
 # Percent of the memory.total that nvidia-smi gives for a card that a scrub must reach. It
-# never is all: the driver and CUDA keep some for themselves, about 1 GiB and 1%.
+# never is all: the driver and CUDA keep some for themselves. The agent allows 1 GiB of
+# what CUDA counts, checks the scrub image's version and that all it wrote read back, as
+# written and then as zeros, and writes a receipt only when all of that holds.
 SCRUB_COVERAGE = 90
 # journalctl -o short-unix, and in it the line of the host agent (gpu_scrub_vm.go) for one card cleared.
 JOURNAL = re.compile(r"^(\d+\.\d+) \S+ [^\s\[]+\[\d+\]: (?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d+)? )?(.*)$")
@@ -1096,7 +1098,8 @@ class Run:
                 raise Bad(f"usage has no gpu_seconds: {str(b)[:300]}")
             return time.time(), float(v), b
         price = self.price()
-        org0 = self.charged() if price else None
+        low, high = price or (0, 0)
+        org0 = self.charged() if high else None
         t0, u0, b = read()
         time.sleep(USAGE_WINDOW)
         t1, u1, b = read()
@@ -1110,14 +1113,23 @@ class Run:
             return self.not_here("GPU pricing", "/v1/gpu/capacity lists no models with a price")
         hours = b.get("gpu_hours")
         self.check("gpu_hours is gpu_seconds in hours", number(hours) and hours > 0 and abs(hours - u1 / 3600) <= 0.001, (hours, u1))
-        if not price:
+        if not high:
             self.check("a GPU without a price costs nothing", number(cost) and cost == 0, cost)
             return self.not_here("GPU pricing", "no price is set for this model")
-        want = u1 / 3600 * price   # gpu_seconds is rounded to a second, the cost to a millionth
-        self.check(f"{u1:.0f} GPU-seconds at ${price}/h cost ${want:.4f}", number(cost) and cost > 0 and abs(cost - want) <= price / 3600 + want * 0.001 + 2e-6, cost)
+        rate = f"${low}/h" if low == high else f"${low} to ${high}/h, by its board,"
+
+        def fits(usd, secs, low, high):   # GPU-seconds are rounded to a second, dollars to a millionth
+            return number(usd) and low * (secs - 1) / 3600 * 0.999 - 2e-6 <= usd <= high * (secs + 1) / 3600 * 1.001 + 2e-6
+        what = f"{u1:.0f} GPU-seconds at {rate} cost ${low * u1 / 3600:.4f}" + (f" to ${high * u1 / 3600:.4f}" if low != high else "")
+        if not self.check(what, fits(cost, u1, low, high), cost):
+            return
         total = b.get("cost_usd")
         self.check("the sandbox's cost is the sum of its parts, the GPU's too",
                    number(total) and all(map(number, costs.values())) and abs(total - sum(costs.values())) <= 1e-5, (total, costs))
+        if low == 0 == cost:   # a board of this type may be free. That this one is, or that nobody charged for it, look the same
+            org = self.charged()
+            self.check("the organization is not charged for it either", org == org0, (org0, org))
+            return self.say("SKIPPED", f"the charge for a GPU: this type costs {rate} and this sandbox nothing. Set one price for the type for this run")
         # The organization's own count, over the same time. Its other GPU sandboxes have ended: only this one adds to it.
         seen = []
 
@@ -1133,7 +1145,8 @@ class Run:
             raise Bad(f"{e}: sandbox.uptime/gpu grew by {seen} (GPU-seconds, millionths of a dollar, the sandbox's own GPU-seconds)")
         units, micros, own = seen
         self.check(f"meanwhile the organization's sandbox.uptime/gpu grew by {units:.0f} GPU-seconds, as the sandbox's did (±{slack:.0f})", abs(units - own) <= slack, seen)
-        self.check(f"and by what they cost at ${price}/h", micros > 0 and abs(micros / 1e6 - units / 3600 * price) <= price / 3600 + units / 3600 * price * 0.001 + 2e-6, seen)
+        own = [max(low, (cost - 2e-6) * 3600 / (u1 + 1)), min(high, (cost + 2e-6) * 3600 / (u1 - 1))]   # the rate the sandbox was charged
+        self.check(f"and by what they cost at {rate} as the sandbox pays", micros > 0 and fits(micros / 1e6, units, *own), (seen, own))
 
     def charged(self):
         """(GPU-seconds, millionths of a dollar) of the organization since this run began."""
@@ -1146,22 +1159,23 @@ class Run:
         return e["units"], e["micros"]
 
     def price(self):
-        """Dollars an hour of the sandbox's card, 0 when none is set. None: this control plane publishes no prices."""
+        """(lowest, highest) dollars an hour of the sandbox's type; its boards may be priced apart. (0, 0): not charged.
+        None: this control plane publishes no prices."""
         b = self.good("GET", "/v1/gpu/capacity")
         if "models" not in b:
             return None
         models = b["models"]
-        if not isinstance(models, list) or not all(isinstance(m, dict) and isinstance(m.get("type"), str) and "price_usd_hour" in m for m in models):
+        if not isinstance(models, list) or not all(isinstance(m, dict) and isinstance(m.get("type"), str) for m in models):
             raise Bad(f"/v1/gpu/capacity: models is {str(models)[:300]}")
         names, seen = gpu_names(), self.py(self.a, SEE).split()
         ours = {names.get(seen[0], seen[0]), seen[0]} if len(seen) == 1 else set()
         rows = [m for m in models if m["type"] in ours]
         if len(rows) != 1:
             raise Bad(f"/v1/gpu/capacity: not one price for the sandbox's {seen}: {str(models)[:300]}")
-        price = rows[0]["price_usd_hour"]
-        if not (price is None or number(price) and price >= 0):
-            raise Bad(f"/v1/gpu/capacity: the price of {rows[0]['type']} is {price!r}")
-        return price or 0
+        one, low, high = (rows[0].get(k, "missing") for k in ("price_usd_hour", "price_usd_hour_min", "price_usd_hour_max"))
+        if not (number(low) and number(high) and 0 <= low <= high < float("inf") and (one is None if low != high else number(one) and one == low)):
+            raise Bad(f"/v1/gpu/capacity: the price of {rows[0]['type']} is {one!r}, from {low!r} to {high!r}")
+        return low, high
 
     def org_limit(self):
         """One GPU over the limit: no create, no start. The limit itself is only read. It is judged before the hosts
