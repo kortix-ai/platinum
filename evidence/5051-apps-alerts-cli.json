@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-alerts-cli",
   "pr": 5051,
-  "commit": "2084603a9ffdc5a27417de8138f18c5919b7f016",
+  "commit": "1a04d17cd5e8c980a4cd78f6f9d4999f2cd9e672",
   "claim": "pt app alert lists, changes and resets an app's alerts: 5 of 5 commands did what they say on a running control plane, where main's CLI has no such command.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 5,
       "n": 5,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert, run 20261227T012942-cfb14b on a control plane of the alerts API at 5093e76ff: ls, two sets, a set of a kind that is none, reset; before: main's CLI has no pt app alert"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert, run 20261227T095948-e95619 on a control plane of #5092 at b13edb53e: ls, two sets, a set of a kind that is none, reset; before: main's CLI has no pt app alert"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 65d801e2c, the command before this change: pt app alert ls did not say 'above 90%, 10m', run 20261227T013029-33971e; with main's CLI pt app alert is an unknown command"
+      "without_change": "with packages/cli/src of main at eac6148ac: pt app alert is an unknown command and ls exits 1, run 20261227T100044-f69527"
     },
     {
       "id": "packages/cli/test/app.test.ts",
@@ -30,15 +30,15 @@
       "command": "cd packages/cli && bun test test/app.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 65d801e2c: 3 of the 4 alert tests fail"
+      "without_change": "without the line for an app that has no alerts: 1 of 60 fails, the one for a preview"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "2084603a9ffdc5a27417de8138f18c5919b7f016",
+      "commit": "1a04d17cd5e8c980a4cd78f6f9d4999f2cd9e672",
       "result": "pass",
-      "detail": "apps.cli_alert passed in 46.1 s on a control plane of the alerts API at 5093e76ff, which is not on main.",
+      "detail": "apps.cli_alert passed in 46.3 s on a control plane of #5092 at b13edb53e, run 20261227T095948-e95619.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_alert"
     }
   ],
@@ -49,7 +49,7 @@
     },
     {
       "what": "the check on a control plane of main",
-      "why": "main has no /v1/apps/:id/alerts yet; this merges after the PRs that add it"
+      "why": "main has no CPU and disk alerts yet, which the check asks for; this merges after #5092"
     },
     {
       "what": "the packed npm release of the CLI",
