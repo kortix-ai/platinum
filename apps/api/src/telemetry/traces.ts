@@ -100,7 +100,7 @@ async function take(t: Pick<Telemetry, 'accept' | 'leftOut'>, thin: ReturnType<t
     // Before they are masked, which is what costs most.
     const { spans, oneOf } = thin(from.orgId, from.appId, read.spans), sampled = read.spans.length - spans.length;
     // On purpose, so the sender is not told of them: it would send them again, or say that something is wrong. Whoever
-    // looks at the traces is. Only once the others are taken, as a batch that is refused comes again whole.
+    // looks at the traces is. Only once it is settled what becomes of the others: a batch that comes again comes whole.
     const tellSampled = () => { if (sampled) t.leftOut('spans', from.orgId, from.appId, sampledOut(oneOf), sampled); };
     if (!spans.length) { tellSampled(); return { outcome: { kept: 0, rejected, why }, size }; }
     const rows = (await spanRows(from, spans)).map((r) => ({ ...r, one_of: oneOf }));
@@ -111,6 +111,7 @@ async function take(t: Pick<Telemetry, 'accept' | 'leftOut'>, thin: ReturnType<t
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
       if (passes(e)) return { outcome: e.reason === 'memory' ? FULL : AWAY, size };
+      tellSampled();
       // A disk stays full for longer than a sender should try again.
       return { outcome: { kept: 0, rejected: rejected + rows.length, why: 'there is no room for more traces at the moment' }, size };
     }

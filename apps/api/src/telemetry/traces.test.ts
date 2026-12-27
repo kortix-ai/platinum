@@ -56,8 +56,13 @@ test('of an app far ahead of its day a trace in so many is kept, and its rows sa
   expect([stored.map((r) => r.one_of), told]).toEqual([[128, 128, 128], []]);
   // A batch the sender brings again is counted when it is taken, not each time.
   const both = Buffer.from(JSON.stringify({ resourceSpans: [spans(3), ofTrace(lucky)].flatMap((b) => JSON.parse(b.toString()).resourceSpans) }));
-  expect(await taken(both, async () => { throw new Refused('starting'); }, {}, spent)).toMatchObject({ refused: 503 });
-  expect(told).toEqual([]);
+  for (const r of ['starting', 'stopping', 'memory'] as const) expect([r, await taken(both, async () => { throw new Refused(r); }, {}, spent), told]).toEqual([r, expect.objectContaining({ refused: 503 }), []]);
+  // One that is not kept for good does not come again: those that were not chosen are counted now, apart from the others.
+  for (const r of ['spool_full', 'org_full'] as const) {
+    expect(await taken(both, async () => { throw new Refused(r); }, {}, spent)).toMatchObject({ kept: 0, rejected: 3 });
+    expect([r, told]).toEqual([r, [['spans', 'org_1', 'app_1', 'sampled_128', 3]]]);
+    told = [];
+  }
   expect(await taken(both, keep, {}, spent)).toMatchObject({ kept: 3 });
   expect(told).toEqual([['spans', 'org_1', 'app_1', 'sampled_128', 3]]);
 });
