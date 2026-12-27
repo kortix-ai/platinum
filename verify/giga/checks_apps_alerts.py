@@ -4,14 +4,14 @@ this org alone while a check runs (checks_apps.apps_on), and the target keeps it
 import secrets
 import time
 
-from checks_apps import IMAGE, _until, apps_on
+from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
 from core import Fail, check
 
 
 def _empty_app(apps, ctx):
     """An app with nothing deployed: it needs no host."""
-    app = apps.call("POST", "", {"slug": f"giga-{ctx.run_id[-6:].lower()}-al-{int(time.time()) % 100000}", "port": 80})["id"]
+    app = apps.call("POST", "", {"slug": _name(ctx), "port": 80})["id"]
     apps.made.append(app)
     return app
 

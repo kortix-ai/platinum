@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlencode, urlsplit
 
-from checks_apps import IMAGE, _until, apps_on
+from checks_apps import IMAGE, _name, _until, apps_on
 from core import Fail, Skip, check
 
 STORED_S = 90  # a line is read from its VM, stored, and found
@@ -43,7 +43,7 @@ def _iso(t):
 
 def _needs_store(ctx, apps, path):
     """An app with nothing deployed, and Skip where this installation keeps nothing of it."""
-    a = apps.call("POST", "", {"slug": f"giga-obs-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+    a = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
     apps.made.append(a["id"])
     code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/{path}", retry_503=False)
     said = (ctx.req("GET", "/v1/auth/me", retry_503=False)[1].get("features") or {}).get("appsTelemetry") is True
@@ -189,7 +189,7 @@ def traces_read(ctx):
         want = [("GET /giga/:id", "server", None, True, p.vm), ("SELECT giga", "client", b["spans"][0]["id"], False, p.vm)]
         if got != want or b["partial"] or b["truncated"] or b["spans"][1]["attributes"].get("db.system") != "giga":
             raise Fail(f"the trace that was sent: {str(b)[:400]}, not {want}")
-        other = apps.call("POST", "", {"slug": f"giga-obt-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}", "port": 80})
+        other = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
         apps.made.append(other["id"])
         for of, ask in ((p.app["id"], uuid.uuid4().hex), (other["id"], trace)):
             code, b, _ = ctx.req("GET", f"/v1/apps/{of}/traces/{ask}", retry_503=False)
