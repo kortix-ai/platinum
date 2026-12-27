@@ -81,6 +81,21 @@ storeTest('a line that was stored again, later too, is one line, at the time it 
   expect((await search(app, { since: new Date(t + 10 * MIN).toISOString() })).lines).toEqual([]);
 });
 
+storeTest('a line read again within a day is one line, whatever the page it is on; after that it is one more', async () => {
+  const app = await on.app(), hour = Math.floor(Date.now() / HOUR) * HOUR - 5 * DAY, at = (h: number, ms = 0) => hour + h * HOUR + ms;
+  // Of a line in this hour, a copy from the start of the hour 24 hours before makes it the same line.
+  await put([row(app, at(0, 5), 0, 'a'), row(app, at(24, 9 * MIN), 0, 'a'), row(app, at(0, 5), 10, 'b'), row(app, at(25), 10, 'b'),
+    // Each of these within a day of the one before: one line, however long that goes on.
+    ...[0, 20, 40, 60].map((h) => row(app, at(h, 7), 20, 'c')),
+    ...Array.from({ length: 30 }, (_, i) => row(app, at(12 + i, 1), 100 + i, 'other'))]);
+  const shown = [['b', at(25)], ['c', at(0, 7)], ['b', at(0, 5)], ['a', at(0, 5)]];
+  for (const limit of [1, 7, 200]) {
+    const { lines } = await all(app, { since: new Date(hour - HOUR).toISOString(), limit });
+    expect([limit, lines.filter((l) => l.text !== 'other').map((l) => [l.text, Date.parse(l.t)])]).toEqual([limit, shown]);
+    expect(new Set(lines.filter((l) => l.text === 'b').map((l) => l.id)).size).toBe(1);
+  }
+});
+
 storeTest('it looks as far back as was asked, and says so; "last hour" does not slide while someone pages', async () => {
   const app = await on.app(), now = Date.now();
   await put([row(app, now - 5 * DAY, 0, 'days ago'), row(app, now - 59 * MIN, 10, 'an hour ago'), row(app, now - MIN, 20, 'now')]);
