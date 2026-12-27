@@ -68,6 +68,8 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
+  start_cmd?: string[] | null;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -126,6 +128,8 @@ export const apps = pgTable('apps', {
   // A command each release runs before it serves, in a VM of its own that is
   // deleted after (database migrations). Null = none. Changing it never rebuilds.
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
+  // What starts the app in place of the image's own command (apps/startCmd.ts). Null = the image's. Changing it never rebuilds.
+  startCmd: jsonb('start_cmd').$type<string[] | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
   // The live release + its VM. app_vms says what serves; this names one of them

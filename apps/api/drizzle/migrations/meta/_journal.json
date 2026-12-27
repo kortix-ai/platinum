@@ -1919,6 +1919,13 @@
       "when": 1798324958370,
       "tag": "0285_app_alerts",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798331572992,
+      "tag": "0286_app_start_cmd",
+      "breakpoints": true
     }
   ]
 }
