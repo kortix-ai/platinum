@@ -211,9 +211,10 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const cycleBody = src.slice(src.indexOf('async function cycle()'), src.indexOf('// 3.6) Continuous backup'));
   expect(cycleBody).toContain('await restorePhantomReaped()');
-  // The claim must re-check the state it selected on, or two CPs restore the
+  // The claim must re-check the failure it selected on, or two CPs restore the
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
-  const claim = fn.slice(fn.indexOf('const locked ='), fn.indexOf('const supersededAttachmentIds'));
-  expect(claim).toContain("current.state !== 'failed-start'");
+  const claim = fn.slice(fn.indexOf('const moved ='), fn.indexOf("op: 'sandbox.restore_from_backup'"));
+  expect(claim).toContain('.where(sameFailure(row))');
+  expect(claim).toContain('if (!moved.length) return;');
 });

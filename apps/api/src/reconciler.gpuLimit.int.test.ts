@@ -184,6 +184,48 @@ for (const { what, pass, make } of passes.slice(0, 3)) {
   });
 }
 
+for (const { what, pass, make } of passes.slice(0, 3)) {
+  dbTest(`${what}: ended at the limit by another pass meanwhile, it stays ended, a GPU free or not`, async () => {
+    const id = await make();
+    let ended: any;
+    // The other pass's verdict, and the GPUs that came free after it.
+    await heldAtTheLock(pass, async () => {
+      await pg`UPDATE sandboxes SET error_message = error_message || '; ended at the limit',
+                 metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', extract(epoch from stopped_at)::text) WHERE id = ${id}`;
+      ended = await rowOf(id);
+    });
+    expect(await rowOf(id)).toEqual(ended);
+    // Its mark alone is enough, the row otherwise as it was read.
+    const same = await make();
+    await heldAtTheLock(pass, async () => {
+      await pg`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}') || jsonb_build_object('gpuLimitEndedFor', extract(epoch from stopped_at)::text) WHERE id = ${same}`;
+    });
+    expect([(await rowOf(same)).state, await booked(NEW)]).toEqual(['failed-start', 0]);
+    expect((await pg`SELECT 1 FROM host_commands WHERE sandbox_id IN (${id}, ${same}) AND status = 'pending'`).length).toBe(0);
+  });
+
+  for (const [how, again] of [
+    ['a microsecond later', (id: string) => pg`UPDATE sandboxes SET stopped_at = stopped_at + interval '1 microsecond' WHERE id = ${id}`],
+    ['with another error', (id: string) => pg`UPDATE sandboxes SET error_message = 'out of disk' WHERE id = ${id}`],
+    ['on another host', (id: string) => pg`UPDATE sandboxes SET host_id = ${NEW} WHERE id = ${id}`],
+    ['and is deleted', (id: string) => pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`],
+  ] as const) {
+    dbTest(`${what}: failed again ${how}, the plan for the old failure is dropped, within the limit and past it`, async () => {
+      for (const full of [false, true]) {
+        const id = await make();
+        let failed: any;
+        await heldAtTheLock(pass, async () => {
+          if (full) { await gpuBox('running', { host_id: NEW }); await gpuBox('running', { host_id: NEW }); }
+          await again(id);
+          failed = await rowOf(id);
+        });
+        expect([await rowOf(id), await booked(NEW)]).toEqual([failed, 0]);
+        await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
+      }
+    });
+  }
+}
+
 dbTest('a later failure of an ended sandbox is a new one: within the limit it is recovered', async () => {
   const others = [await gpuBox('running', { host_id: NEW }), await gpuBox('running', { host_id: NEW })];
   const id = await passes[0]!.make();
