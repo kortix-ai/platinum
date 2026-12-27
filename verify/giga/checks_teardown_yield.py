@@ -99,7 +99,7 @@ def _ip(ctx, sid):
     return out.strip()
 
 
-@check("sandbox.delete_beside_restores_frees", "sandbox", kind="correctness", cost="heavy", serial=True)
+@check("sandbox.delete_beside_restores_frees", "sandbox", kind="correctness", cost="light", serial=True)
 def delete_beside_restores_frees(ctx):
     """Six sandboxes are deleted at once while six more are created, then four more are created at once. Every
     delete answers and its sandbox reads 404 within 30 s; every new sandbox runs a command, holds its own address
