@@ -16,7 +16,7 @@ import { gzip as gzipCb } from 'node:zlib';
 import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
-import { BATCH_BYTES, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, TELL_MS, TELL_STORED_EVERY } from './limits';
+import { BATCH_BYTES, HURRY_MS, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE } from './selfTest';
 import { type Count, type Head, Refused, type Segment, Spool } from './spool';
@@ -73,7 +73,7 @@ export type ProcessStatus = {
 
 export type Telemetry = Awaited<ReturnType<typeof openTelemetry>>;
 
-type Open = { parts: Buffer[]; bytes: number; rows: number; counts: Map<string, Count>; notes: unknown[]; noteBytes: number; since: number; waiters: { ok: () => void; no: (e: Error) => void }[]; release: (() => void)[]; timer: Timer };
+type Open = { parts: Buffer[]; bytes: number; rows: number; counts: Map<string, Count>; notes: unknown[]; noteBytes: number; since: number; waiters: { ok: () => void; no: (e: Error) => void }[]; release: (() => void)[]; timer: Timer; hurried: boolean };
 const each = <T>(f: (k: Kind) => T) => Object.fromEntries(KINDS.map((k) => [k, f(k)])) as Record<Kind, T>;
 const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
 
@@ -184,7 +184,7 @@ export async function openTelemetry(o: Options) {
     if ((open.get(kind)?.bytes ?? 0) + bytes > BATCH_BYTES) close(kind);
     let b = open.get(kind);
     if (!b) {
-      b = { parts: [], bytes: 0, rows: 0, counts: new Map(), notes: [], noteBytes: 0, since: Date.now(), waiters: [], release: [], timer: setTimeout(() => close(kind), linger(lane)) };
+      b = { parts: [], bytes: 0, rows: 0, counts: new Map(), notes: [], noteBytes: 0, since: Date.now(), waiters: [], release: [], timer: setTimeout(() => close(kind), linger(lane)), hurried: false };
       open.set(kind, b);
     }
     if (lines.length) b.parts.push(Buffer.from(`${lines.join('\n')}\n`));
@@ -219,6 +219,15 @@ export async function openTelemetry(o: Options) {
         for (const w of b.waiters) w.no(e instanceof Refused ? e : new Refused('disk'));
       } finally { inWriting.delete(b); for (const r of b.release) r(); }
     });
+  }
+
+  /** Somebody waits for the rows of this kind that were shipped so far and cannot wait long: their batch does not linger. */
+  function hurry(kind: Kind): void {
+    const b = open.get(kind), lane = LANE[kind];
+    if (!b || b.hurried || spool.used(lane).files * 2 >= (o.limits ?? SPOOL)[lane].files) return;
+    b.hurried = true;
+    clearTimeout(b.timer);
+    b.timer = setTimeout(() => close(kind), HURRY_MS);
   }
 
   // ── rows out ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -450,5 +459,5 @@ export async function openTelemetry(o: Options) {
     await books.save().catch(() => {});
   }
 
-  return { ship, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, hurry, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }
