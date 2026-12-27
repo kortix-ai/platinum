@@ -124,6 +124,8 @@ type Vm = {
   f: FeedVm; c: Cursor | null;
   /** The look under way, until its lines are on the disk: whether it saw the file's end (Seen.end) and has all before it. */
   busy: Promise<boolean> | null;
+  /** Its lines are on their way to the disk. */
+  handing: boolean;
   /** Ends what that look asks for. What it has read is still handed on. */
   stop: AbortController | null;
   since: number; nextAt: number; every: number; fails: number; bootAt: number;
@@ -201,7 +203,7 @@ export class LogReader {
   }
 
   private met(f: FeedVm, now: number): Vm {
-    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, waiting: 0, endAt: 0, last: null };
+    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, handing: false, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, waiting: 0, endAt: 0, last: null };
   }
 
   /**
@@ -236,7 +238,7 @@ export class LogReader {
     /** Waits for the look under way, while there is time. True: it saw the end. */
     const over = async (): Promise<boolean> => {
       while (v.busy && left() > 0) {
-        this.d.hurry();
+        if (v.handing) this.d.hurry();
         const end = await Promise.race([v.busy, this.d.sleep(Math.min(AGAIN_MS, left())).then(() => null)]);
         if (end !== null) return end;
       }
@@ -298,8 +300,10 @@ export class LogReader {
       v.nextAt = Math.max(v.nextAt, at + (at - now) * 4);
       // The lines have their own room from here on, and nobody waits for the disk but this VM.
       const handed = seen.hand?.();
+      v.handing = !!handed;
       free();
       const end = await handed !== false && seen.end;
+      v.handing = false;
       if (end) v.endAt = now;
       const unread = unreadOf(v);
       if (v.c && unread !== null && unread !== v.c.unread) { v.c.unread = unread; this.dirty = true; }
@@ -316,13 +320,14 @@ export class LogReader {
     const c = v.c!;
     c.usedAt = began;
     await this.askStore(f, c, signal, last);
-    const nothingNew = async (): Promise<Seen> => {
+    /** `ends`: the file is said to be no longer than what was read of it. */
+    const nothingNew = async (ends: boolean): Promise<Seen> => {
       v.waiting = 0; v.want = READ_MIN;
       this.later(v, grant, began, false);
       // Another boot's file can be as long by chance. That is not asked for every time.
-      return { hand: null, end: (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
+      return { hand: null, end: ends && (last || began - v.bootAt >= BOOT_MS) && await this.sameBoot(v, signal) };
     };
-    if (c.was && !await this.writesOn(f, c, signal)) { v.size = 0; return nothingNew(); }
+    if (c.was && !await this.writesOn(f, c, signal)) { v.size = 0; return nothingNew(true); }
 
     if (!secrets || grant.over || v.want >= READ_MAX) {
       // Only how long the file is: a place past its end answers with nothing else. So nothing is read to be passed over.
@@ -354,7 +359,7 @@ export class LogReader {
       return NOTHING;
     }
     v.size = r.size;
-    if (got <= 0) return nothingNew();
+    if (got <= 0) return nothingNew(r.size === from);
     // These are this boot's bytes only if the VM is still in it now that they are here.
     if (!await this.sameBoot(v, signal)) return NOTHING;
 

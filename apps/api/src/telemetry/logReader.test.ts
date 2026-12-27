@@ -480,6 +480,30 @@ test('a VM that is about to go is read to its end at once, also one that no feed
   expect(w.lines('s', 'platform').concat(w.lines('h', 'platform'), w.lines('f', 'platform'))).toEqual([]);
 }, 20_000);
 
+test('an answer without a byte is the end of a log only if the log is said to end there', async () => {
+  const w = new World(), r = w.reader(), read: boolean[] = [];
+  const guest = (id: string, app: string) => {
+    const g = new Guest(w, id, 'o', app), piece = g.piece.bind(g), it = { g, empty: false };
+    g.print('one\n');
+    g.piece = async (offset, limit) => { const p = await piece(offset, limit); return it.empty ? { ...p, bytes: new Uint8Array(0) } : p; };
+    return it;
+  };
+  const a = guest('s', 'a'), b = guest('t', 'b');
+  await w.pass(r, 40_000);
+  a.empty = b.empty = true;
+  a.g.print('the last of a\n'); b.g.print('the last of b\n');
+  for (const { g } of [a, b]) void r.last(g.vm, []).then((x) => { read.push(x); });
+  await w.pass(r, 500);
+  expect(read).toEqual([]);
+  // One comes to itself, and the other does not.
+  b.empty = false;
+  await w.pass(r, 3_000);
+  expect(read).toEqual([true, false]);
+  expect([w.lines('s'), w.lines('t')]).toEqual([['one'], ['one', 'the last of b']]);
+  expect(w.used('a', 'missed').bytes).toBe('the last of a\n'.length);
+  expect(w.lines('s', 'platform')).toEqual([expect.stringContaining('this VM ended before its last lines were read')]);
+});
+
 test('a VM that does not answer any more is given up after three seconds; what is missing is counted and said once', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
   g.print('one\n');

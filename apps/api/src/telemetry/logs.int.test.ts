@@ -1,11 +1,12 @@
 // The telemetry process as a program of its own, a real store, and real reads over VMs' sockets: what an app printed is
 // found in the store after its VM is gone, once, also when the process was killed or the store away in between.
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FeedVm } from './logReader';
 import { progressOf } from './logStore';
+import { SPOOL } from './limits';
 import { LAST_LINES, LOG_FEED, type LastLines, type LogFeed, type LogFeedAnswer } from './logs';
 import { type TestStore, haveStore, storeTest, testStore } from './testStore';
 
@@ -151,33 +152,49 @@ storeTest('a process that is killed, a store that is away and another box in its
   vm.gone();
 });
 
-storeTest('the last lines of a VM are on this machine\'s disk within three seconds, with the waits of production and a store that is away', async () => {
-  const p = await new Box().up(true), known = new Vm('sbx_d', 'org_d', 'app_d'), fresh = new Vm('sbx_e', 'org_d', 'app_e');
+// Also when it has been away for so long that a spool of its real size is more than half full of files.
+for (const before of [0, SPOOL.logs.files / 2]) storeTest(`the last lines of a VM are on this machine's disk within three seconds, with the waits of production, a store that is away and ${before} files that wait for it`, async () => {
+  let p = await new Box().up(true);
+  const n = before ? 'l' : 'd', known = new Vm(`sbx_${n}`, `org_${n}`, `app_${n}`), fresh = new Vm(`sbx_${n}2`, `org_${n}`, `app_${n}2`), old: string[] = [];
   const { feed_age_ms: _, ...none } = (await p.call<any>('test-status', {})).logs;
   expect(none.vms).toBe(0);
   known.print('before');
   await until('the process to know what was used today', async () => (await p.call<any>('test-status', {})).process.accepting);
   await p.feed(known);
-  await until('the first line', async () => (await lines('app_d')).length === 1);
+  await until('the first line', async () => (await lines(known.f.app)).length === 1);
   away = true;
   known.print('while it is away');
   await until('a batch that was refused', async () => (await p.call<any>('test-status', {})).process.lanes.logs.failing_since);
+  if (before) {
+    await p.stop();
+    const dir = join(p.dir, 'spool', 'logs'), one = join(dir, readdirSync(dir)[0]!);
+    for (let i = 0; i < before; i++) linkSync(one, old[i] = join(dir, `${String(1_000 + i).padStart(14, '0')}-old.seg`));
+    p = await new Box(p.dir).up(true);
+    await until('the process to know what was used today', async () => (await p.call<any>('test-status', {})).process.accepting);
+    await until('a batch that was refused again', async () => (await p.call<any>('test-status', {})).process.lanes.logs.failing_since);
+    await p.feed(known);
+  }
+  expect((await p.call<any>('test-status', {})).process.lanes.logs.files).toBeGreaterThan(before);
+  // Its last read has to wait for a batch that lingers.
+  known.print('waits in a batch');
+  await until('a line that is read and not on the disk', async () => (await p.call<any>('test-status', {})).logs.unread_bytes > 0);
   known.print('Error: the last of it'); fresh.print('Error: it never came up');
   const took = await Promise.all([known, fresh].map(async (v) => {
     const at = Date.now(), { read } = await p.call<{ read: boolean }>(LAST_LINES, { vm: v.f, secrets: [SECRET], runs: true } satisfies LastLines);
     v.gone();
     return { read, ms: Date.now() - at };
   }));
-  console.log(`last lines while the store is away: ${took.map((x) => `${x.ms} ms`).join(', ')}`);
+  console.log(`last lines while the store is away and ${before} files wait: ${took.map((x) => `${x.ms} ms`).join(', ')}`);
   expect(took.map((x) => x.read)).toEqual([true, true]);
   expect(Math.max(...took.map((x) => x.ms))).toBeLessThan(3_000);
   // It is killed at once, and the store is back.
   await p.kill();
+  for (const f of old) rmSync(f);
   const files = everyFile(p.dir);
   expect([files.includes('Error: the last of it'), files.includes('Error: it never came up')]).toEqual([true, true]);
   away = false;
   await new Box(p.dir).up();
-  await until('the last lines', async () => (await lines('app_d')).length === 3 && (await lines('app_e')).length === 1);
+  await until('the last lines', async () => (await lines(known.f.app)).length === 4 && (await lines(fresh.f.app)).length === 1);
 });
 
 storeTest('a log that was emptied, with an app that writes on at its old place after another box took over: each line is there', async () => {

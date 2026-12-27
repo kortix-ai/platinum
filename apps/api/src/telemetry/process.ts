@@ -16,7 +16,7 @@ import { gunzip as gunzipCb, gzip as gzipCb } from 'node:zlib';
 import { capabilityLost } from '../capabilityLoss';
 import { Books } from './books';
 import { StoreError, insert } from './http';
-import { BATCH_BYTES, HURRY_MS, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
+import { BATCH_BYTES, HURRY_MS, HURRY_SHARE, LANE, LINGER_DOWN, LINGER_MS, type Lane, MEMORY_BYTES, MiB, NOTE_BYTES, SHIP_BYTES, SHIP_ROWS, SPOOL, STOP_MS, TELL_MS, TELL_STORED_EVERY } from './limits';
 import { type Kind, type RowOf, TABLES } from './rows';
 import { STORED_TABLE } from './selfTest';
 import { type Count, type Head, type Reason, Refused, type Segment, Spool } from './spool';
@@ -244,10 +244,15 @@ export async function openTelemetry(o: Options) {
     });
   }
 
-  /** Somebody waits for the rows of this kind that were shipped so far and cannot wait long: their batch does not linger. */
+  /** Batches that did not linger since their lane holds more than half its files. */
+  const hurried = Object.fromEntries(LANES.map((l) => [l, 0])) as Record<Lane, number>;
+  /** Somebody waits for the rows of this kind that were shipped so far and cannot wait long: their batch does not linger, whoever began it. */
   function hurry(kind: Kind): void {
-    const b = open.get(kind), lane = LANE[kind];
-    if (!b || b.hurried || spool.used(lane).files * 2 >= (o.limits ?? SPOOL)[lane].files) return;
+    const b = open.get(kind), lane = LANE[kind], most = (o.limits ?? SPOOL)[lane].files;
+    if (!b || b.hurried) return;
+    if (spool.used(lane).files * 2 < most) hurried[lane] = 0;
+    else if (hurried[lane] >= most * HURRY_SHARE) return;
+    else hurried[lane]++;
     b.hurried = true;
     clearTimeout(b.timer);
     b.timer = setTimeout(() => close(kind), HURRY_MS);
