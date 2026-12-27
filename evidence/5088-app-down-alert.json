@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "app-down-alert",
+ "pr": 5088,
+ "commit": "08df509e36701e3825f118ee934622d9c8766aab",
+ "claim": "An app whose page was gone got one alert 87.5 s after the page went, with a 1 minute rule, and the alert ended 90.7 s after the page was put back.",
+ "metrics": [
+  {
+   "name": "time from the page going away to the alert, with a 1 minute rule",
+   "unit": "s",
+   "after": 87.5,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy, metric fired_after_s; run 20261226T232550-835ef3 on a single-server install with real VMs. No before: there was no alert"
+  },
+  {
+   "name": "time from the page being put back to the end of the alert",
+   "unit": "s",
+   "after": 90.7,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric over_after_s"
+  },
+  {
+   "name": "alerts after one outage, one recovery and one stop",
+   "unit": "alerts",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric events"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_app_down",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit the app was live and its alert was never judged in 120 s; the check stopped there, before the outage (run 20261226T234410-45bd13)"
+  },
+  {
+   "id": "apps/api/src/apps/alerts.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/alerts.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the evaluator's module does not exist on the parent commit, so the file does not load"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "08df509e36701e3825f118ee934622d9c8766aab",
+   "result": "pass",
+   "detail": "apps.alert_app_down passed in 362 s against a single-server install of this commit with real VMs (run 20261226T232550-835ef3).",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_app_down --cost heavy"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "an outage under two live control planes",
+   "why": "the install has one control plane; two evaluators at the same moment run in alerts.int.test.ts and make one alert"
+  },
+  {
+   "what": "an unreachable host on real machines",
+   "why": "the install has one host, which also runs the control plane; an unreachable host runs in alerts.int.test.ts"
+  }
+ ],
+ "rollback": "Revert the commit. The rows in app_alert_events and app_alert_state stay, and nothing acts on them."
+}
