@@ -23,10 +23,14 @@ response into the incident ticket or treat its sample as the incident total.
 ## Bounded aggregate read
 
 Set both UTC bounds to the incident window (inclusive start, exclusive end).
-Use a read-only role on the correct audit database. The example is the
-2026-12-26 19:00–22:30 UTC incident window. Run once per distinct database, not
-once per control-plane process pointing at that database. The transaction is
-read-only, and the statement timeout bounds a missing-index or expensive scan.
+Use a read-only role on the authoritative global audit database. The example
+is the 2026-12-26 19:00–22:30 UTC incident window. `audit_events` is global and
+replicated regionally (`apps/api/src/db/ownership.ts`); query that audit dataset
+once per deployment, not once per regional database or control-plane process.
+Never add regional-replica results: they overlap and may lag. If separate
+independent datasets must be combined, establish non-overlap or deduplicate by
+audit event ID before aggregation; this query does not merge datasets.
+The transaction is read-only, and the statement timeout bounds an expensive scan.
 An error or timeout is missing evidence, never zero refusals.
 
 Only fixed region/resource/cause classes and numeric shape values leave the
