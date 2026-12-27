@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-slow-requests-chart",
   "pr": 5096,
-  "commit": "ed23a586275df1f3da64ab03eaa18615af6a1cd1",
+  "commit": "ea9f0d9fb94c0885a6c097e32bc97c99002f3989",
   "claim": "The latency chart shows each slow request as a dot that opens it: up to 50, 50 for a fixture app with three VMs, where before it showed none.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ed23a586275df1f3da64ab03eaa18615af6a1cd1",
+      "commit": "ea9f0d9fb94c0885a6c097e32bc97c99002f3989",
       "result": "pass",
-      "detail": "web.apps_pages passed in 87.4 s on a production build of this commit's pages.",
+      "detail": "web.apps_pages passed in 60.0 s on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
