@@ -3,14 +3,17 @@
 
 export type Range = [from: number, to: number];
 
-/** `have` and `more` as one sorted list, with ranges that touch made one. */
+/** What was read and never confirmed, as of a batch that was lost, leaves a gap for good. The list is written to the disk every few seconds, so it has an end. */
+const RANGES = 20;
+
+/** `have` and `more` as one sorted list, with ranges that touch made one: the first of them, as only those say how far everything is dealt with. */
 export function joined(have: readonly Range[], more: readonly Range[]): Range[] {
   const out: Range[] = [];
   for (const [from, to] of [...have, ...more].filter((r) => r[1] > r[0]).sort((a, b) => a[0] - b[0])) {
     const last = out.at(-1);
     if (last && from <= last[1]) last[1] = Math.max(last[1], to); else out.push([from, to]);
   }
-  return out;
+  return out.slice(0, RANGES);
 }
 
 /**

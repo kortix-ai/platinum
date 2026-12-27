@@ -25,7 +25,7 @@ import { type Grant, type Left, LogBudget, type Over } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
 import { doneTo, joined, type Range } from './ranges';
-import type { LogRow, ProgressRow, UsageRow } from './rows';
+import type { LogRow, ProgressRow } from './rows';
 
 export const LOG_FILE = '/var/log/pt-app.log';
 export const BOOT_FILE = '/proc/sys/kernel/random/boot_id';
@@ -49,11 +49,12 @@ export type Note = { sandbox: string; boot: string; range: Range };
 
 export type Deps = {
   piece: typeof readPiece; small: typeof readSmall;
-  /** Resolves once the rows are on this machine's disk, with how many: not those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. */
-  ship(rows: LogRow[], note?: Note): Promise<number>;
-  usage(rows: UsageRow[]): Promise<unknown>;
+  /** Resolves once the rows are on this machine's disk, with how many: not those over the day's allowance, which it counts. Rejects when it has no room for any: they are read again. `since`: when they were read. */
+  ship(rows: LogRow[], note?: Note, since?: number): Promise<number>;
   /** Somebody waits for what was shipped: it is written at once, not when its batch is full. */
   hurry(): void;
+  /** Counts what is not handed on, and why. */
+  leftOut(org: string, app: string, reason: string, rows: number, bytes: number): void;
   /** Room in memory, or null: none now. */
   reserve(bytes: number): (() => void) | null;
   /** What is left of today's allowance. */
@@ -69,8 +70,8 @@ export type Deps = {
 export const FEED_MS = 30_000;
 /** One look at a VM, with all it asks of the guest. */
 const LOOK_MS = 6_000;
-/** The next look: after lines came, and at most when none do; and in a VM's first half minute. */
-const DATA_MS = 2_000, QUIET_MS = 10_000, SOON_MS = 1_000, NEW_MS = 30_000;
+/** The next look: while more waits than was read, after lines came, and at most when none do; and in a VM's first half minute. */
+const MORE_MS = 500, DATA_MS = 2_000, QUIET_MS = 10_000, SOON_MS = 1_000, NEW_MS = 30_000;
 /** A VM that failed three times in a row. */
 const FAILED_MS = 60_000;
 /** An unfinished line is taken as it is after this. */
@@ -165,7 +166,6 @@ export class LogReader {
   private secrets = new Map<string, string[] | null>();
   private budget: LogBudget;
   private feedAt = -Infinity;
-  private counts = new Map<string, UsageRow>();
   /** The store is not asked before this. */
   private storeAt = -Infinity;
   /** The day it is, and the apps whose log says that its allowance is used up. */
@@ -392,7 +392,7 @@ export class LogReader {
     const moved = t.next > from;
     if (moved) v.waiting = !full && at + r.bytes.length > t.next ? began : 0;
     v.want = full && !moved ? READ_MAX : Math.min(READ_MAX, Math.max(READ_MIN, r.size - t.next));
-    this.later(v, grant, began, moved);
+    this.later(v, grant, began, moved, moved && r.size - t.next >= READ_MIN);
     if (!moved) return NOTHING;
 
     did.cost = t.cost;
@@ -409,7 +409,7 @@ export class LogReader {
       let taken = 0;
       if (rows.length) {
         // Not taken: nothing moved, so they are read again.
-        try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }); } catch { v.nextAt = this.d.now() + REFUSED_MS; return false; }
+        try { taken = await this.d.ship(rows, { sandbox: f.sandbox, boot: c.boot, range }, began); } catch { v.nextAt = this.d.now() + REFUSED_MS; return false; }
       } else c.stored = joined(c.stored, [range]);
       if (skipped) this.count(f, c.seek ?? 'trimmed', 0, skipped);
       if (health.rows) this.count(f, 'health_check', health.rows, health.bytes);
@@ -423,9 +423,9 @@ export class LogReader {
     } };
   }
   /** When this VM is looked at again. */
-  private later(v: Vm, grant: Grant, began: number, moved: boolean): void {
+  private later(v: Vm, grant: Grant, began: number, moved: boolean, more = false): void {
     v.every = v.f.leaving || began - v.since < NEW_MS ? SOON_MS : moved ? DATA_MS : Math.min(QUIET_MS, v.every * 1.5);
-    v.nextAt = grant.over ? this.budget.again(began) : began + v.every;
+    v.nextAt = grant.over ? this.budget.again(began) : began + (more ? MORE_MS : v.every);
     if (v.waiting && !grant.over) v.nextAt = Math.min(v.nextAt, Math.max(began + SOON_MS, v.waiting + LINE_MS));
   }
 
@@ -567,20 +567,14 @@ export class LogReader {
     const [whose, most, trickle] = over === 'org_day' ? ['this organization', DAY.logs.org.bytes, `${TRICKLE_ORG / MiB} MiB of all its apps together`] : ['this app', DAY.logs.app.bytes, `${TRICKLE_APP / MiB} MiB`];
     this.put({ org_id: org, app_id: app, ts: new Date(now).toISOString(), event_key: `log_limit:${day}`, source: 'platform', level: 'warn', line: `platinum: today's ${most / GiB} GiB of stored logs of ${whose} are used up. Until 00:00 UTC the last lines of every ${TRICKLE_MS / 60_000} minutes are stored, at most ${trickle}. The live log shows all lines` });
   }
-  private count(f: { org: string; app: string }, reason: string, rows: number, bytes: number): void {
-    const minute = minuteOf(this.d.now()), key = `${f.app} ${reason} ${minute}`, u = this.counts.get(key);
-    if (u) { u.rows += rows; u.bytes += bytes; } else this.counts.set(key, { org_id: f.org, app_id: f.app, minute, signal: 'logs', reason, rows, bytes });
-  }
+  private count(f: FeedVm, reason: string, rows: number, bytes: number): void { this.d.leftOut(f.org, f.app, reason, rows, bytes); }
 
-  /** Every few seconds: hand on what was counted in the minutes that are over, and write down how far the store has everything. `all`: at the end. */
+  /** Every few seconds: write down how far the store has everything. `all`: at the end. */
   async settle(all = false): Promise<void> {
-    const now = this.d.now(), minute = minuteOf(now), out: UsageRow[] = [], saying = this.putAll(this.unsaid.keys());
+    const now = this.d.now(), saying = this.putAll(this.unsaid.keys());
     if (all) await saying;
     // Two feeds are missing: another reader may be about to ask where to go on.
     all ||= now - this.feedAt > FEED_MS / 3;
-    for (const [k, u] of this.counts) if (all || u.minute !== minute) { out.push(u); this.counts.delete(k); }
-    // Not taken: counted once more, in this minute, so what waits stays one row for each app and reason.
-    if (out.length) await this.d.usage(out).catch(() => { for (const u of out) this.count({ org: u.org_id, app: u.app_id }, u.reason, u.rows, u.bytes); });
     if (!all && now - this.toldAt < TELL_MS) return;
     const rows: ProgressRow[] = [], told: [Cursor, number][] = [];
     for (const [sandbox, { c, f }] of this.vms) {
@@ -623,4 +617,3 @@ export class LogReader {
 
 /** What of a VM's file is not dealt with, as far as is known. */
 const unreadOf = (v: Vm) => (v.c && v.size !== null ? Math.max(0, v.size - v.c.next) : null);
-const minuteOf = (now: number) => new Date(Math.floor(now / 60_000) * 60_000).toISOString();

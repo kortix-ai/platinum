@@ -211,7 +211,9 @@ reported and never stops the deploy. `GET /internal/admin/runtime` says under
 `telemetry` whether the process may read the store, and if not why.
 
 Where `PT_TELEMETRY_WRITE_URL` is set, a deploy also runs `platinum-telemetry.service` on the
-box. It takes rows from the control planes over a root-only socket, keeps them under
+box. The deploy copies the few lines this service needs from `/etc/platinum.env` and
+`/etc/platinum/node.env` to `/etc/platinum/telemetry.env`, the only file it reads, so a change
+to one of them reaches it with the next deploy. It takes rows from the control planes over a root-only socket, keeps them under
 `/var/lib/platinum/telemetry` (2 GiB at most) until the store has them, and may use 512 MiB
 of memory and one core. A store that is down for hours, or a process that is gone, costs
 apps nothing: `telemetry.process` on the same page says what waits, since when, and up to
