@@ -10,6 +10,78 @@ from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
 
 
+class Kind(Enum):
+    app_down = 'app_down'
+    deploy_failed = 'deploy_failed'
+
+
+class State(Enum):
+    """
+    `no_data`: nothing has been measured yet to judge by.
+    """
+    ok = 'ok'
+    firing = 'firing'
+    off = 'off'
+    no_data = 'no_data'
+
+
+class AppAlert(BaseModel):
+    kind: Kind
+    on: bool
+    is_default: bool = Field(..., description='Nothing about it was changed, or it was changed back.')
+    threshold: float | None = Field(..., description='The limit, in `unit`; null for a kind that measures no number.')
+    unit: str | None
+    for_minutes: int | None = Field(..., description='How long it lasts before it is told of; null for a kind that is a moment.')
+    email: bool = Field(..., description="Told to the organization's owners and admins by mail.")
+    webhook: bool = Field(..., description="Told to the organization's webhooks.")
+    state: State = Field(..., description='`no_data`: nothing has been measured yet to judge by.')
+    since: AwareDatetime | None = Field(..., description='Since when it is in that state, where that is known.')
+    value: float | None = Field(..., description='What was measured when it fired.')
+
+
+class Resolution(Enum):
+    """
+    Why it is over; null while it lasts.
+    """
+    recovered = 'recovered'
+    asleep = 'asleep'
+    stopped = 'stopped'
+    off = 'off'
+    NoneType_None = None
+
+
+class Channel(Enum):
+    email = 'email'
+    webhook = 'webhook'
+
+
+class Of(Enum):
+    fired = 'fired'
+    resolved = 'resolved'
+
+
+class Notice(BaseModel):
+    channel: Channel
+    of: Of
+    at: AwareDatetime
+    to: int = Field(..., description='How many it is for.')
+    sent: int = Field(..., description='How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.')
+    skipped: str | None = Field(..., description='Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.')
+
+
+class AppAlertEvent(BaseModel):
+    id: str
+    kind: Kind
+    ref: str | None = Field(..., description='For `deploy_failed`, the deployment that failed.')
+    fired_at: AwareDatetime
+    resolved_at: AwareDatetime | None
+    resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
+    value: float | None
+    limit: float | None
+    detail: str | None
+    notices: list[Notice] = Field(..., description='What was told of it.')
+
+
 class Size(Enum):
     """
     4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
@@ -1320,7 +1392,7 @@ class SandboxEvents(BaseModel):
     next_cursor: str | None = Field(..., description='Pass as ?before= to read older events; null when there are none.')
 
 
-class State(Enum):
+class State1(Enum):
     pending = 'pending'
     provisioning = 'provisioning'
     starting = 'starting'
@@ -1407,7 +1479,7 @@ class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
     root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.")
 
 
-class Kind(Enum):
+class Kind2(Enum):
     volume = 'volume'
 
 
@@ -1453,7 +1525,7 @@ class Direction(Enum):
     verify = 'verify'
 
 
-class State1(Enum):
+class State2(Enum):
     queued = 'queued'
     running = 'running'
     done = 'done'
@@ -1477,7 +1549,7 @@ class VolumeSourceRun(BaseModel):
     """
     id: str = Field(..., description='vsr_<ulid>')
     direction: Direction
-    state: State1
+    state: State2
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None
@@ -1503,7 +1575,7 @@ class Provider(Enum):
     custom = 'custom'
 
 
-class State2(Enum):
+class State3(Enum):
     importing = 'importing'
     exporting = 'exporting'
     verifying = 'verifying'
@@ -1521,7 +1593,7 @@ class VolumeSource(BaseModel):
     region: str
     bucket: str
     prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
-    state: State2
+    state: State3
     error: Error1 | None = None
     last_import_at: str | None = None
     last_export_at: str | None = None
@@ -1635,7 +1707,7 @@ class To(Enum):
     block = 'block'
 
 
-class State3(Enum):
+class State4(Enum):
     """
     none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.
     """
@@ -1673,7 +1745,7 @@ class VolumeConvertRun(BaseModel):
     id: str | None = Field(None, description='vcr_…; absent when state is none.')
     volume_id: str
     to: To | None = None
-    state: State3 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
+    state: State4 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
     result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.')
     step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).')
     detail: str | None = Field(None, description='Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries).')
@@ -1684,7 +1756,7 @@ class VolumeConvertRun(BaseModel):
     type: Type9 | None = Field(None, description="The volume's type now (GET only).")
 
 
-class Kind1(Enum):
+class Kind3(Enum):
     init = 'init'
     fast = 'fast'
     side = 'side'
@@ -1707,7 +1779,7 @@ class VolumeCommit(BaseModel):
     volume_id: str
     seq: int | None = Field(None, description='Position on the head chain; null for a side commit.')
     on_head: bool
-    kind: Kind1
+    kind: Kind3
     parent_id: str | None = None
     base_id: str | None = None
     merged_from: list[str] | None = None
@@ -1725,7 +1797,7 @@ class VolumeCommit(BaseModel):
     skipped: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
 
 
-class State4(Enum):
+class State5(Enum):
     """
     running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
     """
@@ -1793,7 +1865,7 @@ class VolumeRedaction(BaseModel):
     """
     id: str
     volume_id: str
-    state: State4 = Field(..., description='running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.')
+    state: State5 = Field(..., description='running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.')
     dry_run: bool
     commits: list[str]
     reason: str
@@ -1842,7 +1914,7 @@ class SharedfsFileWrite(BaseModel):
     path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
 
 
-class State5(Enum):
+class State6(Enum):
     pending = 'pending'
     mounted = 'mounted'
     pulling = 'pulling'
@@ -1887,7 +1959,7 @@ class VolumeMount(BaseModel):
     mount_path: str
     read_only: bool
     subdir: str | None = Field(None, description='"/" for the whole volume.')
-    state: State5
+    state: State6
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
@@ -2072,7 +2144,7 @@ class VolumeFolderUsage(BaseModel):
     mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
-class State6(Enum):
+class State7(Enum):
     ready = 'ready'
 
 
@@ -2086,11 +2158,11 @@ class TemplatePreparationReady(BaseModel):
     """
     template_id: str
     region: str
-    state: State6
+    state: State7
     status: Status4
 
 
-class State7(Enum):
+class State8(Enum):
     absent = 'absent'
     replicating = 'replicating'
     failed = 'failed'
@@ -2108,7 +2180,7 @@ class TemplatePreparationPending(BaseModel):
     """
     template_id: str
     region: str
-    state: State7
+    state: State8
     status: Status5
     retry_after_ms: conint(ge=1)
 
@@ -2158,7 +2230,7 @@ class Health(BaseModel):
     commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
-class State8(Enum):
+class State9(Enum):
     resuming = 'resuming'
 
 
@@ -2166,14 +2238,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State8
+    state: State9
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State8
+    state: State9
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -2238,7 +2310,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State10(Enum):
+class State11(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -2260,10 +2332,10 @@ class AttachedSecret(BaseModel):
     headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State10 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State11 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State11(Enum):
+class State12(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -2296,7 +2368,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State11 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State12 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
@@ -2495,7 +2567,7 @@ class Volume(BaseModel):
     """
     id: str = Field(..., description='vol_<ulid>')
     name: str
-    kind: Kind
+    kind: Kind2
     type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
@@ -2558,7 +2630,7 @@ class SandboxState(BaseModel):
     templateId: str | None = None
     hostId: str | None = None
     expires_at: AwareDatetime | None = Field(None, description='Hard lifetime (ttl_seconds): deleted at this time; null = none.')
-    state: State
+    state: State1
     type: Type4 | None = None
     region: str | None = None
     datacenter: str | None = None

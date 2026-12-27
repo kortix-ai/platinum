@@ -1,0 +1,80 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "alert-email",
+ "pr": 5090,
+ "commit": "73f76152ef8d98d89b79d84e90ee79245826c1c5",
+ "claim": "A deploy failed at 00:06:08; the organization's owner and admin had one mail each by 00:07:19, although the owner's first try was refused, and its plain member had none.",
+ "metrics": [
+  {
+   "name": "time from the alert to the first mail accepted",
+   "unit": "s",
+   "after": 11.5,
+   "n": 1,
+   "where": "local",
+   "source": "a single-server install of this commit with real VMs, and a stand-in for the mail provider that writes down each request (27 Dec 2026, 00:06 UTC): one app, one deploy of an image that does not exist, the first request answered with 500; fired_at 00:06:08.192, first accepted 00:06:19.653. No before: there was no mail"
+  },
+  {
+   "name": "time from a refused mail to the same mail accepted",
+   "unit": "s",
+   "after": 59.9,
+   "n": 1,
+   "where": "local",
+   "source": "the same run: refused 00:06:19.650, accepted 00:07:19.594, with the same key"
+  },
+  {
+   "name": "mails accepted for one alert, with an owner, an admin and a member in the organization",
+   "unit": "mails",
+   "before": 0,
+   "after": 2,
+   "n": 3,
+   "where": "local",
+   "source": "the same run, 75 s after the last mail; n is the people. Before: the commit before this one has no code that mails an alert"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_email",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_email --cost heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit 9eac56505 an alert does not say who was mailed: KeyError 'notices' (run 20261226T234901-c8ee50)"
+  },
+  {
+   "id": "apps/api/src/apps/alertNotify.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/alertNotify.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit's source the file does not load: Cannot find module './alertNotify'"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "73f76152ef8d98d89b79d84e90ee79245826c1c5",
+   "result": "pass",
+   "detail": "apps.alert_email passed against a single-server install of this commit with real VMs (run 20261226T235128-2b6386). It sends no mail: it checks that an alert says nobody was mailed, and why.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_email --cost heavy"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "a mail through the real provider",
+   "why": "no test sends a real mail; the request it would get was written down by a stand-in"
+  },
+  {
+   "what": "the 30 minute and 50 a day limits on a live install",
+   "why": "alertNotify.int.test.ts runs both with a clock it sets; live, they take 30 minutes and 51 mails"
+  },
+  {
+   "what": "two control planes that send at once, on a live install",
+   "why": "the install has one; alertNotify.int.test.ts runs two senders at the same moment and finds one mail each"
+  }
+ ],
+ "rollback": "Revert the commit. Alerts are still written down, and nothing is sent."
+}
