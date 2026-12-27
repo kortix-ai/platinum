@@ -75,7 +75,7 @@ test('a mail with a key: the provider gets the key, and one it took before count
   expect(calls).toEqual(['api.resend.com']);
 });
 
-test('a mail with a key: only a clear refusal goes on to the next provider, and a later try starts where it was unclear', async () => {
+test('a mail with a key: only a clear refusal goes on to the next provider, and one that was unclear stays with its provider for good', async () => {
   process.env.RESEND_API_KEY = 're_test';
   process.env.MAILTRAP_API_TOKEN = 'mt_test';
   const key = { ...args, idempotencyKey: 'app-alert/1' };
@@ -89,7 +89,15 @@ test('a mail with a key: only a clear refusal goes on to the next provider, and 
   stubFetch({ 'api.resend.com': () => new Response('no such domain', { status: 403 }), 'send.api.mailtrap.io': () => new Response('', { status: 500 }) });
   calls = [];
   expect(await sendEmail(key)).toMatchObject({ sent: false, unclear: true, provider: 'mailtrap' });
-  stubFetch({ 'api.resend.com': ok, 'send.api.mailtrap.io': ok });
-  expect(await sendEmail({ ...key, provider: 'mailtrap' })).toMatchObject({ sent: true, provider: 'mailtrap' });
-  expect(calls).toEqual(['api.resend.com', 'send.api.mailtrap.io', 'send.api.mailtrap.io']);
+  // Asked again: whatever it says now, or if it is no longer configured, no other one is.
+  for (const [status, sent] of [[200, true], [429, false], [403, false], [502, false]] as const) {
+    calls = [];
+    stubFetch({ 'api.resend.com': ok, 'send.api.mailtrap.io': () => new Response('{}', { status }) });
+    expect(await sendEmail({ ...key, provider: 'mailtrap' })).toMatchObject({ sent, provider: 'mailtrap' });
+    expect(calls).toEqual(['send.api.mailtrap.io']);
+  }
+  calls = [];
+  delete process.env.MAILTRAP_API_TOKEN;
+  expect(await sendEmail({ ...key, provider: 'mailtrap' })).toMatchObject({ sent: false, provider: 'mailtrap' });
+  expect(calls).toEqual([]);
 });

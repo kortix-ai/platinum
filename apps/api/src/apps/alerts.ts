@@ -6,17 +6,17 @@
 // QUIET. An app that was already down when this first ran raises nothing: it has
 // to be seen well once, or be on a release from after that (startedAt).
 //
-// OUR TROUBLE IS NOT THE APP'S. Only a wrong answer of the app itself, or a VM or
-// a host that is really gone, says that it is down (tells). A check that could
-// not be made says nothing, and neither does one over a minute old: such time
-// does not count towards an alert, and ends none. And when many apps go down
-// together it is taken for ours: nobody but whoever runs the platform is told
+// OUR TROUBLE IS NOT THE APP'S. An app is down by its own wrong answer, by no
+// answer while its VM answers another way, or by the confirmed end of its VM
+// (tells). Anything else is unknown: a network or a host that is silent, a check
+// over a minute old. Such time does not count towards an alert, and ends none.
+// And when many apps of several organizations go down together it is taken for
+// ours: for half an hour nobody but whoever runs the platform is told
 // (ALERTS.many).
 //
 // ONCE. The row is the alert, and an index allows one (apps/schema.ts). So a
 // process that is no longer the leader, or two of them, still make one.
 import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
-import { alias } from 'drizzle-orm/pg-core';
 import { ulid } from 'ulid';
 import { capabilityLost } from '../capabilityLoss';
 import { K, appsEnabled, cfgBool } from '../config';
@@ -26,7 +26,7 @@ import { hosts, regionState, sandboxes } from '../db/schema';
 import { notifyPass } from './alertNotify';
 import { countedFrom, isOnSql, ruleOf } from './alertRules';
 import { errorOf } from './deploys';
-import { isDown, lastPassAt, serving } from './monitor';
+import { NOTHING_ANSWERS, hasEnded, lastPassAt, serving } from './monitor';
 import { appAlertEvents, appAlertState, appDeployments, appRuntime, appVms, apps, type AppAlertKind, type AppAlertResolution, type AppAlertSettings } from './schema';
 import { sleepMinutesOf } from './sleep';
 import { RUNTIME, withHealth, type VmRow } from './vms';
@@ -40,10 +40,11 @@ export const ALERTS = {
   /** Healthy for this long, from one check to a later one, an app is up again. */
   recoveredMs: 60_000,
   /**
-   * So many apps down at once and not told of yet are taken for our trouble: a tenth of those watched, at least `min`
-   * and at most `max`. All that ran on one lost host count as none of them: they are down, and are told. Two hosts lost are ours again.
+   * So many apps down at once are taken for our trouble: a tenth of those watched, at least `min` and at most `max`, of
+   * at least `orgs` organizations. Their owners are not told for `holdMs` at most from its start, and trouble that is
+   * back within `holdMs` is the same one.
    */
-  many: { share: 0.1, min: 5, max: 50, hosts: 2 },
+  many: { share: 0.1, min: 5, max: 50, orgs: 3, holdMs: 30 * 60_000 },
   /** The least an app may be down for a restart its owner asked for. */
   restartMs: 5 * 60_000,
   /** A deploy that failed longer ago is not told of any more. After that its record may be pruned: it cannot fire again. */
@@ -69,7 +70,7 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
 }
 
 /** The alert as it fires, and that it is to be told of, in one row; or null when it has already. */
-async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
+async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'refSeq' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
   const [row] = await db.insert(appAlertEvents).values({ firedAt: now, notifyAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
@@ -81,8 +82,8 @@ const over = async (ids: string[], resolution: AppAlertResolution, now: Date) =>
 
 // ── the rounds ────────────────────────────────────────────────────────────
 
-/** The last round, `held`: the last one that told nobody, `blind`: since when many apps could not be judged. As times. */
-type Round = { at: number; held: number; blind: number | null };
+/** The last round, the first (`from`) and last (`many`) one of the last trouble of many apps, and since when many could not be judged (`blind`). As times. */
+type Round = { at: number; from: number; many: number; blind: number | null };
 const ROUND = 'app_alerts:app_down:round';
 async function lastRound(): Promise<Round | null> {
   return ((await db.select({ value: regionState.value }).from(regionState).where(eq(regionState.key, ROUND)).limit(1))[0]?.value as Round | undefined) ?? null;
@@ -100,21 +101,21 @@ async function saveTurns(turns: Turn[]): Promise<void> {
 
 // ── the app is down ───────────────────────────────────────────────────────
 
-/** A VM that serves, with what the database says of it and of its host now. */
-export type Served = { v: VmRow; state: string | null; lostHost: string | null };
+/** A VM that serves, with its state in the database. `silent`: its host has said nothing for so long that this state may be a guess (reconciler.ts demoteSilentHosts). */
+export type Served = { v: VmRow; state: string | null; silent: boolean };
 
 /** What is known of one VM. Null: nothing. */
-function tells({ v, state, lostHost }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
-  const fresh = !!v.checkedAt && now.getTime() - v.checkedAt.getTime() <= ALERTS.freshMs;
-  // One bad answer leaves a VM `healthy` for a while (monitor.ts), so that word alone is not enough.
-  if (fresh && v.health === 'healthy' && !v.unhealthySince && v.healthySince) return 'well';
+function tells({ v, state, silent }: Served, sleeps: boolean, now: Date): 'well' | 'asleep' | { down: string } | null {
   if (sleeps && v.health === 'sleeping') return 'asleep';
-  if (!sleeps && isDown(state)) return { down: v.detail ?? 'its VM does not run' };
-  // The check could not reach it, and its host has long said nothing either.
-  if (fresh && lostHost) return { down: 'the machine it ran on is lost' };
-  // A cold restart that waits for its turn keeps this from before.
-  if (fresh && v.unhealthySince && !(v.restart === 'cold' && v.health === 'unknown')) return { down: v.detail ?? 'it does not answer' };
-  return null;
+  if (silent) return null;
+  // Of an app that sleeps, only the monitor can say whether a VM that is stopped is asleep.
+  if (hasEnded(state) && !(sleeps && (state === 'stopped' || state === 'archived'))) return { down: v.detail ?? 'its VM does not run' };
+  if (state !== 'running' || !v.checkedAt || now.getTime() - v.checkedAt.getTime() > ALERTS.freshMs) return null;
+  // One bad answer leaves a VM `healthy` for a while (monitor.ts), so that word alone is not enough.
+  if (v.health === 'healthy' && !v.unhealthySince && v.healthySince) return 'well';
+  // One about to be started again (`start`), or waiting for its turn (`cold`), keeps this from before.
+  const before = v.restart === 'start' || (v.restart === 'cold' && v.health === 'unknown');
+  return v.unhealthySince && !before && v.detail !== NOTHING_ANSWERS ? { down: v.detail ?? 'it does not answer' } : null;
 }
 
 /** `unknown`: nothing says that it is up, and not every VM is known to be down. */
@@ -183,45 +184,47 @@ async function appsDown(now: Date): Promise<void> {
   const started = await startedAt('app_down', now), last = await lastRound();
   const looked = (await lookAtApps()).filter((a) => appsEnabled(a.orgId));
   const vms = new Map<string, Served[]>();
-  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, host: hosts.id, hostState: hosts.state }).from(appVms)
+  for (const r of await db.select({ v: appVms, rt: RUNTIME, state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostState: hosts.state }).from(appVms)
     .leftJoin(appRuntime, eq(appRuntime.appId, appVms.appId)).leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).leftJoin(hosts, eq(hosts.id, sandboxes.hostId))
     .where(eq(appVms.state, 'serving'))) {
     const [v] = serving([withHealth(r.v, r.rt)]);
-    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt ? null : r.state, lostHost: r.hostState === 'lost' || r.hostState === 'gone' ? r.host : null }]);
+    if (v) vms.set(v.appId, [...vms.get(v.appId) ?? [], { v, state: r.deletedAt && r.state !== 'deleted' ? 'stopping' : r.state, silent: r.hostState === 'lost' }]);
   }
 
   const turns: Turn[] = [], ends = new Map<AppAlertResolution, string[]>();
-  const down: { a: Looked; since: Date; detail: string; restarting: boolean; lostHosts: string[] }[] = [];
-  let watched = 0, unknown = 0, unsure = 0;
+  const down: { a: Looked; since: Date; detail: string; restarting: boolean }[] = [], unsure: Looked[] = [];
+  let watched = 0, unknown = 0;
   for (const a of looked) {
-    const serves = (vms.get(a.id) ?? []).filter((s) => s.v.deploymentId === a.release);
-    const j = judge(a, serves, started, last, now);
+    const j = judge(a, (vms.get(a.id) ?? []).filter((s) => s.v.deploymentId === a.release), started, last, now);
     if (j.turn) turns.push({ appId: a.id, kind: 'app_down', orgId: a.orgId, ...j.turn });
     if (j.end) ends.set(j.end, [...ends.get(j.end) ?? [], a.open!]);
-    if (j.down) down.push({ a, ...j.down, lostHosts: serves.length && serves.every((s) => s.lostHost) ? serves.map((s) => s.lostHost!) : [] });
+    if (j.down) down.push({ a, ...j.down });
     if (j.is) watched++;
     if (j.is === 'unknown') unknown++;
-    if (j.turn?.state === 'unsure') unsure++;
+    if (j.turn?.state === 'unsure') unsure.push(a);
   }
   await saveTurns(turns);
   for (const [why, ids] of ends) await over(ids, why, now);
 
-  // Said once, as it begins, and not over while they are only being restarted. What is still down after it is counted from its end.
-  const { share, min, max, hosts: hostsLost } = ALERTS.many, many = Math.min(max, Math.max(min, Math.ceil(watched * share)));
-  const lostHosts = new Set(down.flatMap((d) => d.lostHosts)).size, others = down.filter((d) => !d.lostHosts.length).length;
-  const holding = !!last && last.held === last.at, hold = others + (holding ? unsure : 0) >= many || lostHosts >= hostsLost;
-  const blind = unknown >= many ? last?.blind ?? now.getTime() : null, blindFor = (at: number) => blind !== null && at - blind >= ALERTS.lostMs;
-  await saveRound({ at: now.getTime(), held: hold ? now.getTime() : last?.held ?? 0, blind });
-  if (hold && !holding) {
-    capabilityLost('apps.alerts.held', `${down.length} of ${watched} apps are down at once, ${lostHosts} hosts lost: their owners are not told until it clears, as it looks like our trouble and not theirs`, { down: down.length, watched, lostHosts });
+  const t = now.getTime(), { share, min, max, orgs, holdMs } = ALERTS.many, many = Math.min(max, Math.max(min, Math.ceil(watched * share)));
+  // Not over while they are only being restarted.
+  const inIt = [...down.map((d) => d.a), ...(last && last.many === last.at ? unsure : [])];
+  const trouble = inIt.length >= many && new Set(inIt.map((a) => a.orgId)).size >= orgs, before = !!last?.many && t - last.many < holdMs;
+  const from = trouble && !before ? t : last?.from ?? 0, holds = t - from < holdMs;
+  const blind = unknown >= many ? last?.blind ?? t : null, blindFor = (at: number) => blind !== null && at - blind >= ALERTS.lostMs;
+  await saveRound({ at: t, from, many: trouble ? t : last?.many ?? 0, blind });
+  // Said as it begins, and again once it is no longer kept from them.
+  if (trouble && (!before || (!holds && last!.many - from < holdMs))) {
+    capabilityLost('apps.alerts.held', `${inIt.length} of ${watched} apps are down at once, which looks like our trouble and not theirs: ${holds ? 'their owners are not told for 30 minutes, unless it clears before' : 'it has gone on for 30 minutes, so their owners are told now'}`, { down: inIt.length, watched, told: !holds });
   }
-  if (blindFor(now.getTime()) && !(last && blindFor(last.at))) {
+  if (blindFor(t) && !(last && blindFor(last.at))) {
     capabilityLost('apps.alerts.blind', `${unknown} of ${watched} apps could not be checked for 5 minutes: if one of them is down, its owner is not told`, { unknown, watched });
   }
-  if (hold) return;
+  if (trouble && holds) return;
 
-  const held = last?.held ?? 0;
-  const ripe = (d: (typeof down)[number], alerts: AppAlertSettings) => now.getTime() - Math.max(d.since.getTime(), countedFrom(alerts, 'app_down'), held)
+  // What is still down as it clears is counted from there.
+  const cleared = holds ? last?.many ?? 0 : 0;
+  const ripe = (d: (typeof down)[number], alerts: AppAlertSettings) => t - Math.max(d.since.getTime(), countedFrom(alerts, 'app_down'), cleared)
     >= Math.max(ruleOf(alerts, 'app_down').for_minutes! * MIN, d.restarting ? ALERTS.restartMs : 0);
   const due = down.filter((d) => ripe(d, d.a.alerts)), written = await asWritten(due.map((d) => d.a.id));
   for (const d of due) {
@@ -251,23 +254,20 @@ async function deploysFailed(now: Date): Promise<void> {
      WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
        AND d.finished_at >= coalesce((a.alerts -> 'deploy_failed' ->> 'on_since')::timestamptz, '-infinity')
        AND NOT EXISTS (SELECT 1 FROM app_alert_events e WHERE e.kind = 'deploy_failed' AND e.ref = d.id)
-     ORDER BY d.finished_at, d.id`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));
+     ORDER BY d.app_id, d.seq`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));
   for (let i = 0; i < failed.length; i += 500) {
-    for (const d of await db.select().from(appDeployments).where(inArray(appDeployments.id, failed.slice(i, i + 500).map((f) => f.id))).orderBy(appDeployments.finishedAt)) {
-      await fire({ appId: d.appId, orgId: d.orgId, kind: 'deploy_failed', ref: d.id, detail: errorOf(d)?.message, firedAt: d.finishedAt! }, now);
+    for (const d of await db.select().from(appDeployments).where(inArray(appDeployments.id, failed.slice(i, i + 500).map((f) => f.id))).orderBy(appDeployments.appId, appDeployments.seq)) {
+      await fire({ appId: d.appId, orgId: d.orgId, kind: 'deploy_failed', ref: d.id, refSeq: d.seq, detail: errorOf(d)?.message, firedAt: d.finishedAt! }, now);
     }
   }
 
-  // Newer by its number: two control planes' clocks need not agree. By the time only when the record of the one that failed is gone.
-  const bad = alias(appDeployments, 'bad'), live = appDeployments;
-  const open = await db.select({ id: appAlertEvents.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt,
-    live: sql<boolean>`CASE WHEN ${bad.seq} IS NULL THEN ${live.finishedAt} > ${appAlertEvents.firedAt} ELSE ${live.seq} > ${bad.seq} END` })
+  // Over once a newer release serves, by its number: two control planes' clocks need not agree.
+  const open = await db.select({ id: appAlertEvents.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, newer: sql<boolean>`${apps.currentSeq} > ${appAlertEvents.refSeq}` })
     .from(appAlertEvents).innerJoin(apps, and(eq(apps.id, appAlertEvents.appId), isNull(apps.deletedAt)))
-    .leftJoin(live, and(eq(live.id, apps.currentDeploymentId), eq(live.status, 'live'))).leftJoin(bad, eq(bad.id, appAlertEvents.ref))
     .where(and(eq(appAlertEvents.kind, 'deploy_failed'), isNull(appAlertEvents.resolvedAt)));
   const ends = new Map<AppAlertResolution, string[]>();
   for (const e of open) {
-    const as = e.live ? 'recovered' : !ruleOf(e.alerts, 'deploy_failed').on ? 'off' : e.stoppedAt ? 'stopped' : null;
+    const as = e.newer ? 'recovered' : !ruleOf(e.alerts, 'deploy_failed').on ? 'off' : e.stoppedAt ? 'stopped' : null;
     if (as && appsEnabled(e.orgId)) ends.set(as, [...ends.get(as) ?? [], e.id]);
   }
   for (const [why, ids] of ends) await over(ids, why, now);
@@ -282,9 +282,9 @@ async function deploysFailed(now: Date): Promise<void> {
 const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt),
   sql`(${appAlertEvents.mailedAt} IS NULL OR ${appAlertEvents.mailedAt} < now() - interval '24 hours')`)!;
 
-/** The newest of an app's alerts, as another one is written. */
+/** The newest of an app's alerts, as another one is written. A deploy that failed is kept while it could fire again without its row, and an hour more for clocks. */
 async function trim(appId: string, now: Date): Promise<void> {
-  await db.delete(appAlertEvents).where(and(settled, inArray(appAlertEvents.id,
+  await db.delete(appAlertEvents).where(and(settled, or(isNull(appAlertEvents.ref), lt(appAlertEvents.firedAt, new Date(now.getTime() - 2 * ALERTS.deployMs))), inArray(appAlertEvents.id,
     db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
 }
 
