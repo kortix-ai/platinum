@@ -7437,7 +7437,7 @@ export interface operations {
                          * @description Nothing from before this is kept.
                          */
                         kept_since: string;
-                        /** @description What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first. */
+                        /** @description When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first. */
                         capped: {
                             /** Format: date-time */
                             since: string;
@@ -7445,7 +7445,7 @@ export interface operations {
                             until: string;
                             /** @description Bytes of log text left out. */
                             bytes: number;
-                        } | null;
+                        }[];
                     };
                 };
             };
@@ -7594,8 +7594,10 @@ export interface operations {
                             vm: string;
                             /** @description The release's number. */
                             release: number;
-                            /** @description Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null. */
+                            /** @description Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial. */
                             partial: boolean;
+                            /** @description Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own. */
+                            incomplete: boolean;
                         }[];
                         /** @description Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all. */
                         older: string | null;
@@ -7610,6 +7612,15 @@ export interface operations {
                             since: string;
                             /** Format: date-time */
                             until: string;
+                        }[];
+                        /** @description When only some traces were kept, because the app sent more than a day holds: one in `one_of`, whole, so that there are some from all of the day. The oldest first; times close together are one. Between two of these every trace is there. It is no error, and the app was not told of one. Empty on the pages after the first. */
+                        sampled: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            /** @description One trace in so many was kept, on average over the spans of that time. */
+                            one_of: number;
                         }[];
                         /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
                         routes: string[];
@@ -7685,8 +7696,10 @@ export interface operations {
                 content: {
                     "application/json": {
                         id: string;
-                        /** @description The request these are steps of is not here: it is not over, or its VM ended first. */
+                        /** @description Said of all the trace, also where not all of it is in the answer: steps of it came and no request of it did. That is not over, or its VM ended first. */
                         partial: boolean;
+                        /** @description Spans of the app were left out while this trace came in, as `sampled` or `capped` of the list says, and some can have been its own. */
+                        incomplete: boolean;
                         /** @description There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace. */
                         truncated: boolean;
                         spans: {

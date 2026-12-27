@@ -3324,8 +3324,9 @@ const APP_TRACE: JSON = { type: 'object', properties: {
   error: { type: 'boolean', description: 'The app said it failed, or answered 500 or more.' },
   spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
   vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
-  partial: { type: 'boolean', description: 'Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null.' },
-}, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial'] };
+  partial: { type: 'boolean', description: 'Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial.' },
+  incomplete: { type: 'boolean', description: 'Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own.' },
+}, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial', 'incomplete'] };
 
 const APP_SPAN: JSON = { type: 'object', properties: {
   id: { type: 'string', description: '16 hex digits.' },
@@ -3647,9 +3648,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
     searched_to: { type: 'string', format: 'date-time' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
-    capped: { type: ['object', 'null'], description: 'What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.', properties: {
+    capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
-    }, required: ['since', 'until', 'bytes'] },
+    }, required: ['since', 'until', 'bytes'] } },
   }, required: ['lines', 'older', 'searched_to', 'kept_since', 'capped'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/traces': { '200': { type: 'object', description: 'The requests the app served, as its own OpenTelemetry SDK told of them.', properties: {
     traces: { type: 'array', items: APP_TRACE },
@@ -3658,15 +3659,19 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     capped: { type: 'array', description: 'When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
     }, required: ['since', 'until'] } },
+    sampled: { type: 'array', description: 'When only some traces were kept, because the app sent more than a day holds: one in `one_of`, whole, so that there are some from all of the day. The oldest first; times close together are one. Between two of these every trace is there. It is no error, and the app was not told of one. Empty on the pages after the first.', items: { type: 'object', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, one_of: { type: 'integer', minimum: 2, description: 'One trace in so many was kept, on average over the spans of that time.' },
+    }, required: ['since', 'until', 'one_of'] } },
     routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
     sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
-  }, required: ['traces', 'older', 'kept_since', 'capped', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
+  }, required: ['traces', 'older', 'kept_since', 'capped', 'sampled', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
   'GET /v1/apps/{id}/traces/{trace}': { '200': { type: 'object', description: 'Every span of one trace that this app sent, in the order they began.', properties: {
     id: { type: 'string' },
-    partial: { type: 'boolean', description: 'The request these are steps of is not here: it is not over, or its VM ended first.' },
+    partial: { type: 'boolean', description: 'Said of all the trace, also where not all of it is in the answer: steps of it came and no request of it did. That is not over, or its VM ended first.' },
+    incomplete: { type: 'boolean', description: 'Spans of the app were left out while this trace came in, as `sampled` or `capped` of the list says, and some can have been its own.' },
     truncated: { type: 'boolean', description: 'There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace.' },
     spans: { type: 'array', items: APP_SPAN },
-  }, required: ['id', 'partial', 'truncated', 'spans'] }, ...OBSERVE_REFUSALS },
+  }, required: ['id', 'partial', 'incomplete', 'truncated', 'spans'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },

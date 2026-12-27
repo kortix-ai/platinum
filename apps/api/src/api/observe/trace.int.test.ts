@@ -4,10 +4,12 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { encrypt } from '../../secrets';
 import type { SpanRow } from '../../telemetry/rows';
+import { keptTo, sampledOut } from '../../telemetry/sampling';
 import { haveStore } from '../../telemetry/testStore';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
 import { ANSWER_MAX, type Trace } from './trace';
+import type { TraceList } from './traces';
 
 setDefaultTimeout(60_000);
 const READY = DB_READY && haveStore;
@@ -64,6 +66,28 @@ storeTest('one that is too large gives its first part, and says so', async () =>
   expect(JSON.stringify(l).length).toBeLessThan(ANSWER_MAX * 1.2);
   await put([span(one, 'a', { attributes: { a: 'x'.repeat(ANSWER_MAX) } }), span(one, 'b', { started: iso(T + 1) })]);
   expect(await read(one)).toMatchObject({ truncated: true, spans: [{ id: 'a' }] });
+});
+
+storeTest('whether its request came is asked of all of it, not of what fits; the list says the same', async () => {
+  const app = await on.app(), at = (n: number) => n.toString(16).padStart(16, '0');
+  // The request came after more steps than an answer holds, with a clock behind theirs; and three days after them.
+  await put(Array.from({ length: 2100 }, (_, i) => span(app, at(i), { parent_id: 'theirs', received: iso(T - 3 * DAY + 5000), started: iso(T - 3 * DAY + i) })));
+  const shared = async () => { const t = await read(app), r: TraceList = (await on.get(`${app}/traces`, { since: iso(T - 4 * DAY) })).body; return [t.partial, t.truncated, t.spans.length, r.traces.map((x) => [x.partial, x.error, x.spans])]; };
+  expect(await shared()).toEqual([true, true, 2000, [[true, false, 2100]]]);
+  // A step that answered 500 failed, in both.
+  await put([span(app, at(5000), { entry: true, status: 500 })]);
+  expect(await shared()).toEqual([false, true, 2000, [[false, true, 2101]]]);
+  expect((await read(app, ID, undefined, { span: at(5000) })).spans.at(-1)).toMatchObject({ entry: true, error: true });
+});
+
+storeTest('it says when some of it can have been left out', async () => {
+  const app = await on.app(), t = Math.floor(T / 60_000) * 60_000 - 600_000, ofAll = (n: number) => { for (let i = 1; ; i++) { const x = i.toString(16).padStart(32, '0'); if (keptTo(x) === n) return x; } };
+  const loose = ofAll(2), strict = ofAll(4);
+  await put([loose, strict].map((trace_id) => span(app, 'a', { trace_id, entry: true, started: iso(t), received: iso(t + 1000) })));
+  const both = async () => [(await read(app, loose)).incomplete, (await read(app, strict)).incomplete];
+  expect(await both()).toEqual([false, false]);
+  await on.store.insert('usage', [{ org_id: on.orgs[0]!, app_id: app, minute: iso(t), signal: 'spans', reason: sampledOut(4), rows: 9, bytes: 0, writer: 'w', flush: 1, row: 0 }]);
+  expect(await both()).toEqual([true, false]);
 });
 
 storeTest('opened at one of its requests, it holds that one and what came after it, however much there is', async () => {
