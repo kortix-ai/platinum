@@ -181,7 +181,7 @@ test('more go on under the rest, and a failure keeps them', async () => {
 test('no traces: that and no more while the app cannot send any; how to begin once it can and never did', async () => {
   const none = (more: any) => () => page([], { routes: [], ...more }), young = { ...APP, createdAt: iso(NOW - 600_000) };
   for (const app of [APP, young]) await open(none({ sends: false }), async ({ list, asked }) => {
-    assert.match(list().textContent, /No traces received\./); assert.doesNotMatch(list().textContent, /OpenTelemetry|deploy/); assert.equal(list().querySelector('.tr-none button'), null);
+    assert.match(list().textContent, /No traces received\./); assert.doesNotMatch(list().textContent, /OpenTelemetry|deploy/); assert.equal(list().querySelector('.tr-none button, select, input'), null);
     assert.deepEqual(asked.map((a) => a.sort), ['slow', 'new']);
   }, app);
   await open(none({ sends: undefined }), async ({ list }) => assert.match(list().textContent, /No traces received\./), young);
