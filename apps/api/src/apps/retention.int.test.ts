@@ -120,21 +120,32 @@ describe('old release rows', () => {
     } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10, keepDeployments: 200 }); }
   });
 
-  dbTest('a release overtaken while it waited is not one of those kept, and the template it was to run goes in time', async () => {
+  dbTest('a release overtaken while it waited never served: no rollback goes to it, and no template is kept for it', async () => {
+    const { kickApps } = await import('./worker');
     Object.assign(TUNING, { drainMs: 0, keepReleases: 2 });
     try {
       const a = await rig.create('web:1', 'r');
       const first = await rig.ended(a.d);
-      const deploy = async (n: number) => rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `web:${n}` } })).body.deployment.id);
-      const second = await deploy(2);
+      const deploy = async (n: number) => (await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `web:${n}` } })).body.deployment.id;
+      const second = await rig.ended(await deploy(2));
       await rig.settled(a.id);
-      // A rollback to 1, which the next deploy overtook: it has the template of 1, and never served.
-      await insert(a.id, 3, { status: 'superseded', template: first.template_id, templateDeleted: false, steps: [{ name: 'switch', status: 'skipped' }] });
-      const fourth = await deploy(4);
+      // From before steps were recorded: that one did serve.
+      await pg`UPDATE app_deployments SET steps = '[]' WHERE id = ${a.d}`;
+      // A rollback to 1, which the next deploy overtakes before it starts. It has the template of 1.
+      TUNING.perProcess = 0;
+      expect((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body).toMatchObject({ rolling_back_to: 1, deployment: { seq: 3 } });
+      const next = await deploy(4);
+      expect((await rig.call('GET', `/${a.id}/deployments`)).body.map((d: any) => [d.seq, d.status, d.templateId, d.can_rollback])).toEqual([
+        [4, 'queued', null, false], [3, 'superseded', first.template_id, false], [2, 'live', second.template_id, false], [1, 'superseded', first.template_id, true]]);
+      const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: 3 });
+      expect([back.status, back.body]).toEqual([409, { error: 'release 3 cannot be restored: it never went live', code: 'no_rollback_target' }]);
+      // 4 and 2 are the last two that served, so the template of 1 goes, though 3 is newer than 2.
+      TUNING.perProcess = 4; kickApps();
+      const fourth = await rig.ended(next);
       await rig.settled(a.id);
       expect((await rig.templates()).map((t) => t.id).sort()).toEqual([second.template_id, fourth.template_id].sort());
       await drop(a.id);
-    } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10 }); }
+    } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10, perProcess: 4 }); }
   });
 
   dbTest('a release whose log is not closed yet is kept, however old', async () => {

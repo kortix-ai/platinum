@@ -32,7 +32,7 @@
 // (apps/siteUpload.ts), unless the app has one from that upload, and switches.
 // It gives the site back as another gives back its template: when no release
 // that can still be rolled back to needs it.
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { NO_RAILPACK_HOST } from '../buildRetry';
@@ -49,7 +49,7 @@ import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platfor
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
-import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
@@ -987,23 +987,22 @@ async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
   return null;
 }
 
-/** Release d still has its image: the template or the static site it runs. */
-const hasImage = sql`(COALESCE(d.template_id, d.site_id) IS NOT NULL AND d.template_deleted_at IS NULL)`;
 /**
- * The releases a rollback can go to: the last keepReleases that served and have
- * their image. Which old images an app keeps is said here and nowhere else. One
- * superseded while it waited never served; one from before steps were recorded
- * did.
+ * The releases an app keeps the image of to go back to: the last keepReleases
+ * that can be (state.ts restorable). Which old images are kept is said here and
+ * nowhere else. An older one can be gone back to until its image goes, and a
+ * rollback that comes first keeps it.
  */
-const rollbackTargets = (appId: string) => sql`(
-  SELECT d.id FROM app_deployments d
-   WHERE d.app_id = ${appId} AND ${hasImage} AND (d.status = 'live' OR d.status = 'superseded'
-     AND (d.steps = '[]'::jsonb OR d.steps @> '[{"name": "switch", "status": "done"}]'::jsonb))
-   ORDER BY d.seq DESC LIMIT ${TUNING.keepReleases})`;
+async function rollbackTargets(appId: string, on: Pick<Tx, 'select'> = db): Promise<string[]> {
+  const rows = await on.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps, templateId: appDeployments.templateId, siteId: appDeployments.siteId, templateDeletedAt: appDeployments.templateDeletedAt })
+    .from(appDeployments).where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, ['live', 'superseded']), isNull(appDeployments.templateDeletedAt)))
+    .orderBy(desc(appDeployments.seq));
+  return rows.filter(restorable).slice(0, TUNING.keepReleases).map((r) => r.id);
+}
 
 /**
  * Releases whose template or static site the app still needs: the live one,
- * those a rollback can go to, and any that is queued or running. None once the
+ * those kept to go back to, and any that is queued or running. None once the
  * app is deleted.
  */
 async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; templateId: string | null }[]> {
@@ -1013,7 +1012,7 @@ async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; tem
     .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt),
       or(isNotNull(appDeployments.templateId), isNotNull(appDeployments.siteId)),
       or(eq(appDeployments.id, app.currentDeploymentId ?? ''), inArray(appDeployments.status, PENDING as string[]),
-        sql`${appDeployments.id} IN ${rollbackTargets(app.id)}`)));
+        inArray(appDeployments.id, await rollbackTargets(app.id, tx)))));
 }
 
 /** Keep the logs of the app's newest releases. Whatever way a release ends, it comes by here. */
@@ -1033,18 +1032,20 @@ const sharesTemplate = sql`EXISTS (
    WHERE o.app_id = d.app_id AND o.template_id = d.template_id AND o.template_deleted_at IS NULL
      AND o.status IN ('live', 'superseded') AND (o.seq > d.seq OR d.status IN ('failed', 'cancelled')))`;
 
-/** Make releases that fell out of the kept range due, so their templates and static sites go. */
-async function giveBackOldReleases(appId: string, only = sql``): Promise<void> {
+/** Make releases that are not `kept` (rollbackTargets) due, so their templates and static sites go. */
+async function giveBackOldReleases(appId: string, kept: string[], only = sql``): Promise<void> {
   await db.execute(sql`
     UPDATE app_deployments d SET run_at = now(), attempts = 0
-     WHERE d.app_id = ${appId} AND d.status = 'superseded' AND d.run_at IS NULL AND ${hasImage}
-       AND d.id NOT IN ${rollbackTargets(appId)} AND NOT ${sharesTemplate} ${only}`);
+     WHERE d.app_id = ${appId} AND d.status = 'superseded' AND d.run_at IS NULL
+       AND COALESCE(d.template_id, d.site_id) IS NOT NULL AND d.template_deleted_at IS NULL
+       AND ${notInArray(sql`d.id`, kept)} AND NOT ${sharesTemplate} ${only}`);
 }
 /** What a switch does for the releases before it. A process that dies between the two leaves it to pruneOldDeployments. */
 async function expireOldReleases(appId: string): Promise<void> {
-  await giveBackOldReleases(appId);
+  const kept = await rollbackTargets(appId);
+  await giveBackOldReleases(appId, kept);
   await pruneLogs(appId);
-  await pruneDeployments(appId);
+  await pruneDeployments(appId, kept);
 }
 
 /**
@@ -1062,10 +1063,10 @@ const settled = () => sql`
  * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template or
  * static site given back or answered for by another. Kept whatever their age:
  *   - the newest, whose number the next one is counted from;
- *   - the one the URL points at, and those a rollback can go to.
+ *   - the one the URL points at, and those `kept` to go back to (rollbackTargets).
  * A log goes with its release (ON DELETE CASCADE).
  */
-async function pruneDeployments(appId: string): Promise<number> {
+async function pruneDeployments(appId: string, kept: string[]): Promise<number> {
   // Settled is asked again of the row itself: one claimed or made due since it
   // was ranked is checked as it is now, and kept.
   const rows = await db.execute(sql`
@@ -1076,7 +1077,7 @@ async function pruneDeployments(appId: string): Promise<number> {
         JOIN apps a ON a.id = d.app_id AND a.deleted_at IS NULL
        WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
          AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
-         AND d.id NOT IN ${rollbackTargets(appId)}
+         AND ${notInArray(sql`d.id`, kept)}
          AND (d.template_deleted_at IS NOT NULL OR (d.site_id IS NULL AND (d.template_id IS NULL OR ${sharesTemplate}))))
     RETURNING d.id`) as any[];
   return rows.length;
@@ -1124,8 +1125,10 @@ export async function pruneOldDeployments(limitApps = 50): Promise<number> {
   let deleted = 0;
   for (const a of next) {
     try {
-      if (!a.deleted) await giveBackOldReleases(a.app_id, sql`AND d.site_id IS NOT NULL`);
-      deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id);
+      if (a.deleted) { deleted += await pruneDeletedApp(a.app_id); continue; }
+      const kept = await rollbackTargets(a.app_id);
+      await giveBackOldReleases(a.app_id, kept, sql`AND d.site_id IS NOT NULL`);
+      deleted += await pruneDeployments(a.app_id, kept);
     } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
   }
   return deleted;
