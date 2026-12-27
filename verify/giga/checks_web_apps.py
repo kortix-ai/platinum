@@ -23,6 +23,7 @@ MARKERS = (
     "Nothing is kept that this release printed.",
     "No traces received.",
     "Its first step has not arrived. These are the steps so far.",
+    "No samples in this time.",
 )
 
 

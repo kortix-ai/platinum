@@ -624,6 +624,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTelemetry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/traces": {
         parameters: {
             query?: never;
@@ -2986,6 +3002,21 @@ export interface components {
             value: number | null;
             limit: number | null;
             detail: string | null;
+            /** @description What was told of it. */
+            notices: {
+                /** @enum {string} */
+                channel: "email";
+                /** @enum {string} */
+                of: "fired" | "resolved";
+                /** Format: date-time */
+                at: string;
+                /** @description How many it is for. */
+                to: number;
+                /** @description How many of them it was sent to. */
+                sent: number;
+                /** @description Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired. */
+                skipped: string | null;
+            }[];
         };
         /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
         RunnerSpec: {
@@ -8146,6 +8177,131 @@ export interface operations {
                             /** Format: date-time */
                             until: string;
                             requests: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdTelemetry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The UTC day that `stored`, `left_out` and the limits are of. */
+                        day: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        };
+                        signals: {
+                            /**
+                             * @description `samples`: CPU, memory and disk of the VMs.
+                             * @enum {string}
+                             */
+                            signal: "logs" | "requests" | "samples";
+                            kept_days: number;
+                            /** Format: date-time */
+                            kept_since: string;
+                            stored: {
+                                app: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                                org: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                            };
+                            /** @description What one day may hold: of one app, and of all apps of the organization in this region. */
+                            limit: {
+                                app: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                                org: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                            };
+                            /** @description What was not stored, the most bytes first. */
+                            left_out: {
+                                /** @description `app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment. */
+                                reason: string;
+                                /** Format: date-time */
+                                since: string;
+                                /** Format: date-time */
+                                until: string;
+                                /** @description 0 for text that was passed over unread. */
+                                rows: number;
+                                bytes: number;
+                            }[];
+                            /**
+                             * Format: date-time
+                             * @description Over a limit of the day: until then only part is stored, or nothing.
+                             */
+                            resumes_at: string | null;
                         }[];
                     };
                 };

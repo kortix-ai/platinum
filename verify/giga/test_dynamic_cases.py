@@ -22,7 +22,7 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import checks_deep_files as deep_files
 import checks_deep_volumes as volume_checks
@@ -759,18 +759,21 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
                 run = eng.Run({"load": [], "checks": []}, "retry-deadline-" + kind)
                 ctx = Ctx(self.target, run.id)
                 ctx.check = core.REGISTRY["wf.files.atomic_visibility"]
-                ctx.deadline, ctx.stop = time.time() + 0.05, run.stop
+                ctx.deadline, ctx.stop = time.time() + 60, run.stop
                 run._prepare_case(ctx)
                 attempts = []
 
                 def refused(method, path, data):
                     original(method, path, data)
                     attempts.append(method)
+                    # The case ends 50 ms after this answer: before the retry is
+                    # due, however long the machine took for the request itself.
+                    ctx._case_guard.deadline = time.monotonic() + 0.05
                     return 429, {"code": "rate_limited"}, {}
 
                 try:
-                    started = time.monotonic()
                     with patch.object(self.platform, "dispatch", side_effect=refused), \
+                         patch.object(core, "time", Mock(wraps=time)) as clock, \
                          self.assertRaises(dynamic.Incomplete) as error:
                         if kind == "json":
                             ctx.req("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": "true"})
@@ -780,7 +783,8 @@ class RegisteredCaseAdmissionTests(unittest.TestCase):
                             deep_files._http(ctx, "PUT", self.url, data=self.payload, attempts=2)
                     self.assertEqual(error.exception.category, "deadline")
                     self.assertEqual(len(attempts), 1)
-                    self.assertLess(time.monotonic() - started, 0.4)
+                    waits = [call.args[0] for call in clock.sleep.call_args_list]
+                    self.assertLess(sum(waits), 0.1, "the wait for the retry must end with the case")
                 finally:
                     run.rd.close()
 

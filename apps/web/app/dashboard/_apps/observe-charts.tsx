@@ -1,17 +1,20 @@
 'use client';
 
 // The visits to an app over time, as our proxy saw them: how long the app took, how many came, how many failed and what
-// they carried. The charts read out the same moment. A static site has these too: no VM is asked for them.
+// they carried; and the CPU, memory and disk its VMs used. All of them read out the same moment. A static site has the
+// visits only.
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/feedback';
-import { axisTop, cappedAt, fmtBytes, fmtMs, mayBeLow, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
+import { axisTop, cappedAt, fmtBytes, fmtMs, mayBeLow, RANGES, requestsPath, visits, type Problem, type Range, type Span, type Visit, type Visits } from '@/lib/appObserve';
+import { metricPoints, type App, type Point } from '@/lib/apps';
 import { Chart } from './chart';
+import { UsagePlots } from './usage-charts';
 import { useSaved } from './use-saved';
 
 const EVERY: Record<Range, number> = { '1h': 30_000, '6h': 60_000, '24h': 120_000, '7d': 600_000, '30d': 600_000 };
-export const OVER: Record<Range, string> = { '1h': 'last hour', '6h': 'last 6 hours', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days' };
+const OVER: Record<Range, string> = { '1h': 'last hour', '6h': 'last 6 hours', '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days' };
 
 /** With `on` false nothing is asked. `off`: this API has no such numbers. */
 export function useRequests(app: string, range: Range, vm: string, on: boolean) {
@@ -29,14 +32,28 @@ const of = (f: (p: Visit) => number) => (p: Visit) => (p.short ? null : f(p));
 const came = of((p) => p.requests), sent = of((p) => p.out), got = of((p) => p.in);
 const most = (points: Visit[], ...of: Array<(p: Visit) => number | null>) => Math.max(0, ...points.flatMap((p) => of.map((f) => f(p) ?? 0)));
 
-export function RequestCharts({ data, asking, problem, reload, range, vm = '', picked, onPick }: { data?: Visits; asking: boolean; problem: Problem | null; reload: () => void; range: Range; vm?: string; picked?: Span | null; onPick?: (s: Span) => void }) {
-  const [at, setAt] = useState<number | null>(null);
+type Read<T> = { data?: T; asking: boolean; problem: Problem | null; reload: () => void; off: boolean };
+type Over = { range: Range; vm?: string; picked?: Span | null; onPick?: (s: Span) => void };
+type Shared = Over & { at: number | null; onAt: (t: number | null) => void };
+
+export function ObserveCharts({ app, requests, usage, ...over }: { app: App; requests: Read<Visits>; usage?: Read<Usage> } & Over) {
+  const [at, onAt] = useState<number | null>(null);
+  return (
+    <>
+      {/* A static site has nothing else here: it says why, and comes back by itself when the API can answer. */}
+      {(!requests.off || !usage) && <RequestCharts {...requests} {...over} at={at} onAt={onAt} />}
+      {usage && !usage.off && <Resources app={app} {...usage} {...over} at={at} onAt={onAt} releases={requests.data?.releases} />}
+    </>
+  );
+}
+
+function RequestCharts({ data, asking, problem, reload, range, vm, picked, onPick, at, onAt }: Read<Visits> & Shared) {
   if (!data) {
     if (asking) return <section aria-label="Requests" aria-busy><Skeleton height={236} /><div className="ob-charts"><Skeleton height={168} /><Skeleton height={168} /><Skeleton height={168} /></div></section>;
     return <section aria-label="Requests"><Unread problem={problem} what="Requests" reload={reload} /></section>;
   }
   const { points, total, capped, from, to } = data, now = points.at(-1), per = `in ${stepOf(data.step)}`;
-  const shared = { points, bucket: data.step, from, to, over: OVER[range], at, onAt: setAt, picked, onPick, missing: data.missing, marks: data.releases.map((r) => ({ t: r.t, label: `#${r.number}` })) };
+  const shared = { points, bucket: data.step, from, to, over: OVER[range], picked, onPick, at, onAt, missing: data.missing, marks: data.releases.map((r) => ({ t: r.t, label: `#${r.number}` })) };
   // None were counted, and some were not: how many there were is not known.
   const unknown = !total.requests && data.missing.length > 0;
   // The step that is still running has counted only a part: drawn, it would look like a drop.
@@ -60,10 +77,52 @@ export function RequestCharts({ data, asking, problem, reload, range, vm = '', p
   );
 }
 
-/** Why there is nothing to draw. */
-export function Unread({ problem, what, reload }: { problem: Problem | null; what: string; reload: () => void }) {
+type Usage = { points: Point[]; step: number; limit: number; /** how often in a row the disks could not be read */ noDisk: number; /** when it was asked */ now: number };
+/** Seconds between two samples in the two ranges of an API that does not say it. */
+const SAMPLED: Partial<Record<Range, number>> = { '1h': 60, '24h': 900 };
+/** What the VMs used. The last hour and day are kept by the control plane itself, so they are there without the store too. */
+export function useUsage(app: App, range: Range, vm: string, on: boolean) {
+  const key = JSON.stringify(['usage', app.id, range, vm]), had = useRef<{ key: string; points: Point[]; noDisk: number }>(null);
+  const { data, asking, problem, reload } = useSaved<Usage>(key, on ? () => `/v1/apps/${encodeURIComponent(app.id)}/metrics?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}` : null, (r) => {
+    // An older API passes over `vm`, and answers another range with the last hour.
+    const step = r?.step_s ?? (vm ? undefined : SAMPLED[range]);
+    if (!step) throw Object.assign(new Error('not what was asked'), { status: 404 });
+    let points = metricPoints(r);
+    const before = had.current?.key === key ? had.current : null, noDisk = r.disk_unavailable ? 1 + (before?.noDisk ?? 0) : 0;
+    // What was read of the disks before is still true of its time.
+    if (noDisk && before) {
+      const then = new Map(before.points.map((p) => [p.t, p]));
+      points = points.map((p) => ({ ...p, disk: then.get(p.t)?.disk, diskLimit: then.get(p.t)?.diskLimit }));
+    }
+    had.current = { key, points, noDisk };
+    return { points, step: step * 1000, limit: Number(r?.mem_limit_mb) || app.ramMb || 0, now: Date.now(), noDisk };
+    // The store is mostly busy with someone else then, and soon free.
+  }, (d) => (d?.noDisk && d.noDisk < 4 ? 3000 : EVERY[range]));
+  return { data, asking, problem, reload, off: !on || (problem?.kind === 'off' && !data) };
+}
+
+function Resources({ app, data, asking, problem, reload, range, releases = [], picked, onPick, at, onAt }: Read<Usage> & Shared & { app: App; releases?: Visits['releases'] }) {
+  // The first step starts before the range does, and the API's clock may be ahead of this one.
+  const points = data?.points ?? [], now = data?.now ?? 0, to = Math.max(now, points.at(-1)?.t ?? 0), from = Math.min(now - RANGES[range], points[0]?.t ?? Infinity);
   return (
-    <div className="ap-nodata">{problem?.kind === 'down' ? `${what} are not available right now. Trying again…` : problem?.says}
+    <section aria-busy={asking || undefined} className="ob-usage">
+      <h2 className="ap-h">Resources</h2>
+      {!data ? (asking ? <div className="ob-charts"><Skeleton height={168} /><Skeleton height={168} /><Skeleton height={168} /></div>
+        : <Unread problem={problem} what="CPU and memory" reload={reload} />)
+        : !points.length ? <p className="ap-nodata">{app.createdAt && Date.parse(app.createdAt) > from ? 'No samples yet. They start a minute or two after the app does.' : 'No samples in this time.'}</p>
+          : <div className="ob-charts" data-two={!points.some((p) => p.diskLimit) || undefined}>
+            <UsagePlots points={points} step={data.step} from={from} to={to} over={OVER[range]} picked={picked} onPick={onPick} at={at} onAt={onAt} disk limit={data.limit} marks={releases.map((r) => ({ t: r.t, label: `#${r.number}` }))} />
+          </div>}
+      {data && !problem && data.noDisk > 1 && <p className="ob-note" role="status">Disk could not be read right now. Trying again…</p>}
+      {data && problem && <p className="ob-note" role="status">{problem.says}</p>}
+    </section>
+  );
+}
+
+/** Why there is nothing to draw. */
+function Unread({ problem, what, reload }: { problem: Problem | null; what: string; reload: () => void }) {
+  return (
+    <div className="ap-nodata">{problem?.says.replace(/^Not available/, `${what} are not available`)}
       {(problem?.kind === 'down' || problem?.kind === 'failed') && <Button size="sm" className="ml-3" onClick={reload}>Try again</Button>}
     </div>
   );

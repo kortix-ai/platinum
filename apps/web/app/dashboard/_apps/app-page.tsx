@@ -109,6 +109,7 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
 /* ── overview ─────────────────────────────────────────────────────────────── */
 
 function Overview({ app, actions, change, domains }: { app: App; actions: AppActions; change: Change<App>; domains: ReturnType<typeof useDomains> }) {
+  const { telemetry = false } = useApps();   // then Observability has them
   const all = app.deployments ?? [];
   const live = all.find((d) => d.id === app.currentDeploymentId);
   const last = all[0];
@@ -131,7 +132,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
       )}
       {(live || last) && <Facts app={app} />}
       <Domains app={app} domains={domains} />
-      {running && runsInVm(app) && <UsageCharts key={app.id} app={app} />}
+      {running && runsInVm(app) && !telemetry && <UsageCharts key={app.id} app={app} />}
       {last && (
         <section>
           <div className="ap-hrow"><h2 className="ap-h">Recent deployments</h2>{all.length > 5 && <a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'deployments' })}>View all</a>}</div>
