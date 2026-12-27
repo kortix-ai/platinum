@@ -190,6 +190,47 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
 }, 40_000);
 const readBooks = async (dir: string) => JSON.parse(readFileSync(join(dir, 'state/books.json'), 'utf8'));
 
+test('accept() answers before the disk has the rows, and counts those there is no room for: nobody brings them again', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (table) => (table === 'app_spans' ? 'down' : 'yes');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 400, tellMs: 50, limits: { ...SPOOL, spans: { ...SPOOL.spans, files: 1 } } });
+  await accepting(t); await t.listen(join(dir, 's'));
+  expect(await t.accept('spans', [span()])).toBe(1);
+  expect([files(dir, 'spans').length, t.status().lost_at.spans]).toEqual([0, null]);
+  await until(() => t.status().lanes.spans.files === 1, 'a batch on the disk');
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('spool_full');
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.app_id === 'app_1' && r.reason === 'refused' && r.rows === 2), 'the count of what was left out');
+  expect([t.status().dropped_rows, t.status().lost_at.spans !== null]).toEqual([2, true]);
+});
+
+test('what accept() has no memory for is still the caller\'s, so it is not counted as lost', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  const free = t.reserve(t.status().memory.limit_bytes - MiB / 2)!;
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('memory');
+  expect([t.status().dropped_rows, t.status().lost_at.spans]).toEqual([0, null]);
+  free();
+  expect(await t.accept('spans', [span(), span()])).toBe(2);
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.reason === 'stored'), 'the count of what was stored');
+  expect(store.rows('app_usage').filter((r) => r.signal === 'spans' && r.reason !== 'stored')).toEqual([]);
+});
+
+test('of a batch that is more than is left of the day each trace is kept whole or not at all', async () => {
+  // Two boxes: another one stored all but three spans of the app's day.
+  const store = fakeStore({ used: `spans\torg_1\tapp_1\t${DAY.spans.app.rows - 3}\t0\t0` }), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  await until(() => t.dayLeft('spans', 'org_1', 'app_1').rows === 3, 'what is left');
+  const of = (trace_id: string, ...ids: string[]) => ids.map((span_id) => ({ ...span(), trace_id, span_id }));
+  const [root, child] = of('two', '1', '2');
+  // The second one's spans lie on both sides of the last that fits.
+  expect(await t.accept('spans', [...of('one', '1'), root!, ...of('three', '1', '2'), child!])).toBe(3);
+  await until(() => store.rows('app_spans').length > 0 && store.rows('app_usage').some((r) => r.reason === 'app_day'), 'rows');
+  expect(store.rows('app_spans').map((r) => `${r.trace_id} ${r.span_id}`).sort()).toEqual(['one 1', 'two 1', 'two 2']);
+  expect(store.rows('app_usage').filter((r) => r.reason === 'app_day')).toMatchObject([{ signal: 'spans', rows: 2 }]);
+  // A smaller one still fits where a larger did not.
+  expect(await t.accept('spans', of('four', '1'))).toBe(0);
+});
+
 test('with little disk left no lane grows past 32 MiB, and counters still find a place', async () => {
   const store = fakeStore(), dir = newDir();
   store.say = (t) => (t ? 'down' : 'yes');

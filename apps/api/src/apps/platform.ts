@@ -19,7 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { RpcReplyTooLarge, execInvm } from '../invmAgent';
+import { RpcReplyTooLarge, execInvm, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -469,6 +469,9 @@ export const platform = {
   probe(sandboxId: string, o: { port: number; path: string; host: string }): Promise<AppProbe> {
     return probeAppVm(sandboxId, o);
   },
+
+  /** Whether the VM itself says something, by a way that is not the app's: its agent, through the host's own agent. */
+  vmAnswers: async (sandboxId: string): Promise<boolean> => await pingInvm(sandboxId, 3000) === 'alive',
 
   /** The end of what the app itself printed, or why its VM could not read it; '' when the VM does not answer. */
   async appLog(sandboxId: string, lines = 200): Promise<string> {
