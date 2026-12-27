@@ -25,7 +25,15 @@ FIELD = "snapshotWarmCapture"
 FLAG = w.FLAG
 QUIET_S = 25      # a capture starts when the snapshot answers; its builder logs within ~2-4 s (Dev, the lane)
 SETTLE_S = 45     # app_config refreshes every 20 s on every control-plane node; hosts hear it on the next 5 s heartbeat
+# Before the first snapshot: every control-plane node has refreshed past a setting another serial check put back just
+# before this one (snapshot.warm_restore turns the flag on and back): the node that takes the snapshot decides for it.
+FRESH_S = 25
 RESTORES = w.RESTORES
+
+
+def _is_lane(ctx):
+    """The load lane, where the check's org has no override of its own: one found there is a cut-short run's."""
+    return ctx.t.name in ("lane", "lane-ns") or bool(ctx.t.meta.get("lane"))
 
 
 def _is_prod(ctx):
@@ -179,6 +187,13 @@ def snapshot_warm_org_scope(ctx):
         raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
     admin = w._admin(ctx)
     flag, override = _state(ctx, admin, org) if admin else (False, None)
+    if admin and override is not None and _is_lane(ctx) and not _is_prod(ctx):
+        # A run killed in its second half leaves the override set, and every later run would judge (and put back)
+        # that instead of the lane's state, with every snapshot of the org warm-built in between.
+        _patch(ctx, admin, org, {"unset": [FIELD]})
+        ctx.note(f"a {FIELD}={override} left on the lane's org by a cut-short run was removed")
+        override = None
+    t_state = clock()
     first = expected_warm(flag, override)
     ctx.metric("warm_org_flag", flag if admin else "unread (defaults assumed)")
     ctx.metric("warm_org_override", "unset" if override is None else override)
@@ -194,8 +209,9 @@ def snapshot_warm_org_scope(ctx):
         src = w.parse_probe(ctx.exec(sid, w.PROBE, timeout_ms=30000)[0])
         if src["proc"] != "alive" or not src["boot"]:
             raise Fail(f"the source's own probe reads {src}: its `sleep {w.SLEEPER}` did not start")
+        request_pause(ctx, max(0.0, FRESH_S - (clock() - t_state)))
         label = (f"org {org} as it is (override {'unset' if override is None else override}, "
-                 f"flag {flag if admin else 'unread'})")
+                 f"flag {flag if admin else 'unread: no operator key, assumed off'})")
         out["as_is"] = _judge(ctx, sid, src["boot"], marker, first, label, since)
         if not admin:
             ctx.note("no operator key: the org's override was not turned the other way (judged as it is only)")

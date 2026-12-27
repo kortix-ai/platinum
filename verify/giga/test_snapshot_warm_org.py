@@ -184,11 +184,19 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(out["override_off"]["warm"], False)
         self.assertEqual(p.patches, [{"set": {m.FIELD: False}}, {"unset": [m.FIELD]}])
 
-    def test_an_override_the_org_had_is_put_back_as_it_was(self):
-        p, out = self.run_check(admin_file=self.key, override=False)
+    def test_an_override_the_org_had_off_the_lane_is_put_back_as_it_was(self):
+        p, out = self.run_check(admin_file=self.key, override=False, name="dev", api="https://api-dev.platinum.dev")
         self.assertEqual(out["override_on"]["warm"], True)
         self.assertEqual(p.patches[-1], {"set": {m.FIELD: False}})
         self.assertIs(p.override, False)
+
+    def test_a_leftover_override_on_the_lane_is_removed_first(self):
+        p, out = self.run_check(admin_file=self.key, override=True)
+        self.assertEqual(p.patches[0], {"unset": [m.FIELD]})
+        self.assertEqual(out["as_is"]["warm"], False)
+        self.assertEqual(out["override_on"]["warm"], True)
+        self.assertIsNone(p.override)
+        self.assertTrue(any("cut-short run" in n for n in p.notes))
 
     def test_production_is_judged_as_it_is_only(self):
         p, out = self.run_check(admin_file=self.key, name="prod-us", api="https://api.platinum.dev")

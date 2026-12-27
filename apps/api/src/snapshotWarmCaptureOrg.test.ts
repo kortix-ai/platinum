@@ -55,17 +55,19 @@ test('patchable per org, a boolean only', () => {
 });
 
 // Every place that read the flag reads the snapshot's org's answer now, and says it on the command.
-test('the snapshot command and every disk copy carry the snapshot org\'s answer; the flag is read nowhere else', () => {
+test('the snapshot command and every disk copy carry the snapshot org\'s answer; the flag decides nothing else', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).not.toContain('cfgBool(K.SNAPSHOT_WARM_CAPTURE)');
+  // The flag is read once more, only for the RAM an older agent captures at (it captures by the flag alone).
+  expect(src.split('cfgBool(K.SNAPSHOT_WARM_CAPTURE)').length - 1).toBe(1);
+  expect(src).toContain('const copyRamMb = (warmCapture || cfgBool(K.SNAPSHOT_WARM_CAPTURE)) && sbx.hostId');
   expect(src).toContain('const warmCapture = snapshotWarmCaptureEnabled(sbx.orgId);');
   expect(src).toMatch(/snapshotKind: 'user',[\s\S]{0,200}warmCapture,\n\s*copyRamMb,/);
-  expect(src).toContain('const copyRamMb = warmCapture && sbx.hostId');
   // The shared tail of /:id/clone and /from-snapshot: sbx is the snapshot's sandbox.
   const tail = src.slice(src.indexOf('async function restoreSnapshotAsNewSandbox('), src.indexOf('\nasync function forkRootVolumeSandbox('));
   expect(tail).toContain('const warmRestore = snapshotWarmCaptureEnabled(sbx.orgId);');
   expect(tail).toMatch(/const clonePayload = [^;]*warmRestore \}\);/);
-  expect(src).toMatch(/const forkPayload = [^;]*warmRestore: snapshotWarmCaptureEnabled\(sbx\.orgId\) \}\);/);
+  // A fork's own snapshot is never captured: its copy says no.
+  expect(src).toMatch(/const forkPayload = [^;]*warmRestore: false \}\);/);
   const hosts = readFileSync(join(import.meta.dir, 'api/hosts.ts'), 'utf8');
   expect(hosts).toContain('snapshotWarmCaptureAny: snapshotWarmCaptureAnyOrg(),');
 });

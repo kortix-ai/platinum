@@ -13334,8 +13334,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Decided once, here, by the snapshot's org (the sandbox's; never an operator's own): its override, else the flag.
     // The command carries the answer either way (warmCapture), so an agent that has the field captures exactly the
     // snapshots of orgs with it on, whatever the flag says; an older agent ignores it and follows the flag.
+    // copyRamMb also while the flag is on: an agent that predates warmCapture captures by the flag alone, and must
+    // still capture at the copies' RAM.
     const warmCapture = snapshotWarmCaptureEnabled(sbx.orgId);
-    const copyRamMb = warmCapture && sbx.hostId
+    const copyRamMb = (warmCapture || cfgBool(K.SNAPSHOT_WARM_CAPTURE)) && sbx.hostId
       ? (await diskCopyRam(sbx, sbx.hostId)).payload.ramMb : undefined;
 
     const snapId = `snap_${ulid()}`;
@@ -14006,9 +14008,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...copiedLifecycle(sbx),
       metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
     });
-    // A fork's own snapshot is never warm-captured; its copy still says so by its snapshot's org, as every disk copy does.
+    // A fork's own snapshot is never warm-captured (its sandbox.snapshot is not a user one): its copy says no, so no
+    // agent looks for an image, whatever the flag.
     const forkPayload = (cid: number) => ({ sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload, warmRestore: snapshotWarmCaptureEnabled(sbx.orgId) });
+      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload, warmRestore: false });
     try {
       // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined).
       // The pool re-check is still the first thing it does, under the spawn lock.

@@ -169,16 +169,33 @@ dbTest('a user snapshot\'s command says whether it is warm-captured: its org\'s 
   });
 });
 
-dbTest('a burst RAM source of an org with it on names its copies\' RAM with the flag off; one without it does not', async () => {
+// copyRamMb: the RAM a capture of a burst RAM source boots at. Named for an org with it on, and while the flag is on
+// for every org, since an agent that predates warmCapture captures by the flag alone.
+dbTest('a burst RAM source names its copies\' RAM for an org with it on, and while the flag is on', async () => {
   const seen: Record<string, unknown> = {};
-  for (const who of ['ON', 'NONE'] as const) {
-    const p = await withFlag(false, () => snapshotPayload(who, true));
-    seen[who] = { warmCapture: p.warmCapture, copyRamMb: p.copyRamMb };
+  for (const [label, who, flag] of [['ON, flag off', 'ON', false], ['NONE, flag off', 'NONE', false], ['OFF, flag on', 'OFF', true]] as const) {
+    const p = await withFlag(flag, () => snapshotPayload(who, true));
+    seen[label] = { warmCapture: p.warmCapture, copyRamMb: p.copyRamMb };
   }
-  expect(seen).toEqual({ ON: { warmCapture: true, copyRamMb: ASK }, NONE: { warmCapture: false, copyRamMb: undefined } });
+  expect(seen).toEqual({
+    'ON, flag off': { warmCapture: true, copyRamMb: ASK },
+    'NONE, flag off': { warmCapture: false, copyRamMb: undefined },
+    'OFF, flag on': { warmCapture: false, copyRamMb: ASK },
+  });
 });
 
-for (const route of ['from-snapshot', 'clone', 'fork'] as const) {
+// A fork's own snapshot is never warm-captured (no user snapshot): its copy says no, whatever the org and the flag.
+dbTest('a fork\'s copy never asks for a warm restore', async () => {
+  const seen: Record<string, unknown> = {};
+  for (const flag of [false, true]) {
+    for (const who of ['ON', 'NONE'] as const) {
+      seen[`flag ${flag ? 'on' : 'off'}, org ${who}`] = await withFlag(flag, async () => (await clonePayload('fork', who)).warmRestore);
+    }
+  }
+  expect(seen).toEqual({ 'flag off, org ON': false, 'flag off, org NONE': false, 'flag on, org ON': false, 'flag on, org NONE': false });
+});
+
+for (const route of ['from-snapshot', 'clone'] as const) {
   dbTest(`a ${route}'s command says whether it may restore warm: its snapshot's org's override, else the flag`, async () => {
     const seen: Record<string, unknown> = {};
     for (const flag of [false, true]) {

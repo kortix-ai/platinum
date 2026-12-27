@@ -207,9 +207,16 @@ func noteSnapshotWarmCapture(flag, anyOrg *bool) {
 		}
 		return *v
 	}
+	// The claim and the new settings under templateClaimsMu, as one step: a
+	// refreshTemplateIPClaims between them would read the old settings and drop
+	// the claim it just made.
+	templateClaimsMu.Lock()
+	defer templateClaimsMu.Unlock()
 	if next(flag, &snapshotWarmCapture) || next(anyOrg, &snapshotWarmCaptureAny) {
 		// Before the first capture can run: from here allocIP skips the builder's address.
-		claimTemplateIP(encodeIP(warmBuilderIPIdx()))
+		ipMu.Lock()
+		templateIPClaims[warmBuilderIPIdx()] = true
+		ipMu.Unlock()
 	}
 	if flag != nil {
 		if old := snapshotWarmCapture.Swap(*flag); old != *flag {
@@ -671,7 +678,7 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string, copyRamMb int, 
 	// every org's setting may have gone off, and the builder address's claim
 	// with it, while this capture queued.
 	if !warmWanted(want) || !warmCaptureOn() {
-		return "", fmt.Errorf("%w: flags.snapshot_warm_capture went off while it queued", errWarmSkip)
+		return "", fmt.Errorf("%w: warm capture went off while it queued (flags.snapshot_warm_capture, or every org's snapshotWarmCapture)", errWarmSkip)
 	}
 	if chPerVMEnabled() {
 		// snapshotVM locks the snapshot dir to its source's CH uid: a builder
