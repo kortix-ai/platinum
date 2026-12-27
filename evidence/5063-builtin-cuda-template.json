@@ -49,6 +49,14 @@
       "without_change": "2 of 6 fail on c61044f12: pt sandbox create without --gpus names own-cuda-pytorch-2.16.0-9d7b363f; on main it names any GPU template"
     },
     {
+      "id": "packages/mcp/test/defaultSandbox.test.ts",
+      "kind": "unit",
+      "command": "bun test test/defaultSandbox.test.ts at 5f9ab0c6e (the package's other tests too: 352 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the filter taken out 1 of 16 fails: from a list with GPU templates and custom-node the MCP server's default sandbox takes cuda-pytorch-2.16.0-9d7b363f, without a GPU"
+    },
+    {
       "id": "verify/giga/checks_gpu_template.py::gpu.builtin_template",
       "kind": "giga",
       "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T235409-077888)",
