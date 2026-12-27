@@ -4,11 +4,15 @@
 // after every table was compared with what the files make and the whole store passed its self-test, so a run cut short
 // anywhere is finished by the next one, and a table changed by hand is told. Runs with the owner's login, which only a
 // deploy has.
+//
+// After a rollback an older release works with this store, and so do its control planes until a swap ends. So a file only
+// ever adds: nothing is dropped, renamed or narrowed. And whatever the read login may see is made by a file here, under
+// the rules of 0001_apps.sql: an older self-test cannot tell a table without an org from one that shows every org's rows.
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { StoreError, statement, storeUrl } from './http';
-import { STORED_TABLE, TEST_DAY, TEST_ORGS, VERSION_TABLE, plainFilter, selfTest } from './selfTest';
+import { TEST_DAY, TEST_ORGS, VERSION_TABLE, plainFilter, selfTest } from './selfTest';
 
 export const SCHEMA_DIR = join(import.meta.dir, '../../clickhouse');
 const WRONG_PASSWORD = 516, NO_SUCH_DATABASE = 81;
@@ -58,8 +62,6 @@ export async function migrateStore(o: MigrateOptions): Promise<number[]> {
   }
 
   await owner(`CREATE ROLE IF NOT EXISTS ${READER}, ${WRITER}`);
-  // One row a box and signal; a box that is gone leaves within a day.
-  await owner(`CREATE TABLE IF NOT EXISTS ${STORED_TABLE} (writer String, signal LowCardinality(String), until DateTime64(3, 'UTC'), lost_at DateTime64(3, 'UTC'), at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(at) ORDER BY (writer, signal) TTL toDateTime(at) + INTERVAL 1 DAY`);
   // Control planes read the store and test it meanwhile. Any right on a table shows it to them, so a new one gets its
   // rights last, when its policy and test rows are there, and none is given on the whole database.
   const todo = files.filter((f) => !known.has(f.version));
@@ -71,11 +73,7 @@ export async function migrateStore(o: MigrateOptions): Promise<number[]> {
     for (const s of rights) await owner(s);
   }
   // What the self-test and both logins need beside the rights in the files.
-  const extra = [
-    `GRANT SELECT ON ${VERSION_TABLE} TO ${READER}`, `GRANT SELECT ON ${VERSION_TABLE} TO ${WRITER}`,
-    `GRANT SELECT ON ${STORED_TABLE} TO ${READER}`, `GRANT INSERT ON ${STORED_TABLE} TO ${WRITER}`,
-    ...files.flatMap((f) => f.tables).map((t) => `GRANT SHOW ROW POLICIES ON ${t} TO ${READER}`),
-  ];
+  const extra = [`GRANT SELECT ON ${VERSION_TABLE} TO ${READER}`, `GRANT SELECT ON ${VERSION_TABLE} TO ${WRITER}`, ...files.flatMap((f) => f.tables).map((t) => `GRANT SHOW ROW POLICIES ON ${t} TO ${READER}`)];
   for (const s of extra) await owner(s);
   await login(owner, o.readUrl, READER, o.signal);
   await login(owner, o.writeUrl, WRITER, o.signal);

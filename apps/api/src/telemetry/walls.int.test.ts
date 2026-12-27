@@ -16,8 +16,14 @@ const TRACE = 'a'.repeat(32), SPAN = 'b'.repeat(16);
 const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
+  left_out_by_time: { ...range, signal: 'logs', most: 9 },
   logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
-  logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_after: {
+    ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ts: new Date(0), older_vm: '', older_boot: '', older_pos: '0', older_event: '', limit: 10, ...any,
+  },
+  logs_copies: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_counted: { ...range, from: range.since, step: 60, piece: 60, ...any },
+  logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
   traces_new: { ...all, with_open: 1 }, traces_slow: { ...all, at_took: 1e12 },
   traces_beside: { ...spans, ids: [TRACE], first: 1, join_s: 60 },
@@ -43,7 +49,7 @@ beforeAll(async () => {
     await store.insert('usage', [{ ...of, minute, signal: 'spans', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 1 }, { ...of, minute, signal: 'spans', reason: 'sampled_4', rows: n, bytes: 0, writer: 'w', flush: 1, row: 2 }]);
     await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
   }
-  ASK.logs_first!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
+  ASK.logs_copies!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });
 afterAll(() => store?.stop());
 

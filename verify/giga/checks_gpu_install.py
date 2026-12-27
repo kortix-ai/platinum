@@ -1,10 +1,10 @@
 """A bootstrap token minted with gpu: true prepares the host's GPUs (apps/api/src/api/cluster.ts, the served /install.sh,
-infra/scripts/prep-gpu-vfio.sh).
+infra/scripts/prep-gpu-vfio.sh, infra/gpu-scrub).
 
 The check mints short-lived tokens with the operator key (meta.admin_key_file) and reads what an operator would paste:
 gpu: true ends the install command with --gpu, a token without it carries none, and a region or zone that is an option
-or shell syntax is refused, so --gpu has one way in. The installer the token downloads runs the GPU prep. No host is
-installed; every token is revoked, pass or fail. The installer embeds secrets, so no failure quotes it.
+or shell syntax is refused, so --gpu has one way in. The installer the token downloads runs the GPU prep and
+builds the image that clears GPU memory between tenants, without which the host would offer no GPU. No host is installed; every token is revoked, pass or fail. The installer embeds secrets, so no failure quotes it.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from core import Fail, Skip, check
 
 TOKENS = "/v1/admin/hosts/bootstrap-tokens"
 PREP = "bash infra/scripts/prep-gpu-vfio.sh"
+SCRUB = "bash infra/gpu-scrub/build-image.sh"
 REFUSED = ({"region": "eu-west", "zone": "--gpu"}, {"region": "--gpu"}, {"region": "eu-west", "zone": "zone-2; reboot"},
            {"region": "eu-west $(id)"}, {"region": "EU-West"})
 
@@ -70,10 +71,13 @@ def gpu_install_command(ctx):
             problems.append(f"{len(accepted)} of {len(REFUSED)} region or zone values that are an option or shell syntax were accepted")
         code, script = _installer(ctx, with_gpu["token_returned_once"])
         ctx.metric("installer_runs_gpu_prep", int(PREP in script))
+        ctx.metric("installer_builds_gpu_scrub_image", int(SCRUB in script))
         if code != 200:
             problems.append(f"GET /install.sh -> {code}")
         elif PREP not in script or '= --gpu ]' not in script:
             problems.append("the served installer does not run the GPU prep for --gpu")
+        elif SCRUB not in script:
+            problems.append("the served installer does not build the GPU scrub image: its host would quarantine every GPU")
     finally:
         with ctx.cleanup_phase():
             left = [t for t in minted if ctx.req("DELETE", f"{TOKENS}/{t}", headers=auth)[0] not in (200, 204, 404)]

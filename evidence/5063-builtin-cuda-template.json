@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "builtin-cuda-template",
+  "pr": 5063,
+  "commit": "a810ac59daec7b9bf02053b68578fe5d3be5ba0d",
+  "claim": "A sandbox with GPUs and no template boots a ready GPU template or answers 409, and an organization without GPU access is listed 0 GPU templates.",
+  "metrics": [
+    {
+      "name": "global GPU templates listed to an organization without GPU access, one published",
+      "unit": "templates",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T235410-5f50e7) and of this commit (run 20261226T235409-077888) on one database"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/gpuTemplate.int.test.ts",
+      "kind": "integration",
+      "command": "bun test src/gpuTemplate.int.test.ts (12 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "d91b2abf6: 6 of 8 failed, a create with GPUs falls through to pt-base or the built image. c61044f12: 3 of 11 failed, a create without GPUs boots a default that is cuda, and a global CUDA-PyTorch is listed without access. ef695bd5f: 1 of 12 fails, a create naming cuda, also the environment's default, boots the organization's default"
+    },
+    {
+      "id": "apps/api/scripts/gpu-template.test.ts",
+      "kind": "unit",
+      "command": "bun test scripts/gpu-template.test.ts (11 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with one guard taken out at a time: without the --production check 1 fails (requests go to api.platinum.dev, a stub), without the region check 1 fails, without the --own name and owner check 2 fail"
+    },
+    {
+      "id": "apps/api/src/createRegion.test.ts",
+      "kind": "unit",
+      "command": "bun test src/createRegion.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on c61044f12 create_region answers us-east, the region of a GPU default that a create without GPUs does not boot"
+    },
+    {
+      "id": "packages/cli/test/sandbox-default-template.test.ts",
+      "kind": "unit",
+      "command": "bun test test/sandbox-default-template.test.ts (6 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 of 6 fail on c61044f12: pt sandbox create without --gpus names own-cuda-pytorch-2.16.0-9d7b363f; on main it names any GPU template"
+    },
+    {
+      "id": "packages/mcp/test/defaultSandbox.test.ts",
+      "kind": "unit",
+      "command": "bun test test/defaultSandbox.test.ts at 5f9ab0c6e (the package's other tests too: 352 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the filter taken out 1 of 16 fails: from a list with GPU templates and custom-node the MCP server's default sandbox takes cuda-pytorch-2.16.0-9d7b363f, without a GPU"
+    },
+    {
+      "id": "verify/giga/checks_gpu_template.py::gpu.builtin_template",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T235409-077888)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T235410-5f50e7, main 4a5b5d9c1)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "a810ac59daec7b9bf02053b68578fe5d3be5ba0d",
+      "result": "pass",
+      "detail": "gpu.builtin_template 1 pass, 0 fail, 0 skip against a control plane of this commit; also 1 pass against Development, which runs main and has no GPU template published",
+      "source": "giga runs 20261226T235409-077888 (local) and 20261226T235709-a87b62 (Development)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the global publish by scripts/gpu-template.ts",
+      "why": "it needs an environment's admin token, so an operator runs it; with a plain key the upload to Development passed and the build was refused, 429 org_template_quota_exceeded"
+    },
+    {
+      "what": "a sandbox with a GPU from the published template",
+      "why": "no GPU host was available"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the gate is not mandatory per PR and its lane has no GPU host; the release gate runs the giga check of this PR"
+    }
+  ],
+  "rollback": "Revert the PR; no migration. A template already published stays usable by its name, and an operator deletes it with DELETE /v1/templates/:id."
+}

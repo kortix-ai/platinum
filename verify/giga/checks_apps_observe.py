@@ -91,36 +91,6 @@ class Printing:
         return ROWS if self.direct else "lines came from the app's own VM"
 
 
-@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
-def logs_search(ctx):
-    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
-    with apps_on(ctx) as apps:
-        empty, b = _needs_store(ctx, apps, "logs/search")
-        if b["lines"]:
-            raise Fail("an app that never ran has lines")
-        p = Printing(ctx, apps, empty)
-        word = f"giga-{uuid.uuid4().hex[:12]}"
-
-        def found(query):
-            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
-        t0 = time.monotonic()
-        p.say(word)
-        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
-        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
-        p.redeploy()
-        lines = found(f"q={word}&vm={p.vm}&release=1")
-        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
-            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
-        if p.direct and len(lines) != 1:
-            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
-        if found(f"q={word}-not") or found(f"q={word}&release=2"):
-            raise Fail("lines were found that do not match what was asked")
-        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
-        if code != 400:
-            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
-        return p.how
-
-
 SPANS = "spans were put into the store by this check; no app sent them"
 
 
@@ -225,4 +195,96 @@ def traces_read(ctx):
             code, b, _ = ctx.req("GET", f"/v1/apps/{of}/traces/{ask}", retry_503=False)
             if code != 404 or b.get("code") != "trace_not_found":
                 raise Fail(f"a trace the app does not have -> HTTP {code}: {str(b)[:200]}")
+        return p.how
+
+
+@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_search(ctx):
+    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/search")
+        if b["lines"]:
+            raise Fail("an app that never ran has lines")
+        p = Printing(ctx, apps, empty)
+        word = f"giga-{uuid.uuid4().hex[:12]}"
+
+        def found(query):
+            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
+        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
+        p.redeploy()
+        lines = found(f"q={word}&vm={p.vm}&release=1")
+        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
+            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
+        if p.direct and len(lines) != 1:
+            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
+        if found(f"q={word}-not") or found(f"q={word}&release=2"):
+            raise Fail("lines were found that do not match what was asked")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+        return p.how
+
+
+@check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_tail(ctx):
+    """A live view gives a line an app prints within seconds, once, and never one from before it began."""
+    with apps_on(ctx) as apps:
+        p = Printing(ctx, apps, _needs_store(ctx, apps, "logs/search")[0])
+        before, word = (f"giga-{uuid.uuid4().hex[:12]}" for _ in range(2))
+        search = f"/{p.app['id']}/logs/search"
+        p.say(before)
+        _until(f"a line with {before}", lambda: apps.call("GET", f"{search}?q={before}")["lines"], STORED_S, 2)
+        tail, got = apps.call("GET", search)["tail"], []
+
+        def news():
+            nonlocal tail
+            r = apps.call("GET", f"{search}?tail={tail}")
+            tail = r["tail"]
+            got.extend(r["lines"])
+            return any(word in l["text"] for l in got)
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"{word} to come in", news, STORED_S, 1)
+        ctx.metric("apps_log_line_live_s", round(time.monotonic() - t0, 1))
+        for _ in range(6):  # what it looks at again must not come again
+            time.sleep(2)
+            news()
+        ids = [l["id"] for l in got]
+        if len(ids) != len(set(ids)):
+            raise Fail(f"{len(ids) - len(set(ids))} of {len(ids)} lines came twice")
+        if any(before in l["text"] for l in got):
+            raise Fail("a line from before the view began came in")
+        return p.how
+
+
+@check("apps.logs_summary", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_summary(ctx):
+    """Lines are counted as often as the search finds them, at their level, with the VM that printed them."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/summary")
+        if b["total"] or b["vms"] or not b["buckets"]:
+            raise Fail(f"an app that never ran has counts: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        words = [f"giga-{uuid.uuid4().hex[:12]}" for _ in range(3)]
+        for w in words:
+            p.say(w)
+
+        def both(query):
+            """What the search finds and what is counted, of a time that is over."""
+            q = f"until={_iso(time.time()).replace('+', '%2B')}&{query}"
+            return apps.call("GET", f"/{p.app['id']}/logs/search?limit=1000&{q}")["lines"], apps.call("GET", f"/{p.app['id']}/logs/summary?{q}")
+        for w in words:
+            _until(f"a line with {w}", lambda: both(f"q={w}")[0], STORED_S, 2)
+        time.sleep(5)  # nothing of them is still on its way
+        for query in ("", f"q={words[0]}", f"vm={p.vm}", "level=error", "release=2"):
+            lines, s = both(query)
+            by_level = {n: sum(b[n] for b in s["buckets"]) for n in ("info", "warn", "error")}
+            want = {n: sum(1 for l in lines if l["level"] == n) for n in by_level}
+            if s["total"] != len(lines) or by_level != want:
+                raise Fail(f"with {query or 'no filter'}: {len(lines)} lines {want}, counted {s['total']} {by_level}")
+        if [v["id"] for v in both("")[1]["vms"]] != [p.vm]:
+            raise Fail(f"the VMs that printed: {both('')[1]['vms']}, want {p.vm}")
         return p.how

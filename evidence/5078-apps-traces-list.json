@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-traces-list",
   "pr": 5078,
-  "commit": "b86be6087f1413e9c21e5848934693c3b696c8ff",
+  "commit": "750107898a06b1899c86be3e1fbbf0318209b136",
   "claim": "Where spans of apps are saved, the API lists the requests they tell of: 300 of 300 stored requests in pages of 7 and of 100, each once, 0 before.",
   "metrics": [
     {
@@ -87,6 +87,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "the file it tests is new in this change: without it the import fails and 0 pass"
+    },
+    {
+      "id": "apps/api/src/api/observe/routes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/routes.int.test.ts: 1 pass, with this route in it",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the route the list of a live app answers 404 where the test wants 200"
     }
   ],
   "eval": [
@@ -94,8 +102,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a request whose spans were put in twice is listed once with its route, status 503, 2 spans, VM and release; another route and a longer time find 0; an unknown parameter answers 400.",
-      "source": "giga run 20261227T024144-aa2a4b, --target rig --match apps.traces_list",
-      "commit": "b86be6087f1413e9c21e5848934693c3b696c8ff"
+      "source": "giga run 20261227T054239-5afa7a, --target rig --match apps.traces_list",
+      "commit": "750107898a06b1899c86be3e1fbbf0318209b136"
     },
     {
       "kind": "bench",

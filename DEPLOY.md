@@ -475,19 +475,44 @@ host, which this does not manage. Use PCIe cards.
 ### 2. Clear GPU memory between tenants
 
 When a sandbox stops, its GPU is reset by the kernel before anyone else can get
-it. A PCI reset does not promise to clear the card's memory. Set a command that
-does, and the agent runs it after every reset with the PCI address as its only
-argument. If it fails, or takes over a minute, the GPU is quarantined:
+it. A PCI reset does not promise to clear the card's memory, so the agent clears
+it: it starts a small VM of its own with that GPU, whose driver writes all the
+memory CUDA hands out, reads all of it back, does both again with zeros, and
+reports. The GPU is reset once more and is free. If anything about that fails, it
+takes over a minute, or more than 1 GiB of what CUDA counts as the card's memory
+was left out, the GPU is quarantined: offered to nobody until the agent restarts,
+with the reason in the log and on the host's page.
+
+All GPUs of a host may be cleared at once. A scrub VM can use 2.5 GiB of RAM at
+most, so the host registers 2.5 GiB less RAM for each of its GPUs.
+Its memory and time are limited by its systemd scope: where `pt-vms.slice` is not
+loaded it is not started, and the GPU is quarantined.
+
+The VM boots `/var/platinum/data/builds/gpu-scrub-<version>.ext4`, and an agent
+runs only the version it was built with. `/install.sh --gpu` and every host deploy
+build that one on the host, before they put the agent in place; it needs the
+Ubuntu archive's snapshot service and some minutes. On a host set up by hand:
+
+```
+sudo bash /opt/platinum/infra/gpu-scrub/build-image.sh    # before the agent of the same tree
+sudo systemctl restart platinum-host-agent
+```
+
+**Without that image every GPU is quarantined.** What it does not cover: memory
+the card's firmware and driver keep for themselves, which CUDA never hands out.
+A card CUDA does not show is quarantined too, which is what we expect of one that
+a tenant left in MIG mode; that was not tried on a real card.
+
+To clear memory your own way, name a command. The agent then runs it instead of
+the VM, with the PCI address as its only argument, and quarantines the GPU if it
+fails or takes over a minute:
 
 ```
 PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env
 ```
 
 Step 5 marks a card's memory as one tenant and looks for the marks as the next.
-Marks found: the host needs this command. None found: the next tenant's CUDA
-programs cannot read them, which does not prove that the memory was cleared. A
-tenant is root in its sandbox and could load a driver that reads it raw. Set the
-command before you serve tenants that do not trust each other.
+Run it once on every new model of card.
 
 ### 3. Build the template
 
@@ -508,6 +533,28 @@ pt template build cuda-pytorch --repo https://github.com/kortix-ai/platinum \
   --subdir infra/templates/cuda-pytorch --cpu 4 --ram 16384 --disk 40 --size-mb 20480 --wait
 ```
 
+To make it a built-in template of the whole deployment, publish it with the admin
+token from a checkout of the version you run. The same command again builds nothing
+until the files change; then it builds the new version beside the old one:
+
+```sh
+cd apps/api && PT_API_URL="$API" PT_ADMIN_TOKEN="$ADMIN_TOKEN" bun scripts/gpu-template.ts --production
+```
+
+`--production` says that you mean this address: without it the script talks only to
+`localhost` and Platinum's own test deployments.
+
+With hosts in several regions add `--region` with the GPU hosts' one: a sandbox that
+names no region starts where its template is. The template is named
+`cuda-pytorch-<PyTorch version>-<hash>`, and `cuda-pytorch` means the version your
+control plane was released with. A sandbox with `gpus` and no `template` boots it, or
+a template named `cuda` where it is not ready. With neither the create answers
+`409 gpu_template_unavailable`: a sandbox without the driver could not use its GPU.
+Only organizations with GPU access are listed it.
+
+Old versions stay, about 7 GB each. Delete one with `DELETE /v1/templates/:id` once no
+sandbox uses it; templates that were made from it go with it.
+
 A sandbox is `running` a little before its driver is loaded. `/dev/pt-gpu` in the
 guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
@@ -515,8 +562,7 @@ guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
 An admin turns GPUs on for one organization at a time, on a self-hosted install
 too. Off by default; `POST /v1/sandboxes` with `gpus` answers
-`403 gpu_not_enabled`, or `400 spec_over_tier_cap` first when the size is over
-the organization's limits. Starting a stopped GPU sandbox once access is taken
+`403 gpu_not_enabled`. Starting a stopped GPU sandbox once access is taken
 away answers the same 403. What is running keeps running. The admin token can
 create anywhere.
 
@@ -531,7 +577,9 @@ curl -X POST "$API/internal/admin/orgs/$ORG_ID/gpu-enabled" \
 ```
 
 An organization without a plan gets 2 vCPUs, 2 GB of RAM and a 10 GB disk per
-sandbox, too little for the template above. Raise its limits as well. A GPU
+sandbox. The two templates above need at least 4 vCPUs, 16384 MB of RAM and a 40 GB
+disk, so the organization's `maxCpu`, `maxRamMb` and `maxDiskGb` must be that or more;
+below it a create answers `400 spec_over_tier_cap`. Raise the limits as well. A GPU
 sandbox may have up to 64 vCPUs and 256 GB. Its disk may have up to 100 GB, as
 any sandbox's; one whose root disk is a volume keeps the limit of root volumes.
 `maxTotal` is for all of the organization's sandboxes together:
@@ -563,14 +611,63 @@ use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
 ```
 PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
-  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict
+  PT_ADMIN_TOKEN=$ADMIN_TOKEN \
+  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict --drill-quarantine
 ```
 
-It needs every GPU idle, and two of them. It runs `nvidia-smi` and a CUDA kernel
-with a known answer on each card and on all at once, stop and start, the memory
-check above, an agent restart under a live GPU sandbox and a `kill -9` of one
-hypervisor. With `--strict` a skipped step fails the run; without it, one GPU is
-enough and a skip is printed.
+It needs every GPU idle, and two of them. Before the run, set the GPU limit of the
+organization you test with to the number of GPUs in the host, here 2. The script
+only reads the limit and never changes it:
+
+```sh
+curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"set": {"maxTotalGpus": 2}}'
+```
+
+The answer's `old.maxTotalGpus` is the value to put back afterwards. If there is
+none, send `{"unset": ["maxTotalGpus"]}`. With a lower limit the run does not start. With a
+higher one it cannot reach the limit with a start, and above 8 not with a create
+either: those checks are skipped. It checks:
+
+- `nvidia-smi` and a CUDA kernel with a known answer on each card and on all at once;
+- stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
+  one hypervisor;
+- the memory check above, and in the agent's journal that its own scrub cleared
+  at least 90% of every card's memory, as `nvidia-smi` shows it (the driver keeps
+  the rest), between the two tenants. With `PT_GPU_SCRUB_CMD`
+  set there is no such record: the check is skipped, and `--strict` fails;
+- `gpu_type` by name and by PCI id, kept over a stop and start, and refused for a
+  model that is not there. A host that mixes models skips this;
+- PyTorch from the `cuda-pytorch` template (`PT_GPU_PYTORCH_TPL` names another):
+  its driver reports `ok` in `/dev/pt-gpu`, it sees every card and multiplies on
+  each as on the CPU;
+- GPU time in usage and, when a price is set, what it costs, on the sandbox and
+  in the organization's usage over the same minutes. No other GPU sandbox of the
+  organization may run meanwhile. If the boards of this type have several prices,
+  the charge must be within them. If one of those is 0 and the sandbox is not
+  charged, that proves nothing: the check is skipped;
+- the organization's GPU limit: a create of one GPU too many, and the start of a
+  stopped sandbox while others hold all that the limit allows, answer 429;
+- only with `--drill-quarantine`, which needs `PT_ADMIN_TOKEN`: the scrub of one
+  card is made to fail, and that card alone leaves service until it is cleared. It restarts the host agent twice. The
+  agent's own scrub is off in between; the second restart clears every idle card.
+
+With `--strict` a skipped step fails the run; without it, one GPU is enough and a
+skip is printed. A feature this version does not have, or a GPU price that is not
+set, is `NOT HERE`: it fails nothing, and the result line names it. Read that line:
+only `RESULT: PASSED` with nothing after it means that all of the above was proven,
+and that needs `--drill-quarantine`. Without the drill the best result is
+`RESULT: PASSED, without the quarantine drill`.
+
+If a run with the drill is killed before its cleanup, run this on the host. Until
+then the next drill refuses to start:
+
+```
+rm -f /run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf \
+  /run/pt-gpu-drill.env /usr/local/sbin/pt-gpu-scrub-drill
+systemctl daemon-reload && systemctl restart platinum-host-agent
+```
 
 ### What a GPU sandbox can do
 

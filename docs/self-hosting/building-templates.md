@@ -17,7 +17,7 @@ Until that template exists, each organization builds `PT_DEFAULT_IMAGE` on its f
 Create a template with `"global": true` to make it visible to every organization. Only the `ADMIN_TOKEN` and platform admins can create one.
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/templates/from-image \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
