@@ -78,7 +78,9 @@ describe('the session image', () => {
     expect(spec.base_image).toMatch(/^oven\/bun:\d+\.\d+\.\d+$/);
     expect(JSON.stringify(spec.steps)).toContain('ripgrep');
     expect(spec.entrypoint).toContain('PI_WORKER_RUN_AS=agent');
-    expect(spec.entrypoint).toContain('bun worker.js');
+    // One executable: a session's boot reads no packages from a cold disk.
+    expect(spec.entrypoint).toContain('exec ./pi-worker');
+    expect(JSON.stringify(spec.steps)).toContain('--compile --bytecode');
     const copy = spec.steps.find((s: any) => s.op === 'copy' && s.dst.endsWith('worker.js')) as any;
     expect(Buffer.from(copy.content_b64, 'base64').toString()).toContain('agent-worker/v1/boot');
   });

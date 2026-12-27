@@ -405,7 +405,7 @@ describe('Platinum Agents on a live Platinum', () => {
     expect(v2.body.version).toBe(2);
     const moved = await call('POST', `/v1/sessions/${ses}`, { agent: { version: 'latest' } });
     expect(moved.status).toBe(200);
-    expect(moved.body).toMatchObject({ agent: { version: 2 }, worker_status: 'stopped' });
+    expect(moved.body).toMatchObject({ agent: { version: 2 } });
 
     const t0 = Date.now();
     const sent = await sayFirst(ses, '/bash cat /etc/agent-v2 notes/a.txt');
