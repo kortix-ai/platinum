@@ -91,36 +91,6 @@ class Printing:
         return ROWS if self.direct else "lines came from the app's own VM"
 
 
-@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
-def logs_search(ctx):
-    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
-    with apps_on(ctx) as apps:
-        empty, b = _needs_store(ctx, apps, "logs/search")
-        if b["lines"]:
-            raise Fail("an app that never ran has lines")
-        p = Printing(ctx, apps, empty)
-        word = f"giga-{uuid.uuid4().hex[:12]}"
-
-        def found(query):
-            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
-        t0 = time.monotonic()
-        p.say(word)
-        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
-        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
-        p.redeploy()
-        lines = found(f"q={word}&vm={p.vm}&release=1")
-        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
-            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
-        if p.direct and len(lines) != 1:
-            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
-        if found(f"q={word}-not") or found(f"q={word}&release=2"):
-            raise Fail("lines were found that do not match what was asked")
-        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
-        if code != 400:
-            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
-        return p.how
-
-
 SPANS = "spans were put into the store by this check; no app sent them"
 
 
@@ -197,4 +167,34 @@ def traces_list(ctx):
             raise Fail(f"the request that was sent: {str(rows)[:300]}, not {want}")
         if found("min_ms=5000") or found("route=GET%20/other"):
             raise Fail("requests were found that do not match what was asked")
+        return p.how
+
+
+@check("apps.logs_search", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_search(ctx):
+    """A line an app printed is found by its text once its VM is gone, and only by what it says."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/search")
+        if b["lines"]:
+            raise Fail("an app that never ran has lines")
+        p = Printing(ctx, apps, empty)
+        word = f"giga-{uuid.uuid4().hex[:12]}"
+
+        def found(query):
+            return apps.call("GET", f"/{p.app['id']}/logs/search?{query}")["lines"]
+        t0 = time.monotonic()
+        p.say(word)
+        _until(f"a line with {word}", lambda: found(f"q={word}"), STORED_S, 2)
+        ctx.metric("apps_log_line_found_s", round(time.monotonic() - t0, 1))
+        p.redeploy()
+        lines = found(f"q={word}&vm={p.vm}&release=1")
+        if not lines or any(word not in l["text"] or l["vm"] != p.vm or l["release"] != 1 for l in lines):
+            raise Fail(f"the line of a VM that is gone: {str(lines)[:300]}")
+        if p.direct and len(lines) != 1:
+            raise Fail(f"a line that was stored twice is shown {len(lines)} times")
+        if found(f"q={word}-not") or found(f"q={word}&release=2"):
+            raise Fail("lines were found that do not match what was asked")
+        code, b, _ = ctx.req("GET", f"/v1/apps/{p.app['id']}/logs/search?levl=error", retry_503=False)
+        if code != 400:
+            raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
         return p.how

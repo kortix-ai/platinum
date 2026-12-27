@@ -7,8 +7,8 @@ import { Observed } from './fixture';
 
 /** Each of these routes, with what it needs to answer. */
 const ROUTES: [path: string, params?: Record<string, string>][] = [
-  ['logs/search'],
   ['traces'],
+  ['logs/search'],
 ];
 
 setDefaultTimeout(60_000);
