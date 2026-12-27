@@ -17,6 +17,7 @@ MARKERS = (
     "Folder in the volume",
     "Release command",
     "No alert has gone off.",
+    "No recent data",
 )
 
 
