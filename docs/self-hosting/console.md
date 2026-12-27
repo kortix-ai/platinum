@@ -11,7 +11,7 @@ The console is the web dashboard for sandboxes, templates, volumes, API keys and
 Point a DNS name such as `app.example.com` at the control plane. Then pass it to `setup.sh`:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ./setup.sh --console-domain app.example.com
 docker compose up -d
 ```
@@ -36,7 +36,7 @@ An address in `PT_ADMIN_EMAILS` can always sign up. It becomes a platform admin 
 With no email provider and no Google sign-in, no verification link arrives. Confirm the address from the control plane with the account's password:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 read -rsp 'Console password: ' PW; echo
 jq -n --arg email you@example.com --arg password "$PW" '{$email, $password}' |

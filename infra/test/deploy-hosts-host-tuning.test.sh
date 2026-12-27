@@ -68,7 +68,7 @@ pass "the committed infra/host-tuning.tsv validates"
 # us-node1 carries exactly the parity settings the OVH host runs; nothing else
 # (its CPU governor stays the kernel's: the direction is unmeasured on Zen 2).
 node1=$(sed 's/#.*//' "$TSV" | awk '$1 == "23.29.127.142" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
-[ "$node1" = "PT_CH_ZERO_PUNCH=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
+[ "$node1" = "PT_CH_ZERO_PUNCH=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
   || fail "us-node1's committed rows are '$node1'"
 pass "us-node1 carries exactly the OVH parity rows"
 
@@ -264,6 +264,16 @@ out=$(apply "$H")
   && grep -q 'PT_PREFAULT_SCHED_IDLE: unset -> 1' <<<"$out" || fail "PT_PREFAULT_SCHED_IDLE not written once: $(cat "$ENVF")"
 pass "PT_PREFAULT_SCHED_IDLE is a host tuning key"
 
+# The agent's PID 1 scope connection prewarm (chscope_native_warm.go) is a host.env key like the others.
+reset_host
+tsv "$H PT_SCOPE_BUS_PREWARM 1"
+out=$(apply "$H")
+[ "$(count PT_SCOPE_BUS_PREWARM)" = 1 ] && grep -qx 'PT_SCOPE_BUS_PREWARM=1' "$ENVF" \
+  && grep -q 'PT_SCOPE_BUS_PREWARM: unset -> 1' <<<"$out" || fail "PT_SCOPE_BUS_PREWARM not written once: $(cat "$ENVF")"
+reset_host
+refuse "$H PT_SCOPE_BUS_PREWARM on"
+pass "PT_SCOPE_BUS_PREWARM is a host tuning key (0|1 only)"
+
 # ── host.env safety ──────────────────────────────────────────────────────────
 reset_host
 tsv "$H PT_CH_ZERO_PUNCH 1"
@@ -400,6 +410,8 @@ grep -q 'const envNetNoSpawn = "PT_NET_NOSPAWN"' "$HA/net_nospawn.go" && grep -q
 grep -q 'const envPrefaultSchedIdle = "PT_PREFAULT_SCHED_IDLE"' "$HA/prefault_sched_idle.go" \
   && grep -q 'strings.TrimSpace(os.Getenv(envPrefaultSchedIdle)) == "1"' "$HA/prefault_sched_idle.go" \
   || fail "prefault_sched_idle.go no longer reads PT_PREFAULT_SCHED_IDLE as 1 = on; re-check the allowed values"
+grep -q 'func scopeBusPrewarmEnabled() bool { return os.Getenv("PT_SCOPE_BUS_PREWARM") == "1" }' "$HA/chscope_native_warm.go" \
+  || fail "chscope_native_warm.go no longer reads PT_SCOPE_BUS_PREWARM as on at exactly 1"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────

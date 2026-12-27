@@ -7,7 +7,7 @@
 // a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
 // To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
-import { MockReply, savedLogs, type Observed } from './devtools-observe';
+import { logSummary, MockReply, savedLogs, type Observed } from './devtools-observe';
 
 export { MockReply };
 
@@ -199,7 +199,7 @@ const vmIds = (a: MockApp, seq: number) => (a.source.kind === 'static' ? [] : Ar
   `sbx_01KDEV${Array.from({ length: 20 }, (_, i) => 'ABCDEFGHJKMNPQRSTVWXYZ0123456789'[Math.imul(Number(a.id.slice(7)) * 97 + seq * 31 + k * 7 + i, 2654435761) >>> 27]).join('')}`));
 /** What there is to observe of an app: each VM it had, for how long, and of which release. */
 const observed = (a: MockApp, now: number): Observed => ({
-  slug: a.slug, saved: a.saved, unhealthy: a.health === 'unhealthy', port: a.port,
+  slug: a.slug, saved: a.saved, unhealthy: a.health === 'unhealthy', port: a.port, secrets: Object.values(a.env).some((v) => v.secret),
   asleepSince: a.stopped || (a.asleep && a.sleepAfter) ? now - 20 * MIN : null,
   vms: a.dpls.filter((d) => succeeded(d, now)).flatMap((d) => vmIds(a, d.seq).map((id) => ({ id, release: d.seq, from: plan(d).at.boot.from, to: d.replaced ?? null }))),
 });
@@ -424,8 +424,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
-  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/search$/);
-  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? savedLogs(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
+  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/(search|summary)$/);
+  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? (saved[2] === 'search' ? savedLogs : logSummary)(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
   const a = store().find((x) => x.id === m[1]);

@@ -6,6 +6,9 @@ import { TelemetryUnavailable, TooBroad, TooMany, telemetryOn } from '../../tele
 import type { AppRow } from '../../apps/state';
 import { gate, loadApp } from '../apps';
 
+/** What a route over it takes and gives is in params.ts; it is to be had from here too. */
+export * from './params';
+
 /** Requests a second an organization makes of these routes, and how many at once after a quiet while. */
 const RATE = { perS: 10, burst: 30 };
 

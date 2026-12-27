@@ -2,6 +2,7 @@
 // whose. Through the real routes and a real store, whose word on how far it is the test writes itself.
 // Run: PT_INT_TELEMETRY_URL=… bun test src/api/observe/missing.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { STORE_ORG } from '../../telemetry/selfTest';
 import { haveStore } from '../../telemetry/testStore';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
@@ -17,7 +18,7 @@ afterAll(async () => { if (READY) await on.down(); await pg.end(); });
 const MIN = 60_000, iso = (ms: number) => new Date(ms).toISOString();
 /** A box says how far it is; the control plane asks again after 5 s. */
 const says = async (until: number, lost = 0) => {
-  for (const signal of ['logs', 'requests', 'usage']) await on.store.owner(`INSERT INTO stored_until (writer, signal, until, lost_at, at) VALUES ('box', '${signal}', fromUnixTimestamp64Milli(${until}), fromUnixTimestamp64Milli(${lost}), now64(3))`);
+  for (const signal of ['logs', 'requests', 'usage']) await on.store.owner(`INSERT INTO stored_until (org_id, writer, signal, until, lost_at, at) VALUES ('${STORE_ORG}', 'box', '${signal}', fromUnixTimestamp64Milli(${until}), fromUnixTimestamp64Milli(${lost}), now64(3))`);
   await Bun.sleep(5_100);
 };
 const ask = async (app: string, params: Record<string, string> = {}) => Promise.all((['requests', 'logs/summary'] as const).map(async (path) => {
