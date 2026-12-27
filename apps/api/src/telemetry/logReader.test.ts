@@ -266,7 +266,7 @@ test('after a restart of the process it goes on from its own disk, also when the
   await two.settle(true);
   expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
   // A file that is no state is a first start.
-  for (const bad of ['', 'not json', '{"v":2}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
+  for (const bad of ['', 'not json', '{"v":1,"vms":[]}', 'null']) expect(w.reader(bad).status().vms).toBe(0);
 });
 
 test('a VM that wakes goes on where it was; one that boots anew begins at its first byte and says so once', async () => {

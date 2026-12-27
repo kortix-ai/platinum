@@ -144,7 +144,7 @@ type Seen = {
   end: boolean;
 };
 const NOTHING: Seen = { hand: null, end: false };
-type State = { v: 1; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: number | null, was: number, unread: number | null][] };
+type State = { v: 2; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number, seek: string | null, gap: number | null, was: number, unread: number | null][] };
 
 export class LogReader {
   private vms = new Map<string, Vm>();
@@ -546,12 +546,13 @@ export class LogReader {
     const now = this.d.now();
     const asleep = [...this.kept].filter(([id]) => !this.vms.has(id)).sort((a, b) => a[1].usedAt - b[1].usedAt);
     for (const [id, c] of asleep) if (this.kept.size > REMEMBERED || now - c.usedAt > REMEMBER_MS) this.kept.delete(id);
-    return JSON.stringify({ v: 1, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread]) } satisfies State);
+    return JSON.stringify({ v: 2, vms: [...this.kept].map(([id, c]) => [id, c.boot, c.next, c.stored, c.usedAt, c.seek, c.gap, c.was, c.unread]) } satisfies State);
   }
   private restore(saved: string): void {
     let s: State;
     try { s = JSON.parse(saved); } catch { return; }
-    if (s?.v !== 1) return;
+    // Of an earlier release: the store says where to go on.
+    if (s?.v !== 2) return;
     for (const [id, boot, next, stored, usedAt, seek, gap, was, unread] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek, gap, was, fresh: next === 0 && !boot.includes('.'), asked: false, told: 0, toldAt: 0, usedAt, said: '', unread });
   }
 
