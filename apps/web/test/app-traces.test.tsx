@@ -80,6 +80,25 @@ test('a filter asks again, and a late answer to the one before is not shown', as
   });
 });
 
+test('requests of another VM, time, route or order are gone at once; the same question asked again keeps them', async () => {
+  let wait = held(), hold = false;
+  await open(() => (hold ? wait.promise : page([req(1), req(2)], { older: 'c1' })), async ({ node, rows, pick, press, list }) => {
+    const busy = () => [rows().length, list().querySelector('.ap-rows')?.getAttribute('aria-busy')], came = async (n: number) => { await wait.answer(page([req(n)], { older: 'c1' })); assert.deepEqual(rows().map((r) => r.split('|')[0]), [`GET /r${n}`]); wait = held(); };
+    hold = true;
+    await press(/^Refresh the requests$/); assert.deepEqual(busy(), [2, 'true']); await came(3);
+    for (const [n, other] of [
+      [4, () => pick('VM', VM)], [5, () => act(async () => node.querySelector('input[name="observe-range"][value="6h"]').click())], [6, () => pick('Route', 'GET /r2')], [7, () => pick('Sort requests', 'new')],
+    ] as [number, () => Promise<void>][]) {
+      const tools = list().querySelector('.tr-tools');
+      await other(); assert.deepEqual([n, ...busy()], [n, 0, 'true']); assert.equal(list().querySelector('.tr-tools'), tools, 'what was used to ask is still there'); assert.doesNotMatch(list().textContent, /No requests|Show more/);
+      await came(n);
+    }
+    // One that cannot be answered leaves nothing of the one before.
+    await pick('Route', ''); await wait.fail(refused(500, 'broken'));
+    assert.deepEqual([rows(), list().querySelector('.ap-rows')], [[], null]); assert.match(list().textContent, /could not be loaded: broken/);
+  }, { ...APP, vms: [...APP.vms!, { id: `${VM}2`, state: 'running' }] } as App);
+});
+
 test('the VM picked for the page is theirs too, and the view of the logs alone asks for none', async () => {
   await open(() => page([req(1)]), async ({ asked, pick, press }) => {
     await pick('VM', VM); assert.equal(asked.at(-1)!.vm, VM);

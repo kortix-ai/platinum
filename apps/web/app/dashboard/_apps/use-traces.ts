@@ -40,11 +40,13 @@ type Found = {
 /** After how long a list with a partial trace is read again. Then no more: some are partial for good. */
 const PARTIAL = [15_000, 30_000, 60_000];
 
-/** The requests that answer `q`. What was found before stays while another question is asked (`asking`). */
+const ASKING = { problem: null, waiting: false, asking: true, further: false };
+
+/** The requests that answer `q`, and no other question: while the same one is asked again (`asking`) they stay. */
 export function useTraces(app: string, q: TracesQuery) {
   const { api, ui } = useApps();
   const key = JSON.stringify([app, q]);
-  const [s, setS] = useState<Found>({ key, problem: null, waiting: false, asking: true, further: false });
+  const [s, setS] = useState<Found>({ key, ...ASKING });
   const reads = useRef<AbortController>(null);
   const first = useRef(true);   // only the first page is read again
   const [turn, setTurn] = useState(0);
@@ -89,6 +91,6 @@ export function useTraces(app: string, q: TracesQuery) {
       ui.toast.error(`Could not show more requests: ${errText(e)}`);
     }
   };
-  return { ...s, asking: s.asking || s.key !== key, more, refresh: () => setTurn((n) => n + 1) };
+  return { ...(s.key === key ? s : { key, page: undefined, ...ASKING }), more, refresh: () => setTurn((n) => n + 1) };
 }
 export type Traced = ReturnType<typeof useTraces>;

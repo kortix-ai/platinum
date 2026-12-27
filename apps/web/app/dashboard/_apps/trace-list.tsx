@@ -7,7 +7,7 @@ import { useState } from 'react';
 import { ArrowClockwise } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { CodeTabs, type CodeTab } from '@/components/ui/code-tabs';
-import { Status } from '@/components/ui/feedback';
+import { Skeleton, Status } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 import { fmtAt, fmtSpan, rangeBackTo, RANGES, vmName, type Range, type Span } from '@/lib/appObserve';
 import { ANY_TRACE, fmtTook, SLOW_MS, tracesFiltered, type Trace, type TraceFilter } from '@/lib/appTraces';
@@ -23,14 +23,17 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
   const { key, page, problem, waiting, asking, further, more, refresh } = useTraces(app.id, { filter: { ...filter, vm }, range, span });
   const [grown, setGrown] = useState({ key, rows: ROWS }), rows = grown.key === key ? grown.rows : ROWS;
   const set = (f: Partial<TraceFilter>) => setFilter({ ...filter, ...f });
-  if (!page && (asking ? !tracesFiltered(filter) : !problem || problem.kind === 'off')) return null;
+  // The last answer, until the next is here: how long the list was, and the routes there are to pick from.
+  const [last, setLast] = useState(page), known = page ?? last;
+  if (page && page !== last) setLast(page);
+  if (!page && (problem ? problem.kind === 'off' : !asking || !last)) return null;
 
   const now = Date.now(), from = span ? span[0] : now - RANGES[range], found = page?.traces ?? [], traces = found.slice(0, rows), longest = Math.max(1, ...traces.map((t) => t.ms ?? 0));
-  const routes = [...new Set([...(page?.routes ?? []), filter.route])].filter(Boolean).sort();
+  const routes = [...new Set([...(known?.routes ?? []), filter.route])].filter(Boolean).sort();
   const all = rangeBackTo(page?.keptSince ?? null, now);
   // Is all there can be in this time? Then none means that the app never sent one.
   const never = !!page && !span && !tracesFiltered(filter) && !vm && from <= Math.max(page.keptSince ?? 0, Date.parse(app.createdAt ?? '') || 0);
-  const nothing = !!page && !page.sends && !found.length && !tracesFiltered(filter);   // so nothing to pick from
+  const nothing = !!known && !known.sends && !known.traces.length && !tracesFiltered(filter);   // so nothing to pick from
   return (
     <section className="tr">
       <div className="ap-hrow tr-head"><h2 className="ap-h">Requests</h2>
@@ -55,6 +58,7 @@ export function Traces({ app, range, span, vm, onRange }: { app: App; range: Ran
       {traces.length > 0 && <ul className="ap-rows" aria-busy={asking} data-days={now - from > 20 * 3_600_000 || undefined}>
         {traces.map((t) => <Row key={t.key} t={t} now={now} longest={longest} />)}
       </ul>}
+      {!page && asking && !problem && <ul className="ap-rows" aria-busy aria-label="Loading the requests">{Array.from({ length: Math.min(ROWS, last?.traces.length || 1) }, (_, i) => <li key={i} className="ap-row tr-wait"><Skeleton height={12} width={`${64 - (i % 4) * 11}%`} /></li>)}</ul>}
       {!traces.length && page && !asking && (page.sends && never ? <Setup port={app.port} /> : <div className="ob-none tr-none">
         <p>{tracesFiltered(filter) ? 'No requests match.' : page.sends ? 'No requests in this time.' : 'No traces received.'}</p>
         {tracesFiltered(filter) ? <Button size="sm" onClick={() => set({ show: 'all', route: '' })}>Clear filters</Button>
