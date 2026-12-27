@@ -54,7 +54,9 @@ var redactionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
-	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),  // GitHub PATs
+	// GitHub tokens. An App's installation token is ghs_<app id>_<JWT>, so dots,
+	// dashes and underscores are part of it.
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9._-]{30,}`),
 	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`), // Slack tokens
 }
 

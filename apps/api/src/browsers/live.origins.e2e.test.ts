@@ -7,7 +7,7 @@
 // records every request, so "refused" means the other site was never asked.
 // Skipped where no Chromium is found (PT_TEST_CHROME, or Playwright's cache).
 
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,6 +31,9 @@ function findChrome(): string | null {
   return null;
 }
 const chrome = findChrome();
+// Real page loads, up to eight in one test: 4.8-5.0 s on a CI runner, at bun's 5 s default. A test over the
+// limit also has bun kill both Chromiums, and every test after it then fails with "no connection".
+setDefaultTimeout(60_000);
 const FILTER = join(import.meta.dir, 'guest/cdp-filter.cjs');
 const GOOD = 'good-site.test', SSO = 'sso.good-site.test', OTHER = 'other-site.test';
 const procs: { kill: (s?: number) => void }[] = [];
