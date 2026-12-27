@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-trace-drawer",
   "pr": 5095,
-  "commit": "0649317f6c72efa9bdd119bf64def0291d3e0990",
+  "commit": "ed4214e1968310a62354d04c78284ee3d129c152",
   "claim": "A request in the dashboard opens step by step: 41 of 41 stored steps are shown, where before a request could not be opened.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "0649317f6c72efa9bdd119bf64def0291d3e0990",
+      "commit": "ed4214e1968310a62354d04c78284ee3d129c152",
       "result": "pass",
-      "detail": "web.apps_pages passed in 6.6 s (run 20261227T090903-ab5f41) on a production build of this commit's pages, which the check had built from the same content before.",
+      "detail": "web.apps_pages passed in 85.7 s (run 20261227T095009-647de5) on a production build of this commit's pages.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
