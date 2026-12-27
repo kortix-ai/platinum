@@ -323,6 +323,39 @@ describe('a deploy failed', () => {
     await remove(a.id);
   });
 
+  dbTest('newer goes by the number alone, also once the record of the release that failed is gone', async () => {
+    const a = await live('pruned');
+    const [d, d2] = [await fails(a.id), await fails(a.id)];
+    await alerts.alertsPass();
+    await pg`DELETE FROM app_deployments WHERE id = ${d}`; // as worker.ts pruneDeployments does, to all but the newest
+    // The clock of the control plane that switched to the older one was ahead.
+    await pg`UPDATE app_deployments SET finished_at = now() + interval '1 minute' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => [e.ref, e.resolution])).toEqual([[d, null], [d2, null]]);
+    // That of the one that switched to the newer one is behind.
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await pg`UPDATE app_deployments SET finished_at = now() - interval '1 hour' WHERE app_id = ${a.id} AND status = 'live'`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => [e.ref, e.resolution])).toEqual([[d, 'recovered'], [d2, 'recovered']]);
+    await remove(a.id);
+  });
+
+  dbTest('one that was told of is not told again within its hour, however many alerts come after it', async () => {
+    const a = await live('crowded');
+    const d = await fails(a.id);
+    await alerts.alertsPass();
+    const [first] = await failed(a.id);
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await alerts.alertsPass();
+    await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at, resolved_at, resolution)
+      SELECT 'ale_' || ${a.id} || n, ${a.id}, ${rig.org}, 'app_down', now() + n * interval '1 second', now() + n * interval '2 seconds', 'recovered' FROM generate_series(1, 205) n`;
+    const d2 = await fails(a.id); // another one, so what is too much goes
+    await alerts.alertsPass(at(S)); await alerts.alertsPass(at(2 * S));
+    expect((await failed(a.id)).map((e) => [e.id, e.ref])).toEqual([[first!.id, d], [expect.any(String), d2]]);
+    expect((await events(a.id)).length).toBeLessThanOrEqual(202);
+    await remove(a.id);
+  });
+
   dbTest('those not to be told of never keep another waiting, however many there are', async () => {
     const crowd = `app_crowd_${process.pid}_`;
     await pg`INSERT INTO apps (id, org_id, slug, source, port, alerts) SELECT ${crowd} || n, ${rig.org}, ${`crowd-${process.pid}-`} || n, '{}'::jsonb, 80, '{"deploy_failed":{"on":false}}'::jsonb FROM generate_series(1, 600) n`;

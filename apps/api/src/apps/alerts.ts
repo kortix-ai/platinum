@@ -17,7 +17,6 @@
 // ONCE. The row is the alert, and an index allows one (apps/schema.ts). So a
 // process that is no longer the leader, or two of them, still make one.
 import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
-import { alias } from 'drizzle-orm/pg-core';
 import { ulid } from 'ulid';
 import { capabilityLost } from '../capabilityLoss';
 import { K, appsEnabled, cfgBool } from '../config';
@@ -70,7 +69,7 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
 }
 
 /** The alert as it fires, or null when it has already. */
-async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
+async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'refSeq' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
   const [row] = await db.insert(appAlertEvents).values({ firedAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
@@ -254,23 +253,20 @@ async function deploysFailed(now: Date): Promise<void> {
      WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
        AND d.finished_at >= coalesce((a.alerts -> 'deploy_failed' ->> 'on_since')::timestamptz, '-infinity')
        AND NOT EXISTS (SELECT 1 FROM app_alert_events e WHERE e.kind = 'deploy_failed' AND e.ref = d.id)
-     ORDER BY d.finished_at, d.id`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));
+     ORDER BY d.app_id, d.seq`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));
   for (let i = 0; i < failed.length; i += 500) {
-    for (const d of await db.select().from(appDeployments).where(inArray(appDeployments.id, failed.slice(i, i + 500).map((f) => f.id))).orderBy(appDeployments.finishedAt)) {
-      await fire({ appId: d.appId, orgId: d.orgId, kind: 'deploy_failed', ref: d.id, detail: errorOf(d)?.message, firedAt: d.finishedAt! }, now);
+    for (const d of await db.select().from(appDeployments).where(inArray(appDeployments.id, failed.slice(i, i + 500).map((f) => f.id))).orderBy(appDeployments.appId, appDeployments.seq)) {
+      await fire({ appId: d.appId, orgId: d.orgId, kind: 'deploy_failed', ref: d.id, refSeq: d.seq, detail: errorOf(d)?.message, firedAt: d.finishedAt! }, now);
     }
   }
 
-  // Newer by its number: two control planes' clocks need not agree. By the time only when the record of the one that failed is gone.
-  const bad = alias(appDeployments, 'bad'), live = appDeployments;
-  const open = await db.select({ id: appAlertEvents.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt,
-    live: sql<boolean>`CASE WHEN ${bad.seq} IS NULL THEN ${live.finishedAt} > ${appAlertEvents.firedAt} ELSE ${live.seq} > ${bad.seq} END` })
+  // Over once a newer release serves, by its number: two control planes' clocks need not agree.
+  const open = await db.select({ id: appAlertEvents.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, newer: sql<boolean>`${apps.currentSeq} > ${appAlertEvents.refSeq}` })
     .from(appAlertEvents).innerJoin(apps, and(eq(apps.id, appAlertEvents.appId), isNull(apps.deletedAt)))
-    .leftJoin(live, and(eq(live.id, apps.currentDeploymentId), eq(live.status, 'live'))).leftJoin(bad, eq(bad.id, appAlertEvents.ref))
     .where(and(eq(appAlertEvents.kind, 'deploy_failed'), isNull(appAlertEvents.resolvedAt)));
   const ends = new Map<AppAlertResolution, string[]>();
   for (const e of open) {
-    const as = e.live ? 'recovered' : !ruleOf(e.alerts, 'deploy_failed').on ? 'off' : e.stoppedAt ? 'stopped' : null;
+    const as = e.newer ? 'recovered' : !ruleOf(e.alerts, 'deploy_failed').on ? 'off' : e.stoppedAt ? 'stopped' : null;
     if (as && appsEnabled(e.orgId)) ends.set(as, [...ends.get(as) ?? [], e.id]);
   }
   for (const [why, ids] of ends) await over(ids, why, now);
@@ -281,9 +277,9 @@ async function deploysFailed(now: Date): Promise<void> {
 /** Nothing more is to be sent for it, and it is no outage that goes on. A deploy that failed is history as it fails. */
 const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt))!;
 
-/** The newest of an app's alerts, as another one is written. */
+/** The newest of an app's alerts, as another one is written. A deploy that failed is kept while it could fire again without its row, and an hour more for clocks. */
 async function trim(appId: string, now: Date): Promise<void> {
-  await db.delete(appAlertEvents).where(and(settled, inArray(appAlertEvents.id,
+  await db.delete(appAlertEvents).where(and(settled, or(isNull(appAlertEvents.ref), lt(appAlertEvents.firedAt, new Date(now.getTime() - 2 * ALERTS.deployMs))), inArray(appAlertEvents.id,
     db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
 }
 
