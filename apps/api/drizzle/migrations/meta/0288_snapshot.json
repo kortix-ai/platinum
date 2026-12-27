@@ -1,5 +1,5 @@
 {
-  "id": "755be49f-5243-48ff-a5d7-1b45b82b2a8c",
+  "id": "39351578-cb67-4236-a4ac-d4c201847123",
   "prevId": "6c39c210-9c4c-4f0c-8dd7-bc773d1b8a1f",
   "version": "7",
   "dialect": "postgresql",
@@ -2212,153 +2212,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.app_pull_requests": {
-      "name": "app_pull_requests",
-      "schema": "",
-      "columns": {
-        "repository_id": {
-          "name": "repository_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "number": {
-          "name": "number",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "installation_id": {
-          "name": "installation_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "gone": {
-          "name": "gone",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "gen": {
-          "name": "gen",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "done_gen": {
-          "name": "done_gen",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "event_at": {
-          "name": "event_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "next_at": {
-          "name": "next_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "lease_token": {
-          "name": "lease_token",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "lease_until": {
-          "name": "lease_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "said": {
-          "name": "said",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "said_at": {
-          "name": "said_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "apps": {
-          "name": "apps",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "comment": {
-          "name": "comment",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "app_pull_requests_due_idx": {
-          "name": "app_pull_requests_due_idx",
-          "columns": [
-            {
-              "expression": "next_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"app_pull_requests\".\"next_at\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "app_pull_requests_repository_id_number_org_id_pk": {
-          "name": "app_pull_requests_repository_id_number_org_id_pk",
-          "columns": [
-            "repository_id",
-            "number",
-            "org_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.app_runtime": {
       "name": "app_runtime",
       "schema": "",
@@ -2846,6 +2699,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "start_cmd": {
+          "name": "start_cmd",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "replicas": {
           "name": "replicas",
           "type": "integer",
@@ -2915,30 +2774,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'{}'::jsonb"
-        },
-        "previews": {
-          "name": "previews",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "preview_of": {
-          "name": "preview_of",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "preview_repository": {
-          "name": "preview_repository",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "preview_number": {
-          "name": "preview_number",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
         },
         "state": {
           "name": "state",
@@ -3020,10 +2855,6 @@
         "apps_replicas_ck": {
           "name": "apps_replicas_ck",
           "value": "\"apps\".\"replicas\" between 1 and 10"
-        },
-        "apps_preview_ck": {
-          "name": "apps_preview_ck",
-          "value": "num_nonnulls(\"apps\".\"preview_of\", \"apps\".\"preview_repository\", \"apps\".\"preview_number\") in (0, 3) and (\"apps\".\"preview_of\" is null or \"apps\".\"previews\" is null)"
         }
       },
       "isRLSEnabled": false

@@ -45,7 +45,11 @@ export type DeployStep = {
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
 export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
-export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+export type DeployCommit = {
+  sha: string; branch: string | null; message: string | null; author: string | null;
+  /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */
+  repo?: AppRepo;
+};
 /**
  * A volume an app mounts, keyed by its guest path. `volume` is the volume's id,
  * never its name: a rename must not move what a release or a rollback mounts.
@@ -69,6 +73,8 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
+  start_cmd?: string[] | null;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -150,6 +156,8 @@ export const apps = pgTable('apps', {
   // A command each release runs before it serves, in a VM of its own that is
   // deleted after (database migrations). Null = none. Changing it never rebuilds.
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
+  // What starts the app in place of the image's own command (apps/startCmd.ts). Null = the image's. Changing it never rebuilds.
+  startCmd: jsonb('start_cmd').$type<string[] | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
   // The live release + its VM. app_vms says what serves; this names one of them

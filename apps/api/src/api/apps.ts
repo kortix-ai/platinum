@@ -75,6 +75,7 @@ import { bucketKey } from '../apps/siteStore';
 import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
+import { logsSearch } from './observe/logs';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -237,7 +238,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, alerts: _alerts,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd: _start, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -445,11 +446,11 @@ export function pushTarget(payload: any, tracked: string | undefined): { branch:
 }
 
 /** The commit a push moved the branch to, when the delivery was short enough to read it. */
-function pushCommit(payload: any, branch: string): DeployCommit | null {
+function pushCommit(payload: any, branch: string, repo: DeployCommit['repo']): DeployCommit | null {
   const sha = String(payload.after ?? '');
   if (!/^[0-9a-f]{40}$/.test(sha)) return null;
   const head = payload.head_commit;
-  return { sha, branch, message: clip(head?.message, 2000), author: clip(head?.author?.username ?? head?.author?.name, 200) };
+  return { sha, branch, message: clip(head?.message, 2000), author: clip(head?.author?.username ?? head?.author?.name, 200), repo };
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
@@ -458,13 +459,14 @@ export const PUSH = { answerMs: 7_000, againMs: 500 };
 /**
  * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
  * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
- * which marks the delivery failed on GitHub, to be sent again.
+ * which marks the delivery failed on GitHub, to be sent again. What more there is to know of the commit is not waited for
+ * as long. `repo`: the one that was pushed to, when GitHub says so itself.
  */
-async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
-  const said = pushCommit(payload, branch);
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number, repo: DeployCommit['repo']): Promise<DeployCommit> {
+  const said = pushCommit(payload, branch, repo);
   for (let behind = false; ;) {
     const left = until - Date.now();
-    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said, until - 1_000), Bun.sleep(left).then(() => null)]) : null;
     if (!now) {
       throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
         : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
@@ -491,7 +493,7 @@ const gitPushTooLarge = (c: any) =>
 export async function handleGitPush(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
@@ -513,8 +515,11 @@ export async function handleGitPush(c: any): Promise<Response> {
   return deployPush(c, app, payload, true);
 }
 
-/** Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the mounts the app had. */
-async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean): Promise<Response> {
+/**
+ * Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the
+ * mounts the app had. `repo`: the one that was pushed to, when GitHub says so itself.
+ */
+async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean, repo?: DeployCommit['repo']): Promise<Response> {
   const push = pushTo(app, payload);
   if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
   const branch = push.branch!;
@@ -527,7 +532,7 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean)
   return refusals(c, async () => {
     for (;;) {
       const seen = (await newestRelease(app.id, db))?.id;
-      const commit = await commitOfPush(app, payload, branch, until);
+      const commit = await commitOfPush(app, payload, branch, until, repo);
       const answer = await act(app.id, async (x): Promise<Response | null> => {
         // The commit is of the repository that was pushed to.
         const now = pushTo(x.app, payload, app.source);
@@ -579,13 +584,14 @@ export async function handleGithubAppWebhook(c: any): Promise<Response> {
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
   const payload = pushPayload(read);
-  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name;
+  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name, repositoryId = payload?.repository?.id;
   if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
     return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
   }
+  const from = Number.isSafeInteger(repositoryId) ? { repositoryId, installationId: installation } : undefined;
   const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
     try {
-      const r = await deployPush(c, app, payload, false);
+      const r = await deployPush(c, app, payload, false, from);
       return { app: app.id, status: r.status, ...await r.json() as object };
     } catch (e: any) {
       console.error(`[apps] push to ${app.id}: ${e?.message ?? e}`);
@@ -606,20 +612,23 @@ function pushTo(app: AppRow, payload: any, from: AppSource = app.source): Return
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
 // the flag is off, re-check per request so a misconfigured mount can't leak.
-function gate(c: any): Response | null {
+export function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
   if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
 }
 
-async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
-  const [app] = await db.select().from(apps).where(and(
+  const [app] = noRowId(id) ? [] : await db.select().from(apps).where(and(
     eq(apps.id, id), orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`,
   )).limit(1);
   return { app, auth, id };
 }
+
+/** The database refuses a text with a NUL in it, so no row has such an id. */
+const noRowId = (id: string): boolean => id.includes('\0');
 
 /** The answer to what needs the app's VM, when it has none. */
 const noVm = async (app: AppRow) => ({ error: (await liveRelease(app))?.siteId ? 'a static site has no VM: nothing runs in it, and nothing is logged' : 'the app has no live release yet', code: 'not_running' });
@@ -650,6 +659,11 @@ const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NU
   .refine((cmd) => Buffer.byteLength(cmd.join('')) <= RELEASE_CMD_MAX_BYTES, `at most ${RELEASE_CMD_MAX_BYTES} bytes in all; put a longer one in a script in the image`);
 /** A deploy runs the command the app has. One given here was ignored, and the old one ran. */
 const NotOnDeployZ = z.never({ message: 'a deploy runs the release command the app has; change that with PATCH /v1/apps/:id' }).optional();
+/**
+ * A release can be started with a command of its own (apps/startCmd.ts), but not every control plane does it yet, and
+ * one that does not would start the image's own and say nothing. Null asks for that one, so it is taken.
+ */
+const NoStartCmdYetZ = z.null({ message: 'not available yet; the app starts with the command its image names' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -673,6 +687,7 @@ const CreateBody = z.object({
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
+  start_cmd: NoStartCmdYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -703,6 +718,7 @@ const PatchBody = z.object({
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
+  start_cmd: NoStartCmdYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -1146,7 +1162,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ, start_cmd: NoStartCmdYetZ }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
@@ -1233,7 +1249,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
@@ -1405,6 +1421,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Best-effort log tail from inside the guest: of a healthy VM, or of the one that is named. That is an address of its
   // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
   .get('/:id/logs', (c) => appLogs(c))
+  .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
@@ -1575,12 +1592,15 @@ const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await re
 /** The caller named a VM that is not one of those that serve the app now. */
 const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });
 
-/** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
+/** The app's secrets, its live release's and its own as they are now, or null when one cannot be read. */
+export function appSecrets(app: AppRow, live: DeploymentRow | null): string[] | null {
+  try { return [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
+  catch { return null; }
+}
+/** What the live VM printed. Nothing keeps that, so its secrets are taken out here. */
 function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {
-  let secrets: string[];
-  try { secrets = [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
-  catch { return NOT_SHOWN; }
-  return redact(text, secrets);
+  const secrets = appSecrets(app, live);
+  return secrets ? redact(text, secrets) : NOT_SHOWN;
 }
 
 /**
