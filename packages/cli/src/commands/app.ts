@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, termLines, type Column } from '../output';
+import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
@@ -563,7 +563,7 @@ const domain = defineCommand({
 
 /* ── traces ─────────────────────────────────────────────────────────────── */
 
-type SpanStep = { id: string; parent: string | null; name: string; start_ms: number; ms: number; error?: boolean; message?: string | null };
+type SpanStep = { id: string; parent: string | null; name: string; start_ms: number; ms: number; error?: boolean; message?: string | null; /** A request of its own. */ entry?: boolean };
 const MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 /** `1h` or `250ms` in ms: whole ones, and no more than the API takes. */
 const msOf = (flag: string, v: string, most: number, said: string): number => {
@@ -600,19 +600,24 @@ const traces = defineCommand({
     slow: { type: 'string', description: 'Only those that took this long, like 1s or 250ms, the slowest first' },
     errors: { type: 'boolean', description: 'Only those that failed' },
     route: { type: 'string', description: 'Only this route, e.g. "GET /orders/:id"' },
+    cursor: { type: 'string', description: 'The next page, as the last one gave it (`older` in -o json). It keeps the time and the order; give the filters again' },
   },
   run: handler(async (ctx, args) => {
     const since = msOf('--since', args.since ?? '1h', LONGEST, 'less than 31 days'), slow = args.slow === undefined ? undefined : msOf('--slow', args.slow, SLOWEST, 'under 28 hours');
+    const from = Date.now() - since, match = slow || args.errors || args.route ? ' match' : '';
     const r = await ctx.client.get(`/v1/apps/${args.id}/traces`, {
-      since: new Date(Date.now() - since).toISOString(), min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, sort: slow === undefined ? 'new' : 'slow', limit: 50,
+      ...(args.cursor === undefined ? { since: new Date(from).toISOString(), sort: slow === undefined ? 'new' : 'slow' } : { cursor: args.cursor }),
+      min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, limit: 50,
     }).catch(orNoTraces);
     if (ctx.output !== 'table') return render(r, ctx.output);
     if (r.capped?.length) note(ctx, paint.yellow('•') + ` the daily limit was used up ${during(r.capped)}: requests of that time can be missing`);
     // On purpose: whole traces are left out while the app is very busy.
     if (r.sampled?.length) note(ctx, paint.dim(during(r.sampled, (s) => `1 in ${s.one_of} traces kept `)));
-    if (!r.traces.length) return note(ctx, `no requests with traces in the last ${args.since ?? '1h'}${slow || args.errors || args.route ? ' match' : ''}`);
+    const kept = Date.parse(r.kept_since) > from && clock(r.kept_since);
+    if (!r.traces.length) return note(ctx, args.cursor !== undefined ? `no more requests${match}` : `no requests with traces ${kept ? `since ${kept}` : `in the last ${args.since ?? '1h'}`}${match}${kept ? ': older ones are not kept' : ''}`);
+    if (kept) note(ctx, paint.dim(`kept since ${kept}`));
     render(r.traces, ctx.output, TRACE_COLS);
-    if (r.older) note(ctx, paint.dim('there are more: narrow it with --since, --slow, --errors or --route'));
+    if (r.older) note(ctx, paint.dim(`more: the same command with --cursor ${termSafe(r.older)}`));
   }),
 });
 
@@ -639,8 +644,8 @@ export function traceLines(spans: SpanStep[]): Array<{ step: string; at: number;
   // The last is the next: a function that calls itself would run out of stack in a long chain.
   const todo: Array<{ s: SpanStep; depth: number; named: Map<string, SpanStep[]> }> = [];
   const put = (steps: SpanStep[], depth: number) => {
-    // Not at the top: those are requests, or steps that lost theirs.
-    const named = grouped(depth ? steps.filter((s) => !under.has(s.id)) : [], (s) => s.name);
+    // Not a request, and not at the top, where steps are that lost theirs.
+    const named = grouped(depth ? steps.filter((s) => !s.entry && !under.has(s.id)) : [], (s) => s.name);
     for (const s of [...steps].reverse()) todo.push({ s, depth, named });
   };
   put(all, 0);   // steps that name each other as their parent hang from nothing
@@ -648,7 +653,7 @@ export function traceLines(spans: SpanStep[]): Array<{ step: string; at: number;
   for (let next; (next = todo.pop());) {
     const { s, depth, named } = next;
     if (seen.has(s.id)) continue;
-    const same = under.has(s.id) ? [] : named.get(s.name) ?? [], folded = same.length >= SAME, of = folded ? same : [s];
+    const same = s.entry || under.has(s.id) ? [] : named.get(s.name) ?? [], folded = same.length >= SAME, of = folded ? same : [s];
     for (const x of of) seen.add(x.id);
     const bad = of.find((x) => x.error);
     lines.push({ step: `${'  '.repeat(Math.min(depth, DEEP))}${s.name}${folded ? ` ×${same.length}` : ''}`, at: s.start_ms - start, ms: covered(of), error: bad ? bad.message || 'failed' : null });

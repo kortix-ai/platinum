@@ -42,6 +42,7 @@ beforeAll(() => {
     if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     if (u.pathname.endsWith('/traces/gone')) return Response.json({ error: 'this trace is not kept', code: 'trace_not_found' }, { status: 404 });
     if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
+    if (u.pathname.endsWith('/traces') && u.searchParams.get('cursor') === 'c1') return Response.json({ traces: [{ ...TRACES[0], id: 'abc3' }], older: null, kept_since: null, capped: [], sampled: [], routes: [] });
     if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
     if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
@@ -250,7 +251,7 @@ describe('pt app', () => {
     const { out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1');
     expect(out).toMatch(/2026-12-27 08:05:00 +GET \/orders\/:id +503 +2\.04s +4 +abc1/);
     expect(out).toMatch(/08:05:01 +- +partial +- +2 +abc2/);
-    expect(err).toContain('there are more'); expect(err).not.toContain('kept');
+    expect(err).toContain('more: the same command with --cursor c1'); expect(err).not.toContain('kept');
     const asked = () => Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams);
     const { since, ...rest } = asked();
     expect(rest).toEqual({ sort: 'new', limit: '50' });
@@ -272,6 +273,30 @@ describe('pt app', () => {
     traced = { traces: [{ ...TRACES[0], incomplete: true }, TRACES[1]] };
     const some = (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).out;
     expect(some).toMatch(/2\.04s +4 or more +abc1/); expect(some).toMatch(/- +2 +abc2/);
+  }, 30_000);
+
+  test('traces goes on where the last page ended, with the filters and none of the time', async () => {
+    const seen: string[] = [], line = ['traces', 'app_1', '--since', '7d', '--slow', '1s', '--errors', '--route', 'GET /orders/:id'];
+    let next: string[] = [], err = '';
+    for (let n = 0; n < 2; n++) {
+      const r = await ptWith({ PLATINUM_OUTPUT: 'table' }, ...line, ...next);
+      seen.push(...r.out.match(/abc\d/g) ?? []); err = r.err;
+      next = /the same command with (--cursor) (\S+)/.exec(err)?.slice(1) ?? [];
+    }
+    expect([seen, next]).toEqual([['abc1', 'abc2', 'abc3'], []]); expect(err).not.toContain('more');
+    expect(Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams)).toEqual({ cursor: 'c1', min_ms: '1000', errors: 'true', route: 'GET /orders/:id', limit: '50' });
+    const { older } = JSON.parse((await pt('traces', 'app_1')).out);
+    expect(JSON.parse((await pt('traces', 'app_1', '--cursor', older)).out).traces[0].id).toBe('abc3');
+  }, 30_000);
+
+  test('traces says from when on requests are kept, where that is later than what was asked for', async () => {
+    const at = new Date(Date.now() - 7.5 * 86_400_000), kept = at.toISOString().slice(0, 19).replace('T', ' ');
+    const said = async (more: object, ...args: string[]) => { traced = { kept_since: at.toISOString(), ...more }; return (await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', ...args)).err; };
+    expect(await said({}, '--since', '30d')).toContain(`kept since ${kept}`);
+    expect(await said({}, '--since', '7d')).not.toContain('kept');
+    expect(await said({ traces: [], older: null }, '--since', '30d')).toContain(`no requests with traces since ${kept}: older ones are not kept`);
+    expect(await said({ traces: [], older: null }, '--since', '30d', '--errors')).toContain(`no requests with traces since ${kept} match: older ones are not kept`);
+    expect(await said({ traces: [], older: null }, '--since', '7d')).toContain('no requests with traces in the last 7d');
   }, 30_000);
 
   test('trace shows the steps under each other, what failed and what has not arrived', async () => {
@@ -303,6 +328,11 @@ describe('pt app', () => {
     const said = (spans: any[]) => traceLines(spans).map((l) => [l.step, l.ms]);
     expect(said([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 50))])).toEqual([['root', 100], ['  SELECT ×3', 70]]);
     expect(said([1, 2, 3].map((n) => step(`r${n}`, null, 'GET /', n * 10, 5)))).toEqual([['GET /', 5], ['GET /', 5], ['GET /', 5]]);
+  });
+
+  test('requests one request made are lines of their own, beside steps of the same name that are not', () => {
+    const own = [1, 2, 3].map((n) => step(`r${n}`, 'r', 'GET /a', n * 10, 5, { entry: true, error: n === 2 })), plain = [4, 5, 6].map((n) => step(`s${n}`, 'r', 'GET /a', n * 10, 5));
+    expect(traceLines([step('r', null, 'root', 0, 100, { entry: true }), ...own, ...plain]).map((l) => [l.step, l.at, l.error])).toEqual([['root', 0, null], ['  GET /a', 10, null], ['  GET /a', 20, 'failed'], ['  GET /a', 30, null], ['  GET /a ×3', 40, null]]);
   });
 
   test('a chain as deep as an answer is long is printed whole, and no wider for it', async () => {
