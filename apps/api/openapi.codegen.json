@@ -11444,9 +11444,16 @@
                       "type": "integer",
                       "description": "Seconds a bucket lasts."
                     },
+                    "not_counted": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted."
+                    },
                     "buckets": {
                       "type": "array",
-                      "description": "At most 48, the oldest first, empty ones too.",
+                      "description": "At most 48, the oldest first, empty ones too. None when nothing is counted.",
                       "items": {
                         "type": "object",
                         "properties": {
@@ -11474,7 +11481,11 @@
                       }
                     },
                     "total": {
-                      "type": "integer"
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Null when nothing is counted."
                     },
                     "missing": {
                       "type": "array",
@@ -11499,7 +11510,7 @@
                     },
                     "vms": {
                       "type": "array",
-                      "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.",
+                      "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.",
                       "items": {
                         "type": "object",
                         "properties": {
@@ -11528,6 +11539,7 @@
                   },
                   "required": [
                     "step_s",
+                    "not_counted",
                     "buckets",
                     "total",
                     "missing",

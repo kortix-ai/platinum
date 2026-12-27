@@ -47,6 +47,8 @@ storeTest('each line counts once, at its level and in its time, however often it
   ];
   await put(rows);
   await put(rows.slice(100));
+  // Another app of the same organization: neither its lines nor its VM.
+  await put([row(await on.app(), at, 0, { sandbox_id: 'sbx_01C' })]);
   const r = await summary(app);
   expect([sums(r), r.total]).toEqual([[300, 100, 130], 530]);
   const full = r.buckets.filter((b) => b.info + b.warn + b.error);
@@ -93,7 +95,7 @@ storeTest('lines read again after minutes or after days are counted as the searc
   await put(rows);
   const iso = (ms: number) => new Date(ms).toISOString(), totals = [];
   for (const span of [5 * HOUR, 30 * HOUR, 3 * DAY + 7 * MIN, 6 * DAY + HOUR]) {
-    const range = { since: iso(until - span), until: iso(until) }, lines = [];
+    const range = { since: iso(until - span), until: iso(until) }, lines: any[] = [];
     for (let p: Record<string, string | number> = { ...range, limit: 1000 }; ;) { const r = (await on.get(`${app}/logs/search`, p)).body; lines.push(...r.lines); if (!r.older) break; p = { limit: 1000, cursor: r.older }; }
     const r = await summary(app, range), shown = r.buckets.map((b, i) => { const to = r.buckets[i + 1]?.t ?? '9', of = lines.filter((l: any) => l.t >= b.t && l.t < to); return { t: b.t, ...Object.fromEntries(levels.map((v) => [v, of.filter((l: any) => l.level === v).length])) }; });
     expect([span, r.total, r.buckets]).toEqual([span, lines.length, shown as any]);
@@ -143,14 +145,28 @@ storeTest('it counts what the search finds with the same filters, and names the 
   expect((await summary(app, { vm: VM[1]! })).vms.map((v) => v.id).sort()).toEqual(VM);
 });
 
-storeTest('nothing of another organization, from before what is kept, or found by a secret; what it cannot read it refuses', async () => {
-  const [, theirs] = on.orgs as [string, string], app = await on.app(undefined, { KEY: { secret: encrypt('hunter2-hunter2') } }), kept = Math.floor(Date.now() / DAY) * DAY - 7 * DAY;
+storeTest('of an app that has a secret a search by text is not counted, and that tells nothing of the text', async () => {
+  const PIN = { secret: encrypt('hunterSEKRET42xyz') }, until = new Date().toISOString();
+  const [app, short, unread, plain] = [await on.app(undefined, { PIN }), await on.app(undefined, { PIN: { secret: encrypt('7q') } }), await on.app(undefined, { PIN: { secret: 'no key opens this' } }), await on.app(undefined, { MODE: 'hunterSEKRET42xyz' })];
+  await put([app, short, unread, plain].flatMap((of) => [row(of, Date.now() - MIN, 0, { line: 'connecting with hunterSEKRET42xyz 7q' }), row(of, Date.now() - 30_000, 1, { level: 'error', sandbox_id: VM[1] })]));
+  for (const of of [app, short, unread]) {
+    const said: LogSummary[] = [];
+    for (const q of ['hunterSE', 'hunterSQ', 'hunterSEKRET42xyz', '7q', 'line']) said.push(await summary(of, { q, until }));
+    expect(said[0]).toMatchObject({ not_counted: expect.stringContaining('secrets'), total: null, buckets: [], vms: [{ id: VM[1]! }, { id: VM[0]! }] });
+    for (const s of said) expect(s).toEqual(said[0]!);
+    const all = await summary(of, { until }), errors = await summary(of, { level: 'error', until });
+    expect([all.not_counted, all.total, errors.not_counted, errors.total, errors.vms.map((v) => v.id)]).toEqual([null, 2, null, 1, [VM[1]!]]);
+  }
+  const told = await summary(plain, { q: 'hunterSE', until });
+  expect([told.not_counted, told.total]).toEqual([null, 1]);
+});
+
+storeTest('nothing of another organization, from before what is kept, or what it cannot read it refuses', async () => {
+  const [, theirs] = on.orgs as [string, string], app = await on.app(), kept = Math.floor(Date.now() / DAY) * DAY - 7 * DAY;
   await on.store.owner(`SYSTEM STOP TTL MERGES ${on.store.database}.app_logs`);
-  await put([row(app, kept - 1000, 0), row(app, kept + 1000, 1), row(app, Date.now() - MIN, 2, { line: 'hunter2-hunter2' }), { ...row(app, Date.now() - MIN, 3), org_id: theirs }]);
+  await put([row(app, kept - 1000, 0), row(app, kept + 1000, 1), row(app, Date.now() - MIN, 2), { ...row(app, Date.now() - MIN, 3), org_id: theirs }]);
   const month = { since: new Date(Date.now() - 30 * DAY).toISOString() };
   expect((await summary(app, month)).total).toBe(2);
-  const secret = await summary(app, { q: 'hunter2-hunter2' });
-  expect([secret.total, secret.vms, sums(secret)]).toEqual([0, [], [0, 0, 0]]);
   expect((await on.get(`${app}/logs/summary`, {}, theirs)).status).toBe(404);
   for (const p of [{ limit: 5 }, { levl: 'error' }, { cursor: 'x' }, { since: 'x' }] as Record<string, string | number>[]) expect([p, (await on.get(`${app}/logs/summary`, p)).status]).toEqual([p, 400]);
 });
