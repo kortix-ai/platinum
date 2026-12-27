@@ -25,9 +25,9 @@ const POOL = `gpulimit${process.pid}`;
 let pg: ReturnType<typeof postgres>;
 let ORG = '', TPL = '', HOST = '', OTHER = '';
 
-const app = new Hono<{ Variables: { auth: any } }>();
+const app = new Hono<{ Variables: { auth: any; clientRequest: boolean } }>();
 let role = 'org';
-app.use('*', async (c, next) => { c.set('auth', { role, orgId: ORG, apiKeyId: null, userId: 'u_gpu' }); await next(); });
+app.use('*', async (c, next) => { c.set('auth', { role, orgId: ORG, apiKeyId: null, userId: 'u_gpu' }); c.set('clientRequest', true); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => e instanceof ZodError ? c.json({ issues: e.issues }, 400) : c.json({ error: String(e) }, 500));
 const post = async (path: string, body: unknown = {}, headers: Record<string, string> = {}) => {
@@ -452,6 +452,20 @@ dbTest('a stopped sandbox with GPUs is left to a boot or teardown its host has y
     await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
     expect(await beat([id!, cpu]), op).toEqual([id!]);
   }
+});
+
+dbTest('a sandbox with GPUs never hot-pauses, where one without does', async () => {
+  __setConfigValueForTest(K.HOT_PAUSE, true);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL], hotPause: 30, hotPauseStop: true } });
+  try {
+    for (const op of ['stop', 'pause']) for (const gpus of [1, 0]) {
+      const id = (await create({ gpus })).body.id as string;
+      await answer(id, await boot(id), true);
+      expect((await post(`/${id}/${op}`)).status, op).toBeLessThan(300);
+      const [stop] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`;
+      expect(stop!.payload.hotPauseSec, `${op}, ${gpus} GPUs`).toBe(gpus ? undefined : 30);
+    }
+  } finally { __setConfigValueForTest(K.HOT_PAUSE, undefined); }
 });
 
 /** Run the lost-host pass for a sandbox, and `meanwhile` once it has read the row and waits for the boot's command. */
