@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-usage-card",
   "pr": 5065,
-  "commit": "76ae6d7e16627f00a386bbea539f5b9103740fe8",
+  "commit": "01927ca996a77e38bf4ad937c7e53547683dcec8",
   "claim": "Billing names what GPUs cost and which sandboxes used them: 3 of 3 GPU sandboxes carry model and hours, where the table named 0.",
   "metrics": [
     {
@@ -22,6 +22,15 @@
       "n": 5,
       "where": "local",
       "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
+    },
+    {
+      "name": "texts of the GPU card past its inner edge, 320 px screen, limit of 16",
+      "unit": "texts",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
     }
   ],
   "tests": [
@@ -39,13 +48,13 @@
       "command": "cd apps/web && bun test ./test/gpu-usage.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit there is no card; on its first version 3 of 9 fail: a list cut at 200 sandboxes reads as the whole total, and large totals are cut off"
+      "without_change": "on the parent commit there is no card; on the version before this one 4 of 11 fail: 200 CPU-only sandboxes of a longer list read as 0 h, and 16 blocks push their count off a 375 px screen"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "76ae6d7e16627f00a386bbea539f5b9103740fe8",
+      "commit": "01927ca996a77e38bf4ad937c7e53547683dcec8",
       "result": "pass",
       "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
@@ -54,7 +63,7 @@
   "not_measured": [
     {
       "what": "a live usage answer with GPU hours by day and GPU cost",
-      "why": "that API is not on main yet; the daily bars stay hidden until the series sends gpu_seconds, and until there is a price the card says it is not set"
+      "why": "that API is not on main yet; the daily bars stay hidden until the series sends gpu_seconds, which #5077 adds, and until there is a price the card says it is not set"
     },
     {
       "what": "a real GPU sandbox in the dashboard",
