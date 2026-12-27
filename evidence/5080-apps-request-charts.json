@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-request-charts",
+  "pr": 5080,
+  "commit": "7bdeac3aeb004f9b184c68806f662646ad256ae5",
+  "claim": "The Observability page shows an app's visits in 4 charts (latency, requests, error rate, traffic); before, it showed none.",
+  "metrics": [
+    {
+      "name": "charts of an app's visits on its Observability page, for a fixture app with three VMs",
+      "unit": "charts",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "the dashboard over a fixture API in headless Chromium, the parent commit and this one at the same time: open the page and count the charts; this one says 1,133 requests and 19 errors for the last hour"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the dashboard lacks ['Show only the logs']"
+    },
+    {
+      "id": "apps/web/test/app-observe.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/app-observe.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the change the lib has no visits, requestsPath or axisTop, and the page has no charts"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7bdeac3aeb004f9b184c68806f662646ad256ae5",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 45.1 s against this commit's own dashboard build served on 127.0.0.1.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages, run 20261227T001509-02c20c"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page on an installation that has a store",
+      "why": "no lane has the store and the route is not merged; the page was run in a browser over the route's own branch with a real store and Postgres filled by hand, and it stays off until the API reports the store"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
