@@ -1066,6 +1066,10 @@ export const sandboxes = pgTable('sandboxes', {
   gpus: integer('gpus').notNull().default(0),
   // The create's gpu_type (gpuModels.ts), kept so every later start and re-placement gets the same model; NULL = any.
   gpuType: text('gpu_type'),
+  // The model it last started on, for the GPU price (gpuPricing.ts): the PCI id its host reports, stamped by the
+  // trg_sandbox_gpu_model trigger at every start (migration 0286). NULL = no GPU, not started since that migration,
+  // or a host whose GPUs are not all one model: the default price.
+  gpuModel: text('gpu_model'),
   // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
   // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
   // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,
@@ -4867,6 +4871,9 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
   // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
   gpus:           integer('gpus').notNull().default(0),
+  // Their model, and the price of one of them for an hour, frozen as the prices above are. NULL price = not priced.
+  gpuModel:       text('gpu_model'),
+  gpuPriceMicros: bigint('gpu_price_micros', { mode: 'number' }),
 
   // The watermark value after the last settlement folded into this row, and how
   // many settlements that was.
