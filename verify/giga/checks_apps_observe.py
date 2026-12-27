@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlencode, urlsplit
 
-from app_trace_vm import GAVE, TraceVm
+from app_trace_vm import TraceVm
 from checks_apps import IMAGE, _name, _until, apps_on
 from core import Fail, Skip, check
 
@@ -134,7 +134,7 @@ class Tracing:
 
     @property
     def how(self):
-        return SPANS if self.direct else "spans came from the app's own VM" + (f"; {GAVE}" if self.own.gave else "")
+        return SPANS if self.direct else "spans came from the app's own VM"
 
 
 @check("apps.traces_list", "lifecycle", kind="correctness", cost="light", serial=True)

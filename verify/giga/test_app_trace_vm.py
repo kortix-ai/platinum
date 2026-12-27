@@ -53,7 +53,8 @@ class Send(unittest.TestCase):
             self.assertTrue(len(body["cmd"]) <= 64 and max(map(len, body["cmd"])) <= 4096 and "pttr_" not in str(body))
             r = subprocess.run([w.replace(v.TOLD, self.d + "/told") for w in body["cmd"]], env={"PATH": f"{self.d}:{os.environ['PATH']}", **told}, capture_output=True, text=True)
             return {"exit_code": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
-        ctx = SimpleNamespace(t=SimpleNamespace(name="lane", api="http://api.invalid", meta={}))
+        self.notes = []
+        ctx = SimpleNamespace(note=self.notes.append, t=SimpleNamespace(name="lane", api="http://api.invalid", meta={}))
         return v.TraceVm(ctx, SimpleNamespace(call=call, create=lambda source: call("POST", ""), live=lambda *a: None))
 
     @contextlib.contextmanager
@@ -76,6 +77,7 @@ class Send(unittest.TestCase):
         self.assertEqual(self.got, [(OTHER, "gzip", batch)])
         self.assertEqual((code, answer, vm.gave), (200, "you are pttr_...", False))
         self.assertGreater(took, 0)
+        self.assertEqual(self.notes, [])
         asked.assert_not_called()
 
     def test_a_vm_that_was_told_nothing_is_given_its_key_once(self):
@@ -85,6 +87,7 @@ class Send(unittest.TestCase):
         self.assertEqual((codes, vm.gave), ([401, 200], True))
         self.assertEqual([k for k, _, _ in self.got], [KEY[:-1] + "1", KEY])
         asked.assert_called_once()
+        self.assertEqual(self.notes, [v.GAVE])
         self.assertEqual(asked.call_args.kwargs["vm"], "avm_1")
 
     def test_the_key_is_on_no_command_line_and_in_no_failure(self):

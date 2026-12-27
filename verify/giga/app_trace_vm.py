@@ -2,7 +2,7 @@
 
 It sends with what the platform told the VM. No release tells its VMs yet (config.traces_to, which #5125 reads and nothing
 on main writes): there the check asks the control plane's own code what it would tell this VM (apps/traceVars.ts) and
-gives it that, and says so (GAVE). Once a release tells its VMs, that is used and nothing else.
+gives it that, and notes so in its result (GAVE). Once a release tells its VMs, that is used and nothing else.
 
 The VM's key is in this process and in the VM: never on a command line, in an answer or in what a check prints.
 """
@@ -89,3 +89,4 @@ class TraceVm:
         if code not in (200, 201, 204):
             raise Fail(f"PUT {TOLD} in an app's VM -> HTTP {code}")
         self.gave = True
+        self.ctx.note(GAVE)

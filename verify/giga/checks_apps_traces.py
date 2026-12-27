@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from app_trace_vm import GAVE, TraceVm, no_key
+from app_trace_vm import TraceVm, no_key
 from checks_apps import _until, apps_on
 from checks_apps_observe import STORED_S, _write_url
 from checks_telemetry import _telemetry
@@ -45,7 +45,6 @@ def _batch(n):
 
 class GivenVm:
     """The VM a target without hosts gives (meta.app_trace_vm_file: its app, its id and its token): sent for from here."""
-    gave = False
 
     def __init__(self, ctx, given):
         self.ctx, self.app, self.vm, self.token = ctx, {"id": given["app"]}, given["vm"], given["token"]
@@ -128,4 +127,4 @@ def traces_ingest(ctx):
             code, b, _ = of.send(body, encoding)
             if code != want:
                 raise Fail(f"a batch that is {what} -> HTTP {code}: {b[:200]}, want {want}")
-    return "a VM's trace of 100 spans was read back whole; a wrong token, a broken batch and a bomb were refused" + (f"; {GAVE}" if of.gave else "")
+    return "a VM's trace of 100 spans was read back whole; a wrong token, a broken batch and a bomb were refused"
