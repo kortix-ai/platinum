@@ -32,6 +32,30 @@
    "n_before": 1,
    "where": "prod",
    "source": "ubuntu@40.160.19.203 read-only, 2026-12-27 19:4xZ: grep PT_VM_NET_MBPS /etc/platinum/host.env -> 850 (PT_NET_FAIR_* commented out); /sys/class/net/enp6s0/speed -> 1000; ethtool enp6s0 -> Speed: 1000Mb/s"
+  },
+  {
+   "name": "Benchmark install phase (dax.bench.ts installMs, 8 vCPU / 16 GiB) on the OVH host, PT_VM_NET_MBPS=850, no org cap",
+   "unit": "ms",
+   "before": 9510,
+   "n_before": 2,
+   "where": "prod",
+   "source": "runner 2 /root/dax_run.sh (npx tsx packages/benchsdk-runner/dist/bin.js run benchmarks/sandbox/dax.bench.ts --provider platinum --no-ingest --iterations 2), bench-lab, 2026-12-27 22:47-22:48Z: installMs 9445 and 9576 (totalMs 37352, 38437); both sandboxes on host_NG84XJEBJN29YGJKHTWPFYQHQA (OVH) per the us-east DB"
+  },
+  {
+   "name": "Guest RX p90 per 250 ms during a cold install on the OVH host (1 Gb/s link, PT_VM_NET_MBPS=850)",
+   "unit": "Mb/s",
+   "before": 957,
+   "n_before": 2,
+   "where": "prod",
+   "source": "bench-lab, prod us-east, 2026-12-27 22:46Z: 3 fresh 8 vCPU / 16 GiB sandboxes, each a cold `bun install` of the benchmark's OpenCode clone with /proc/net/dev RX sampled every 250 ms (scratchpad nb/netprobe.sh); hosts from sandboxes.host_id: OVH runs p90 956.2 / 957.6, max 957.9 / 958.4 Mb/s, 575 / 576 MB in 5.3-5.4 s (the 1 Gb/s link, above the 850 cap: CH's 1 s bucket of 106 MB absorbs the excess)"
+  },
+  {
+   "name": "Guest RX during the same cold install on us-node1 (link above 1 Gb/s)",
+   "unit": "Mb/s",
+   "before": 978,
+   "n_before": 1,
+   "where": "prod",
+   "source": "bench-lab, prod us-east, 2026-12-27 22:46Z: 3 fresh 8 vCPU / 16 GiB sandboxes, each a cold `bun install` of the benchmark's OpenCode clone with /proc/net/dev RX sampled every 250 ms (scratchpad nb/netprobe.sh); hosts from sandboxes.host_id: the us-node1 run: 807 MB in 6.6 s = 978 Mb/s mean, p90 750.8, max 1966.3 Mb/s per 250 ms (its link is faster than 1 Gb/s)"
   }
  ],
  "tests": [
@@ -90,12 +114,12 @@
    "why": "queued on the bench (pr-dynamic posts Benchmaxxer / dynamic on the head); it needs this control plane and host agent, which only the lane roll gives before release"
   },
   {
-   "what": "the benchmark install time with vmNetMbps set on prod",
-   "why": "needs this host agent on the prod us-east hosts (a release and a host roll); before-numbers are recorded, the after-number is measured once rolled, bench-lab first"
-  },
-  {
    "what": "the pre-prod gate on this head",
    "why": "the gate runs the release's verify/giga on the load lane at release time, this check included"
+  },
+  {
+   "what": "the benchmark install time with vmNetMbps set on prod",
+   "why": "needs this host agent on the prod hosts (release + host roll). On the OVH host the guest already reaches the 1 Gb/s link (RX p90 957 Mb/s under the 850 cap), so the cap does not bound the install there; it binds on faster links (us-node1, the lane)"
   }
  ],
  "rollback": "Unset the org's vmNetMbps (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"vmNetMbps\"]}): its next boot, restore or start of each sandbox gets the host cap. Or revert the PR: no org has the field today, so every payload is as on main.",
