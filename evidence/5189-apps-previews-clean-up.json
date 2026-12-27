@@ -17,7 +17,7 @@
     {
       "name": "one round through all the previews with nothing to do, median",
       "unit": "ms",
-      "after": 40.2,
+      "after": 40.7,
       "n": 20,
       "where": "local",
       "source": "20 calls of cleanUp() (previewPass.ts) timed in a bun test process, against Postgres 16 with the most there can be: 500 previews, 10,000 rows of previews with the deleted ones, 50,000 releases, 20,000 pull requests: 39.5 to 45.3 ms"
