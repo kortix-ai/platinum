@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-previews-setup",
+  "pr": 5206,
+  "commit": "7a472fa3e87acd559ad463699d91a973277921ed",
+  "claim": "Before previews are turned on, their page shows 10 of 10 prices and limits that the API gives for them. The page before this said only that they are off.",
+  "metrics": [
+    {
+      "name": "prices and limits of previews that their page shows while they are off",
+      "unit": "facts",
+      "before": 0,
+      "after": 10,
+      "n": 10,
+      "where": "local",
+      "source": "headless Chromium on a production build of this commit and a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: the page of an app with previews off next to the estimate and the limits of GET /v1/apps/:id/previews, the cost above the switch; before: the parent's page says only that previews are off"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['There is no monthly maximum.']"
+    },
+    {
+      "id": "apps/web/test/app-previews-setup.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-previews-setup.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent has no setup: no setup page under Previews and no previewsPatch in lib/appPreviews.ts"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7a472fa3e87acd559ad463699d91a973277921ed",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 47.5 s (run 20261227T162207-faee07) on a production build of this commit's pages.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "previews turned on through the API",
+      "why": "the API takes the field with a later change; what the page sends is compared in the unit test"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
