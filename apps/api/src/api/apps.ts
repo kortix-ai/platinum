@@ -606,9 +606,6 @@ export function gate(c: any): Response | null {
   return null;
 }
 
-/** The database refuses a text with a NUL in it, so no row has such an id. */
-const noRowId = (id: string): boolean => id.includes('\0');
-
 export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
@@ -617,6 +614,9 @@ export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect |
   )).limit(1);
   return { app, auth, id };
 }
+
+/** The database refuses a text with a NUL in it, so no row has such an id. */
+const noRowId = (id: string): boolean => id.includes('\0');
 
 /** The answer to what needs the app's VM, when it has none. */
 const noVm = async (app: AppRow) => ({ error: (await liveRelease(app))?.siteId ? 'a static site has no VM: nothing runs in it, and nothing is logged' : 'the app has no live release yet', code: 'not_running' });
