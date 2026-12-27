@@ -93,6 +93,7 @@ describe('the app is down', () => {
     await every30s(10 * MIN + 30 * S, 11 * MIN + 30 * S);
     unreachable();
     await every30s(12 * MIN, 22 * MIN);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[0]).toMatchObject({ kind: 'app_down', state: 'no_data', since: null });
     monitor.__setMonitorPlatformForTests(null);
     await every30s(22 * MIN + 30 * S, 23 * MIN);
     expect(await events(a.id)).toHaveLength(0);

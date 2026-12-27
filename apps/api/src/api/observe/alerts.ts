@@ -43,7 +43,7 @@ async function alertsOf({ id: appId, alerts: settings, currentDeploymentId }: Ap
     const { on, threshold, for_minutes, email, webhook } = ruleOf(settings, kind);
     const fired = open.find((e) => e.kind === kind), seen = states.find((s) => s.kind === kind);
     // Of deploys there is nothing to say before the first that went live.
-    const known = kind === 'deploy_failed' ? !!currentDeploymentId : !!seen;
+    const known = kind === 'deploy_failed' ? !!currentDeploymentId : !!seen && seen.state !== 'unsure';
     return {
       kind, on, is_default: isDefault(settings, kind), threshold, unit: threshold === null ? null : '%', for_minutes, email, webhook,
       ...(!on ? { state: 'off', since: null } : fired ? { state: 'firing', since: fired.firedAt }
