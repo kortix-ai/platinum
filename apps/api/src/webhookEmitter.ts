@@ -16,7 +16,7 @@ import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { sql, inArray } from 'drizzle-orm';
 import { createHash, createHmac } from 'node:crypto';
-import { ulid } from 'ulid';
+import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
 import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
@@ -419,20 +419,22 @@ export async function deliverToHook(
   return dlvId;
 }
 
-/** The delivery of the event named `key` to one webhook: always the same. */
-export const deliveryIdOf = (key: string, webhookId: string): string => `whd_${createHash('sha256').update(`${key}/${webhookId}`).digest('hex').slice(0, 26)}`;
+/** The webhooks of the org that take `event` now. Throws when that cannot be read. */
+export const subscribersOf = async (orgId: string, event: WebhookEvent): Promise<string[]> =>
+  (await enabledSubscriptions(orgId)).filter((s) => subscribesTo(s, event)).map((s) => s.id);
 
 /**
- * Hand an event to every webhook that takes it, for a caller that keeps its own
- * record of what it still owes. However often it is asked with the same `key`,
- * each webhook gets one delivery. When this returns they are written, and the
- * retry loop sees to them from then on; the first attempts are not waited for.
- * Throws when one could not be written: ask again. Returns the webhooks' ids.
+ * Hand an event to the webhooks `to`, for a caller that writes down whom it owes
+ * what before it asks. However often it asks with the same `key` and `at`, each
+ * gets one delivery: its id is made of them, and begins with the time as every
+ * delivery's does. When this returns they are written, and the retry loop sees to
+ * them; the first attempts are not waited for. Throws when one could not be
+ * written: ask again. Returns those that have it: not one switched off since.
  */
-export async function handToWebhooks(orgId: string, event: WebhookEvent, payload: Record<string, unknown>, key: string): Promise<string[]> {
-  const subs = (await enabledSubscriptions(orgId)).filter((s) => subscribesTo(s, event));
+export async function deliverOnce(to: string[], orgId: string, event: WebhookEvent, payload: Record<string, unknown>, key: string, at: Date): Promise<string[]> {
+  const subs = (await enabledSubscriptions(orgId)).filter((s) => to.includes(s.id) && subscribesTo(s, event));
   await Promise.all(subs.map(async (sub) => {
-    const id = deliveryIdOf(key, sub.id);
+    const id = `whd_${encodeTime(at.getTime(), 10)}${createHash('sha256').update(`${key}/${sub.id}`).digest('hex').slice(0, 16).toUpperCase()}`;
     if (await openDelivery(id, sub, orgId, event, payload)) void firstAttempt(id, sub, orgId, event, payload).catch(() => {});
   }));
   return subs.map((s) => s.id);
