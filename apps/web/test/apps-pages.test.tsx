@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
+import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
 import { held, mount } from './apps-rig';
@@ -359,6 +360,35 @@ test('with one VM throughout, and with an API that gives no limit with a sample,
   for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
   // Kept from before the API gave limits, next to newer ones: against today's limit.
   assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+});
+
+test('CPU and memory are read at the same moment, by keyboard, and a finger lifted keeps it', async () => {
+  const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 180;
+  const points = [0, 1, 2].map((i) => ({ t: t0 + 60 * i, cpu_pct: 10 * (i + 1), mem_mb: 100 * (i + 1) }));
+  await mount({ get: reads(() => ({ ...APP, ramMb: 1024, currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: 1024 } : undefined)) }, page('overview'), async ({ node }) => {
+    const plots = [...node.querySelectorAll('.ap-plot')], shown = () => [...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent);
+    const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    await send(plots[0], 'keydown', { key: 'Home' });
+    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB']);
+    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB at /);
+    await send(plots[1], 'keydown', { key: 'ArrowRight' });
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    await send(plots[1], 'pointerout', { pointerType: 'touch' });
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    await send(plots[1], 'pointerout', { pointerType: 'mouse' });
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+  });
+});
+
+test('a chart of several lines names each, says which one has no sample, and breaks a line where samples are missing', async () => {
+  const points = [0, 1, 2, 3, 20, 21, 22, 23].map((t) => ({ t, p50: t, p95: t === 23 ? null : 2 * t }));
+  await mount({}, <Chart label="Latency" over="last hour" points={points} from={0} to={23} max={50} fmt={(v) => `${v} ms`} at={null} onAt={() => {}}
+    series={[{ label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p95', value: (p) => p.p95 }]} />, async ({ node }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent), ['p50 23 ms', 'p95 No sample']);
+    assert.equal(node.querySelector('[role="slider"]').getAttribute('aria-valuetext').split(' at ')[0], 'p50 23 ms, p95 no sample');
+    assert.deepEqual([...node.querySelectorAll('path')].map((p: any) => p.getAttribute('d').split('M').length - 1), [2, 2]);
+  });
 });
 
 test('the release command is saved from Settings', async () => {
