@@ -186,6 +186,10 @@ storeTest('a secret the app was given since is not shown and cannot be asked for
   expect(r.traces.map((x) => [x.name, x.route])).toEqual([['GET /k/[REDACTED]', 'GET /k/[REDACTED]'], ['two lines', 'GET /users/:id']]);
   expect(r.routes).toEqual(['GET /users/:id']);
   expect((await list(app, { route: 'GET /k/hunter2-hunter2' })).traces).toEqual([]);
+  // Nor does it answer that sooner than any other route it has no request of.
+  const asked: string[][] = [];
+  for (const route of ['GET /k/hunter2-hunter2', 'GET /none']) { asked.push([]); await on.through((q) => { asked.at(-1)!.push(q.has('param_ids') ? 'beside' : 'list'); }, async () => { await list(app, { route }); }); }
+  expect(asked).toEqual([['list', 'beside'], ['list', 'beside']]);
   // One that cannot be read: nothing of what the app wrote.
   const broken = await on.app(undefined, { KEY: { secret: { n: 'AAAA', c: 'AAAA' } } });
   await put([request(broken, 1, t)]);

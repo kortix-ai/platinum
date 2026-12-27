@@ -137,7 +137,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
        WHERE ts > now() - make_interval(days => ${days})`),
     ex.execute(sql`
       SELECT org_id, sum(1 + COALESCE((metadata->>'suppressed')::int, 0))::int AS n FROM audit_events
-       WHERE action = 'sandbox.create.pool_exceeded' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
+       WHERE action = 'sandbox.create.pool_exceeded' AND resource_id IS DISTINCT FROM 'gpus' AND created_at > now() - interval '1 hour' AND org_id IS NOT NULL
        GROUP BY org_id`),
   ]);
   const hosts: PlanHost[] = rows(hostRows).map((h) => ({

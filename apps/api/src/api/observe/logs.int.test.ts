@@ -7,7 +7,7 @@ import { haveStore } from '../../telemetry/testStore';
 import type { LogRow } from '../../telemetry/rows';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
-import { ANSWER_MAX, LOOK_MS, asksForSecret, redactLines, type LogLine, type LogSearch } from './logs';
+import { ANSWER_MAX, LOOK_MS, holdsSecret, redactLines, type LogLine, type LogSearch } from './logs';
 
 setDefaultTimeout(60_000);
 const READY = DB_READY && haveStore;
@@ -81,6 +81,21 @@ storeTest('a line that was stored again, later too, is one line, at the time it 
   expect((await search(app, { since: new Date(t + 10 * MIN).toISOString() })).lines).toEqual([]);
 });
 
+storeTest('a line read again within a day is one line, whatever the page it is on; after that it is one more', async () => {
+  const app = await on.app(), hour = Math.floor(Date.now() / HOUR) * HOUR - 5 * DAY, at = (h: number, ms = 0) => hour + h * HOUR + ms;
+  // Of a line in this hour, a copy from the start of the hour 24 hours before makes it the same line.
+  await put([row(app, at(0, 5), 0, 'a'), row(app, at(24, 9 * MIN), 0, 'a'), row(app, at(0, 5), 10, 'b'), row(app, at(25), 10, 'b'),
+    // Each of these within a day of the one before: one line, however long that goes on.
+    ...[0, 20, 40, 60].map((h) => row(app, at(h, 7), 20, 'c')),
+    ...Array.from({ length: 30 }, (_, i) => row(app, at(12 + i, 1), 100 + i, 'other'))]);
+  const shown = [['b', at(25)], ['c', at(0, 7)], ['b', at(0, 5)], ['a', at(0, 5)]];
+  for (const limit of [1, 7, 200]) {
+    const { lines } = await all(app, { since: new Date(hour - HOUR).toISOString(), limit });
+    expect([limit, lines.filter((l) => l.text !== 'other').map((l) => [l.text, Date.parse(l.t)])]).toEqual([limit, shown]);
+    expect(new Set(lines.filter((l) => l.text === 'b').map((l) => l.id)).size).toBe(1);
+  }
+});
+
 storeTest('it looks as far back as was asked, and says so; "last hour" does not slide while someone pages', async () => {
   const app = await on.app(), now = Date.now();
   await put([row(app, now - 5 * DAY, 0, 'days ago'), row(app, now - 59 * MIN, 10, 'an hour ago'), row(app, now - MIN, 20, 'now')]);
@@ -150,6 +165,36 @@ storeTest('a secret added since a line was stored is not shown, and cannot be se
     expect([q, r.lines, r.older]).toEqual([q, [], null]);
   }
   expect(texts((await search(app, { q: 'key is' })).lines)).toEqual(['key is [REDACTED] ok']);
+});
+
+storeTest('of a line that is not shown an answer tells nothing: every page is as if it had not been stored', async () => {
+  const env = { KEY: { secret: encrypt('hunter-found-it-SEKRET') } }, app = await on.app(undefined, env), without = await on.app(undefined, env);
+  const until = Date.now() - MIN, t = until - 5 * MIN, long = 'x'.repeat(16_000);
+  const some = (of: string) => [
+    ...Array.from({ length: 45 }, (_, i) => row(of, t + i * 1_000, i, `${i} is found ${i < 40 ? long : ''}`)),
+    row(of, t - 2 * HOUR, 90, 'is found too'), row(of, t - 2 * HOUR, 91, 'something else'),
+  ];
+  // Around them, at the same moments, more than one question returns, and more text than one answer holds.
+  const hidden = Array.from({ length: 700 }, (_, i) => row(app, t + (i % 90) * 500, 1000 + i, `${i < 60 ? long : ''} with hunter-found-it-SEKRET`));
+  await put([...some(app), ...some(without), ...hidden, row(app, t - 3 * HOUR, 5000, 'hunter-found-it-SEKRET')]);
+  const range = { since: new Date(until - DAY).toISOString(), until: new Date(until).toISOString() };
+  const pages = async (of: string, params: Record<string, string | number>) => {
+    const all = [];
+    for (let p = params; ;) { const r = await search(of, p); all.push({ ...r, lines: r.lines.map((l) => [l.id, l.text.length]) }); if (!r.older) return all; p = { ...params, cursor: r.older }; delete (p as any).since; delete (p as any).until; }
+  };
+  for (const p of [{ q: 'found', limit: 1000 }, { q: 'found', limit: 45 }, { q: 'found', limit: 7 }, { q: 'found', limit: 45, level: 'info' }, { q: 'found-it', limit: 1 }, { q: 'found-it-S' }, { q: 'too', limit: 1 }] as Record<string, string | number>[]) {
+    const as = await pages(without, { ...range, ...p });
+    expect([p, await pages(app, { ...range, ...p })]).toEqual([p, as]);
+    if (p.q === 'found') expect(as.flatMap((r) => r.lines)).toHaveLength(46);
+  }
+});
+
+storeTest('a line is not found by the words that stand for what was taken out of it', async () => {
+  const app = await on.app(undefined, { KEY: { secret: encrypt('impact-of-secrets') } }), unread = await on.app(undefined, { KEY: { secret: 'no key opens this' } });
+  await put([row(app, Date.now() - MIN, 0, 'key impact-of-secrets'), row(app, Date.now() - MIN, 1, 'was [REDACTED] before'), row(unread, Date.now() - MIN, 2, 'the credential of this app')]);
+  expect(texts((await search(app, { q: 'act' })).lines)).toEqual(['was [REDACTED] before']);
+  expect((await search(unread)).lines).toHaveLength(1);
+  expect((await search(unread, { q: 'credential' })).lines).toEqual([]);
 });
 
 storeTest('an answer stays under 512 KiB, and the next page goes on from there', async () => {
@@ -227,7 +272,7 @@ storeTest('too much for one question is asked for in smaller ones', async () => 
 storeTest('over its day, it says since when and how much was left out of the time asked for, each count once', async () => {
   const app = await on.app(), today = Math.floor(Date.now() / DAY) * DAY, minute = Math.floor((Date.now() - 2 * MIN) / MIN) * MIN;
   const usage = { org_id: on.orgs[0], app_id: app, minute: new Date(minute).toISOString(), signal: 'logs' as const, writer: 'w', flush: 1 };
-  const rows = [{ ...usage, reason: 'app_day', rows: 0, bytes: 1000, row: 0 }, { ...usage, reason: 'stored', rows: 5, bytes: 9, row: 1 }, { ...usage, reason: 'org_day', rows: 0, bytes: 50, row: 2 }];
+  const rows = [{ ...usage, app_id: await on.app(), reason: 'app_day', rows: 0, bytes: 9999, row: 3 }, { ...usage, reason: 'app_day', rows: 0, bytes: 1000, row: 0 }, { ...usage, reason: 'stored', rows: 5, bytes: 9, row: 1 }, { ...usage, reason: 'org_day', rows: 0, bytes: 50, row: 2 }];
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
   const iso = (t: number) => new Date(t).toISOString(), ends = Math.floor(minute / DAY) * DAY + DAY;
@@ -295,7 +340,7 @@ test('lines are cleaned in one pass, and stay as many as they were', () => {
   const key = '-----BEGIN KEY-----\nabcdefghijkl\n}\n-----END KEY-----';
   expect(redactLines(['a abcdefghijkl b', '}', '', '-----BEGIN KEY-----'], [key])).toEqual(['a [REDACTED] b', '}', '', '[REDACTED]']);
   expect(redactLines(['x ab y', 'cab'], ['ab'])).toEqual(['x [REDACTED] y', 'cab']);
-  expect(asksForSecret('order 12', ['tok-123456'])).toBe(false);
-  expect(asksForSecret('is tok-123456 it', ['tok-123456\n'])).toBe(true);
-  expect(asksForSecret('tok-12', ['tok-123456'])).toBe(false);
+  expect(holdsSecret('order 12', ['tok-123456'])).toBe(false);
+  expect(holdsSecret('is tok-123456 it', ['tok-123456\n'])).toBe(true);
+  expect(holdsSecret('tok-12', ['tok-123456'])).toBe(false);
 });

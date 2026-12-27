@@ -22,13 +22,14 @@
 // The supply is this region's (sandboxes, hosts and the pool count are regional,
 // db/ownership.ts), read from the hosts table and cached for 30 s.
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, type PoolLimits } from './config';
+import { GPU_BOOT_OPS } from './gpu';
 import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
 
 export type Supply = { cpu: number; ramMb: number; diskGb: number; maxHost: { cpu: number; ramMb: number; diskGb: number }; hosts: number };
-export type PoolResource = 'cpu' | 'ram_mb' | 'disk_gb';
+export type PoolResource = 'cpu' | 'ram_mb' | 'disk_gb' | 'gpus';
 export type PoolRefusal = { resource: PoolResource; used: number; adding: number; cap: number; configured: number; share_ceiling: number | null };
 type Exec = { execute: (q: any) => Promise<any> };
 
@@ -170,9 +171,78 @@ export function poolViolationForUsage(pool: ReturnType<typeof effectiveOrgPool>,
     ?? check('disk_gb', used.diskGb, addDiskGb, pool.maxTotalDiskGb, pool.configured.maxTotalDiskGb, pool.ceiling.diskGb);
 }
 
+// THE ORG'S GPU LIMIT (maxTotalGpus), beside the pool above and never part of its
+// statements: a sandbox without GPUs asks nothing here. It is a hard cap, so
+// whatever makes a sandbox hold GPUs takes the org's GPU lock, counts, and writes
+// the row's live state in ONE transaction. Of two requests for the last GPU, the
+// second waits for the first's commit and then counts it.
+
+/** Take the org's GPU lock until this transaction ends. Before any row lock, so two paths never wait on each other. */
+export async function lockOrgGpus(tx: Exec, orgId: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`sbx-gpus:${orgId}`}))`);
+}
+
+/**
+ * The GPUs the org's sandboxes hold here, minus `excludeId`: the pool's states, and a
+ * failed-start or stopped sandbox whose boot its host has not answered yet. That host may
+ * still report it running (hosts.ts, disprovedVerdict) and the report is taken as it is,
+ * so its GPUs are not free until the boot command ends.
+ */
+export async function orgGpusHeld(ex: Exec, orgId: string, excludeId?: string): Promise<number> {
+  const rows = await ex.execute(sql`
+    SELECT COALESCE(SUM(s.gpus), 0)::int AS gpus FROM sandboxes s
+     WHERE s.org_id = ${orgId} AND s.gpus > 0 AND s.deleted_at IS NULL
+       AND s.id <> COALESCE(${excludeId ?? null}, '__none__')
+       AND (s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+         OR (s.state IN ('failed-start', 'stopped') AND EXISTS (
+               SELECT 1 FROM host_commands c
+                WHERE c.sandbox_id = s.id AND c.host_id = s.host_id AND c.finished_at IS NULL
+                  AND c.op IN (${sql.join(GPU_BOOT_OPS.map((op) => sql`${op}`), sql`, `)}))))`);
+  return Number((Array.isArray(rows) ? rows : rows?.rows ?? [])[0]?.gpus ?? 0);
+}
+
+/** Would `add` more GPUs push the org past its limit? `excludeId` is the sandbox that asks: it counts once. */
+export async function orgGpuViolation(ex: Exec, orgId: string, add: number, excludeId?: string): Promise<PoolRefusal | null> {
+  if (!(add > 0)) return null;
+  const cap = orgPoolLimits(orgId).maxTotalGpus;
+  const used = await orgGpusHeld(ex, orgId, excludeId);
+  return used + add > cap ? { resource: 'gpus', used, adding: add, cap, configured: cap, share_ceiling: null } : null;
+}
+
+/** Thrown to roll back a transaction whose locked count found the org's pool or GPU limit full. */
+export class PoolRefusedError extends Error {
+  constructor(readonly refusal: PoolRefusal) { super('org resource pool exhausted'); }
+}
+
+/**
+ * Run `claim`, the UPDATE that makes a sandbox live again (its rows are the answer),
+ * within the org's GPU limit. Refused, the claim is rolled back: the sandbox stays as
+ * it was. A claim that took no row is not judged: another request holds the sandbox.
+ */
+export async function claimWithinGpuLimit(
+  sbx: { id: string; orgId: string; gpus: number }, claim: SQL,
+): Promise<{ claimed: any[]; refusal: PoolRefusal | null }> {
+  try {
+    const claimed = await db.transaction(async (tx) => {
+      await lockOrgGpus(tx, sbx.orgId);
+      const rows = await tx.execute(claim) as unknown as any[];
+      const over = rows.length ? await orgGpuViolation(tx, sbx.orgId, sbx.gpus, sbx.id) : null;
+      if (over) throw new PoolRefusedError(over);
+      return rows;
+    });
+    return { claimed, refusal: null };
+  } catch (e) {
+    if (e instanceof PoolRefusedError) return { claimed: [], refusal: e.refusal };
+    throw e;
+  }
+}
+
+/** A pool resource's unit, as the refusals say it. */
+export const poolUnit = (r: PoolResource) => ({ cpu: 'vCPU', ram_mb: 'MB RAM', disk_gb: 'GB disk', gpus: 'GPU(s)' })[r];
+
 /** The 429 body every allocating path answers when the org pool is full. */
 export function poolExceededBody(r: PoolRefusal) {
-  const unit = r.resource === 'cpu' ? 'vCPU' : r.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
+  const unit = poolUnit(r.resource);
   const why = r.share_ceiling !== null && r.cap === r.share_ceiling && r.cap < r.configured
     ? ` (capped at ${r.cap} ${unit}: this org's share of the region, limits.org_max_fleet_share_pct)`
     : '';
