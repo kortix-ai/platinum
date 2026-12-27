@@ -14,7 +14,8 @@
 #      own PID and fd 3 as a listening unix socket; nothing was lost;
 #   3. a second client is answered by the same daemon (no second start);
 #   4. a stale socket file from an earlier boot is replaced, not refused;
-#   5. usage errors exit 2 and never leave a socket behind;
+#   5. usage errors (a socket path past 107 bytes among them) exit 2 and leave
+#      no socket behind; a daemon that cannot be executed exits 1;
 #   6. the recipe (spec.py): the on-demand template copies this exact script,
 #      loads br_netfilter at boot (as dockerd at boot does: a Docker preflight
 #      reads the modules before its first docker command), runs dockerd -H fd://
@@ -86,7 +87,8 @@ perl -MSocket -e 'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die; bind($s, pack_s
 rm -f "$WORK/started"
 perl "$ACT" --socket "$SOCK2" -- perl "$WORK/daemon.pl" "$WORK/started" 2>"$WORK/act2.log" &
 act2=$!; pids="$pids $act2"
-sleep 0.5
+# The path already holds a socket, so wait for the activator's own line, not for -S.
+wait_for 'grep -q "listening on $SOCK2" "$WORK/act2.log"' || bad "the activator never listened over a stale socket: $(cat "$WORK/act2.log")"
 got=$(timeout 10 bash -c "$(declare -f client); client '$SOCK2'")
 case "$got" in "pid=$act2 "*) pass "a stale socket from an earlier boot is replaced";; *) bad "stale socket: client got '$got' ($(cat "$WORK/act2.log"))";; esac
 kill "$act2" 2>/dev/null; wait "$act2" 2>/dev/null
@@ -98,6 +100,14 @@ perl "$ACT" -- true 2>/dev/null; rc=$?
 [ $rc = 2 ] && pass "no --socket: exit 2" || bad "no --socket: exit $rc"
 perl "$ACT" --socket "$WORK/u2.sock" --mode 99x -- true 2>/dev/null; rc=$?
 [ $rc = 2 ] && [ ! -e "$WORK/u2.sock" ] && pass "bad --mode: exit 2, no socket" || bad "bad --mode: exit $rc"
+long="$WORK/$(printf 'x%.0s' $(seq 1 110))"
+perl "$ACT" --socket "$long" -- true 2>/dev/null; rc=$?
+[ $rc = 2 ] && [ -z "$(ls -A "$WORK" | grep -E '^x{100}|\.pt-od\.')" ] && pass "a socket path past 107 bytes: exit 2, nothing left" || bad "long path: exit $rc, left $(ls -A "$WORK")"
+perl "$ACT" --socket "$WORK/x.sock" -- /nonexistent/daemon 2>/dev/null & xp=$!
+wait_for '[ -S "$WORK/x.sock" ]'
+timeout 5 bash -c "$(declare -f client); client '$WORK/x.sock'" >/dev/null 2>&1
+wait "$xp"; rc=$?
+[ $rc = 1 ] && pass "a daemon that cannot be executed: exit 1, not the usage error's 2" || bad "exec failure exit $rc"
 
 # --- 6. the recipe ------------------------------------------------------------------
 SPEC=templates/docker-on-demand/spec.py
@@ -114,7 +124,7 @@ if len(copy) != 1 or copy[0]["dst"] != "/usr/local/bin/pt-on-demand" or copy[0][
     bad.append(f"copy step {copy}")
 elif base64.b64decode(copy[0]["content_b64"]) != open(act, "rb").read():
     bad.append("the copied activator is not this script")
-if not od["entrypoint"].startswith("modprobe br_netfilter 2>/dev/null; exec /usr/local/bin/pt-on-demand --socket /var/run/docker.sock --group docker -- dockerd -H fd://"):
+if not od["entrypoint"].startswith("modprobe br_netfilter 2>/dev/null; rm -f /var/run/docker.pid /var/run/docker/containerd/containerd.pid; exec /usr/local/bin/pt-on-demand --socket /var/run/docker.sock --group docker -- dockerd -H fd://"):
     bad.append(f"entrypoint {od['entrypoint']!r}")
 if od["capture_condition"]["cmd"] != "test -S /var/run/docker.sock" or "docker" in od["capture_condition"]["cmd"].replace("docker.sock", ""):
     bad.append(f"on-demand capture condition {od['capture_condition']}")

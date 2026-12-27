@@ -45,22 +45,24 @@ usage('no daemon command after --') unless @ARGV;
 $mode = '0660' unless defined $mode;
 usage("--mode $mode is not octal") unless $mode =~ /^0?[0-7]{3,4}$/;
 
+# Bound, set up and listening under a temporary name in the same directory, then renamed onto the path:
+# a client (or a capture condition's `test -S`) never sees the socket before it accepts connections with
+# its mode. sun_path holds 107 bytes; a longer name would be cut short by bind, so it is refused here.
+my $tmp = dirname($path) . "/.pt-od.$$";
+usage("--socket $path is longer than a unix socket path can be") if length($path) > 107 || length($tmp) > 107;
 make_path(dirname($path));
-# Bound, set up and listening under a temporary name, then renamed onto the path: a client (or a
-# capture condition's `test -S`) never sees the socket before it accepts connections with its mode.
-my $tmp = "$path.pt-on-demand.$$";
 unlink $tmp;
-socket(my $sock, PF_UNIX, SOCK_STREAM, 0) or die "pt-on-demand: socket: $!\n";
-bind($sock, pack_sockaddr_un($tmp)) or die "pt-on-demand: bind $tmp: $!\n";
-chmod oct($mode), $tmp or die "pt-on-demand: chmod $tmp: $!\n";
+socket(my $sock, PF_UNIX, SOCK_STREAM, 0) or fail("socket: $!");
+bind($sock, pack_sockaddr_un($tmp)) or fail("bind $tmp: $!");
+chmod(oct($mode), $tmp) or fail("chmod $tmp: $!", $tmp);
 if (defined $group) {
     # docker.socket's SocketGroup=docker. A group the image does not have leaves the owner's, as dockerd does.
     my $gid = getgrnam($group);
-    chown -1, $gid, $tmp or die "pt-on-demand: chgrp $tmp: $!\n" if defined $gid;
+    (chown -1, $gid, $tmp) or fail("chgrp $tmp: $!", $tmp) if defined $gid;
 }
-listen($sock, SOMAXCONN) or die "pt-on-demand: listen $tmp: $!\n";
+listen($sock, SOMAXCONN) or fail("listen $tmp: $!", $tmp);
 # A stale socket from an earlier boot is replaced, as systemd's RemoveOnStop leaves none.
-rename $tmp, $path or die "pt-on-demand: rename onto $path: $!\n";
+rename($tmp, $path) or fail("rename onto $path: $!", $tmp);
 print STDERR "pt-on-demand: listening on $path; $ARGV[0] starts on the first client\n";
 
 # Wait for the first client. A listening socket reads ready when a connection
@@ -70,23 +72,32 @@ vec($rin, fileno($sock), 1) = 1;
 while (1) {
     my $n = select(my $rout = $rin, undef, undef, undef);
     last if $n > 0;
-    die "pt-on-demand: select: $!\n" unless $n < 0 && $! == EINTR;
+    fail("select: $!") unless $n < 0 && $! == EINTR;
 }
 
 # The socket as fd 3 (SD_LISTEN_FDS_START), open across the exec.
 my $fd = fileno($sock);
 if ($fd != 3) {
-    defined POSIX::dup2($fd, 3) or die "pt-on-demand: dup2: $!\n";
+    defined POSIX::dup2($fd, 3) or fail("dup2: $!");
     POSIX::close($fd);
 }
-open(my $three, '<&=', 3) or die "pt-on-demand: fd 3: $!\n";
-my $fl = fcntl($three, F_GETFD, 0) or die "pt-on-demand: F_GETFD: $!\n";
-fcntl($three, F_SETFD, $fl & ~FD_CLOEXEC) or die "pt-on-demand: F_SETFD: $!\n";
+open(my $three, '<&=', 3) or fail("fd 3: $!");
+my $fl = fcntl($three, F_GETFD, 0) or fail("F_GETFD: $!");
+fcntl($three, F_SETFD, $fl & ~FD_CLOEXEC) or fail("F_SETFD: $!");
 $ENV{LISTEN_FDS} = 1;
 $ENV{LISTEN_PID} = $$;    # exec keeps the PID: the daemon checks LISTEN_PID == getpid()
 $ENV{LISTEN_FDNAMES} = (split m{/}, $path)[-1];
 print STDERR "pt-on-demand: first client on $path; exec @ARGV\n";
-exec { $ARGV[0] } @ARGV or die "pt-on-demand: exec $ARGV[0]: $!\n";
+exec { $ARGV[0] } @ARGV or fail("exec $ARGV[0]: $!");
+
+# fail MESSAGE [TMP]: exit 1 (die would exit with errno, which can read as the usage error's 2), and take a
+# half-made temporary socket file with it so the next start can bind.
+sub fail {
+    my ($msg, $tmp) = @_;
+    unlink $tmp if defined $tmp;
+    print STDERR "pt-on-demand: $msg\n";
+    exit 1;
+}
 
 sub usage {
     print STDERR "pt-on-demand: $_[0]\nusage: pt-on-demand --socket PATH [--group NAME] [--mode 0660] -- DAEMON [ARGS...]\n";

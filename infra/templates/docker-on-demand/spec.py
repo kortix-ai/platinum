@@ -32,7 +32,10 @@ BOOT_ENTRYPOINT = "dockerd >/var/log/dockerd.log 2>&1"
 # br_netfilter is loaded at boot, as dockerd at boot loads it: a Docker preflight that reads the modules before its
 # first docker command (the os-capabilities bench) warned "br_netfilter not loaded" without it (99.23 instead of 100,
 # prod 2026-12-27). It costs ~0.5 MiB (bridge, stp, llc).
+# The pid files of a dockerd from an earlier boot go first (as docker:dind does): /run is on the disk, and dockerd
+# 20.10 refuses a pid file whose PID is alive, which after a cold restart can be the activator's own PID.
 ON_DEMAND_ENTRYPOINT = ("modprobe br_netfilter 2>/dev/null; "
+                        "rm -f /var/run/docker.pid /var/run/docker/containerd/containerd.pid; "
                         f"exec /usr/local/bin/pt-on-demand --socket {SOCKET} --group docker -- "
                         "dockerd -H fd:// >/var/log/dockerd.log 2>&1")
 BOOT_CONDITION = {"cmd": "docker info >/dev/null 2>&1", "timeoutSec": 300}
@@ -42,7 +45,9 @@ ON_DEMAND_CONDITION = {"cmd": f"test -S {SOCKET}", "timeoutSec": 300}
 # pages go back to the free lists zeroed when dd exits. Nothing outlives dd: a tmpfs file would stay if the
 # filler were killed, and a builder captured with its RAM held by a file hangs every restore of it (prod
 # 2026-12-27, the first node22-us-lean capture). dd is the OOM killer's first choice (oom_score_adj 1000),
-# never invm-agent, and leaves 128 MiB above the kernel's watermarks.
+# never invm-agent, and leaves 128 MiB free, watermarks included (~50 MiB above the high one in a 1 GiB guest).
+# It needs flags.template_zero_holes (on in prod since 2026-12-15) or the org's templateZeroHoles: without the
+# punch, every page it touched is written into the image, ~700 MiB more in a 1 GiB guest instead of ~20 less.
 WARM = ("sync; echo 3 > /proc/sys/vm/drop_caches; "
         "z=$(awk '/^MemFree:/{m=int($2/1024)-128; if (m>2048) m=2048; if (m<0) m=0; print m}' /proc/meminfo); "
         "[ \"$z\" -gt 0 ] && sh -c 'echo 1000 > /proc/self/oom_score_adj; "
