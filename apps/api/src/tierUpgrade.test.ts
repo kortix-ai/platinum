@@ -291,7 +291,7 @@ describe('limitsForTier', () => {
   test('a tier absent from limits.tiers → the all-default bundle (never thrown, never NaN, never omitted)', async () => {
     await seed([]);
     expect(limitsForTier('nonexistent-tier')).toEqual({
-      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320, poolGpus: 2,
       maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
       inflight: 10, templates: 10,
     });
@@ -303,7 +303,7 @@ describe('limitsForTier', () => {
       value: { pro: { maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, inflight: 50, templates: 50 } },
     }]);
     expect(limitsForTier('pro')).toEqual({
-      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 2000,  // poolDiskGb unset on the stored tier → the registry's pro bundle
+      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 2000, poolGpus: 4,  // poolDiskGb unset on the stored tier → the registry's pro bundle
       maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50,
       inflight: 50, templates: 50,
     });
@@ -323,7 +323,7 @@ describe('limitsForTier', () => {
   test('spec/count 0 does NOT survive — unlike pool fields, 0 means "unset" here and falls back to default', async () => {
     await seed([{ key: K.TIERS, value: { odd: { maxCpu: 0, maxRamMb: 0, inflight: 0, templates: 0 } } }]);
     expect(limitsForTier('odd')).toEqual({
-      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320, poolGpus: 2,
       maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
       inflight: 10, templates: 10,
     });
@@ -332,7 +332,7 @@ describe('limitsForTier', () => {
   test('a malformed limits.tiers (wrong type entirely) degrades to the all-default bundle, never throws', async () => {
     await seed([{ key: K.TIERS, value: 'not-an-object' as any }]);
     expect(limitsForTier('anything')).toEqual({
-      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320, poolGpus: 2,
       maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
       inflight: 10, templates: 10,
     });
@@ -370,7 +370,7 @@ describe('getTierStatus: unchanged when the flag is off or the org is not manage
     expect(status.managed).toBe(true);
     expect(status.currentTier).toBe('free');
     expect(status.limits).toEqual({
-      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320, poolGpus: 2,
       maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxRootDiskGb: 50,
       inflight: 10, templates: 10,
     });
