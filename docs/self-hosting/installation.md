@@ -28,14 +28,16 @@ curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compo
 The installer does these steps in order:
 
 1. It installs `git`, `curl`, `jq` and Docker when they are missing. Pass `--yes` to skip the questions.
-2. It checks out the repository in `/opt/platinum`.
+2. It checks out the repository in `/opt/platinum-control-plane`. A control plane that is already in `/opt/platinum`, the default of older installers, stays there and is updated there.
 3. It writes `infra/compose/.env` with `setup.sh`, which generates every secret.
 4. It pulls the images and starts the stack.
 5. It creates the bucket in the bundled object store.
 6. It creates your account and an API key.
 7. It prints the URLs, your password, the API key and a host enrollment command.
 
-The password and the API key are printed once. They are also kept in `/opt/platinum/infra/compose/admin.env`, with mode 600. The URLs and the host command are saved in `/opt/platinum-install-summary.txt`, readable by root only.
+The guides here name `/opt/platinum-control-plane`. When your control plane is in `/opt/platinum`, use that path instead.
+
+The password and the API key are printed once. They are also kept in `/opt/platinum-control-plane/infra/compose/admin.env`, with mode 600. The URLs and the host command are saved in `/opt/platinum-install-summary.txt`, readable by root only.
 
 | Flag | Effect |
 |---|---|
@@ -47,7 +49,7 @@ The password and the API key are printed once. They are also kept in `/opt/plati
 | `--private-ip` | The address sandbox hosts reach this machine on. Default: the private address given in `--domain`, or the address of the default route. |
 | `--no-s3` | Leaves out the bundled object store, when you bring your own. |
 | `--region` | The region the printed host command joins. Default `eu-west`. |
-| `--dir` | Where the repository goes. Default `/opt/platinum`. |
+| `--dir` | Where the repository goes. Default `/opt/platinum-control-plane`, or `/opt/platinum` when the control plane is already there. Do not choose `/opt/platinum` for a new one: a [sandbox host](single-server.md) on the same machine needs it. |
 | `--build` | Builds the images from the checkout. See [Build from source](#build-from-source). |
 | `--yes` | Installs packages without asking. |
 
@@ -158,7 +160,7 @@ curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compo
   | bash -s -- --build --version edge --domain api.example.com --email you@example.com
 ```
 
-`--version` picks the commit to check out and build. The installer remembers `--build`. A later run with no `--version` rebuilds `/opt/platinum` as it is, with local changes. It skips the build when nothing changed.
+`--version` picks the commit to check out and build. The installer remembers `--build`. A later run with no `--version` rebuilds `/opt/platinum-control-plane` as it is, with local changes. It skips the build when nothing changed.
 
 By hand:
 
@@ -176,10 +178,10 @@ A tree that is not a git checkout has no commit to stamp. Pass one with `--sourc
 Stop the stack and keep its data:
 
 ```bash
-cd /opt/platinum/infra/compose
+cd /opt/platinum-control-plane/infra/compose
 docker compose down
 ```
 
 > **Danger:** `docker compose down -v` also deletes the database, the bundled object store and the pinned host certificates. It cannot be undone. Take a [backup](backups.md) first.
 
-Then delete `/opt/platinum` and `/opt/platinum-install-summary.txt`. Sandbox hosts enrolled to this control plane stop working. [Remove them](sandbox-hosts.md#remove-a-host) first.
+Then delete `/opt/platinum-control-plane` and `/opt/platinum-install-summary.txt`. Leave `/opt/platinum` when a sandbox host runs on this machine: its files are there. Sandbox hosts enrolled to this control plane stop working. [Remove them](sandbox-hosts.md#remove-a-host) first.

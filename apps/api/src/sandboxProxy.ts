@@ -70,6 +70,8 @@ import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRout
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
+import { Visit } from './telemetry/requests';
+import { telemetryOn } from './telemetry/store';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -251,7 +253,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // a corpse would make a live app on the same slug refuse to route, taking
   // down the one tenant who did nothing wrong. Refusing on a genuine two-live-
   // claimant tie is the security property; refusing because of a dead row is
-  // just an outage.
+  // just an outage. Where nobody serves, an app that should has a row too, with
+  // no VM in it, and its address says 503.
+  const serving = rows.filter((r: any) => r.sbx_id || r.site_id);
+  if (serving.length) rows = serving;
   if (rows.some((r: any) => r.app_id !== rows[0].app_id)) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by more than one app; routing nowhere until it is resolved`);
     cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
@@ -273,7 +278,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
  * appRouteOf leaves that out: probeAppVm's health check is not a visitor.
  */
 const appVisitOf = (r: any) => ({
-  ...appRouteOf(r, Number(r.app_port)), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
+  ...appRouteOf(r, Number(r.app_port)), release: Number(r.release ?? 0), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
   ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.org_id, spa: r.spa === true } } : {}),
 });
 
@@ -289,7 +294,7 @@ function overVms(all: (RouteRow & { well: boolean })[]): RouteRow | null {
 // has not stopped it; /resume asks the app again (apps/sleep.ts), and its credit.
 function appRouteOf(r: any, port: number): RouteRow {
   return {
-    sbxId: r.sbx_id,
+    sbxId: r.sbx_id ?? '',
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
@@ -441,8 +446,8 @@ const lookupAppTarget = (t: AppTarget, missKey?: string, not?: string): Promise<
 export type AppProbe =
   /** The app answered with this HTTP status. */
   | { kind: 'answered'; status: number }
-  /** The host edge reached the VM and nothing there answered on the port. */
-  | { kind: 'no_answer'; detail: string }
+  /** Nothing in the VM answered on the port. The edge cannot tell a refusal from a VM out of reach. `asked: false`: it had no VM to ask. */
+  | { kind: 'no_answer'; detail: string; asked?: false }
   /** This control plane could not reach the VM's host: says nothing about the app. */
   | { kind: 'unreachable'; detail: string };
 
@@ -460,21 +465,31 @@ export async function probeAppVm(sbxId: string, o: { port: number; path: string;
            s.deleted_at, h.metadata->'edgeTls' AS edge_tls
       FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}` as any[];
   const route = rows[0] ? { ...appRouteOf(rows[0], o.port), publicHost: o.host } : null;
-  if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists' };
+  if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists', asked: false };
   if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
   const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
   const r = await askEdge(route, o.host, path, o.timeoutMs ?? 8000);
+  if (r.kind === 'refused') {
+    if (r.detail.startsWith('upstream-') && r.detail !== 'upstream-not-guest') return { kind: 'no_answer', detail: r.detail };
+    return NO_VM.includes(r.detail) ? { kind: 'no_answer', detail: r.detail, asked: false } : { kind: 'unreachable', detail: r.detail };
+  }
   if (r.kind !== 'timeout') return r;
   // Nothing came back in time: a hung app, or a hung edge? A port it does not
   // expose is refused by the edge itself, without dialling the guest.
   const edge = await askEdge({ ...route, exposedPorts: [], exposures: {} }, o.host, '/', 3000);
-  return edge.kind === 'no_answer'
+  return edge.kind === 'refused'
     ? { kind: 'no_answer', detail: `no response within ${Math.round((o.timeoutMs ?? 8000) / 1000)} s` }
     : { kind: 'unreachable', detail: 'the VM\'s host did not answer' };
 }
 
-/** One GET through `route`'s host edge, told apart by who answered it. */
-async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'timeout' }> {
+/**
+ * What the edge says when it finds no VM that runs. Any verdict but these, and an `upstream-` one (it dialled the guest
+ * and got nothing it could use), is about the edge itself: too busy, a route it could not check.
+ */
+const NO_VM = ['not-running', 'auto-resume-disabled', 'no-such-sandbox', 'sandbox-not-running'];
+
+/** One GET through `route`'s host edge, told apart by who answered it. `refused`: the edge itself, with its verdict. */
+async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'refused'; detail: string } | { kind: 'timeout' }> {
   const leg = edgeLeg(route, EDGE_PORT);
   if (leg.scheme === 'refused') return { kind: 'unreachable', detail: leg.reason };
   const headers: Record<string, string> = {
@@ -501,7 +516,7 @@ async function askEdge(route: RouteRow, publicHost: string, path: string, timeou
     void res.body?.cancel().catch(() => {});
     if (guestAnswered) return { kind: 'answered', status: res.status };
     const verdict = res.headers.get(EDGE_VERDICT_HEADER);
-    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'no_answer', detail: verdict };
+    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'refused', detail: verdict };
     if (signal.aborted && timing.connectedAt !== undefined) return { kind: 'timeout' };
     return { kind: 'unreachable', detail: verdict ?? `the host answered ${res.status}` };
   } catch (e: any) {
@@ -523,6 +538,7 @@ export function matchProxyHost(hostHeader: string): boolean {
 // and a slightly stale answer just means one extra round-trip on the next
 // req when the cache flushes.
 type RouteRow = {
+  /** App routes: '' for a static site, and for an app that has no VM now. */
   sbxId: string; publicIp: string | null; state: string | null;
   internalIp: string | null; orgId: string; userId: string | null;
   internalOrg: boolean;
@@ -539,6 +555,8 @@ type RouteRow = {
   appAccess?: AppAccess;
   /** App routes: the VMs one of which each request goes to, when there is more than one (lookupAppRoute). */
   vms?: RouteRow[];
+  /** App routes: the number of the release that answers. */
+  release?: number;
   /** App routes: how many VMs this one was picked from; absent for the only one. */
   among?: number;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
@@ -948,10 +966,10 @@ function notFound(reason: string, status = 404, message = 'This sandbox URL is n
 }
 
 /**
- * A host's edge says that the VM of an app is not there: it stopped or went and this visit did not wake it, or nothing
- * in it answers on the app's port. The monitor looks for that every few seconds and brings it back (apps/monitor.ts),
- * or its owner has to act, for one who is out of credit. Either way the address is right and the app is down: no 404,
- * which clients and search engines would take for the last word.
+ * The VM of an app is not there. Its route has none, or its host's edge says so: it stopped or went and this visit did
+ * not wake it, or nothing in it answers on the app's port. The monitor looks for that every few seconds and brings it
+ * back (apps/monitor.ts), or its owner has to act, for one who is out of credit. Either way the address is right and the
+ * app is down: no 404, which clients and search engines would take for the last word.
  */
 const APP_VM_GONE: ReadonlySet<string> = new Set(['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']);
 function appVmGone(verdict: string): Response {
@@ -1042,6 +1060,8 @@ export type SandboxProxyWSData = {
    * header does.
    */
   plumbing?: boolean;
+  /** App hosts, when there is a store for it: this connection, as a visit (telemetry/requests.ts). */
+  visit?: Visit;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -1173,10 +1193,17 @@ export async function signedPreviewGrant(req: Request): Promise<{ sbxId: string;
 
 /** `early`: this request's revocation read, started before its route was read (previewRevocation.ts
  *  startRevocationRead); judged at its usual place, after the route. */
-export async function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<
-  | { kind: 'response'; response: Response }
-  | { kind: 'upgrade'; data: SandboxProxyWSData }
-> {
+export function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<UpgradeVerdict> {
+  if (!telemetryOn()) return resolveUpgrade(req, early);
+  const visit = new Visit(true);
+  return resolveUpgrade(req, early, visit).then((r) => {
+    if (r.kind === 'response') visit.answered(r.response.status);
+    else if (visit.to?.appAccess) r.data.visit = visit;
+    return r;
+  });
+}
+type UpgradeVerdict = { kind: 'response'; response: Response } | { kind: 'upgrade'; data: SandboxProxyWSData };
+async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Visit): Promise<UpgradeVerdict> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   // App-slug host (<slug>.apps.<domain>) or a custom domain resolves to the
@@ -1197,9 +1224,11 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   // An app's own gate, before anything counts this as activity or reaches its host.
   const access = await checkAppAccess(req, route.appAccess, url);
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : route;
   if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
   if (route.staticSite) return { kind: 'response', response: notFound('static-site-no-websocket', 400, 'This app serves static files only.') };
+  if (!route.sbxId)    return { kind: 'response', response: appVmGone('no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId, early);
@@ -1301,6 +1330,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     release = acquireProxyWebSocket(route.sbxId, previewClientKey(req.headers));
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
+    if (visit) visit.to = undefined;
     const r = notFound('proxy-websockets-overloaded', 503);
     r.headers.set('retry-after', String(e.retryAfterS));
     return { kind: 'response', response: r };
@@ -1675,15 +1705,18 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     // The client's next try goes to another VM of the app. (A 502 here is also how the edge tells of an app that refused
     // the socket, so it stays one, and says nothing of the VM.)
     if (data.appId !== undefined && (status === undefined || status === 404 || status === 503)) shun(data.sbxId);
-    if (data.appId !== undefined && status === 404) return { ok: false, response: appVmGone('edge-refused-upgrade') };
-    return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
+    const response = data.appId !== undefined && status === 404 ? appVmGone('edge-refused-upgrade')
+      : notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502);
+    data.visit?.answered(signal?.aborted ? 499 : response.status);
+    return { ok: false, response };
   }
 }
 
-/** The browser's upgrade failed after the edge leg was prepared: close it, count nothing. */
-export function abandonSandboxProxyUpstream(data: SandboxProxyWSData): void {
+/** The browser's upgrade failed after the edge leg was prepared, and is answered 500 (server.ts): close it, meter nothing. */
+export function abandonSandboxProxyUpstream(data: SandboxProxyWSData, signal?: AbortSignal): void {
   data.meterFinish?.(false);
   data.meterFinish = undefined;
+  data.visit?.answered(signal?.aborted ? 499 : 500);
   try { data.prepared?.close(1011, 'client upgrade failed'); } catch {}
   data.prepared = undefined;
 }
@@ -1707,7 +1740,8 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     data.meterFinish?.(true);
     data.meterFinish = undefined;
-    data.prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
+    data.visit?.opened();
+    data.prepared.attach(clientOf(ws) as any);
     return;
   }
   // Reserve before the edge is dialled. A refused reservation is an explicit
@@ -1738,8 +1772,9 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   }
   prepareGuestWebSocket(target, edgeLegLimits(), edgeLegOpts(data)).then((prepared) => {
     if (data.clientClosed) {
-      // The client left while the edge was accepting: never counted.
+      // The client left while the edge was accepting: never metered.
       finish(false);
+      data.visit?.answered(499);
       prepared.close(data.clientClosed.code, data.clientClosed.reason);
       return;
     }
@@ -1747,7 +1782,8 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     finish(true);
     data.prepared = prepared;
-    prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
+    data.visit?.opened();
+    prepared.attach(clientOf(ws) as any);
     for (const msg of data.pendingFromClient) {
       try { data.upstream?.send(msg as any); } catch {}
     }
@@ -1755,12 +1791,30 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     data.pendingBytes = 0;
   }, (e: any) => {
     finish(false);
+    data.visit?.answered(data.clientClosed ? 499 : 502);
     noteWsLegFailure(data, e);
     data.pendingFromClient = [];
     data.pendingBytes = 0;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade: ${e?.message ?? e}`);
     if (!data.clientClosed) try { ws.close(1011, 'upstream error'); } catch {}
   });
+}
+
+/** What the edge leg delivers the guest's messages to: the browser's socket, by way of whoever reads or counts them. */
+function clientOf(ws: ProxySocket): unknown {
+  const to = (ws.data.wrapClient?.(ws) ?? ws) as Pick<ProxySocket, 'send' | 'close'>, { visit } = ws.data;
+  if (!visit) return to;
+  return {
+    data: ws.data,
+    send(m: string | Uint8Array) {
+      const sent = to.send(m);
+      if (sent !== 0) { visit.messages++; visit.bytesOut += wsMessageBytes(m); } // 0: dropped; -1: it waits, and goes
+      return sent;
+    },
+    close: (code?: number, reason?: string) => to.close(code, reason),
+    // A guest held back for a slow browser is let go on by this (guestWebSocket.ts drain).
+    getBufferedAmount: () => ws.getBufferedAmount(),
+  };
 }
 
 /** The browser drained its send buffer: resume reading the edge leg (Bun.serve websocket.drain). */
@@ -1811,6 +1865,8 @@ export function forwardSandboxProxyMessage(
   msg: string | Buffer | ArrayBuffer | Uint8Array,
 ): void {
   if (!ws.data.plumbing) touchActivity(ws.data.sbxId);
+  const { visit } = ws.data;
+  if (visit) { visit.messages++; visit.bytesIn += wsMessageBytes(msg); }
   const upstream = ws.data.upstream;
   if (upstream && upstream.readyState === WebSocket.OPEN) {
     if (upstream.bufferedAmount > SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES) {
@@ -1847,6 +1903,7 @@ export function forwardSandboxProxyMessage(
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
   untrackProxySocket(ws);
+  ws.data.visit?.sent();
   ws.data.pendingFromClient = [];
   ws.data.pendingBytes = 0;
   ws.data.clientClosed ??= { code, reason };
@@ -1922,8 +1979,18 @@ const repeatable = (req: Request) => (req.method === 'GET' || req.method === 'HE
 /** The VM of an app that did not answer a request, and what the request is answered when there is no other to send it to. */
 type Tried = { sbxId: string; appId: string; orgId: string; answer: () => Response; dropAuthorization: boolean };
 
-/** `tried`: this request goes to another VM of the same app. Once. */
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, tried?: Tried): Promise<Response> {
+/** A request to a sandbox's preview or to an app. A visit to an app is counted (telemetry/requests.ts), when there is a store for it. */
+export function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
+  if (!telemetryOn()) return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout);
+  const visit = new Visit();
+  return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit).then(
+    (res) => { visit.answered(res.status); return res; },
+    (e) => { visit.answered(500); throw e; },
+  );
+}
+
+/** `tried`: this request goes to another VM of the same app. Once, and it is still the same `visit`. */
+async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, tried?: Tried): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -1950,13 +2017,21 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);
+  // Whom the app's gate turns away, or its owner by stopping it, did not visit it.
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : route;
   if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (route.staticSite) {
     const { appId, mode } = route.appAccess!, { orgId } = route.staticSite;
     return serveStaticSite(req, route.staticSite, mode === 'public', { signal, suspendIdle: suspendIdleTimeout, admit: () => acquireStaticStream(appId, orgId) })
-      .catch((e) => (e instanceof ProxyAdmissionRefused ? overloaded(e) : routeUnavailable(e)));
+      .then((res) => { visit?.site(res.status, req.method === 'HEAD' ? null : res.headers.get('content-length')); return res; })
+      .catch((e) => {
+        if (!(e instanceof ProxyAdmissionRefused)) return routeUnavailable(e);
+        if (visit) visit.to = undefined;
+        return overloaded(e);
+      });
   }
+  if (!route.sbxId)       return appVmGone('no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
@@ -2098,6 +2173,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
     void reqBodyStream?.cancel(e).catch(() => {});
+    if (visit) visit.to = undefined;
     return overloaded(e);
   }
 
@@ -2107,6 +2183,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e: any) {
     releaseTransfer();
     void req.body?.cancel(e).catch(() => {});
+    if (visit) visit.to = undefined;
     return new Response('Sandbox request meter is temporarily overloaded.', {
       status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
     });
@@ -2120,6 +2197,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
   // re-arms it through `idle`.
   holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
+  visit?.sending();
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
@@ -2128,13 +2206,14 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       onServed: () => reservation.served(),
       // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
       // sandboxes table; fire-and-forget, never blocks the proxy hot path.
-      onActivity: () => touchActivity(sbxId),
+      onActivity: () => { touchActivity(sbxId); if (visit) visit.byApp = true; },
+      moved: visit,
       requestMethod: req.method,
       reqBytes: reqHead,
       reqBodyBytes: null,
       reqBodyStream,
       requestBodyLength,
-      onTransferSettled: releaseTransfer,
+      onTransferSettled: visit ? () => { releaseTransfer(); visit.sent(); } : releaseTransfer,
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
@@ -2153,7 +2232,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       if (gone && tried === undefined && repeatable(req)) {
         void res.body?.cancel().catch(() => {});
         reservation.release();
-        return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
+        return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
       }
     }
     if (gone) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
@@ -2163,11 +2242,12 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, 'failed');
     releaseTransfer();
+    visit?.sent(); // it may have failed before anything was there to say so
     if (e instanceof NotConnected && appId !== undefined) {
       // Nothing was sent, and the body was not read.
       shun(sbxId);
       reservation.release();
-      return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
+      return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
     }
     throw e;
   } finally {
@@ -2252,6 +2332,8 @@ export function forwardOverTcp(opts: {
    * errors or is cancelled.
    */
   onTransferSettled?: () => void;
+  /** Body bytes are added to these as they pass. */
+  moved?: { bytesIn: number; bytesOut: number };
   requestMethod?: string;
   hostname: string;
   port: number;
@@ -2438,6 +2520,7 @@ export function forwardOverTcp(opts: {
           }
           const chunk = read.value;
           requestBodySeen += chunk.byteLength;
+          if (opts.moved) opts.moved.bytesIn += chunk.byteLength;
           if (opts.requestBodyLength != null && requestBodySeen > opts.requestBodyLength) {
             return fail('request-content-length-mismatch', 400);
           }
@@ -2471,6 +2554,7 @@ export function forwardOverTcp(opts: {
     // socket read can overshoot the high-water mark; nothing more.
     const emit = (data: Uint8Array) => {
       if (body !== 'open' || data.length === 0) return;
+      if (opts.moved) opts.moved.bytesOut += data.length;
       for (let off = 0; off < data.length; off += PROXY_RESPONSE_MAX_CHUNK_BYTES) {
         controller!.enqueue(data.slice(off, Math.min(data.length, off + PROXY_RESPONSE_MAX_CHUNK_BYTES)));
       }

@@ -325,6 +325,11 @@ type Mount struct {
 	// the reopen loading it. Nothing of this Mount writes there any more
 	// (saveStateLocked, persistBase, mergeDown).
 	superseded atomic.Bool
+	// replaying: create has not finished laying the lost generation's
+	// flushes over the base. state.json is not written until it has, so a
+	// retried open or a restarted daemon finds no mount to load and the
+	// replay runs again from the start.
+	replaying atomic.Bool
 	// reopenSeq counts the Opens that took this Mount over (under d.mu),
 	// so a parked reopen knows whether another took it since (parkReopen).
 	reopenSeq int
@@ -729,6 +734,9 @@ func (m *Mount) saveStateLocked() error {
 	}
 	// Published before the write, which is what may stall under the lock.
 	m.viewLocked()
+	if m.replaying.Load() {
+		return nil
+	}
 	return writeFileDurable(filepath.Join(m.dir, "state.json"), b)
 }
 
