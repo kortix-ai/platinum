@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-slow-requests-chart",
   "pr": 5096,
-  "commit": "ea9f0d9fb94c0885a6c097e32bc97c99002f3989",
+  "commit": "5ba57f5c4f4d7d31bf8f0243da34f14bf5786a68",
   "claim": "The latency chart shows each slow request as a dot that opens it: up to 50, 50 for a fixture app with three VMs, where before it showed none.",
   "metrics": [
     {
@@ -36,20 +36,16 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ea9f0d9fb94c0885a6c097e32bc97c99002f3989",
+      "commit": "5ba57f5c4f4d7d31bf8f0243da34f14bf5786a68",
       "result": "pass",
-      "detail": "web.apps_pages passed in 60.0 s on a production build of this commit's pages.",
+      "detail": "web.apps_pages passed in 6.6 s (run 20261227T090805-fa43f2) on a production build of this commit's pages, which the check had built from the same content before.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
     }
   ],
   "not_measured": [
     {
-      "what": "the charts' real route and the trace routes together",
-      "why": "they are on two branches; the dots were checked on the real trace route with made-up numbers for the lines"
-    },
-    {
       "what": "an app that sends its own traces",
-      "why": "the endpoint and the address given to apps are other PRs that are not merged; the rows were put into the store by the script"
+      "why": "no app is given an address and a key to send traces with yet; the rows were put into the store by the script"
     },
     {
       "what": "pre-prod gate run on this head",
