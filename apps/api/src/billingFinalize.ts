@@ -399,6 +399,9 @@ export type FinalizeResult = {
    * debitedMicros is then 0 until it does. null when nothing was owed.
    */
   settlement: { keys: string[]; shipped: boolean } | null;
+  /** Usage past billing.max_arrears_secs that no later settlement can claim. A caller that passed `tx` hands the
+   *  result to noteWriteOff once its transaction has committed; every other flush has already counted it. */
+  writeOff?: { secs: number; sandboxId: string; orgId: string; flush: 'terminal' | 'archive' | 'stop' };
 };
 
 const NONE: FinalizeResult = {
@@ -473,6 +476,17 @@ export function noteDeferredSettlement(sandboxId: string, label: string): void {
  * shared, so /metrics reports one number per failure kind fleet-wide.
  */
 export function noteFailedSettlement(): void { failedSettlements++; }
+
+/** Count and log what a settlement wrote off. Only after its COMMIT: rolled back, the usage is still owed. */
+export function noteWriteOff(settled: Pick<FinalizeResult, 'writeOff'> | undefined): void {
+  const w = settled?.writeOff;
+  if (!w) return;
+  noteForgiven(w.secs);
+  console.error(`[billing] WRITING OFF ${w.secs}s on the ${w.flush} flush of `
+    + `${w.sandboxId} (org=${w.orgId}): the interval is longer than billing.max_arrears_secs and no later `
+    + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
+    + 'the sampler was not keeping this sandbox current while it ran.');
+}
 
 // All observations stay on the owner connection through settlement. DELETE
 // omits sandbox facts here: its separate post-tombstone statement supplies them.
@@ -677,29 +691,70 @@ class PriceChangeInside extends Error {
   constructor(readonly at: Date, readonly arrearsEnd: ArrearsEnd) { super('a GPU price changed inside this interval'); }
 }
 
-/** The interval up to a GPU price change, leaving the sandbox as it is, then the rest. Both share one arrears bound. */
-async function finalizeAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: PriceChangeInside): Promise<FinalizeResult> {
-  const before = await finalizeOwnedInterval({ ...args, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
-  if (before.deferred) return before; // still owed, whole
-  const rest = await finalizeOwnedInterval({ ...args, arrearsEnd });
-  if (!before.billed) return rest;
-  const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
+/** Rolls a split interval back whole when its second part could not be settled now. */
+class PartDeferred extends Error {}
+
+/**
+ * The interval up to a GPU price change, leaving the sandbox as it is, then the rest. Both share one arrears bound
+ * and one transaction (a SAVEPOINT of the caller's): the first part kept without the second would be a settlement
+ * of its own, and a retry would give the rest a whole new bound.
+ */
+async function settleAcrossPriceChange(args: PartArgs, { at, arrearsEnd }: PriceChangeInside): Promise<FinalizeResult> {
+  try {
+    return await (args.tx ?? db).transaction(async (tx: any) => {
+      const before = await settleInterval({ ...args, tx, arrearsEnd, endAt: at, terminal: false, untilPriceChange: true });
+      const rest = before.deferred ? before : await settleInterval({ ...args, tx, arrearsEnd });
+      if (rest.deferred) throw new PartDeferred();
+      const keys = [...(before.settlement?.keys ?? []), ...(rest.settlement?.keys ?? [])];
+      const writeOff = rest.writeOff ?? before.writeOff;
+      return {
+        ...rest,
+        billed: before.billed || rest.billed,
+        micros: before.micros + rest.micros,
+        computeSecs: before.computeSecs + rest.computeSecs,
+        storageSecs: before.storageSecs + rest.storageSecs,
+        idempotencyKey: rest.idempotencyKey ?? before.idempotencyKey,
+        settlement: keys.length ? { keys, shipped: false } : null,
+        writeOff: writeOff && { ...writeOff, secs: (before.writeOff?.secs ?? 0) + (rest.writeOff?.secs ?? 0) },
+      };
+    });
+  } catch (e) {
+    if (e instanceof PartDeferred) return DEFERRED;
+    throw e;
+  }
+}
+
+/** `enforced` is resolved once, before the transaction the parts share opens. */
+type PartArgs = IntervalArgs & { untilPriceChange?: boolean; arrearsEnd?: ArrearsEnd; enforced?: boolean };
+
+async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
+  const result = await settleInterval(args, owned);
+  // Committed, unless the transaction is the caller's: then they count it after their COMMIT.
+  if (!args.tx) noteWriteOff(result);
+  if (!result.settlement) return result;
+  if (args.tx || args.shipLater) {
+    // Inside a caller's transaction the outbox row is not visible until that
+    // commits; a caller that asked to ship later does not wait either way.
+    // The shipper picks it up on its next pass; nudge it so the pass is soon
+    // rather than at the next tick.
+    nudgeSettlementShipper();
+    return result;
+  }
+  // Our own transaction has committed: ship now, so the caller (and every
+  // test that reads the ledger right after a flush) sees the settled state.
+  // A failure here is not a lost settlement — the row stays in the outbox and
+  // the shipper retries it — it is reported as unshipped.
+  const shipped = await shipKeys(result.settlement.keys);
   return {
-    ...rest,
-    billed: true,
-    micros: before.micros + rest.micros,
-    computeSecs: before.computeSecs + rest.computeSecs,
-    storageSecs: before.storageSecs + rest.storageSecs,
-    debitedMicros: before.debitedMicros + rest.debitedMicros,
-    debited: before.debited || rest.debited,
-    idempotencyKey: rest.idempotencyKey ?? before.idempotencyKey,
-    settlement: keys.length ? { keys, shipped: (before.settlement?.shipped ?? true) && (rest.settlement?.shipped ?? true) } : null,
+    ...result,
+    debitedMicros: shipped.debitedMicros,
+    debited: shipped.debitedMicros > 0,
+    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
   };
 }
 
-type PartArgs = IntervalArgs & { untilPriceChange?: boolean; arrearsEnd?: ArrearsEnd };
-
-async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
+/** Settles the interval in its transaction. What follows the COMMIT (shipping, counting a write-off) is finalizeOwnedInterval's. */
+async function settleInterval(args: PartArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
   const fromArchived = args.fromArchived ?? null;
@@ -713,7 +768,7 @@ async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promi
   if (!Number.isFinite(endMs)) return NONE;
 
   // Resolved BEFORE the transaction opens — see debitEnabledFor.
-  const enforced = owned ? owned.enforced : await debitEnabledFor(spec.orgId, args.flags);
+  const enforced = owned ? owned.enforced : args.enforced ?? await debitEnabledFor(spec.orgId, args.flags);
 
   // REFUSE TO SETTLE WITHOUT REPLAY PROTECTION, the same way the Stripe webhook
   // does. The debit below claims its ledger row with a targetless ON CONFLICT DO
@@ -729,7 +784,7 @@ async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promi
   // or the reconciler's close-out sweep — bills it once the index is repaired.
   // Asked only when a debit is actually owed, so an unenforced org (most of the
   // fleet, and every dev database) still meters normally.
-  if (!owned && enforced && !(await ledgerDedupReady())) {
+  if (!owned && args.enforced === undefined && enforced && !(await ledgerDedupReady())) {
     console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the ledger dedup guard is NOT ` +
                   'enforcing, so a replayed debit would charge twice; nothing is metered, the watermark is ' +
                   'NOT advanced and this interval remains billable. ' +
@@ -972,13 +1027,6 @@ async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promi
       (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)
       + (billStorage && !canDeferStorage
           ? Math.max(0, Math.floor((endMs - storageBaseMs) / 1000) - storageSecs) : 0);
-    if (forgiven > 0) {
-      noteForgiven(forgiven);
-      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : archive ? 'archive' : 'stop'} flush of `
-        + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than billing.max_arrears_secs and no later `
-        + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
-        + 'the sampler was not keeping this sandbox current while it ran.');
-    }
 
     // Advance only the watermarks we actually billed, and only from the value we
     // observed. GREATEST keeps the watermark monotonic if endAt is somehow older.
@@ -1222,36 +1270,16 @@ async function finalizeOwnedInterval(args: PartArgs, owned?: OwnedDelete): Promi
       idempotencyKey: micros > 0 ? key : null,
       deferred: false,
       settlement: keys.length ? { keys, shipped: false } : null,
+      ...(forgiven > 0 ? { writeOff: { secs: forgiven, sandboxId: spec.sandboxId, orgId: spec.orgId, flush: terminal ? 'terminal' : archive ? 'archive' : 'stop' } } : {}),
     };
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  let result: FinalizeResult;
   try {
-    result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
+    return await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
   } catch (e) {
     // An owner's transaction is theirs to roll back; they retry through finalizeInterval.
-    if (e instanceof PriceChangeInside && !owned) return finalizeAcrossPriceChange(args, e);
+    if (e instanceof PriceChangeInside && !owned) return settleAcrossPriceChange({ ...args, enforced, prices: basePrices }, e);
     throw e;
   }
-  if (!result.settlement) return result;
-  if (args.tx || args.shipLater) {
-    // Inside a caller's transaction the outbox row is not visible until that
-    // commits; a caller that asked to ship later does not wait either way.
-    // The shipper picks it up on its next pass; nudge it so the pass is soon
-    // rather than at the next tick.
-    nudgeSettlementShipper();
-    return result;
-  }
-  // Our own transaction has committed: ship now, so the caller (and every
-  // test that reads the ledger right after a flush) sees the settled state.
-  // A failure here is not a lost settlement — the row stays in the outbox and
-  // the shipper retries it — it is reported as unshipped.
-  const shipped = await shipKeys(result.settlement.keys);
-  return {
-    ...result,
-    debitedMicros: shipped.debitedMicros,
-    debited: shipped.debitedMicros > 0,
-    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
-  };
 }

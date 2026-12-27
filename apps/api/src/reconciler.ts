@@ -73,7 +73,7 @@ import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEna
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { sweepRebuiltTemplates } from './contractRebuild';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement, noteWriteOff, type FinalizeResult } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
 // call site of the flush can reach them (see the comment there), and server.ts's
 // /metrics keeps importing the same name from the same module it always has.
@@ -116,9 +116,9 @@ async function settleTransition(args: {
    * watermark has never moved and a flush here would book its whole life.
    */
   pool?: boolean;
-  /** An open transaction to settle inside, so the claim and its bill are one commit. */
+  /** An open transaction to settle inside, so the claim and its bill are one commit. The result is for noteWriteOff, after it. */
   tx?: any;
-}): Promise<void> {
+}): Promise<FinalizeResult | undefined> {
   // Two skips, and they do NOT share a justification — the earlier wording said
   // the sampler excluded both, and it does not:
   //   pool:true      — genuinely invisible to the sampler (the predicate above),
@@ -149,6 +149,7 @@ async function settleTransition(args: {
       console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                   `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
     }
+    return res;
   } catch (e: any) {
     noteFailedSettlement();
     // Logged, never rethrown. A convergence that cannot be billed must still
@@ -7147,8 +7148,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       }
       // Retarget the sandbox and the restore command as one commit.
       let claimed = false;
+      let settled: FinalizeResult | undefined;
       try {
         claimed = await db.transaction(async (tx) => {
+          settled = undefined; // a re-run transaction settles again
           const [locked] = await tx.select({
             hostId: sandboxes.hostId,
             state: sandboxes.state,
@@ -7171,7 +7174,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           // pre-transition state — the one fact a later re-read can no longer
           // recover, since 'restoring' is not a compute state and the restore
           // re-anchors started_at when the guest comes up on the new host.
-          await settleTransition({
+          settled = await settleTransition({
             id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
             endAt: lostAt, computeUntil: isComputeState(locked.state),
@@ -7196,6 +7199,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         continue;
       }
+      noteWriteOff(settled);
       // The previous host is past its loss grace, so release only after the
       // target claim committed. The target reservation belongs to the restore.
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
