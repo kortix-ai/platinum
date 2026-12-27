@@ -131,13 +131,13 @@ With no domain, pass an `http://` address. Caddy then serves plain HTTP. Use thi
 
 ## Firewall the shared ports
 
-Postgres (`:5432`) and the bundled store (`:9000`) are published on the private address, because sandbox hosts read both. Allow only your hosts to reach them. `setup.sh` prints a note when that address is public.
+Postgres (`:5432`), the bundled store (`:9000`) and the Drive service (`:7600`, `:7601`) are published on the private address, because sandbox hosts use them. Allow only your hosts to reach them. `setup.sh` prints a note when that address is public.
 
 Docker-published ports bypass ufw. Filter them in the `DOCKER-USER` chain instead. Docker rewrites the destination port, so match the original port with conntrack. The drop goes in first, and each allow is inserted above it.
 
 ```bash
 HOSTS="203.0.113.10 203.0.113.11"     # your sandbox hosts
-for port in 5432 9000; do
+for port in 5432 9000 7600 7601; do
   sudo iptables -I DOCKER-USER ! -i br-+ -p tcp -m conntrack --ctorigdstport $port --ctdir ORIGINAL -j DROP
   for ip in $HOSTS; do
     sudo iptables -I DOCKER-USER -s $ip -p tcp -m conntrack --ctorigdstport $port --ctdir ORIGINAL -j ACCEPT

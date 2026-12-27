@@ -446,6 +446,8 @@ jobs:
       PT_INT_S3_BUCKET: pt-int
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
+      # a real telemetry store for the suites that prove one org never reads another's rows
+      PT_INT_TELEMETRY_URL: http://default:platinum-int-telemetry@localhost:18123
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -491,6 +493,15 @@ jobs:
           for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
           s3 -I "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null || { docker logs minio 2>&1 | tail -20; exit 1; }
           echo "s3: bucket $PT_INT_S3_BUCKET ready"
+      - name: Start ClickHouse (a real telemetry store, src/telemetry/testStore.ts)
+        run: |
+          # Host networking, as MinIO above; a user who may make users, as the owner login of a real store is.
+          docker run -d --name telemetry --label platinum.ci.service=1 --network host --memory 3g \
+            -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=platinum-int-telemetry -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4 \
+            -- --http_port=18123 --tcp_port=19010 >/dev/null
+          for _ in $(seq 120); do curl -sf http://localhost:18123/ping >/dev/null && break; sleep 0.5; done
+          curl -sf "$PT_INT_TELEMETRY_URL/?query=SELECT%201" >/dev/null || { docker logs telemetry 2>&1 | tail -20; exit 1; }
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
