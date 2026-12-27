@@ -12,10 +12,12 @@ import urllib.parse
 from chaos import cp_run
 from core import Fail, Skip
 
-# Bun loads this before the server: every listener is put on loopback, unshared.
+# Bun loads this before the server: every listener is put on loopback, unshared. Bun.listen is that of the public ports of
+# sandboxes (tcpIngress.ts): there the control plane listens already, so the copy gets none of their visitors.
 LOOPBACK = r"""
-const serve = Bun.serve;
+const serve = Bun.serve, listen = Bun.listen;
 Bun.serve = ((o: any) => serve.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
+Bun.listen = ((o: any) => listen.call(Bun, { ...o, hostname: '127.0.0.1', reusePort: false })) as any;
 """
 
 # On the control plane's box: start the copy, run the check's `body` against it, print what it left in `seen`, end it.
