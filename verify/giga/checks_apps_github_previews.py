@@ -1,4 +1,5 @@
-"""An app of its own for each pull request, live: made when one is opened, given its newest commit, gone when it is closed.
+"""An app of its own for each pull request, live: made when one is opened, given its newest commit, gone when it is closed,
+or when the app it is a preview of is deleted while GitHub is away.
 
 A copy of the control plane (cp_copy.py) gets a GitHub App of its own and a stand-in for GitHub that knows one pull
 request, which the check opens, pushes to and closes by writing that down and sending the message GitHub would. The copy
@@ -30,9 +31,9 @@ setInterval(async () => {
     leads = true;
     const previews = { on_since: new Date(Date.now() - 60_000).toISOString(), on_by: null, repo: { repositoryId: ID, installationId: INSTALL }, address: ADDRESS, connection_id: CONNECTION, runtime_env: { STAGE: { value: 'preview' } }, build_env: {} };
     await sql`UPDATE apps SET source = ${{ kind: 'git', repo: ADDRESS, connection_id: CONNECTION }}::jsonb, previews = ${previews}::jsonb WHERE id = ${app} AND org_id = ${process.env.GIGA_ORG!}`;
-    // A control plane from before this has no such file.
+    // A control plane from before this has no such file, or does not clean up.
     const it = await import(`${process.cwd()}/src/apps/previewPass`).catch(() => null);
-    if (it) setInterval(() => void it.pass().catch(() => {}), 500);
+    if (it) setInterval(() => { for (const f of [it.pass, it.cleanUp]) void f?.().catch(() => {}); }, 500);
   }
   const there = await sql`SELECT p.id, p.slug, p.deleted_at IS NOT NULL AS gone, (SELECT json_agg(json_build_array(left(d.commit->>'sha', 1), d.status) ORDER BY d.seq) FROM app_deployments d WHERE d.app_id = p.id) AS deploys
     FROM apps p WHERE p.preview_of = ${app} ORDER BY p.created_at`;
@@ -41,8 +42,9 @@ setInterval(async () => {
 }, 250);
 const real = globalThis.fetch;
 globalThis.fetch = Object.assign(async (to: any, init?: any) => {
-  const u = new URL(to?.url ?? String(to)), { sha, state } = now();
+  const u = new URL(to?.url ?? String(to)), { sha, state, away } = now();
   if (u.hostname !== 'api.github.com') return real(to, init);
+  if (away) return Response.json({ message: 'Service Unavailable' }, { status: 503 });
   if (u.pathname === `/app/installations/${INSTALL}/access_tokens`) return Response.json({ token: G, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   if (u.pathname === `/repositories/${ID}/pulls/7`) return Response.json({ number: 7, state, title: 'giga', user: { login: 'giga' }, head: { ref: 'feature', sha, repo: { id: ID } }, base: { ref: 'main', repo: { id: ID, default_branch: 'main' } } });
   return Response.json({ message: 'Not Found' }, { status: 404 });
@@ -52,8 +54,8 @@ globalThis.fetch = Object.assign(async (to: any, init?: any) => {
 DRIVE = r"""
 import hashlib, hmac
 slug, app, a, b = 'giga-' + token[5:21], None, 'a' * 40, 'b' * 40
-def says(sha, state='open'):
-    open(log + '.w', 'w').write(json.dumps({'app': app, 'sha': sha, 'state': state}))
+def says(sha, state='open', away=False):
+    open(log + '.w', 'w').write(json.dumps({'app': app, 'sha': sha, 'state': state, 'away': away}))
     os.replace(log + '.w', log)
 def does(action, sha, state='open'):
     says(sha, state)
@@ -91,6 +93,17 @@ try:
             does('closed', b, 'closed')
             seen['closed'] = [[p['id'] == first[0]['id'], p['gone']] for p in until(lambda ps: all(p['gone'] for p in ps))]
             seen['after'] = call('GET', its)[0]
+            does('reopened', b)
+            seen['reopened'] = [p['id'] for p in until(newest('b')) if not p['gone']]
+            says(b, away=True)
+            if seen['reopened']:
+                call('PATCH', '/v1/apps/' + app, {'access_mode': 'token', 'access_secret': token})
+                for _ in range(60):
+                    seen['access'] = call('GET', '/v1/apps/' + seen['reopened'][0])[1].get('access_mode')
+                    if seen['access'] == 'token': break
+                    time.sleep(.25)
+                call('DELETE', '/v1/apps/' + app)
+                seen['away'] = [p['gone'] for p in until(lambda ps: all(p['gone'] for p in ps)) if p['id'] in seen['reopened']]
 finally:
     if app:
         does('closed', b, 'closed')
@@ -102,7 +115,7 @@ finally:
 
 @check("apps.github_previews", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_previews(ctx):
-    """A pull request that is opened gets an app of its own, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone."""
+    """A pull request that is opened gets an app of its own, with the variables chosen for previews and none of the app's own; its next commit takes the place of the first there; and once it is closed the app is gone. While GitHub answers nothing, it is opened by whoever may open the app it is of, and goes with that one."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
@@ -120,3 +133,10 @@ def github_previews(ctx):
     ctx.metrics["previews_left"] = sum(not gone for _, gone in seen["closed"])
     if seen["closed"] != [[True, True]] or seen["after"] != 404:
         raise Fail(f"the pull request was closed; whether each preview is the first one and is gone: {seen['closed']}; asked for it, the API answers {seen['after']}")
+    if len(seen["reopened"]) != 1:
+        raise Fail(f"the pull request was opened again; the previews there are: {seen['reopened']}")
+    ctx.metrics["previews_left_without_github"] = seen["away"].count(False)
+    if seen["access"] != "token":
+        raise Fail(f"GitHub was away and a token was asked for at the app; its preview is still {seen['access']}")
+    if seen["away"] != [True]:
+        raise Fail("GitHub was away and the app was deleted; its preview is still there")

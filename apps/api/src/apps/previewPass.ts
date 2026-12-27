@@ -10,20 +10,26 @@
 //
 // GitHub is asked with nothing held. All the rest is one transaction after another, and each decides anew, on what it has
 // locked. So this can end between any two of them, and a message can come there: the row stays due, or is due again.
-import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+//
+// And once a minute it goes through all the previews there are, for what needs no GitHub: one whose app does not have
+// previews any more is deleted, whether GitHub answers or not, with Apps off, and with no GitHub App set up.
+import { and, desc, eq, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { ulid } from 'ulid';
 import { auditRaw } from '../audit';
 import { K, appsEnabled, cfgBool } from '../config';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { GitHubError } from '../github/client';
+import { APP_ACCESS_CHANGED } from './access';
+import { accessChanged } from './accessChange';
 import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type Tx } from './deploys';
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
 import {
-  admission, at, claimed, disconnected, dropPreview, given, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
-  type Claim, type Key, type NoPreview, type NoRoom, type PullRequest,
+  admission, at, claimed, disconnected, dropPreview, erasePreviews, given, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
+  type Claim, type Key, type NoPreview, type NoRoom, type OfApp, type PullRequest,
 } from './previews';
-import { appDeployments, appPullRequests, apps, type PullRequestApp, type PullRequestFacts } from './schema';
+import { appDeployments, appPullRequests, apps, gitConnections, type PullRequestApp, type PullRequestFacts } from './schema';
 import { spendRefusal } from './spend';
 import { PENDING, type AppRow, type DeploymentRow } from './state';
 
@@ -31,6 +37,8 @@ const HOUR = 3_600_000;
 /** Its times and limits; tests change them. */
 export const PASS = {
   everyMs: 5_000,
+  /** Every how many of those it goes through all the previews. */
+  cleanUpEvery: 12,
   /** The most pull requests looked at at once, and when another leader may look at one that this one has left. */
   atOnce: 8, leaseMs: 120_000,
   /** When GitHub is asked again though no message came: while there is a preview, or a commit in line, and else. */
@@ -108,10 +116,15 @@ async function say(tx: Tx, pr: PullRequest, ofId: string, entry: PullRequestApp 
 
 // ── a look at one pull request ──────────────────────────────────────────────
 
-/** Rows that are due, for this leader alone until their lease is over. Those with a preview first: it can be to go, and makes room for the rest. */
-const take = (n: number): Promise<PullRequest[]> => dbGlobal.update(appPullRequests).set({ leaseToken: ulid(), leaseUntil: sql`now() + ${interval(PASS.leaseMs)}` })
-  .where(sql`ctid = ANY (ARRAY(SELECT ctid FROM app_pull_requests WHERE next_at <= now() AND (lease_until IS NULL OR lease_until < now())
+/** For this leader alone until the lease is over. */
+const lease = () => ({ leaseToken: ulid(), leaseUntil: sql`now() + ${interval(PASS.leaseMs)}` }), free = { leaseToken: null, leaseUntil: null };
+const isFree = sql`(lease_until IS NULL OR lease_until < now())`;
+const mine = (c: Claim) => and(at(c), eq(appPullRequests.leaseToken, c.token));
+/** Take rows that are due. Those with a preview first: it can be to go, and makes room for the rest. */
+const take = (n: number): Promise<PullRequest[]> => dbGlobal.update(appPullRequests).set(lease())
+  .where(sql`ctid = ANY (ARRAY(SELECT ctid FROM app_pull_requests WHERE next_at <= now() AND ${isFree}
     ORDER BY jsonb_path_exists(apps, '$.*.preview') DESC, next_at LIMIT ${n} FOR UPDATE SKIP LOCKED))`).returning();
+const claimOf = (pr: PullRequest): Claim => ({ repositoryId: pr.repositoryId, number: pr.number, orgId: pr.orgId, token: pr.leaseToken!, gen: pr.gen });
 
 /** What GitHub answers of a pull request, or null when it does not say all of it: an answer can break off (github/client.ts). */
 function factsOf(p: any, repositoryId: number): PullRequestFacts | null {
@@ -160,7 +173,7 @@ async function settle(claim: Claim, ofId: string): Promise<void> {
 
 /** One look at a pull request that was taken: ask GitHub, and settle each app it is about. */
 async function look(pr: PullRequest): Promise<void> {
-  const claim: Claim = { repositoryId: pr.repositoryId, number: pr.number, orgId: pr.orgId, token: pr.leaseToken!, gen: pr.gen };
+  const claim = claimOf(pr);
   let failed: any = null, again = false;
   try {
     const on = await dbGlobal.select().from(apps).where(and(eq(apps.orgId, pr.orgId), onFor(pr)));
@@ -185,10 +198,9 @@ async function look(pr: PullRequest): Promise<void> {
 
 /** Give a pull request back, with when it is due next. After a message it is due now, and only the lease ends. */
 async function giveBack(claim: Claim, failed: boolean, next: SQL): Promise<void> {
-  const free = { leaseToken: null, leaseUntil: null }, mine = and(at(claim), eq(appPullRequests.leaseToken, claim.token));
   const done = await dbGlobal.update(appPullRequests).set({ ...free, nextAt: sql`now() + ${next}`, ...(failed ? { attempts: sql`${appPullRequests.attempts} + 1` } : { attempts: 0, doneGen: claim.gen }) })
-    .where(and(mine, eq(appPullRequests.gen, claim.gen))).returning({ number: appPullRequests.number });
-  if (!done.length) await dbGlobal.update(appPullRequests).set(free).where(mine);
+    .where(and(mine(claim), eq(appPullRequests.gen, claim.gen))).returning({ number: appPullRequests.number });
+  if (!done.length) await dbGlobal.update(appPullRequests).set(free).where(mine(claim));
 }
 
 // ── what is in line ─────────────────────────────────────────────────────────
@@ -278,6 +290,64 @@ async function startInLine(): Promise<void> {
   }
 }
 
+// ── all the previews there are ──────────────────────────────────────────────
+
+const accessOf = (t: typeof apps) => ({ accessMode: t.accessMode, accessSecretEnc: t.accessSecretEnc });
+/** Each with the app it is of, its pull request's row and its newest release, all read at once. */
+function allThere() {
+  const of = alias(apps, 'of') as unknown as typeof apps;
+  const last = dbGlobal.select({ status: appDeployments.status, createdAt: appDeployments.createdAt }).from(appDeployments)
+    .where(eq(appDeployments.appId, apps.id)).orderBy(desc(appDeployments.seq)).limit(1).as('last');
+  return dbGlobal.select({
+    id: apps.id, orgId: apps.orgId, repositoryId: apps.previewRepository, number: apps.previewNumber, access: accessOf(apps), ofAccess: accessOf(of),
+    // Without the variables: there can be many, and nothing here asks for one.
+    of: { id: of.id, source: of.source, deletedAt: of.deletedAt, previews: sql<OfApp['previews']>`${of.previews} - 'runtime_env' - 'build_env'` },
+    pr: appPullRequests, last: { status: last.status, createdAt: last.createdAt }, disconnected: sql<boolean>`${gitConnections.deletedAt} IS NOT NULL`,
+  }).from(apps).innerJoin(of, eq(of.id, apps.previewOf)).leftJoinLateral(last, sql`true`)
+    .leftJoin(appPullRequests, and(eq(appPullRequests.repositoryId, apps.previewRepository), eq(appPullRequests.number, apps.previewNumber), eq(appPullRequests.orgId, apps.orgId)))
+    .leftJoin(gitConnections, sql`${gitConnections.id} = ${of.previews}->>'connection_id'`)
+    .where(and(isNotNull(apps.previewOf), isNull(apps.deletedAt)));
+}
+
+/** Who may open a preview is who may open its app. The proxy reads that with each request, so it need not wait for a deploy. */
+async function openAsItsApp(id: string): Promise<void> {
+  accessChanged(await act(id, async (x) => {
+    const [of] = await x.tx.select(accessOf(apps)).from(apps).where(eq(apps.id, x.app.previewOf!));
+    return x.save(of!);
+  }, { preview: true }), APP_ACCESS_CHANGED);
+}
+
+let cleaning = false;
+/**
+ * Delete the previews that have a reason to go which is written here, and see that the rest are opened by whoever may
+ * open their app. It asks neither GitHub nor for room. Of the deleted ones the rows go too, once nothing is left of them.
+ */
+export async function cleanUp(): Promise<void> {
+  if (cleaning) return;
+  cleaning = true;
+  try {
+    for (const { id, pr, of, last, disconnected, access, ofAccess, ...p } of await allThere()) {
+      const k: Key = { repositoryId: p.repositoryId!, number: p.number!, orgId: p.orgId };
+      try {
+        // What GitHub said is for a look to act on: a message that came since can say otherwise.
+        if (pr?.apps[of.id]?.preview === id && !noPreview({ of, pr: { ...pr, said: null }, disconnected, last })) {
+          if (!sameAs(access, ofAccess)) await openAsItsApp(id);
+          continue;
+        }
+        // Only who has taken that row deletes a preview. One whose row is gone gets another, whatever the limits say.
+        if (!pr) await dbGlobal.insert(appPullRequests).values({ ...k, installationId: of.previews?.repo.installationId ?? 0, eventAt: sql`now()`, nextAt: sql`now()` }).onConflictDoNothing();
+        // One that somebody looks at just now is left for the next time.
+        const [taken] = await dbGlobal.update(appPullRequests).set(lease()).where(and(at(k), isFree)).returning();
+        if (!taken) continue;
+        try { await settle(claimOf(taken), of.id); } finally { await dbGlobal.update(appPullRequests).set(free).where(mine(claimOf(taken))); }
+      } catch (e: any) {
+        if (!(e instanceof Overtaken || e instanceof AppGone)) console.warn(`[apps] preview ${id} was not looked after: ${e?.message ?? e}`);
+      }
+    }
+    await erasePreviews();
+  } finally { cleaning = false; }
+}
+
 // ── the leader's loop ───────────────────────────────────────────────────────
 
 let looking = 0, starting = false;
@@ -300,8 +370,11 @@ let started = false;
 export function startPreviews(isLeader: () => boolean): void {
   if (started || !previewsHere()) return;
   started = true;
+  const failed = (e: any) => console.warn(`[apps] previews: ${e?.message ?? e}`);
+  let n = 0;
   setInterval(() => {
-    if (!isLeader() || !cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return;
-    void pass().catch((e) => console.warn(`[apps] previews: ${e?.message ?? e}`));
+    if (!isLeader()) return;
+    if (n++ % PASS.cleanUpEvery === 0) void cleanUp().catch(failed);
+    if (cfgBool(K.APPS_ENABLED) && githubAppConfigured()) void pass().catch(failed);
   }, PASS.everyMs).unref?.();
 }

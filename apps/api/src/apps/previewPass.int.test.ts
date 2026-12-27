@@ -16,8 +16,8 @@ const pg = intPg(4), WEB = 700, INSTALLED = 90, SECOND = 1_000, MINUTE = 60 * SE
 const [A, B, C] = ['a', 'b', 'c'].map((x) => x.repeat(40)) as [string, string, string];
 const { db } = await import('../db/client');
 const { onEnqueued } = await import('./deploys');
-const { PASS, pass, startPreviews } = await import('./previewPass');
-const { PREVIEWS, deletePreview, previewMessage } = await import('./previews');
+const { PASS, cleanUp, pass, startPreviews } = await import('./previewPass');
+const { PREVIEWS, deletePreview, erasePreviews, previewMessage } = await import('./previews');
 const { previewSlug } = await import('./previewName');
 const { K, __setConfigValueForTest: set } = await import('../config');
 const usual = { ...PASS }, agreed = { ...PREVIEWS };
@@ -55,11 +55,12 @@ const does = async (n: number, o: Over = {}, action = 'synchronize') => { github
 // ── apps, and what there is of a pull request ───────────────────────────────
 let made = 0;
 type App = { id: string; slug: string };
+const source = (o: object = {}) => ({ kind: 'git', repo: 'https://github.com/acme/web', connection_id: `gc_${acme}`, ...o });
 /** An app with previews on; what is given is written over that. */
 async function app(over: object = {}, on: object = {}, org = acme): Promise<App> {
-  const id = `app_${process.pid}_${++made}`, slug = id.replaceAll('_', '-'), source = { kind: 'git', repo: 'https://github.com/acme/web', connection_id: `gc_${acme}` };
-  const previews = { on_since: new Date(Date.now() - HOUR).toISOString(), on_by: 'user_who', repo: { repositoryId: WEB, installationId: INSTALLED }, address: source.repo, connection_id: source.connection_id, runtime_env: {}, build_env: {}, ...on };
-  await pg`INSERT INTO apps ${pg({ id, org_id: org, slug, source: pg.json(source), port: 80, previews: pg.json(previews), ...over } as any)}`;
+  const id = `app_${process.pid}_${++made}`, slug = id.replaceAll('_', '-'), its = source();
+  const previews = { on_since: new Date(Date.now() - HOUR).toISOString(), on_by: 'user_who', repo: { repositoryId: WEB, installationId: INSTALLED }, address: its.repo, connection_id: its.connection_id, runtime_env: {}, build_env: {}, ...on };
+  await pg`INSERT INTO apps ${pg({ id, org_id: org, slug, source: pg.json(its), port: 80, previews: pg.json(previews), ...over } as any)}`;
   return { id, slug };
 }
 const change = (a: App, to: object) => pg`UPDATE apps SET ${pg(to as any)} WHERE id = ${a.id}`;
@@ -236,16 +237,18 @@ dbTest('a message that brought nothing new is asked about once more, a minute la
   expect([await previews(web), await dueIn()]).toEqual([['a live, b queued'], 60]);
 });
 
+/** What says by itself that an app is to have no preview. */
+const REASONS: [string, (a: App) => Promise<unknown>][] = [
+  ['turned off', (a) => turn(a, { on_since: null })],
+  ['the app was deleted', (a) => change(a, { deleted_at: new Date() })],
+  ['it builds from somewhere else', (a) => change(a, { source: pg.json({ kind: 'image', image: 'web:1' }) })],
+  ['the App was uninstalled', () => previewMessage('installation', { action: 'deleted', installation: { id: INSTALLED } })],
+  ['the App was installed anew', () => pg`UPDATE app_pull_requests SET installation_id = 91`],
+];
+
 dbTest('what the app or its connection says is enough to delete one: GitHub is not asked, or not waited for', async () => {
-  const reasons: [string, (a: App) => Promise<unknown>][] = [
-    ['turned off', (a) => turn(a, { on_since: null })],
-    ['the app was deleted', (a) => change(a, { deleted_at: new Date() })],
-    ['it builds from somewhere else', (a) => change(a, { source: pg.json({ kind: 'image', image: 'web:1' }) })],
-    ['the App was uninstalled', () => previewMessage('installation', { action: 'deleted', installation: { id: INSTALLED } })],
-    ['the App was installed anew', () => pg`UPDATE app_pull_requests SET installation_id = 91`],
-  ];
   const got: unknown[] = [];
-  for (const [why, happens] of reasons) {
+  for (const [why, happens] of REASONS) {
     const web = await app();
     await then(1); await work();
     await happens(web);
@@ -254,7 +257,7 @@ dbTest('what the app or its connection says is enough to delete one: GitHub is n
     got.push([why, await previews(web), await entry(web), [...asked]]);
     await clear();
   }
-  expect(got).toEqual(reasons.map(([why]) => [why, ['gone: a superseded'], null, []]));
+  expect(got).toEqual(REASONS.map(([why]) => [why, ['gone: a superseded'], null, []]));
 
   // One of two apps: the other is asked about, in vain, and keeps its own.
   const [web, docs] = [await app(), await app()];
@@ -395,16 +398,17 @@ dbTest('an app that has previews no more makes room for the next in the row', as
 
 // ── half way ────────────────────────────────────────────────────────────────
 
+type End = { live: (string | undefined)[]; n: number; says: unknown; done: boolean };
 /** What is so at the end, once the lease of a leader that died is over, all that is due was looked at, and all that is queued was deployed. */
-async function atLast(a: App) {
-  for (let i = 0; i < 4; i++) { await work(); await pg`UPDATE app_pull_requests SET lease_until = NULL`; await pass(); }
+async function atLast(a: App, run: () => Promise<unknown>): Promise<End> {
+  for (let i = 0; i < 4; i++) { await work(); await pg`UPDATE app_pull_requests SET lease_until = NULL`; await run(); await pass(); }
   const [{ n }] = await pg`SELECT count(*)::int AS n FROM apps WHERE preview_of = ${a.id} AND deleted_at IS NULL` as any;
   const { gen, done_gen, lease_token } = await row();
   return { live: (await previews(a)).filter((p) => !p.startsWith('gone')).map((p) => p.split(', ').at(-1)), n, says: await entry(a), done: gen === done_gen && lease_token === null };
 }
 const LIVE = (sha: string) => ({ live: [`${sha} live`], n: 1, says: { preview: 'its' }, done: true }), GONE = { live: [], n: 0, says: null, done: true };
 /** What a pull request has when something happens to it, that, and what is so in the end. */
-const HALF_WAY: [string, () => Promise<unknown>, () => Promise<unknown>, object][] = [
+const HALF_WAY: [string, () => Promise<unknown>, () => Promise<unknown>, End][] = [
   ['opened', async () => {}, () => does(1, {}, 'opened'), LIVE('a')],
   ['pushed to while it is live', async () => { await then(1); await work(); }, () => does(1, { sha: B }), LIVE('b')],
   ['pushed to while it is built', async () => { await then(1); await release('building'); }, () => does(1, { sha: B }), LIVE('b')],
@@ -414,9 +418,9 @@ const HALF_WAY: [string, () => Promise<unknown>, () => Promise<unknown>, object]
 
 /** The commits that were deployed, in that order. */
 const deployed = async (): Promise<string> => (await pg`SELECT left(commit->>'sha', 1) AS sha FROM app_deployments WHERE org_id = ${acme} ORDER BY created_at, seq`).map((d) => d.sha).join('');
-/** Run a pass, and `at` before and after each of its transactions, one more each time. Answers what was so in the end each time, and which commits were deployed `after` it. */
-async function interrupted(before: () => Promise<unknown>, event: () => Promise<unknown>, at: (stop: () => void, a: App) => Promise<unknown> | void) {
-  const { transaction, update } = db, ends: object[] = [], after: string[] = [];
+/** Run a pass, or something else, and `at` before and after each of its transactions, one more each time. Answers what was so in the end each time, and which commits were deployed `after` it. */
+async function interrupted(before: () => Promise<unknown>, event: () => Promise<unknown>, at: (stop: () => void, a: App) => Promise<unknown> | void, run: () => Promise<unknown> = pass) {
+  const { transaction, update } = db, ends: End[] = [], after: string[] = [];
   for (let nth = 1; ; nth++) {
     const web = await app();
     await before(); await event();
@@ -427,9 +431,9 @@ async function interrupted(before: () => Promise<unknown>, event: () => Promise<
       spyOn(db, 'transaction').mockImplementation((async (...a: any[]) => { await now(); gone(); const r = await (transaction as any).apply(db, a); await now(); return r; }) as any),
       spyOn(db, 'update').mockImplementation(((t: any) => { gone(); return update.call(db, t); }) as any),
     ];
-    try { await pass().catch(() => {}); await Bun.sleep(20); } finally { for (const s of both) s.mockRestore(); }
+    try { await run().catch(() => {}); await Bun.sleep(20); } finally { for (const s of both) s.mockRestore(); }
     if (left > 0) { await clear(); return { ends, after }; }
-    ends.push(await atLast(web));
+    ends.push(await atLast(web, run));
     after.push((await deployed()).slice(had.length));
     await clear();
   }
@@ -478,6 +482,178 @@ dbTest('a person who deletes it at any step has the last word on the commit that
   }
 });
 
+// ── all the previews there are ──────────────────────────────────────────────
+
+/** Done while GitHub is away, no GitHub App is set up, and Apps is off. */
+async function alone(run: () => Promise<unknown>): Promise<void> {
+  github.clear(); asked = []; set(K.APPS_ENABLED, false); set(K.GITHUB_APP_SLUG, '');
+  try { await run(); } finally { set(K.APPS_ENABLED, true); set(K.GITHUB_APP_SLUG, 'previews'); }
+  expect(asked).toEqual([]);
+}
+/** An app with a preview that is live. */
+async function live(): Promise<App> { const a = await app(); await then(1); await work(); return a; }
+const aged = async (a: App) => pg`UPDATE app_deployments SET created_at = now() - interval '15 days' WHERE app_id = ${await idOf(a)}`;
+const OFF = () => pg`UPDATE apps SET previews = previews || '{"on_since": null}' WHERE org_id = ${acme} AND previews IS NOT NULL`;
+
+dbTest('a reason that is written here deletes one while GitHub is away, with no GitHub App set up and with Apps off', async () => {
+  const cases: [string, (a: App) => Promise<unknown>, unknown?][] = [...REASONS,
+    ['nothing is said of previews', (a) => change(a, { previews: null })],
+    ['it builds another repository', (a) => change(a, { source: pg.json(source({ repo: 'https://github.com/acme/other' })) })],
+    ['it builds through another connection', (a) => change(a, { source: pg.json(source({ connection_id: 'gc_another' })) })],
+    ['they were turned on for another repository', (a) => turn(a, { repo: { repositoryId: 701, installationId: INSTALLED } })],
+    ['the connection was removed', () => pg`UPDATE git_connections SET deleted_at = now() WHERE org_id = ${acme}`],
+    ['nothing was deployed for 14 days', aged, { held: A }],
+  ];
+  const got: unknown[] = [];
+  for (const [why, happens] of cases) {
+    const web = await live();
+    await happens(web);
+    await alone(cleanUp);
+    got.push([why, await previews(web), await entry(web), (await row()).lease_token]);
+    await pg`UPDATE git_connections SET deleted_at = NULL WHERE org_id = ${acme}`;
+    await clear();
+  }
+  expect(got).toEqual(cases.map(([why, , says = null]) => [why, ['gone: a superseded'], says, null]));
+  expect(warned).toEqual([]);
+});
+
+dbTest('nothing is written while nothing is against one: what GitHub said is for a look to act on', async () => {
+  const cases: [string, (a: App) => Promise<unknown>][] = [
+    ['it is live', async () => {}],
+    ['its app is stopped', (a) => change(a, { stopped_at: new Date() })],
+    ['a message is not looked at yet', () => hear(1, 'closed')],
+    ['GitHub said that it is closed, and the leader went', () => pg`UPDATE app_pull_requests SET said = said || '{"open": false}'`],
+    ['a commit waits', async () => { PREVIEWS.dayDeploys = 1; await then(1, { sha: B }); }],
+    ['the next one is built, two weeks after the first', async (a) => { await then(1, { sha: B }); await aged(a); }],
+    ['somebody asked for a deploy after two weeks', async (a) => { await aged(a); await pg`UPDATE app_pull_requests SET apps = jsonb_set(apps, ARRAY[${a.id}, 'asked'], 'true')`; }],
+    ['its releases are gone', async (a) => pg`DELETE FROM app_deployments WHERE app_id = ${await idOf(a)}`],
+  ];
+  const all = async () => [await pg`SELECT * FROM apps WHERE org_id = ${acme} ORDER BY id`, await pg`SELECT * FROM app_deployments WHERE org_id = ${acme} ORDER BY id`, await pg`SELECT * FROM app_pull_requests WHERE org_id = ${acme}`];
+  for (const [what, happens] of cases) {
+    const web = await live();
+    await happens(web);
+    const before = await all();
+    await cleanUp();
+    expect([what, await all()]).toEqual([what, before]);
+    Object.assign(PREVIEWS, agreed);
+    await clear();
+  }
+  expect(warned).toEqual([]);
+});
+
+dbTest('one that the row of its pull request does not name is named again, or goes', async () => {
+  const lost = () => pg`DELETE FROM app_pull_requests WHERE org_id = ${acme}`;
+  const its = { preview: 'its' }, cases: [string, (a: App) => Promise<unknown>, unknown, string[], string][] = [
+    ['there is no row', lost, its, ['a live'], 'a live, b queued'],
+    ['the row says nothing of the app', () => pg`UPDATE app_pull_requests SET apps = '{}', next_at = now()`, its, ['a live'], 'a live, b queued'],
+    ['the row names another', (a) => pg`UPDATE app_pull_requests SET apps = ${pg.json({ [a.id]: { preview: 'app_another' } })}, next_at = now()`, its, ['a live'], 'a live, b queued'],
+    ['there is no row, and previews were turned off', async () => { await lost(); await OFF(); }, null, ['gone: a superseded'], 'gone: a superseded'],
+    ['there is no row, and nothing is said of previews', async (a) => { await lost(); await change(a, { previews: null }); }, null, ['gone: a superseded'], 'gone: a superseded'],
+  ];
+  const got: unknown[] = [];
+  for (const [what, happens] of cases) {
+    const web = await live();
+    await happens(web);
+    // There are as many rows as there may be.
+    PREVIEWS.rows = PREVIEWS.allRows = 0;
+    await alone(cleanUp);
+    const says = [await previews(web), await entry(web)];
+    // A commit that was pushed since is deployed.
+    github.set(`${WEB} 1`, pull(1, { sha: B }));
+    await pass();
+    got.push([what, ...says, ...await previews(web)]);
+    Object.assign(PREVIEWS, agreed);
+    await clear();
+  }
+  expect(got).toEqual(cases.map(([what, , says, is, then]) => [what, is, says, then]));
+  expect(warned).toEqual([]);
+});
+
+dbTest('one that somebody looks at just now is left to them', async () => {
+  const web = await live(), theirs = (until: string) => pg`UPDATE app_pull_requests SET lease_token = 'theirs', lease_until = now() + ${until}::interval WHERE number = 1`;
+  await then(2); await work();
+  await OFF();
+  await theirs('1 minute');
+  await cleanUp();
+  expect([await previews(web, 1), await previews(web, 2), (await row()).lease_token]).toEqual([['a live'], ['gone: a superseded'], 'theirs']);
+  // That leader died.
+  await theirs('0');
+  await cleanUp();
+  expect([await previews(web, 1), (await row()).lease_token]).toEqual([['gone: a superseded'], null]);
+});
+
+dbTest('one that fails does not keep the rest', async () => {
+  const [web, docs] = [await live(), await app()];
+  await then(1); await work();
+  await pg`UPDATE app_pull_requests SET apps = apps - ${web.id}::text`;
+  await turn(docs, { on_since: null });
+  // No room to name the first again.
+  PREVIEWS.rowApps = 0;
+  await cleanUp();
+  expect([await previews(web), await previews(docs), (await row()).lease_token]).toEqual([['a live'], ['gone: a superseded'], null]);
+  expect(warned).toEqual([expect.stringMatching(/^\[apps\] preview app_\w+ was not looked after: the row of pull request 1 /)]);
+});
+
+dbTest('a leader that dies on the way leaves nothing that the next one does not finish, and what is changed on the way counts', async () => {
+  const before = async () => { await then(1); await work(); };
+  const died = await interrupted(before, OFF, (die) => die(), cleanUp);
+  expect(died.ends).toEqual(died.ends.map(() => ({ ...GONE, done: expect.any(Boolean) })));
+  // A push, which is not deployed. That somebody was faster is nothing to warn of.
+  warned = [];
+  const pushed = await interrupted(before, OFF, () => does(1, { sha: B }), cleanUp);
+  expect(pushed).toEqual({ ends: pushed.ends.map(() => GONE), after: pushed.ends.map(() => '') });
+  expect(warned.filter((w) => w.includes('not looked after'))).toEqual([]);
+  // Turned on again: one that is there stays, and one that is gone waits for the next push.
+  const there: number[] = [];
+  const on = await interrupted(before, OFF, async (_die, web) => { await turn(web, { on_since: new Date().toISOString() }); there.push((await pg`SELECT 1 FROM apps WHERE preview_of = ${web.id} AND deleted_at IS NULL`).length); }, cleanUp);
+  expect([on.ends.map((e) => e.n), new Set(there).size]).toEqual([there, 2]);
+  expect(Math.min(died.ends.length, pushed.ends.length)).toBeGreaterThan(3);
+});
+
+dbTest('who may open an app may open its previews, and nobody else, from the next minute on and without a deploy', async () => {
+  const told: unknown[] = [];
+  (await import('./accessChange')).installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: (channel, m) => { if (channel === 'pt_app_access') told.push(m); } });
+  const web = await live(), id = await idOf(web), its = async () => (await pg`SELECT id, slug, access_mode, access_secret_enc, updated_at FROM apps WHERE id = ${id}`)[0]!, { slug } = await its();
+  for (const [access_mode, access_secret_enc] of [['password', 'one'], ['password', 'another'], ['token', 'another'], ['public', null]]) {
+    told.length = 0;
+    await change(web, { access_mode, access_secret_enc });
+    await alone(cleanUp);
+    const now = await its();
+    expect([now.access_mode, now.access_secret_enc, told]).toEqual([access_mode, access_secret_enc, [{ id, slug }]]);
+    await cleanUp();
+    expect([await its(), told.length]).toEqual([now, 1]);
+  }
+  expect(await previews(web)).toEqual(['a live']);
+});
+
+dbTest('the row of a preview goes when nothing is left of it, and counts until then', async () => {
+  const web = await live(), id = await idOf(web), rows = async () => (await pg`SELECT id FROM apps WHERE org_id = ${acme} ORDER BY id`).map((a) => (a.id === id ? 'preview' : a.id));
+  const gone = await app({ deleted_at: new Date() }), all = [web.id, gone.id, 'preview'].sort();
+  await pg`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id) VALUES (${`avm_${id}`}, ${id}, ${`dpl_${id}`}, 'sbx_there')`;
+  await then(1, { state: 'closed' }, 'closed');
+  await giveBack();
+  PREVIEWS.made = 1;
+  await does(2);
+  const steps: unknown[] = [];
+  for (const left of [async () => {}, () => pg`DELETE FROM app_deployments WHERE app_id = ${id}`, () => pg`DELETE FROM app_vms WHERE app_id = ${id}`]) {
+    await left();
+    // Not where the row is only a copy.
+    home = false;
+    expect(await erasePreviews()).toBe(0);
+    home = true;
+    await cleanUp(); await due(2); await pass();
+    steps.push([(await rows()).includes('preview'), await line(web, 2)]);
+  }
+  expect(steps).toEqual([[true, ['made']], [true, ['made']], [false, ['a queued']]]);
+  expect((await rows()).filter((r) => all.includes(r))).toEqual([web.id, gone.id].sort());
+  // One that is there stays without a release.
+  await pg`DELETE FROM app_deployments WHERE org_id = ${acme}`;
+  await cleanUp();
+  expect((await previews(web, 2)).length).toBe(1);
+});
+
+// ── more than one at a time ─────────────────────────────────────────────────
+
 dbTest('an edit of the app that is under way is waited for', async () => {
   const web = await app();
   await does(1);
@@ -522,8 +698,8 @@ dbTest('two leaders at once, as one takes over from the other, do it once', asyn
   expect([all, asked.length]).toEqual([Array(8).fill('a queued'), 6]);
 });
 
-dbTest('only the leader does it, in the home region, with Apps on and the GitHub App set up', async () => {
-  PASS.everyMs = 20;
+dbTest('only the leader does it, in the home region, with Apps on and the GitHub App set up; what needs neither also without', async () => {
+  PASS.everyMs = 20; PASS.cleanUpEvery = 1;
   let leads = false;
   const web = await app();
   const does1 = async () => { await does(1); await Bun.sleep(150); return previews(web); };
@@ -539,6 +715,12 @@ dbTest('only the leader does it, in the home region, with Apps on and the GitHub
   expect(asked).toEqual([]);
   set(K.GITHUB_APP_SLUG, 'previews');
   expect(await does1()).toEqual(['a queued']);
+  leads = false;
+  await work(); await turn(web, { on_since: null });
+  await Bun.sleep(100);
+  expect(await previews(web)).toEqual(['a live']);
+  await alone(async () => { leads = true; await Bun.sleep(150); });
+  expect(await previews(web)).toEqual(['gone: a superseded']);
   leads = false;
   await Bun.sleep(100);
 });

@@ -19,7 +19,7 @@ import { AppGone, PreviewRefused, configOf, newestRelease, type Acting, type Tx 
 import type { AppRepo } from './github';
 import { previewSlug } from './previewName';
 import { deleteApp } from './remove';
-import { appDeployments, appPullRequests, apps, gitConnections } from './schema';
+import { appDeployments, appPullRequests, apps, gitConnections, type AppPreviews } from './schema';
 import { vmSize } from './size';
 import { PENDING, type AppRow, type DeploymentRow } from './state';
 
@@ -226,12 +226,14 @@ export async function noRoom(tx: Tx, of: AppRow, id: string): Promise<NoRoom | n
 // ── when a preview goes, and how ────────────────────────────────────────────
 
 export type NoPreview = 'app_deleted' | 'off' | 'moved' | 'disconnected' | 'uninstalled' | 'closed' | 'fork' | 'other_base' | 'idle';
+/** What decides of the app that a preview is of: no variable does. */
+export type OfApp = Pick<AppRow, 'id' | 'source' | 'deletedAt'> & { previews: Omit<AppPreviews, 'runtime_env' | 'build_env'> | null };
 /**
  * Why app `of` is to have no preview of a pull request, by what is written; null: nothing is against one. The one place
  * that says so. What the code host was not heard to say is no reason: no answer is not a pull request that was closed.
  * `disconnected`: the organization removed the connection. `last`: the newest release of the preview, if there is one.
  */
-export function noPreview({ of, pr, disconnected, last }: { of: AppRow; pr: PullRequest; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
+export function noPreview({ of, pr, disconnected, last }: { of: OfApp; pr: PullRequest; disconnected: boolean; last?: Pick<DeploymentRow, 'status' | 'createdAt'> | null }): NoPreview | null {
   const { previews: on, source } = of, { said } = pr;
   if (of.deletedAt) return 'app_deleted';
   if (!on?.on_since) return 'off';
@@ -309,6 +311,18 @@ export async function dropPreview(id: string, claim: Claim): Promise<boolean> {
   console.log(`[apps] preview ${id} of pull request ${claim.number} is gone: ${why}`);
   void auditRaw({ orgId: claim.orgId, action: 'app.preview_delete', resourceType: 'app', resourceId: id, actorType: 'system', status: 'ok', metadata: { why, pull_request: claim.number } });
   return true;
+}
+
+/**
+ * Delete the rows of deleted previews of which nothing is left: neither a release, the last of which goes a day after it
+ * ended, with its image and its VMs gone (worker.ts), nor a VM. Until then they count (noRoom). Returns how many went.
+ */
+export async function erasePreviews(): Promise<number> {
+  if (!previewsHere()) return 0;
+  return (await dbGlobal.execute(sql`
+    DELETE FROM apps a WHERE a.preview_of IS NOT NULL AND a.deleted_at IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM app_deployments d WHERE d.app_id = a.id) AND NOT EXISTS (SELECT 1 FROM app_vms v WHERE v.app_id = a.id)
+    RETURNING 1`) as any[]).length;
 }
 
 /** The app that preview `app` is of, and its pull request's row, both held: if the claim still counts, and all three belong together. */
