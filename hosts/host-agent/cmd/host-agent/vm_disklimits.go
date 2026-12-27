@@ -28,10 +28,14 @@ package main
 // The NIC (netLimits). The org's Mb/s replaces PT_VM_NET_MBPS as the size of
 // the guest NIC's CH token bucket (one per direction, vm_ratelimit.go), at cold
 // boot and in every restore rewrite, exactly where the host's own value goes.
-// It is clamped to orgNetMbpsMin..orgNetMbpsMax. While fair sharing is active
-// (PT_NET_FAIR_LINK_MBPS, vm_fairshare.go) it is not applied: CH's bucket is
-// then the guest budget and the host's tc classes set each guest's rate, and
-// those already let one guest download at the whole budget.
+// It is clamped to orgNetMbpsMin..orgNetMbpsMax. It is the bucket of both
+// directions, as the host's is: raising it raises what the guest may send too,
+// on purpose (one number, like PT_VM_NET_MBPS; floodguard.go's packet guards
+// are per sandbox and unchanged). While fair sharing is active
+// (PT_NET_FAIR_LINK_MBPS, vm_fairshare.go) CH's bucket is the guest budget and
+// the host's tc classes set each guest's rate, and those already let one guest
+// download at the whole budget: an org cap there can only lower the bucket,
+// never raise it past the budget.
 //
 // Host-wide fairness without fair sharing. Each guest's bucket is its own, so
 // an org cap is a per-sandbox ceiling, not a share: k of the org's sandboxes
@@ -333,8 +337,8 @@ func forgetSandboxDiskLimits(id string) {
 // vmRateLimitsFor is this host's limits for one sandbox: the host flags, with
 // the sandbox's own numbers in place of the fields it sets, and the host's
 // PT_VM_DISK_BURST_S over the disk rates. The NIC takes the sandbox's own cap
-// only while fair sharing is off (fairShareCHNetMbps 0): with it on, CH's
-// bucket stays the guest budget and the host's tc classes set the rate.
+// while fair sharing is off (fairShareCHNetMbps 0); with it on, CH's bucket is
+// the guest budget and the tc classes set the rate, so an org cap only lowers it.
 func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	l := vmRateLimitsFromEnv()
 	if o, ok := sandboxDiskOverride(sandboxID); ok {
@@ -347,7 +351,7 @@ func vmRateLimitsFor(sandboxID string) vmRateLimits {
 		// The burst follows the disk rates in force: an org rate on a host
 		// with no disk rate of its own deepens its buckets too.
 		l.DiskBurstS = l.diskBurstFromEnv()
-		if o.NetMbps > 0 && fairShareCHNetMbps() == 0 {
+		if o.NetMbps > 0 && (fairShareCHNetMbps() == 0 || o.NetMbps < l.NetMbps) {
 			l.NetMbps = o.NetMbps
 		}
 	}

@@ -11,17 +11,18 @@ The check:
     one created after it (the org's), and records both rates (download_mbps_host_cap / _org_cap). They are
     recorded, never judged: the source, the link and the neighbours decide them as much as the cap does;
   - waits for every control-plane node to load the grant and creates the second sandbox;
-  - asks the sandbox's host (when the target gives host access) for the host agent's PT_VM_NET_MBPS and
-    PT_NET_FAIR_LINK_MBPS, and for the NIC's limiter in CH's vm.info. Without fair sharing the NIC's
-    bandwidth bucket must be the org's 3000 Mb/s (375000000 bytes per 1000 ms), whatever the host's own
-    flag; with fair sharing the host's tc classes own the rate and the bucket must NOT be the org's. Without
-    host access the check records that and passes with a note;
+  - asks the sandbox's host (when the target gives host access) for the host agent's PT_VM_NET_MBPS, whether
+    fair sharing is ACTIVE (its HTB root on pt-br0, not merely the flag: a host whose install failed closed has
+    the flag and no sharing), and for the NIC's limiter in CH's vm.info. Without active sharing the NIC's
+    bandwidth bucket must be the org's 3000 Mb/s (375000000 bytes per 1000 ms), whatever the host's own flag;
+    with it the host's tc classes own the rate and the bucket must NOT be the org's. A target that names hosts
+    but whose host could not be read fails; one with no host access at all records that and passes;
   - puts the org's override back as it was (read before the change, so a lost PATCH answer still restores
     it). It refuses to run when the org already stores a vmNetMbps the admin PATCH could not put back
     (outside 100..10000), rather than lose it.
 Not neutral for the window (about a minute): every sandbox of the same org that boots or resumes in it also
-gets 3000 Mb/s each way. No check is slowed by that; an aggressor in this org booting then could send
-faster than the host's cap.
+gets 3000 Mb/s each way, so it runs serial (alone, after the parallel pass): network.fair_share_concurrent_downloads
+compares three boxes' rates and would see mixed caps.
 """
 from __future__ import annotations
 
@@ -108,7 +109,7 @@ def parse_host_view(out):
     m = re.search(r"^PT_VM_NET_MBPS=\s*(\d+)\s*$", out or "", re.M)
     if m:
         host_mbps = int(m.group(1))
-    fair = bool(re.search(r"^PT_NET_FAIR_LINK_MBPS=\s*[1-9]\d*\s*$", out or "", re.M))
+    fair = bool(re.search(r"^pt-fair-active$", out or "", re.M))
     bucket = None
     i = (out or "").find("{")
     if i >= 0:
@@ -125,7 +126,8 @@ def parse_host_view(out):
 def _host_view(ctx, sid):
     """The host agent's NIC flags and the NIC's CH limiter, or (False, None, False, None) without host access."""
     cmd = ("echo pt-net-view; P=$(systemctl show -p MainPID --value platinum-host-agent); "
-           "sudo -n cat /proc/$P/environ | tr '\\0' '\\n' | grep -E '^(PT_VM_NET_MBPS|PT_NET_FAIR_LINK_MBPS)=' ; "
+           "sudo -n cat /proc/$P/environ | tr '\\0' '\\n' | grep -E '^PT_VM_NET_MBPS=' ; "
+           "sudo -n tc qdisc show dev pt-br0 root 2>/dev/null | grep -q 'htb 2:' && echo pt-fair-active; "
            f"sudo -n curl -s --max-time 5 --unix-socket /var/platinum/data/vms/{sid}/api.sock http://localhost/api/v1/vm.info")
     try:
         return parse_host_view(g.host_ssh(cmd, timeout=60, ctx=ctx, sid=sid))
@@ -133,7 +135,7 @@ def _host_view(ctx, sid):
         return False, None, False, None
 
 
-@check("limits.org_net_cap", "limits", kind="correctness", cost="light", needs=("fleet",))
+@check("limits.org_net_cap", "limits", kind="correctness", cost="light", serial=True, needs=("fleet",))
 def org_net_cap(ctx):
     """An org's own vmNetMbps 3000 replaces the host's per-guest NIC cap: a new sandbox's CH NIC bucket is
     3000 Mb/s (375000000 B per 1000 ms) on a host without fair sharing, whatever its PT_VM_NET_MBPS."""
@@ -165,6 +167,8 @@ def org_net_cap(ctx):
             ctx.metric("download_mbps_org_cap", after)
         reached, host_mbps, fair, bucket = _host_view(ctx, sid)
         if not reached:
+            if g.target_hosts(ctx):
+                raise Fail(f"the target names hosts but {sid}'s host could not be read: the NIC limiter is unproven")
             ctx.note("no host access: the NIC limiter could not be read")
             return
         ctx.metric("host_net_mbps_flag", host_mbps or 0)
@@ -172,7 +176,7 @@ def org_net_cap(ctx):
         if fair:
             if bucket == want:
                 raise Fail(f"fair sharing is on but the NIC bucket is the org's {want} B/s: tc no longer owns the rate")
-            ctx.note(f"fair sharing on (PT_NET_FAIR_LINK_MBPS set): the bucket is the guest budget {bucket}, not the org's")
+            ctx.note(f"fair sharing active (HTB root on pt-br0): the bucket is the guest budget {bucket}, not the org's")
             return
         if bucket != want:
             raise Fail(f"NIC limiter {bucket} bytes/s, wanted the org's {want} ({GRANT_MBPS} Mb/s) in place of the "

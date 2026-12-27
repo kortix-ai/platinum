@@ -111,14 +111,19 @@ func TestOrgNetCapReachesRestoreRewrites(t *testing.T) {
 }
 
 // While fair sharing is active its tc classes own every guest's rate: CH's
-// bucket stays the guest budget whatever the org asks. Off again, the org's cap is back.
+// bucket stays the guest budget for a cap above it, and a cap below it lowers
+// the bucket. Off again, the org's cap is back.
 func TestOrgNetCapYieldsToFairSharing(t *testing.T) {
 	setFairEnv(t, "1050", "", "", "", "500")
 	fakeTC(t, nil)
 	noteFor(t, "sandbox.create", "sbx_net", `{"sandboxId":"sbx_net","netLimits":{"mbps":3000}}`)
+	noteFor(t, "sandbox.create", "sbx_slow", `{"sandboxId":"sbx_slow","netLimits":{"mbps":200}}`)
 	fairActive.Store(fairShareFromEnv())
 	if got := vmRateLimitsFor("sbx_net").NetMbps; got != 892 {
 		t.Errorf("fair sharing active: bucket %d, want the 892 guest budget", got)
+	}
+	if got := vmRateLimitsFor("sbx_slow").NetMbps; got != 200 {
+		t.Errorf("fair sharing active, a lower org cap: bucket %d, want the org's 200", got)
 	}
 	fairActive.Store(nil)
 	if got := vmRateLimitsFor("sbx_net").NetMbps; got != 3000 {

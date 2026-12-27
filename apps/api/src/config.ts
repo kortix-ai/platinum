@@ -5682,9 +5682,10 @@ export const ORG_VM_NET_MBPS_MAX = 10_000;
  * The cap is per sandbox, so it is not a share of the host's link: on a host
  * without fair sharing every guest's bucket is its own, and N of this org's
  * sandboxes downloading at once may ask for N x vmNetMbps of one link (the
- * host's own traffic then shares what is left with them through TCP). A host
- * with PT_NET_FAIR_LINK_MBPS (vm_fairshare.go) ignores it: its tc classes
- * already let one guest use the whole guest budget.
+ * host's own traffic then shares what is left with them through TCP). It is
+ * both directions' bucket, as the host's is. On a host with fair sharing
+ * active (vm_fairshare.go) it can only lower a guest's bucket: the tc classes
+ * there already let one guest use the whole guest budget.
  */
 export function orgNetMbps(orgId: string | null | undefined): number | undefined {
   if (!orgId) return undefined;

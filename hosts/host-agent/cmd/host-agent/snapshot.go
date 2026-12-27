@@ -1954,8 +1954,8 @@ func rotateCHLog(jailDir string) *os.File {
 // cannot be connected.
 // The NIC's and guest disks' rate limiters are set to lim
 // (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
-// this host's PT_VM_* flags with the sandbox's own disk numbers when its org
-// has them (vm_disklimits.go).
+// this host's PT_VM_* flags with the sandbox's own disk numbers and NIC cap
+// when its org has them (vm_disklimits.go).
 // The root disk file's direct field follows flags.root_disk_direct
 // (applyRootDiskDirectToSnapConfig), checked against the file at newDiskPath:
 // every caller has cloned it by then, and a missing file keeps the config's.

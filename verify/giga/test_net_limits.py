@@ -22,9 +22,10 @@ class ParseHostView(unittest.TestCase):
     def test_flags_and_nic_bucket(self):
         self.assertEqual(nl.parse_host_view(VIEW("PT_VM_NET_MBPS=850\n", ORG)), (True, 850, False, ORG))
 
-    def test_fair_sharing_flag(self):
-        self.assertEqual(nl.parse_host_view(VIEW("PT_VM_NET_MBPS=500\nPT_NET_FAIR_LINK_MBPS=1050\n", 892 * 125000))[2], True)
-        self.assertEqual(nl.parse_host_view(VIEW("PT_NET_FAIR_LINK_MBPS=0\n", ORG))[2], False)
+    def test_fair_sharing_is_the_installed_root_not_the_flag(self):
+        self.assertEqual(nl.parse_host_view(VIEW("PT_VM_NET_MBPS=500\npt-fair-active\n", 892 * 125000))[2], True)
+        # The flag set but sharing failed closed (no HTB root): the org's cap applies, so it is judged.
+        self.assertEqual(nl.parse_host_view(VIEW("PT_NET_FAIR_LINK_MBPS=1050\n", ORG))[2], False)
 
     def test_no_marker_is_no_view(self):
         self.assertEqual(nl.parse_host_view(""), (False, None, False, None))
@@ -40,9 +41,10 @@ class ParseHostView(unittest.TestCase):
 
 
 class FakeCtx:
-    def __init__(self):
+    def __init__(self, hosts=True):
         self.metrics, self.notes, self.created = {}, [], 0
-        self.t = SimpleNamespace(meta={"admin_key_file": __file__})
+        self.t = SimpleNamespace(meta={"admin_key_file": __file__,
+                                       **({"hosts_ssh": [{"host": "u@h1", "key": "/k"}]} if hosts else {})})
 
     def req(self, method, path, body=None, **kw):
         return 200, {"orgId": "org_g"}, 1.0
@@ -117,18 +119,30 @@ class OrgNetCap(unittest.TestCase):
 
     def test_fair_sharing_owns_the_rate(self):
         ctx = FakeCtx()
-        _, err = run(ctx, host_out=VIEW("PT_VM_NET_MBPS=500\nPT_NET_FAIR_LINK_MBPS=1050\n", 892 * 125000))
+        _, err = run(ctx, host_out=VIEW("PT_VM_NET_MBPS=500\npt-fair-active\n", 892 * 125000))
         self.assertIsNone(err)
-        self.assertTrue(any("fair sharing on" in n for n in ctx.notes))
-        _, err = run(FakeCtx(), host_out=VIEW("PT_VM_NET_MBPS=500\nPT_NET_FAIR_LINK_MBPS=1050\n", ORG))
+        self.assertTrue(any("fair sharing active" in n for n in ctx.notes))
+        _, err = run(FakeCtx(), host_out=VIEW("PT_VM_NET_MBPS=500\npt-fair-active\n", ORG))
         self.assertIsInstance(err, Fail)
 
+    def test_runs_alone(self):
+        # It changes the org's cap for a minute: network.fair_share_concurrent_downloads would see mixed caps.
+        from core import REGISTRY
+        self.assertTrue(REGISTRY["limits.org_net_cap"].serial)
+
     def test_no_host_access_records_and_passes(self):
-        ctx = FakeCtx()
+        ctx = FakeCtx(hosts=False)
         patches, err = run(ctx, ssh_skips=True)
         self.assertIsNone(err)
         self.assertEqual(len(patches), 2)
         self.assertTrue(ctx.notes and "no host access" in ctx.notes[0])
+
+    def test_named_hosts_that_cannot_be_read_fail(self):
+        # The lane names its hosts: an ssh that answers nothing must not pass as "no host access".
+        patches, err = run(FakeCtx(), host_out="")
+        self.assertIsInstance(err, Fail)
+        self.assertIn("unproven", str(err))
+        self.assertEqual(len(patches), 2)
 
     def test_the_host_flags_are_read_as_root(self):
         seen = []
