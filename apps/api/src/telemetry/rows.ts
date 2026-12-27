@@ -19,7 +19,7 @@ export type LogRow = Of & {
 };
 export type RequestRow = Of & {
   minute: string; release: number; sandbox_id: string; kind: 'http' | 'static' | 'websocket' | 'wake'; answered_by: 'app' | 'platform'; status: number;
-  requests: number; bytes_in: number; bytes_out: number; messages?: number; sockets_open?: number; latency_ms_sum?: number; bucket?: number[]; bucket_count?: number[];
+  requests: number; bytes_in: number; bytes_out: number; messages?: number; sockets_open?: number; open_at?: string; latency_ms_sum?: number; bucket?: number[]; bucket_count?: number[];
 };
 export type SampleRow = Of & {
   minute: string; sandbox_id: string; release: number;
