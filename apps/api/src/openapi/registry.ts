@@ -3303,7 +3303,7 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
 };
 const TELEMETRY_AMOUNT: JSON = { type: 'object', properties: { rows: { type: 'integer' }, bytes: { type: 'integer', description: 'As JSON, with the names of its fields.' } }, required: ['rows', 'bytes'] };
 const TELEMETRY_UNCERTAIN: JSON = { type: ['string', 'null'], format: 'date-time', description: 'Some were lost, last at this time, and nobody can say of which app or minute: any count of a time before it can be too low. Null: none were.' };
-const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero.', items: { type: 'object', properties: {
+const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
@@ -3619,7 +3619,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first.', properties: {
+  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
     searched_to: { type: 'string', format: 'date-time' },
@@ -3634,7 +3634,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     more: { type: 'boolean', description: 'There are others already: ask again at once.' },
     skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
-  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters. Each line counts once, when it was first read, however often it was stored.', properties: {
+  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters, each in the bucket of its time.', properties: {
     step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
     buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too.', items: { type: 'object', properties: {
       t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
@@ -3658,7 +3658,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
     releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
     missing: TELEMETRY_MISSING, uncertain_before: TELEMETRY_UNCERTAIN,
-    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
     }, required: ['since', 'until', 'requests'] } },
   }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'uncertain_before', 'capped'] }, ...OBSERVE_REFUSALS },
