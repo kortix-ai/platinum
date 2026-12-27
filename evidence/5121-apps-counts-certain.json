@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-counts-certain",
   "pr": 5121,
-  "commit": "4be7e0e3e4794d2906491c0f190d0fd3568e1ce7",
+  "commit": "5b3ff2533081f4913bf19b60ba8235834686155a",
   "claim": "Of 2 routes that count, 2 now say when rows of the region were lost or are not stored yet; before, 0 did.",
   "metrics": [
     {
@@ -44,8 +44,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, without the process that ships rows: 8 visits are counted, and the answer says that nobody vouches for older counts.",
-      "source": "giga run 20261227T005737-b68535, --target rig --match apps.requests_metrics",
-      "commit": "4be7e0e3e4794d2906491c0f190d0fd3568e1ce7"
+      "source": "giga run 20261227T022245-38136b, --target rig --match apps.requests_metrics",
+      "commit": "5b3ff2533081f4913bf19b60ba8235834686155a"
     }
   ],
   "not_measured": [
