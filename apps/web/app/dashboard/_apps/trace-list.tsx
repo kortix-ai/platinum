@@ -19,12 +19,9 @@ import './traces.css';
 /** Rows at first, and with each Show more. The first are few: the logs are under them. */
 const ROWS = 10, MORE = 25;
 
-/** Dots at most; the list goes on under Show more. */
-const DOTS = 50;
-
 /** The slow ones of the `slowest`, for the latency chart. Those of another app, time or VM are gone at once. */
-export function slowDots({ page }: Traced, onOpen: (t: Trace) => void): Dot[] {
-  const slow = page?.traces.filter((t) => t.ms != null && t.ms >= SLOW_MS).slice(0, DOTS) ?? [];
+export function slowDots({ top }: Traced, onOpen: (t: Trace) => void): Dot[] {
+  const slow = top?.traces.filter((t) => t.ms != null && t.ms >= SLOW_MS) ?? [];
   // The slowest is the last: on top.
   return slow.map((t) => ({ key: t.key, t: t.t, v: t.ms!, label: `${fmtTook(t.ms!)}, ${t.title || 'Unknown request'}, ${fmtAt(t.t, Date.now(), true)}`, onOpen: () => onOpen(t) })).reverse();
 }

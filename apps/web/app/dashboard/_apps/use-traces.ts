@@ -34,7 +34,7 @@ export async function readPatiently(api: any, path: string, signal: AbortSignal,
 export const gaveUp = (p: Problem): string => p.says.replace(/ Trying again…$/, '');
 
 type Found = {
-  key: string; page?: TracePage;
+  key: string; page?: TracePage; /** The first page, which goes on being read under someone who went on in the list. */ top?: TracePage;
   problem: Problem | null; /** It is asked again by itself. */ waiting: boolean;
   asking: boolean; further: boolean;
 };
@@ -47,20 +47,21 @@ const NONE = 300_000;
 const ASKING = { problem: null, waiting: false, asking: true, further: false };
 
 /** The requests that answer `q`, and no other question: while the same one is asked again (`asking`) they stay. Null:
- *  nothing is asked. With `every`, the first page is read again that often, until someone goes on under it. */
+ *  nothing is asked. With `every`, the first page is read again that often. */
 export function useTraces(app: string, q: TracesQuery | null, every?: number) {
   const { api, ui } = useApps();
   const key = JSON.stringify([app, q]);
   const [s, setS] = useState<Found>({ key, ...ASKING });
   const reads = useRef<AbortController>(null);
-  const first = useRef(true);   // only the first page is read again
+  const first = useRef(true);   // the list is that page and no more, so it is what was read last
   const [turn, setTurn] = useState(0);
   useEffect(() => {
     if (!q) { setS({ key, ...ASKING }); return; }
     const mine = (reads.current = new AbortController()), { signal } = mine;
     first.current = true;
+    const goesOn = () => !!every || first.current, of = (v: Found): Found => (v.key === key ? v : { key, ...ASKING });
     const read = async (f: TracesQuery['filter'], now: number) => tracePage(await readPatiently(api, tracesPath(app, f, { span: q.span, range: q.range, now }), signal, (problem) => {
-      if (first.current) setS((v) => ({ key, page: v.key === key ? v.page : undefined, problem, waiting: true, asking: false, further: false }));
+      if (goesOn()) setS((v) => ({ ...of(v), problem, waiting: true, asking: false }));
     })) ?? undefined;
     (async () => {
       try {
@@ -69,16 +70,16 @@ export function useTraces(app: string, q: TracesQuery | null, every?: number) {
           let page = await read(q.filter, now);
           // How long a partial one takes is not known, so the slowest are without them.
           if (page && !page.traces.length && q.filter.sort === 'slow' && !tracesFiltered(q.filter)) page = await read({ ...q.filter, sort: 'new' }, now);
-          if (signal.aborted || !first.current) return;
-          setS({ key, page, problem: null, waiting: false, asking: false, further: false });
+          if (signal.aborted || !goesOn()) return;
+          setS((v) => ({ ...of(v), top: page, page: first.current ? page : v.page, problem: null, waiting: false, asking: false }));
           const arriving = page?.traces.some((t) => t.partial && t.t > Date.now() - ARRIVING) && PARTIAL[n];
           const usual = every && page && (page.traces.length ? Math.max(60_000, every) : page.sends ? NONE : null);
           if (!arriving && !usual) return;
           await pause(arriving || usual || 0, signal);
-          if (!first.current) return;
+          if (!goesOn()) return;
         }
       } catch (e) {
-        if (!signal.aborted && first.current) setS((v) => ({ key, page: v.key === key ? v.page : undefined, problem: problemOf(e), waiting: false, asking: false, further: false }));
+        if (!signal.aborted && goesOn()) setS((v) => ({ ...of(v), problem: problemOf(e), waiting: false, asking: false }));
       }
     })();
     setS((v) => ({ ...v, asking: true, further: false }));

@@ -138,6 +138,29 @@ test('more under the list are no more dots', async () => {
   }, APP, 'observability', VISITS);
 });
 
+test('the dots go on being read under someone who goes on in the list, which stays as it is, behind a filter too', async () => {
+  let n = 0, under = 0, most = 0;
+  const first = () => { n++; return page([req(30 + n), req(5)], { older: 'c1' }); }, on = held();
+  await open(async (p) => {
+    if (p.cursor === 'c2') return on.promise;
+    most = Math.max(most, ++under); await null; under--;
+    return p.errors ? page([req(9)], { older: 'c3' }) : p.cursor ? page([req(2)], { older: 'c2' }) : first();
+  }, async ({ node, press, rows, polls, settle, asked }) => {
+    const dots = () => [...node.querySelectorAll('.ap-spot')].map((d: any) => d.getAttribute('aria-label').split(', ')[1]), names = () => rows().map((r) => r.split('|')[0].slice(4));
+    const later = async () => { await act(async () => polls.splice(0).forEach((f) => f())); await settle(); };
+    await later(); assert.deepEqual([dots(), names()], [['GET /r32'], ['/r32', '/r5']], 'both, as long as the list is the first page');
+    await press(/^Show more$/); await later(); assert.deepEqual([dots(), names()], [['GET /r33'], ['/r32', '/r5', '/r2']]);
+    await press(/^Show more$/); await later(); assert.deepEqual([dots(), names()], [['GET /r34'], ['/r32', '/r5', '/r2']], 'also while more is on its way');
+    await on.answer(page([req(1)])); assert.deepEqual(names(), ['/r32', '/r5', '/r2', '/r1']);
+    await act(async () => node.querySelector('input[name="traces-show"][value="errors"]').click());
+    await later(); assert.deepEqual([dots(), names()], [['GET /r35'], ['/r9']]);
+    await press(/^Show more$/); await later(); assert.equal(asked.filter((a) => a.errors).length, 2, 'the list with a filter is not read again by itself'); assert.deepEqual(dots(), ['GET /r36']);
+    await act(async () => node.querySelector('input[name="traces-show"][value="all"]').click()); assert.deepEqual(names(), ['/r32', '/r5', '/r2', '/r1']);
+    await press(/^Refresh the requests$/); assert.deepEqual([dots(), names()], [['GET /r37'], ['/r37', '/r5']]);
+    assert.ok(most <= 2);
+  }, APP, 'observability', VISITS);
+});
+
 test('a filter is the list\'s own question: the dots stay, and without it nothing is asked again', async () => {
   const errors = held();
   await open((p) => (p.errors ? errors.promise : page([req(31)])), async ({ node, asked, rows }) => {
@@ -295,12 +318,9 @@ test('new partial traces do not keep the page asking for ever; Refresh does it',
   });
 });
 
-test('the page stops asking by itself where the app cannot send traces, and under someone who goes on', async () => {
+test('the page stops asking by itself where the app cannot send traces', async () => {
   const wait = async ({ polls, settle }: any) => { for (let i = 0; i < 3; i++) { await act(async () => polls.splice(0).forEach((f: any) => f())); await settle(); } };
   await open(() => page([], { sends: false }), async (p) => { const n = p.asked.length; await wait(p); assert.equal(p.asked.length, n); });
-  await open((p) => page(Array.from({ length: p.cursor ? 5 : 20 }, (_, i) => req((p.cursor ? 100 : 1) + i)), { older: p.cursor ? null : 'c1' }), async (p) => {
-    await p.press(/^Show more$/); await wait(p); assert.deepEqual([p.asked.length, p.rows().length], [2, 25]);
-  });
 });
 
 test('a failure says so and can be tried again, and never hides the logs', async () => {
