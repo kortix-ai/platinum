@@ -33,14 +33,15 @@ export type TraceList = {
   traces: TraceRow[];
   older: string | null;
   kept_since: string;
-  capped: { since: string; until: string } | null;
+  /** When spans were left out, one for each day that was used up. */
+  capped: { since: string; until: string }[];
   routes: string[];
   /** Whether what the app runs now was told where to send its traces. */
   sends: boolean;
 };
 
 type Row = { at_us: number; trace: string; span: string; title: string; way: string; answer: number; took: number; failed: boolean; vm: string; release_seq: number; open_still: boolean };
-type Beside = { what: 'spans' | 'route' | 'capped'; of: string; n: number; first_s: number; last_s: number };
+type Beside = { what: 'spans' | 'route' | 'capped'; of: string; n: number; first_s: number };
 
 const Us = z.number().int().min(0).max(8.64e18);
 const Ms = z.number().int().min(0).max(8.64e15);
@@ -99,7 +100,6 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
     beside = await query<Beside>(app.orgId, 'traces_beside', { ...of, ids: [...new Set(page.map((r) => r.trace))], page_from: near.received_from, page_until: near.received_until, first: p.cursor ? 0 : 1 }, { signal });
   }
   const sizes = new Map(beside.filter((b) => b.what === 'spans').map((b) => [b.of, b.n])), routes = beside.filter((b) => b.what === 'route').map((b) => b.of);
-  const cut = beside.find((b) => b.what === 'capped');
   const said = withoutSecrets([...page.map((r) => r.title), ...page.map((r) => r.way), ...routes], secrets);
   return {
     traces: page.map((r, i) => ({
@@ -109,7 +109,7 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
     older: rows.length > page.length && last ? sealCursor({ s: since, u: until, o: sort, p: [last.took, last.at_us, last.trace, last.span] } satisfies z.infer<typeof Older>) : null,
     kept_since: isoOf(kept),
     // What is over a day's limit is left out until the day ends.
-    capped: cut ? { since: isoOf(Math.max(cut.first_s * 1000, since)), until: isoOf(nextDay(cut.last_s * 1000)) } : null,
+    capped: beside.filter((b) => b.what === 'capped').map((b) => ({ since: isoOf(Math.max(b.first_s * 1000, since)), until: isoOf(nextDay(b.first_s * 1000)) })).sort((a, b) => (a.since < b.since ? -1 : 1)),
     // One that is not shown as it is stored cannot be asked for.
     routes: secrets ? routes.filter((r, i) => said[2 * page.length + i] === r) : [],
     sends: !!live?.config.traces_to,

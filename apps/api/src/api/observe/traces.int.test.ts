@@ -53,7 +53,7 @@ storeTest('newest first, each with what it was and how many spans it has', async
     { id: id(2), t: `${iso(t + 1000).slice(0, -1)}042Z`, span: sid(200), name: 'GET', route: null, status: 503, ms: 1.5, error: true, spans: 1, vm: 'sbx_01B', release: 2, partial: false },
     { id: id(1), t: `${iso(t).slice(0, -1)}000Z`, span: sid(100), name: 'GET /users/:id', route: 'GET /users/:id', status: 200, ms: 1, error: false, spans: 3, vm: 'sbx_01A', release: 1, partial: false },
   ]);
-  expect([r.older, r.capped, r.routes, r.sends, r.kept_since]).toEqual([null, null, ['GET /users/:id'], false, iso(Math.floor(Date.now() / DAY) * DAY - 7 * DAY)]);
+  expect([r.older, r.capped, r.routes, r.sends, r.kept_since]).toEqual([null, [], ['GET /users/:id'], false, iso(Math.floor(Date.now() / DAY) * DAY - 7 * DAY)]);
 });
 
 storeTest('a request that is still going on, or whose VM ended first, is there as partial until it comes', async () => {
@@ -193,9 +193,14 @@ storeTest('nothing from before what is kept, and it says when the day was used u
   await on.store.owner(`SYSTEM STOP TTL MERGES ${on.store.database}.app_spans`);
   await put([request(app, 1, kept - 20 * MIN, { received: iso(kept - 1000) }), request(app, 2, kept + 1000), request(app, 3, kept - 20 * MIN, { received: iso(kept + 1000) })]);
   expect(ids(await all(app, { since: iso(Date.now() - 20 * DAY) }))).toEqual([2]);
-  await on.store.insert('usage', [{ org_id: on.orgs[0]!, app_id: app, minute, signal: 'spans', reason: 'app_day', rows: 5, bytes: 5, writer: 'w', flush: 1, row: 0 }]);
-  expect((await list(app)).capped).toEqual({ since: `${minute.slice(0, 16)}:00.000Z`, until: iso((Math.floor(Date.parse(minute) / DAY) + 1) * DAY) });
-  expect((await list(app, { until: iso(Date.now() - 30 * MIN) })).capped).toBeNull();
+  const full = (at: string) => ({ org_id: on.orgs[0]!, app_id: app, minute: at, signal: 'spans' as const, reason: 'app_day', rows: 5, bytes: 5, writer: 'w', flush: 1, row: 0 });
+  const until = (at: string) => iso((Math.floor(Date.parse(at) / DAY) + 1) * DAY), before = `${iso(Date.parse(minute) - 3 * DAY).slice(0, 16)}:00Z`;
+  await on.store.insert('usage', [full(minute), full(before)]);
+  const today = { since: `${minute.slice(0, 16)}:00.000Z`, until: until(minute) };
+  expect((await list(app)).capped).toEqual([today]);
+  // Each day of its own: between them everything was kept.
+  expect((await list(app, { since: iso(Date.now() - 5 * DAY) })).capped).toEqual([{ since: `${before.slice(0, 16)}:00.000Z`, until: until(before) }, today]);
+  expect((await list(app, { until: iso(Date.now() - 30 * MIN) })).capped).toEqual([]);
 });
 
 storeTest('no store: 404 telemetry_off; one that is down: 503 and when to ask again', async () => {
