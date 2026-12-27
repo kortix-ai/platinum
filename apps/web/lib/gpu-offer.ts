@@ -8,7 +8,8 @@ import { gpuModel, gpuName } from './gpu';
 export type GpuCapacity = {
   gpuTotal?: number;
   gpuFree?: number;
-  models?: { type: string; free: number; price_usd_hour?: number | null }[];
+  /** price_usd_hour is null when boards of the type are priced apart: min and max say how far. 0 = not charged. */
+  models?: { type: string; free: number; price_usd_hour?: number | null; price_usd_hour_min?: number; price_usd_hour_max?: number }[];
 };
 export type GpuPool = { used: number; cap?: number | null };
 /** The biggest one sandbox may be on the org's plan: perSandbox of GET /v1/auth/orgs/quota. */
@@ -29,18 +30,15 @@ export const GPU_COUNTS = [1, 2, 4, 8];
 
 /** One line per type: a create can only name the type, so rows of one type at different prices are one choice. */
 function byType(models: NonNullable<GpuCapacity['models']>) {
-  const types = new Map<string, { free: number; prices: (number | null)[] }>();
+  const types = new Map<string, { type: string; free: number; min: number; max: number }>();
   for (const m of models) {
-    const t = types.get(m.type) ?? { free: 0, prices: [] };
+    const t = types.get(m.type) ?? { type: m.type, free: 0, min: Infinity, max: 0 };
     t.free += Math.max(0, m.free);
-    t.prices.push(Number(m.price_usd_hour) > 0 ? Number(m.price_usd_hour) : null);
+    t.min = Math.min(t.min, m.price_usd_hour_min ?? m.price_usd_hour ?? 0);
+    t.max = Math.max(t.max, m.price_usd_hour_max ?? m.price_usd_hour ?? 0);
     types.set(m.type, t);
   }
-  return [...types].map(([type, t]) => {
-    const set = t.prices.filter((p) => p != null);
-    // A board without a price costs nothing on top: it is the low end, unless no board of the type has one.
-    return { type, free: t.free, usd: set.length ? { min: set.length < t.prices.length ? 0 : Math.min(...set), max: Math.max(...set) } : null };
-  });
+  return [...types.values()].map(({ type, free, min, max }) => ({ type, free, usd: max > 0 ? { min, max } : null }));
 }
 
 /** `capacity` and `quota`: undefined while they load, null when they could not be read (the server checks both again). */

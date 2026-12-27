@@ -187,6 +187,15 @@ test('a plan too small for the GPU image blocks the create and says what it take
   expect(f.button('Create sandbox').disabled).toBe(true);
 });
 
+test('a type whose boards are priced apart shows the range the API sends, and one not charged has no price', async () => {
+  const f = await open({ gpuCapacity: { gpuTotal: 8, gpuFree: 6, models: [
+    { type: 'l40s', total: 6, allocated: 1, free: 5, price_usd_hour: null, price_usd_hour_min: 1, price_usd_hour_max: 1.5 },
+    { type: 'h100', total: 2, allocated: 1, free: 1, price_usd_hour: 0, price_usd_hour_min: 0, price_usd_hour_max: 0 }] } });
+  await f.gpuMode();
+  expect([...f.node.querySelectorAll('.gpu-line')].map(l => l.textContent)).toEqual(['L40S48 GB5 free$1.00–1.50', 'H10080 GB1 free—']);
+  expect(f.total()).toBe('$1.31–1.81per hour');
+});
+
 test('boards of one type at different prices are one choice with a price range', async () => {
   const f = await open({ gpuCapacity: { gpuTotal: 8, gpuFree: 6, models: [
     { type: 'l40s', free: 3, price_usd_hour: 1 }, { type: 'l40s', free: 2, price_usd_hour: 1.5 }, { type: 'h100', free: 1, price_usd_hour: 3 }] } });
