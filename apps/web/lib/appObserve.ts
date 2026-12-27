@@ -19,12 +19,52 @@ const day = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'sho
 export const fmtAt = (t: number, now: number, seconds = false): string => (now - t > 20 * 3_600_000 ? `${day(t)} ` : '') + clock(t, seconds);
 export function fmtSpan([a, b]: Span, now: number): string {
   const seconds = b - a < 180_000;
-  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? clock(b, seconds) : fmtAt(b, now, seconds)}`;
+  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? '' : `${day(b)} `}${clock(b, seconds)}`;
 }
 
 export function fmtBytes(n: number): string {
   const i = n < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(n) / 3)), v = n / 1000 ** i;
-  return `${i && v < 99.5 ? v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+  return `${v < 99.5 ? +v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+}
+
+/** Milliseconds, as a person says them. */
+export const fmtMs = (v: number): string => (v < 999.5 ? `${Math.round(v)} ms` : `${+(v / 1000).toFixed(v < 10_000 ? 1 : 0)} s`);
+/** The top of a chart's axis: the next round number, `least` at the lowest. */
+export function axisTop(v: number, least: number): number {
+  const n = Math.max(v, least), p = 10 ** Math.floor(Math.log10(n));
+  return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map((k) => k * p).find((k) => k >= n) ?? n;
+}
+
+/* ── requests: GET /v1/apps/:id/requests ──────────────────────────────────── */
+
+/** One step. `errors` are the app's 5xx and the visits its VM did not answer. What woke the app is in no latency. */
+export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** how many there were is not known: many were not counted, or some where it has none */ short: boolean };
+export type Visits = {
+  from: number; to: number; step: number; points: Visit[];
+  total: { requests: number; errors: number; p95: number | null };
+  releases: Array<{ number: number; t: number }>;
+  /** When visits were not counted: no line is drawn there. */
+  missing: Span[];
+  /** Some were lost, last then, and nobody knows whose: a count of an earlier time can be too low. */
+  unsure: number | null;
+  /** Visits there was no room to count; `until` is null while that goes on. */
+  capped: Array<Stretch & { requests: number }>;
+};
+export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
+export function visits(raw: any): Visits {
+  const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const missing = spans(raw?.missing), step = n(raw?.step_s) * 1000;
+  // A minute without counts is nothing in a step of hours that has others, and everything in one of minutes.
+  const short = (t: number, requests: number) => { const lost = missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0); return lost > (requests ? step / 20 : 0); };
+  const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
+    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t, p.requests) })).sort((a, b) => a.t - b.t);
+  const to = ms(raw?.to) ?? 0;
+  return {
+    points, from: ms(raw?.from) ?? 0, to, step, missing, unsure: ms(raw?.uncertain_before),
+    total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
+    releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
+    capped: stretches(raw?.capped, to, (c) => ({ requests: n(c.requests) })),
+  };
 }
 
 /* ── saved log lines: GET /v1/apps/:id/logs/search ────────────────────────── */
@@ -215,7 +255,7 @@ export const AT_ONCE = 2;
 /** After this long a read is given up. The API ends its own sooner, so only one that hangs gets here. */
 const READ_MS = 10_000;
 /** Whose turn comes first, before all others. */
-const FIRST = ['/logs/search'];
+const FIRST = ['/logs/search', '/requests'];
 let running = 0;
 const waiting: Array<{ rank: number; go: () => void }> = [];
 function letIn() {
