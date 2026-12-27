@@ -353,10 +353,12 @@ test('a search for the lines that did not see all of the time says so, with line
 });
 
 test('a chain as deep as an answer is long', async () => {
-  const deep = (last: any = {}) => Array.from({ length: 2000 }, (_, i) => span(`s${i}`, i ? `s${i - 1}` : null, i / 10, 1000 - i / 5, i === 1999 ? last : {}));
+  const deep = (n = 2000) => Array.from({ length: n }, (_, i) => span(`s${i}`, i ? `s${i - 1}` : null, i / 10, n - i / 5));
+  const long = whole(deep(50_000));   // nowhere near where a stack ends
+  assert.equal(stepRows(long.spans, new Set()).length, 50_000); assert.equal(whereItWent(long, entryOf(long, 's0'))!.name, 's49999');
   const t = whole(deep()), rows = stepRows(t.spans, new Set());
   assert.deepEqual([rows.length, rows.at(-1)!.step.id, rows.at(-1)!.depth], [2000, 's1999', 1999]);
-  assert.deepEqual(whereItWent(t, entryOf(t, 's1999')), { name: 's1999', says: 'took 600 ms of 1.00 s.' }, 'found from its deepest step too');
+  assert.deepEqual(whereItWent(t, entryOf(t, 's1999')), { name: 's1999', says: 'took 1.60 s of 2.00 s.' }, 'found from its deepest step too');
   await look(req(1, { span: 's0' }), () => ({ id: 't1', spans: deep() }), async ({ text, press, node }) => {
     const steps = () => node.ownerDocument.querySelectorAll('.td-step').length;
     assert.match(text(), /2,000 steps/); assert.equal(steps(), 300); await press(/^Show 1,700 more steps$/); assert.equal(steps(), 2000);
