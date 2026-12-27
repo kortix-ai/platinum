@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-closing-volume-wait",
+  "pr": 5129,
+  "commit": "87b770a8e107b0fcaed40238a5d84aa53126fc3b",
+  "claim": "A deploy waits for a volume whose last holder was just deleted and is still being saved: 1 of 1 went live with the last write on it, where main failed 1 of 1.",
+  "metrics": [
+    {
+      "name": "deploys that went live on a volume whose holder had just been deleted with 256 MB still to save",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.waits_for_closing_volume on main acc283285 and on this commit, on real VMs, uploads of the host held to 64 Mbit/s"
+    },
+    {
+      "name": "delete of the volume's holder to the live release, uploads of the host held to 64 Mbit/s",
+      "unit": "s",
+      "after": 126.3,
+      "n": 1,
+      "where": "local",
+      "source": "apps_volume_free_and_live_s of apps.waits_for_closing_volume on this commit"
+    },
+    {
+      "name": "delete of the volume's holder to the live release, uploads not held back",
+      "unit": "s",
+      "after": 8.0,
+      "n": 1,
+      "where": "local",
+      "source": "apps_volume_free_and_live_s of apps.waits_for_closing_volume on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_volume_wait.py::apps.waits_for_closing_volume",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.waits_for_closing_volume",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main acc283285: deployment #3 ended failed, boot_failed: the last writes of the deleted sandbox (268644352 bytes) are still being saved on its host; retry shortly"
+    },
+    {
+      "id": "apps/api/src/apps/volumes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/volumes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with platform.ts of main 13cf20f1e, its 4 new tests: 1 pass, 3 fail. The deploy ends failed instead of waiting. The one that passes holds that a living holder is still refused at once."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "87b770a8e107b0fcaed40238a5d84aa53126fc3b",
+      "result": "pass",
+      "detail": "apps.waits_for_closing_volume passed on real VMs, two runs. In each, a deploy on the volume of a living holder was refused with the holder's id and the old release kept serving; the deploy made right after that holder was deleted waited, went live and read back the last line and all 268435456 bytes the holder had written.",
+      "source": "the giga command in tests[], on a local stack with real VMs, 2026-12-27 00:38 to 00:45 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a deploy refused with volume_busy or base_changed",
+      "why": "they need a merge or an image change to land in the same second; the code treats them as the two codes that were run, volume_flushing live and volume_in_use in the integration tests"
+    },
+    {
+      "what": "a host that stops answering while it saves the volume",
+      "why": "the local stack has one host, and the release ends after the 10 minutes a VM has to boot, which an integration test covers with a shorter limit"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored; a deploy on a volume that is still closing fails again, as before."
+}
