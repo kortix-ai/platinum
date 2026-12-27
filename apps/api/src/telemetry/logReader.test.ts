@@ -42,12 +42,20 @@ class World {
       ship: async (rows, note, since) => {
         if (!this.diskUp) throw new Error('no room');
         if (this.lingerMs && note) await Promise.race([this.sleep(this.lingerMs), new Promise<void>((r) => this.soon.push(r))]);
-        for (const x of rows) if (x.source === 'app' && this.left.has(x.app_id)) this.left.set(x.app_id, this.left.get(x.app_id)! - JSON.stringify(x).length - 1);
-        this.shipped.push({ rows, note, at: this.now, since });
-        if (note && this.confirm) queueMicrotask(() => r.confirmed(note));
+        // As process.ts does it: what the day has no room for is counted there, and then the note does not come back.
+        const taken = rows.filter((x) => {
+          const size = JSON.stringify(x).length + 1, left = this.left.get(x.app_id);
+          if (x.source !== 'app' || left === undefined) return true;
+          if (size > left) { this.count(x.app_id, 'app_day', 1, size); return false; }
+          this.left.set(x.app_id, left - size);
+          return true;
+        });
+        if (taken.length) this.shipped.push({ rows: taken, note, at: this.now, since });
+        if (note && taken.length === rows.length && rows.length && this.confirm) queueMicrotask(() => r.confirmed(note));
+        return taken.length;
       },
       tell: async (rows) => { this.progress.push(...rows); for (const p of rows) { const k = `${p.sandbox_id} ${p.boot}`; this.stored.set(k, p.done_to); this.emptied.set(k, p.emptied_from); } },
-      leftOut: (_, app, reason, rows, bytes) => { const u = this.used(app, reason); this.leftOut.set(`${app} ${reason}`, { rows: u.rows + rows, bytes: u.bytes + bytes }); },
+      leftOut: (_, app, reason, rows, bytes) => this.count(app, reason, rows, bytes),
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
       hurry: () => { for (const f of this.soon.splice(0)) f(); },
@@ -82,6 +90,7 @@ class World {
     for (const { rows } of this.shipped) for (const r of rows) if (r.sandbox_id === sandbox && r.source === source) by.set(`${r.boot} ${r.pos} ${r.event_key}`, r);
     return [...by.values()].sort((a, b) => (a.boot! < b.boot! ? -1 : a.boot! > b.boot! ? 1 : a.pos! - b.pos!)).map((r) => r.line);
   }
+  private count(app: string, reason: string, rows: number, bytes: number): void { const u = this.used(app, reason); this.leftOut.set(`${app} ${reason}`, { rows: u.rows + rows, bytes: u.bytes + bytes }); }
   used(app: string, reason: string): { rows: number; bytes: number } { return this.leftOut.get(`${app} ${reason}`) ?? { rows: 0, bytes: 0 }; }
 }
 
@@ -430,6 +439,37 @@ test('an app whose day is used up keeps the last lines of every ten minutes, nev
   await w.pass(r, 11 * 60_000);
   expect(w.lines('s').at(-1)).toBe('not today');
 }, 30_000);
+
+test('lines the day has no room for once they are handed on are left out, and hold up neither the later ones nor the place of the next reader', async () => {
+  for (const room of [3, 0]) {
+    const w = new World(), one = w.reader(), g = new Guest(w, 's', 'o', 'a');
+    g.print(text(numbered(0, 10)));
+    await w.pass(one, 40_000);
+    // Another VM of the app was faster: this one had room when it was asked, and not any more when its lines came.
+    g.before = () => { w.left.set('a', room * JSON.stringify(w.shipped[0]!.rows[0]).length + room * 8); g.before = () => {}; };
+    g.print(text(numbered(10, 10)));
+    await w.pass(one, 20_000);
+    expect(w.lines('s')).toEqual(numbered(0, 10 + room));
+    expect(w.used('a', 'app_day').rows).toBe(10 - room);
+    // All of it was left out, and that is written down: there is nothing to wait for.
+    if (!room) { await one.settle(true); expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length); }
+    w.left.delete('a');
+    // A read that brings nothing to store does not say that the store has what was taken before it.
+    const known = w.stored.get(`s ${g.boot}`);
+    g.print('GET / platinum-health-check\n');
+    await w.pass(one, 60_000);
+    expect(w.stored.get(`s ${g.boot}`)).toBe(room ? known : g.file.length);
+    g.print(text(numbered(20, 10)));
+    // For the rest of its day it is looked at every ten minutes.
+    await w.pass(one, TRICKLE_MS + 60_000);
+    expect(w.lines('s')).toEqual([...numbered(0, 10 + room), ...numbered(20, 10)]);
+    expect(w.stored.get(`s ${g.boot}`)).toBe(g.file.length);
+    const n = w.shipped.length;
+    g.print('for the other\n');
+    await w.pass(w.reader(), 20_000);
+    expect(w.shipped.slice(n).flatMap((s) => s.rows).map((x) => x.line)).toEqual(['for the other']);
+  }
+});
 
 test('short lines count with their rows: of a trickle the last of them are kept', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');

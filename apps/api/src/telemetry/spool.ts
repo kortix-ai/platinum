@@ -29,9 +29,13 @@ export type Head = {
   since: number;
   rows: number;
   counts: Count[];
-  /** What callers attached, each to its rows [from, to). */
-  notes: { note: unknown; from: number; to: number }[];
+  /** What callers attached, each to its rows [from, to), and whose call it was. */
+  notes: { note: unknown; org: string; from: number; to: number }[];
+  /** What the control planes were told of the messages in it. */
+  answers: Answer[];
 };
+/** A message of a control plane, `key` its sender and kind and `n` its number, and how many of its rows were taken. */
+export type Answer = { key: string; n: number; taken: number };
 type Written = Head & { body: { bytes: number; crc: number } };
 export type Segment = {
   id: string; lane: Lane; kind: Kind; rows: number;
@@ -41,12 +45,13 @@ export type Segment = {
   bytes: number; from: number;
   /** Tries the store answered with a refusal of this batch, and whether the next one ends it (process.ts). */
   refused: number; last: boolean;
-  /** On its way to the store: not the one to make room. */
+  /** On its way to the store, or being deleted: not the one to make room, and not one to send. */
   sending: boolean;
 };
 
 const LANES = Object.keys(SPOOL) as Lane[];
-const HEAD_MAX = 8 * MiB;
+/** What a head may be, for whoever writes one as for whoever reads it. */
+export const HEAD_MAX = 8 * MiB;
 
 export type SpoolOptions = {
   dir: string;
@@ -102,14 +107,17 @@ export class Spool {
     if (head) this.share(s, head, -1);
   }
 
-  /** Adds a segment's bytes to its orgs' shares, or takes them off, in a lane where an org has one. */
+  /** Adds a segment's bytes to its orgs' shares, or takes them off, in a lane where an org has one: what its apps and
+   *  notes take in the head, and its part of the packed rows. */
   private share(s: Segment, head: Head, sign: 1 | -1): void {
     if (SPOOL[s.lane].full !== 'refuse') return;
-    const all = head.counts.reduce((n, c) => n + c.bytes, 0) || 1;
-    for (const c of head.counts) {
-      const key = `${s.lane}\0${c.org}`, now = (this.orgs.get(key) ?? 0) + sign * Math.ceil(s.bytes * c.bytes / all);
+    const all = head.counts.reduce((n, c) => n + c.bytes, 0) || 1, size = (x: unknown) => Buffer.byteLength(JSON.stringify(x));
+    const add = (org: string, bytes: number) => {
+      const key = `${s.lane}\0${org}`, now = (this.orgs.get(key) ?? 0) + sign * bytes;
       if (now > 0) this.orgs.set(key, now); else this.orgs.delete(key);
-    }
+    };
+    for (const c of head.counts) add(c.org, size(c) + Math.ceil((s.bytes - s.from) * c.bytes / all));
+    for (const n of head.notes) add(n.org, size(n));
   }
 
   /** Oldest first. */
@@ -137,10 +145,11 @@ export class Spool {
     return this.lanes.get(lane)!.length >= this.limits[lane].files || this.bytes.get(lane)! >= await this.capacity(lane);
   }
 
-  /** Resolves once the batch would survive a power cut. Throws Refused, and then nothing of it is kept. One at a time. */
+  /** Resolves once the batch would survive a power cut. Throws, and then nothing of it is kept. One at a time. */
   async add(id: string, h: Head, gz: Uint8Array): Promise<Segment> {
     const lane = LANE[h.kind], limit = this.limits[lane], head: Written = { ...h, body: { bytes: gz.length, crc: crc32(gz) } };
     const text = Buffer.from(JSON.stringify(head)), front = Buffer.alloc(FRONT);
+    if (text.length > HEAD_MAX) throw new RangeError(`a head is at most ${HEAD_MAX} bytes`);
     front.writeUInt32LE(text.length, 0); front.writeUInt32LE(crc32(text), 4);
     const s = segment(id, lane, head, FRONT + text.length);
     const cap = await this.capacity(lane, s.bytes), list = this.lanes.get(lane)!;
@@ -148,9 +157,10 @@ export class Spool {
       const oldest = list.find((x) => !x.sending);
       if (limit.full === 'refuse' || !oldest) throw new Refused('spool_full');
       const was = this.head(oldest);
-      // Told first: from here on it is what is left out that holds the signal back (process.ts storedUntil).
+      // Nobody sends it meanwhile.
+      oldest.sending = true;
+      try { await this.remove(oldest, was); } catch { oldest.sending = false; throw new Refused('disk'); }
       this.o.dropped(was, lane, 'spool_full');
-      await this.remove(oldest, was);
     }
     const path = this.path(s);
     try { await writeWhole(path, [front, text, gz]); } catch (e: any) {
@@ -173,7 +183,8 @@ export class Spool {
   }
   /** The rows as they go to the store, read from the disk as they are sent. */
   body(s: Segment): Blob { return Bun.file(this.path(s)).slice(s.from, s.bytes); }
-  async remove(s: Segment, head: Head | null): Promise<void> { this.leave(s, head); await rm(this.path(s), { force: true }); }
+  /** Deletes a segment. It is in the count until its file is gone; throws when the disk does not delete it, and can be asked again. */
+  async remove(s: Segment, head: Head | null): Promise<void> { await rm(this.path(s), { force: true }); this.leave(s, head); }
 }
 
 function segment(id: string, lane: Lane, head: Written, from: number): Segment {
