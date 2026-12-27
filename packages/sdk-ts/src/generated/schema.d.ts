@@ -576,6 +576,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/metrics": {
         parameters: {
             query?: never;
@@ -7739,6 +7755,112 @@ export interface operations {
                         more: boolean;
                         /** @description It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them. */
                         skipped: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdLogsSummary: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                q?: string;
+                level?: string;
+                vm?: string;
+                release?: number;
+                trace?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Seconds a bucket lasts. */
+                        step_s: number;
+                        /** @description Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted. */
+                        not_counted: string | null;
+                        /** @description At most 48, the oldest first, empty ones too. None when nothing is counted. */
+                        buckets: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            info: number;
+                            warn: number;
+                            error: number;
+                        }[];
+                        /** @description Null when nothing is counted. */
+                        total: number | null;
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too. */
+                        vms: {
+                            id: string;
+                            /** @description The number of the release it ran. */
+                            release: number | null;
+                            /** Format: date-time */
+                            last_at: string;
+                        }[];
                     };
                 };
             };

@@ -45,6 +45,44 @@ WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime6
   AND pos BETWEEN {pos_min:UInt64} AND {pos_max:UInt64} AND has({ids:Array(String)}, toString(${ID}))
 GROUP BY id`,
   },
+  /**
+   * How many lines, by level, in each step of time, as the search shows them: a line that was read again counts where it
+   * was first read, and one more time only when no copy of it is from the 24 hours before the hour it was read again in
+   * (api/observe/logFilters.ts againFrom). `from`: where those begin for the first line.
+   *
+   * Of each boot, level and piece of time the lines are kept as a bitmap of their places, about two bytes a line. How
+   * many more there are with a piece than with only those before it is how many are first seen there: exact, and 10
+   * million lines fit where a table of them would not. `k`, twice the seconds, puts the pieces in order: an odd one is
+   * the start of a step, or of its hours one by one. The even ones, whole hours from before `since`, only tell what is
+   * known by then. Each is placed so that 86,400 s back from any second of an hour finds the same of them.
+   */
+  logs_counted: {
+    sql: `SELECT toUInt32(intDiv(intDiv(k, 2), {step:UInt32}) * {step:UInt32}) AS t_s, sumIf(n, tone = 'info') AS info, sumIf(n, tone = 'warn') AS warn, sumIf(n, tone = 'error') AS error
+FROM (
+  SELECT tone, k, groupBitmapMerge(places) OVER (PARTITION BY sandbox_id, boot, tone ORDER BY k RANGE BETWEEN 172801 PRECEDING AND CURRENT ROW)
+    - groupBitmapMerge(places) OVER (PARTITION BY sandbox_id, boot, tone ORDER BY k RANGE BETWEEN 172801 PRECEDING AND 1 PRECEDING) AS n
+  FROM (
+    SELECT sandbox_id, boot, multiIf(level = 'warn', 'warn', level = 'error', 'error', 'info') AS tone, groupBitmapState(if(event_key = '', pos, cityHash64(pos, event_key))) AS places,
+      if(ts < {since:DateTime64(3, 'UTC')}, least(2 * (intDiv(toInt64(toUnixTimestamp(ts)), 3600) * 3600 + 3599), 2 * intDiv(toInt64(toUnixTimestamp({since:DateTime64(3, 'UTC')})), {piece:UInt32}) * {piece:UInt32}),
+        2 * intDiv(toInt64(toUnixTimestamp(ts)), {piece:UInt32}) * {piece:UInt32} + 1) AS k
+    FROM app_logs
+    WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
+    GROUP BY sandbox_id, boot, tone, k
+  )
+)
+WHERE k % 2 = 1
+GROUP BY t_s
+ORDER BY t_s`,
+  },
+  /** The VMs that printed them. */
+  logs_vms: {
+    sql: `SELECT sandbox_id AS vm, argMax(release, ts) AS release_seq, toUnixTimestamp64Milli(max(ts)) AS last_ms
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND sandbox_id != '' AND ${ASKED}
+GROUP BY sandbox_id
+ORDER BY last_ms DESC, vm
+LIMIT {limit:UInt32}`,
+  },
   /** Log text left out because the app, or its organization, had used up its day: a row for each day. */
   logs_capped: {
     sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, sum(bytes) AS left_out
