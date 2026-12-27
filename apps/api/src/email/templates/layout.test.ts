@@ -48,6 +48,7 @@ const HERO: Array<[string, string]> = ([
     ['app up again', { kind: 'app_down', step: 'resolved', detail: null, untold: 0 }],
     ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
     ['cpu high', { kind: 'cpu', step: 'fired', detail: null, value: 97.4, limit: 90, untold: 0 }],
+    ['cpu high at least', { kind: 'cpu', step: 'fired', detail: '1 of its 2 VMs said nothing, so it may be more', value: 50, limit: 40, untold: 0 }],
     ['disk fine again', { kind: 'disk', step: 'resolved', detail: null, value: 88, limit: 80, untold: 0 }],
   ] as Array<[string, any]>)
     .map(([n, p]) => [n, renderAppAlertEmail({
@@ -201,4 +202,13 @@ describe('every email renders in the one Refined frame', () => {
       expect(html).toContain('Platinum &middot; <a href="https://platinum.dev"');
     });
   }
+});
+
+test('usage with a VM that said nothing is told as the least it can be', () => {
+  const p = { kind: 'cpu', step: 'fired', app: 'web', value: 50, limit: 40, firedAt: new Date(), resolvedAt: null, untold: 0, serves: true, url: '', recipientEmail: 'a@example.test' } as const;
+  const some = renderAppAlertEmail({ ...p, detail: '1 of its 2 VMs said nothing, so it may be more' }), all = renderAppAlertEmail({ ...p, detail: null });
+  expect([some.subject, all.subject]).toEqual(['web uses at least 50% of its CPU', 'web uses 50% of its CPU']);
+  expect(some.text).toContain('web uses at least 50% of its CPU, on average over its VMs, and its limit is 40%.');
+  expect(some.html).toContain('≥ 50%');
+  expect(all.text + all.html).not.toContain('at least');
 });
