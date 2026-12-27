@@ -14,6 +14,8 @@
 // ours: for half an hour nobody but whoever runs the platform is told
 // (ALERTS.many).
 //
+// NO PREVIEW. Nobody is told about one, and it does not count as one of the many.
+//
 // ONCE. The row is the alert, and an index allows one (apps/schema.ts). So a
 // process that is no longer the leader, or two of them, still make one.
 import { and, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
@@ -154,7 +156,7 @@ async function lookAtApps(kind: AppAlertKind) {
     .innerJoin(appDeployments, eq(appDeployments.id, apps.currentDeploymentId))
     .leftJoin(appAlertState, and(eq(appAlertState.appId, apps.id), eq(appAlertState.kind, kind)))
     .leftJoin(appAlertEvents, and(eq(appAlertEvents.appId, apps.id), eq(appAlertEvents.kind, kind), isNull(appAlertEvents.resolvedAt)))
-    .where(and(isNull(apps.deletedAt), ruleOf({}, kind).on ? undefined : sql`${apps.alerts} ? ${kind}`, or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
+    .where(and(isNull(apps.deletedAt), isNull(apps.previewOf), ruleOf({}, kind).on ? undefined : sql`${apps.alerts} ? ${kind}`, or(isNull(appDeployments.siteId), sql`${appAlertEvents.id} IS NOT NULL`)));
 }
 type Looked = Awaited<ReturnType<typeof lookAtApps>>[number];
 
@@ -343,7 +345,7 @@ async function deploysFailed(now: Date): Promise<void> {
     SELECT d.id, a.org_id FROM apps a
       CROSS JOIN LATERAL (SELECT finished_at FROM app_deployments WHERE app_id = a.id AND finished_at IS NOT NULL ORDER BY seq DESC LIMIT 1) last
       JOIN app_deployments d ON d.app_id = a.id AND d.status = 'failed' AND d.finished_at > ${after}::timestamptz
-     WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
+     WHERE last.finished_at > ${after}::timestamptz - interval '10 minutes' AND a.deleted_at IS NULL AND a.preview_of IS NULL AND a.stopped_at IS NULL AND ${isOnSql(sql`a.alerts`, 'deploy_failed')}
        AND d.finished_at >= coalesce((a.alerts -> 'deploy_failed' ->> 'on_since')::timestamptz, '-infinity')
        AND NOT EXISTS (SELECT 1 FROM app_alert_events e WHERE e.kind = 'deploy_failed' AND e.ref = d.id)
      ORDER BY d.app_id, d.seq`) as unknown as { id: string; org_id: string }[]).filter((d) => appsEnabled(d.org_id));

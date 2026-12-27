@@ -332,7 +332,9 @@ async function readRepoPage(conn: Conn, page: number): Promise<RepoPage> {
   const path = app ? '/installation/repositories?' : '/user/repos?sort=updated&visibility=all&';
   let link = '';
   const r = await callGitHub(`${path}per_page=${REPOS_PER_PAGE}&page=${page}`, token, { onResponse: (h) => { link = h.get('link') ?? ''; } });
-  const some: any[] = (app ? r?.repositories : Array.isArray(r) ? r : null) ?? [];
+  const some = app ? r?.repositories : r;
+  // An answer that breaks off reads as {} (github/client.ts), and is not an account without repositories.
+  if (!Array.isArray(some)) throw new GitHubError(502, "GitHub's answer has no list of repositories");
   const last = Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(link)?.[1]) || (/rel="next"/.test(link) ? page + 1 : page);
   return { repos: some.map(mapRepo), last };
 }

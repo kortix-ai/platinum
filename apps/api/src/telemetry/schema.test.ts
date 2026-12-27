@@ -75,8 +75,8 @@ test('every question names one org wherever it reads, reads no row twice, and li
   ] as [string, RegExp][]) expect([sql, badReads(sql).join()]).toEqual([sql, expect.stringMatching(why)]);
   // No other file holds SQL for these tables.
   const src = join(import.meta.dir, '..');
-  // books.ts adds up what every org stored today, as the write login, which can read nothing but that.
-  const own = /^telemetry\/(queries(\/\w+)?|migrate|selfTest|store|testStore|books)\.ts$/;
+  // books.ts and logStore.ts ask as the write login, which can read only what was stored today and how far logs are.
+  const own = /^telemetry\/(queries(\/\w+)?|migrate|selfTest|store|testStore|books|logStore)\.ts$/;
   const all = [...new Set([...tables, ...Object.values(TABLES)])].join('|');
   for await (const f of new Glob('**/*.ts').scan(src)) {
     if (own.test(f) || f.endsWith('.test.ts')) continue;

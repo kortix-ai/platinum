@@ -307,6 +307,17 @@ describe('a deploy failed', () => {
     await remove(a.id);
   });
 
+  dbTest('nobody is told that a preview is down or that its deploy failed, while the app beside it is told of both', async () => {
+    const [a, b] = [await live('previewed'), await live('beside')];
+    for (const x of [a, b]) { await fails(x.id); await leftDown(x.id); rig.answers.set(x === a ? 'previewed' : 'beside', { status: 500 }); }
+    const previewOf = (of: string | null) => pg`UPDATE apps SET preview_of = ${of}, preview_repository = ${of && 700}, preview_number = ${of && 12} WHERE id = ${a.id}`;
+    await previewOf(b.id);
+    await every30s(0, 3 * MIN);
+    expect([await events(a.id), (await events(b.id)).map((e) => e.kind).sort()]).toEqual([[], ['app_down', 'deploy_failed']]);
+    await previewOf(null);
+    for (const x of [a, b]) await remove(x.id);
+  });
+
   dbTest('two that failed between two looks are both told of; one that a newer release made good is written down as over, whatever the clocks say', async () => {
     const a = await live('fast');
     const [d1, d2] = [await fails(a.id), await fails(a.id)];

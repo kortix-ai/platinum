@@ -1,27 +1,31 @@
 // Deleting an app: its row, its custom domains, its routes, and what its releases hold.
 import { APP_DELETED } from './access';
 import { accessChanged } from './accessChange';
-import { act, pendingIds, releaseDeletedApp } from './deploys';
+import { act, pendingIds, releaseDeletedApp, type Acting } from './deploys';
 import { evictDomainRoute } from './domains';
-import type { AppRow } from './state';
 
-/** Delete an app. Returns the releases that were under way, which this ends. Throws AppGone if it is deleted already. */
-export async function deleteApp(app: Pick<AppRow, 'id' | 'slug'>): Promise<string[]> {
+/**
+ * Delete an app. Returns the releases that were under way, which this ends. Throws AppGone if it is deleted already.
+ * A preview is refused without `first`, which is done in the same transaction before anything is written, and can end it
+ * by what it throws: previews.ts deletes those.
+ */
+export async function deleteApp(id: string, first?: (x: Acting) => Promise<void>): Promise<string[]> {
   // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
   // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
   // And with its custom domains: a soft delete fires no ON DELETE CASCADE, and a hostname left behind would be held
   // by an app that no longer exists.
-  const { pending, hostnames } = await act(app.id, async (x) => {
-    await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
-    return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
-  });
+  const { app, pending, hostnames } = await act(id, async (x) => {
+    await first?.(x);
+    const app = await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
+    return { app, hostnames: await x.dropDomains(), pending: await pendingIds(id, x.tx) };
+  }, first && { preview: true });
   // The proxy is told once it is committed.
   accessChanged(app, APP_DELETED);
-  for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
+  for (const hostname of hostnames) evictDomainRoute(hostname, id);
   // From here no release can go live: the switch refuses a deleted app. Its
   // releases are cancelled and everything they hold is deleted, retried until
   // it is gone. A control plane that dies between the two statements leaves
   // the rest to the worker's sweep.
-  await releaseDeletedApp(app.id);
+  await releaseDeletedApp(id);
   return pending;
 }

@@ -21,7 +21,10 @@ PATH="$fixture/bin:$PATH" "$fixture/repo/infra/deploy-hosts.sh" test-host >/dev/
 remote="$fixture/remote.sh"
 [ -s "$remote" ] || fail 'no remote script with the scrub image was sent'
 line() { grep -nF -- "$1" "$remote" | cut -d: -f1; }
-put=$(line 'install -m 0755 /tmp/pt-staging/dist/host-agent')
+staged=$(line 'install -m 0755 /tmp/pt-staging/dist/host-agent')
+[ "$(wc -w <<<"$staged")" -eq 1 ] || fail "the agent's binary is staged at lines: $staged"
+[ "$staged" -lt "$(line 'rm -rf /tmp/pt-staging')" ] || fail 'the new agent is staged after what was sent is removed'
+put=$(line '/usr/local/bin/.host-agent.new /usr/local/bin/host-agent')
 [ "$(wc -w <<<"$put")" -eq 1 ] || fail "the agent's binary is put in place at lines: $put"
 [ "$(line 'END gpu-scrub')" -lt "$put" ] || fail 'the new agent is in place before its image is built'
 [ "$put" -lt "$(line 'sudo systemctl restart platinum-host-agent' | head -1)" ] || fail 'the new agent is put in place after the restart'
@@ -30,19 +33,30 @@ cat > "$fixture/host/sudo" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   "nice -n 19 timeout 1800 bash /opt/platinum/infra/gpu-scrub/build-image.sh --if-used") echo "gpu-scrub: said something"; exit "${BUILD_RC:-0}" ;;
-  "install -m 0755 $STAGED /usr/local/bin/host-agent") echo "new agent in place" ;;
+  "install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/.host-agent.new") cp "$SENT/dist/host-agent" "$HOST_BIN/.host-agent.new" ;;
+  "rm -rf /tmp/pt-staging") rm -rf "$SENT" ;;
+  "mv -f /usr/local/bin/.host-agent.new /usr/local/bin/host-agent") mv -f "$HOST_BIN/.host-agent.new" "$HOST_BIN/host-agent" ;;
   *) echo "unexpected: sudo $*"; exit 99 ;;
 esac
 SH
 chmod +x "$fixture/host/sudo"
-export STAGED="$fixture/repo/dist/host-agent"; echo agent > "$STAGED"
-{ echo 'set -e'; sed -n '/BEGIN gpu-scrub/,/END gpu-scrub/p; /BEGIN agent-binary/,/END agent-binary/p' "$remote" | sed "s#/tmp/pt-staging/dist/host-agent#$STAGED#"; echo 'echo ROLLED ON'; } > "$fixture/block.sh"
-block() { PATH="$fixture/host:$PATH" bash "$fixture/block.sh" 2>&1; }
-[ "$(block)" = '    gpu-scrub: said something
-new agent in place
-ROLLED ON' ] || fail "a good build: $(block)"
+export SENT="$fixture/sent" HOST_BIN="$fixture/host-bin"
+{ echo 'set -e'; sed -n '/BEGIN agent-staged/,/END agent-staged/p; /rm -rf \/tmp\/pt-staging/p; /BEGIN gpu-scrub/,/END gpu-scrub/p; /BEGIN agent-binary/,/END agent-binary/p' "$remote"; echo 'echo ROLLED ON'; } > "$fixture/block.sh"
+block() { # a roll of a host that runs the old agent, with what was sent to it
+  rm -rf "$SENT" "$HOST_BIN"; mkdir -p "$SENT/dist" "$HOST_BIN"; echo old > "$HOST_BIN/host-agent"
+  [ -n "${NOT_SENT:-}" ] || echo new > "$SENT/dist/host-agent"
+  PATH="$fixture/host:$PATH" bash "$fixture/block.sh" 2>&1
+}
+runs() { cat "$HOST_BIN/host-agent"; }
+rc=0; out="$(block)" || rc=$?
+[ "$rc" = 0 ] && [ "$out" = '    gpu-scrub: said something
+ROLLED ON' ] || fail "a good build ($rc): $out"
+[ "$(runs)" = new ] || fail 'the roll went on and the host still has the old agent'
 rc=0; out="$(BUILD_RC=1 block)" || rc=$?
-[ "$rc" = 41 ] && grep -q 'GATE FAIL: no GPU scrub image' <<<"$out" && ! grep -qE 'ROLLED ON|new agent' <<<"$out" || fail "rolled on without an image ($rc): $out"
+[ "$rc" = 41 ] && grep -q 'GATE FAIL: no GPU scrub image' <<<"$out" && ! grep -q 'ROLLED ON' <<<"$out" || fail "rolled on without an image ($rc): $out"
+[ "$(runs)" = old ] || fail 'the new agent is in place without its image'
+rc=0; out="$(NOT_SENT=1 block)" || rc=$?
+[ "$rc" != 0 ] && ! grep -q 'ROLLED ON' <<<"$out" || fail "rolled on without a new agent: $out"
 
 # --if-used: which hosts build. A host that goes on is stopped by its guest kernel.
 used() { # what is on vfio-pci (a class, or nothing); what host.env says

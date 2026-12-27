@@ -114,6 +114,7 @@ import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { otlpRoute } from './api/otlp';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
@@ -124,6 +125,7 @@ import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
 import { startCommitStatuses } from './apps/commitStatus';
 import { startAppsAlerts } from './apps/alerts';
+import { startLogFeed } from './apps/logFeed';
 import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
@@ -2127,6 +2129,9 @@ app.route('/', webBotAuthRoute);
 // (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
 // /v1/* authMiddleware, like the Web Bot Auth sign call.
 app.route('/', captchaGuestRoute);
+// Traces of apps — what the OpenTelemetry SDK in an app's VM sends (api/otlp.ts), with the VM's own key,
+// checked in the handler: PUBLIC, before the /v1/* authMiddleware, like the routes above. 404 without a store.
+app.route('/', otlpRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -4010,6 +4015,8 @@ startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
 startCommitStatuses(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());
+// Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
+startLogFeed(() => regionLeader.isLeader());
 // What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
 startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());

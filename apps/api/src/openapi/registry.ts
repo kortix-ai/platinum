@@ -3393,6 +3393,7 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_AMOUNT: JSON = { type: 'object', properties: { rows: { type: 'integer' }, bytes: { type: 'integer', description: 'As JSON, with the names of its fields.' } }, required: ['rows', 'bytes'] };
 const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
@@ -3418,7 +3419,7 @@ const APP_TRACE: JSON = { type: 'object', properties: {
   ms: { type: ['number', 'null'] },
   error: { type: 'boolean', description: 'The app said it failed, or answered 500 or more.' },
   spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
-  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number. Of a VM that a rollback took over while it ran, what it sent in the first 30 seconds can have the number of the release before.' },
   partial: { type: 'boolean', description: 'Said of the trace, not of one request: steps of it came and no request of it did. That is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null, and `t`, `span`, `vm` and `release` are those of its first step. A trace that holds one request that came and one that did not is not partial.' },
   incomplete: { type: 'boolean', description: 'Said of the trace: spans of the app were left out while this one came in, as `sampled` or `capped` says, and some can have been its own.' },
 }, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial', 'incomplete'] };
@@ -3769,6 +3770,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
     }, required: ['id', 'release', 'last_at'] } },
   }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
+    from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
+    points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, requests: { type: 'integer' }, s2: { type: 'integer', description: 'Answered 2xx.' }, s3: { type: 'integer' },
+      s4: { type: 'integer', description: 'Answered 4xx, and visitors who left before an answer.' }, s5: { type: 'integer', description: 'Answered 5xx by the app.' },
+      no_answer: { type: 'integer', description: 'The app\'s VM did not answer, and the platform answered 502, 503 or 504 for it.' },
+      wakes: { type: 'integer', description: 'Of `requests`, those that found the app asleep. In no latency.' },
+      p50_ms: { type: ['number', 'null'], description: 'Time to the first byte, within 9.1 %. Null: nothing was measured.' }, p95_ms: { type: ['number', 'null'] }, p99_ms: { type: ['number', 'null'] },
+      bytes_in: { type: 'integer', description: 'Sent by visitors, over WebSockets too.' }, bytes_out: { type: 'integer', description: 'Sent to visitors, over WebSockets too.' },
+    }, required: ['t', 'requests', 's2', 's3', 's4', 's5', 'no_answer', 'wakes', 'p50_ms', 'p95_ms', 'p99_ms', 'bytes_in', 'bytes_out'] } },
+    total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
+    releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
+    missing: TELEMETRY_MISSING,
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
+    }, required: ['since', 'until', 'requests'] } },
+  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -3787,17 +3805,40 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
-    points: { type: 'array', items: { type: 'object', properties: {
-      t: { type: 'integer', description: 'Epoch seconds.' },
+  'GET /v1/apps/{id}/telemetry': { '200': { type: 'object', properties: {
+    day: { type: 'object', description: 'The UTC day that `stored`, `left_out` and the limits are of.', properties: { since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' } }, required: ['since', 'until'] },
+    signals: { type: 'array', items: { type: 'object', properties: {
+      signal: { type: 'string', enum: ['logs', 'requests', 'samples'], description: '`samples`: CPU, memory and disk of the VMs.' },
+      kept_days: { type: 'integer' }, kept_since: { type: 'string', format: 'date-time' },
+      stored: { type: 'object', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      limit: { type: 'object', description: 'What one day may hold: of one app, and of all apps of the organization in this region.', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      left_out: { type: 'array', description: 'What was not stored, the most bytes first.', items: { type: 'object', properties: {
+        reason: { type: 'string', description: '`app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment.' },
+        since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+        rows: { type: 'integer', description: '0 for text that was passed over unread.' }, bytes: { type: 'integer' },
+      }, required: ['reason', 'since', 'until', 'rows', 'bytes'] } },
+      resumes_at: { type: ['string', 'null'], format: 'date-time', description: 'Over a limit of the day: until then only part is stored, or nothing.' },
+    }, required: ['signal', 'kept_days', 'kept_since', 'stored', 'limit', 'left_out', 'resumes_at'] } },
+  }, required: ['day', 'signals'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.', properties: {
+    points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
+      t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
       cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
       mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
       vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
       mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
-    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
+      disk_used_mb: { type: ['integer', 'null'], description: 'Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`.' },
+      disk_limit_mb: { type: ['integer', 'null'], description: 'The size of that disk.' },
+    }, required: ['t', 'cpu_pct', 'mem_mb', 'disk_used_mb', 'disk_limit_mb'] } },
+    step_s: { type: 'integer', description: 'Seconds between two points, while the app runs.' },
+    disk_unavailable: { type: 'boolean', description: 'How full the disks are could not be read just now: ask again. CPU and memory are as they were. False where no telemetry is kept, which never knows it.' },
     mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
     vms: { type: 'integer', description: 'How many VMs run now.' },
-  }, required: ['points', 'mem_limit_mb', 'vms'] } },
+  }, required: ['points', 'step_s', 'disk_unavailable', 'mem_limit_mb', 'vms'] },
+    '400': { ...ref('ApiError'), description: 'A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`.' } as JSON,
+    '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`.' } as JSON,
+    '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`.' } as JSON,
+  },
   'GET /v1/apps/{id}/traces': { '200': { type: 'object', description: 'The requests the app served, as its own OpenTelemetry SDK told of them.', properties: {
     traces: { type: 'array', items: APP_TRACE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all.' },
@@ -4371,7 +4412,15 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
     ...LOG_FILTERS,
   ],
-  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
+  'GET /v1/apps/{id}/requests': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM answered. None of a static site\'s.' }),
+    q('release', 'integer', false, { minimum: 1, description: 'What the release with this number answered.' }),
+  ],
+  'GET /v1/apps/{id}/metrics': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM used, one that is gone too.' }),
+  ],
   'GET /v1/apps/{id}/traces': [
     q('since', 'string', false, { format: 'date-time', description: 'Requests that began after this. Default: an hour before `until`. At most 31 days before it.' }),
     q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
