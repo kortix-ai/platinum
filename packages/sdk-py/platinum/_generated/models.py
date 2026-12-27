@@ -1075,6 +1075,14 @@ class Browser1(BaseModel):
     profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
 
 
+class App(BaseModel):
+    """
+    Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.
+    """
+    id: str
+    slug: str
+
+
 class BillingEvent(BaseModel):
     """
     One settled charge. Immutable: use `id` as the idempotency key.
@@ -1090,6 +1098,7 @@ class BillingEvent(BaseModel):
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
     browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
+    app: App | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
 
 
 class BillingEventPage(BaseModel):
@@ -2336,6 +2345,12 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class GithubAllowed(Enum):
+    yes = 'yes'
+    no = 'no'
+    unknown = 'unknown'
+
+
 class OidcTrust(BaseModel):
     id: str
     name: str | None = None
@@ -2549,6 +2564,16 @@ class BrowserPoolUse(BaseModel):
     cpu: BrowserPoolResource
     ram_mb: BrowserPoolResource
     disk_gb: BrowserPoolResource
+
+
+class AppGithubAccess(BaseModel):
+    """
+    What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.
+    """
+    pushes: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say.")
+    commit_statuses: GithubAllowed = Field(..., description="The GitHub App may set statuses on the repository's commits.")
+    pull_requests: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pull requests here, and may comment on them.")
+    approve_url: str | None = Field(..., description='Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.')
 
 
 class SandboxState(BaseModel):

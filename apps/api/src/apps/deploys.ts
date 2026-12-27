@@ -17,7 +17,7 @@ import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, 
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
 export const DRAIN_MS = 60_000;
@@ -497,8 +497,8 @@ export function deploymentView(d: DeploymentRow) {
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template, or its static site, is kept.
-    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
+    // One that served can be restored while its template, or its static site, is there.
+    can_rollback: d.status === 'superseded' && restorable(d),
   };
 }
 

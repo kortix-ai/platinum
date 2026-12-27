@@ -39,7 +39,9 @@ import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { isPreviewSlug } from '../apps/previewName';
 import { deleteApp } from '../apps/remove';
+import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
@@ -54,7 +56,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, accessRule, fitsHeader, openSecre
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, sentByApp, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -193,14 +195,19 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   if (!userToken || !(await userHasInstallation(userToken, installationId))) {
     return c.html('<p>That GitHub installation is not one your GitHub account can access. Connect again from Platinum.</p>', 403);
   }
+  const existing = (ex: Pick<typeof db, 'select'>) => ex.select({ id: gitConnections.id }).from(gitConnections)
+    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), isNull(gitConnections.deletedAt))).limit(1);
+  const connected = () => c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
+  // One the org has already stays as it is, whoever finishes the install again.
+  if ((await existing(db)).length) return connected();
+  const refused = await installerRefusal(userToken, installationId);
+  if (refused) return c.html(`<p>${refused}</p>`, 403);
   const acct = await installationAccount(installationId).catch(() => null);
   // One connection per (org, installation): reused if it already exists, also when two windows finish together.
   const id = `gc_${ulid()}`;
   const created = await db.transaction(async (tx) => {
     await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`github-connect:${orgId}:${installationId}`}))`);
-    const [existing] = await tx.select({ id: gitConnections.id }).from(gitConnections)
-      .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
-    if (existing) return false;
+    if ((await existing(tx)).length) return false;
     await tx.insert(gitConnections).values({
       id, orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
@@ -211,7 +218,7 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   if (created) {
     await auditAs(caller!, c.req.raw.headers, 'git_connection.create', { resourceType: 'app', resourceId: id, sync: true });
   }
-  return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
+  return connected();
 }
 
 // The template build's own parser and 400 body (imageTag.ts): an untagged
@@ -316,13 +323,13 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
-/** Whether the GitHub App is set up to send the app's pushes, so that no webhook of the repository's own should be needed. */
-async function pushesByApp(a: AppRow): Promise<boolean> {
-  const repo = a.source.kind === 'git' && a.source.connection_id ? gitHubName(a.source.repo) : null;
-  if (!repo || a.source.kind !== 'git') return false;
-  const [conn] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.id, a.source.connection_id!), eq(gitConnections.orgId, a.orgId), isNull(gitConnections.deletedAt))).limit(1);
-  return !!conn && sentByApp(conn, repo);
+/** What the app's connection allows for its repository; undefined when that is not one on GitHub. */
+async function githubAccess({ source, orgId }: AppRow): Promise<RepoAccess | undefined> {
+  const repo = source.kind === 'git' ? gitHubName(source.repo) : null;
+  if (!repo || source.kind !== 'git') return undefined;
+  const [conn] = source.connection_id ? await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1) : [];
+  return repoAccess(conn, repo);
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -656,7 +663,8 @@ const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
-    .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
+    .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit')
+    .refine((slug) => !isPreviewSlug(slug), 'a name that ends like -pr-12-1a2b3c4d is kept for the preview of a pull request; pick another'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
   // Required unless the source is static.
@@ -1034,13 +1042,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // apps:read key or OAuth token) gets the path without it. A session (no
     // scopes) and an apps:write key still see it.
     // `via_github_app`: the App is set up to send the pushes. Whether they arrive, GitHub does not say.
-    const info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: await pushesByApp(app) };
+    const access = await githubAccess(app), info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: access?.pushes === 'yes' };
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -1442,11 +1450,12 @@ async function appLogs(c: any, named?: string): Promise<Response> {
   const { app, live, vm, others } = at;
   if (vm.state !== 'running') return notRunning(c, app, vm.state);
   const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
-  const { execInvm } = await import('../invmAgent');
+  const { readAppLog, AppLogUnreadable } = await import('../apps/appLog');
   try {
-    const r = await execInvm(vm.id, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-    return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, live), exit_code: (r as any)?.exit_code, vm: vm.id, other_vms: others });
+    const { text, truncated } = await readAppLog(vm.id, lines, 15000) ?? { text: '', truncated: false };
+    return c.json({ logs: withoutSecrets(text, app, live), truncated, exit_code: 0, vm: vm.id, other_vms: others });
   } catch (e: any) {
+    if (e instanceof AppLogUnreadable) return c.json({ error: e.message, code: 'guest_command_failed' }, 502);
     return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
   }
 }

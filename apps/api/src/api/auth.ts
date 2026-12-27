@@ -38,6 +38,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNV
 import { getOrgSuspension, invalidateOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgGpusHeld } from '../orgPool';
 import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
@@ -646,7 +647,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
-    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+    const [sandboxesUsed, inflightUsed, templatesUsed, gpusUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
@@ -657,6 +658,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND state IN ('provisioning','starting')`),
       count(sql`
         SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
+      orgGpusHeld(db, auth.orgId),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -689,6 +691,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
+        gpus:   { used: gpusUsed,    cap: pool.maxTotalGpus },
       },
     });
   })
