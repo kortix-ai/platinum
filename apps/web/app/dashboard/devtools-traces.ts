@@ -22,7 +22,7 @@ function* requests(o: Observed, from: number, to: number, now: number): Generato
       if (!l.trace || !path || (busy && (l.t > now - OVER || chance(l.t + 3) > 0.25))) continue;
       const route = `${method} ${path.replace(/\/\d+$/, '/:id')}`, many = status === '200' && route === 'GET /v1/projects' && chance(l.t) < 0.5, ms = many ? 1400 + Math.floor(chance(l.t + 1) * 1500) : Number(took);
       const partial = now - l.t < 15_000;
-      yield { id: l.trace, span: `${l.trace.slice(0, 13)}00${partial ? 1 : 0}`, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', spans: many ? 43 : 5, vm: l.vm, release: l.release, partial, incomplete: busy && chance(l.t + 4) < 0.2 };
+      yield { id: l.trace, span: `${l.trace.slice(0, 13)}00${partial ? 1 : 0}`, t: l.t - Number(took), name: route, route, status: Number(status), ms, error: status >= '500', spans: many ? 43 : 5, vm: l.vm, release: l.release, partial, incomplete: busy && chance(l.t * 31) < 0.2 };
     }
   }
 }
