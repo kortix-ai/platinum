@@ -63,13 +63,18 @@ const hrefOf = (url: string, base?: string): string | null => { try { return new
 /** How long GitHub's answer is reused, and how long it has to give one: a page waits for it. */
 const ANSWER_MS = 60_000, ANSWER_WAIT_MS = 3_000, MAX_ANSWERS_KEPT = 1_000;
 const answers = new Map<string, { until: number; answer: Promise<any> }>();
-/** What GitHub answers the App itself at `path`: null when there is no such thing, undefined when it did not say. */
-function toldApp(path: string): Promise<any> {
+/**
+ * What GitHub answers the App itself at `path`: null when there is no such thing, undefined when it did not say. An answer
+ * that breaks off reads as {} (github/client.ts), so one without the `fields` a whole one has did not say either.
+ */
+function toldApp(path: string, ...fields: string[]): Promise<any> {
   const key = `${cfgString(K.GITHUB_APP_ID)} ${path}`, hit = answers.get(key);
   if (hit && hit.until > Date.now()) return hit.answer;
   if (answers.size >= MAX_ANSWERS_KEPT) answers.clear();
-  const answer = (async () => callGitHub(path, githubAppJwt(), { signal: AbortSignal.timeout(ANSWER_WAIT_MS) }))()
-    .catch((e) => e instanceof GitHubError && e.status === 404 ? null : undefined);
+  const answer = (async () => {
+    const a = await callGitHub(path, githubAppJwt(), { signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
+    return fields.every((f) => f in a) ? a : undefined;
+  })().catch((e) => e instanceof GitHubError && e.status === 404 ? null : undefined);
   answers.set(key, { until: Date.now() + ANSWER_MS, answer });
   return answer;
 }
@@ -101,7 +106,8 @@ const allowed = (...parts: (boolean | undefined)[]): Allowed => parts.includes(f
  */
 export async function repoAccess(conn: Pick<Conn, 'kind' | 'installationId'> | undefined, repo: string): Promise<RepoAccess> {
   if (conn?.kind !== 'github_app_installation' || !cfgString(K.GITHUB_APP_ID) || !cfgString(K.GITHUB_APP_PRIVATE_KEY)) return NOTHING;
-  const [app, hook, install] = await Promise.all([toldApp('/app'), toldApp('/app/hook/config'), toldApp(`/repos/${repo.toLowerCase()}/installation`)]);
+  const [app, hook, install] = await Promise.all([toldApp('/app', 'events', 'permissions'), toldApp('/app/hook/config', 'url', 'content_type'),
+    toldApp(`/repos/${repo.toLowerCase()}/installation`, 'id', 'suspended_at', 'permissions')]);
   const given = known(install, (i) => i.id === conn.installationId && !i.suspended_at);
   if (given === false) return NOTHING;
   const ours = githubWebhookSecret() ? hrefOf(APP_WEBHOOK_PATH, configuredPublicApiUrl()) : null;

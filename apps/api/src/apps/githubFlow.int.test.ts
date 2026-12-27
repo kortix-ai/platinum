@@ -44,11 +44,15 @@ const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<stri
 const minted: string[] = [];
 /** Its git server answers 503. */
 let down = false;
-/** The App's own settings on GitHub, what the account accepted of what it asks for, and which questions get no answer. */
+/** The App's own settings on GitHub, what the account accepted of what it asks for, which questions get no whole answer, and what no answer has. */
 const PERMISSIONS: Record<string, string> = { contents: 'read', metadata: 'read', statuses: 'write', pull_requests: 'write' };
 const SETTINGS = `https://github.com/organizations/acme/settings/installations/${INSTALLATION}`;
 const hook = { events: ['push', 'pull_request'], url: 'https://api.test/v1/apps/github/webhook', content_type: 'json', suspended: null as string | null,
-  asks: PERMISSIONS, given: PERMISSIONS, silent: {} as Record<string, 'error' | 'hangs'> };
+  asks: PERMISSIONS, given: PERMISSIONS, silent: {} as Record<string, 'error' | 'hangs' | 'breaks off'>, without: '' };
+/** The connection is lost while an answer is on its way: all of it is promised, and only its start comes. */
+const breaksOff = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
+  data(s) { s.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\n\r\n{"id":${INSTALLATION},"suspended_at":null,"permissions":{"stat`); },
+} });
 const signedByUs = (jwt: string): boolean => {
   const [h, p, s] = jwt.split('.');
   return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url') && JSON.parse(Buffer.from(p!, 'base64url').toString()).iss === APP.id;
@@ -67,10 +71,12 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     if (!signedByUs(bearer)) return no(401);
     const silent = hook.silent[p.endsWith('/installation') ? 'installation' : p];
     if (silent === 'hangs') return new Promise<Response>((_, stop) => init.signal!.addEventListener('abort', () => stop(init.signal!.reason)));
+    if (silent === 'breaks off') return real(`http://127.0.0.1:${breaksOff.port}/`, { signal: init.signal });
     if (silent) return no(502);
-    if (p === '/app') return Response.json({ events: hook.events, permissions: hook.asks });
-    if (p === '/app/hook/config') return Response.json({ url: hook.url, content_type: hook.content_type });
-    return p === `/repos/${GRANTED}/installation` ? Response.json({ id: INSTALLATION, suspended_at: hook.suspended, permissions: hook.given, html_url: SETTINGS }) : no(404);
+    const say = (a: object) => Response.json(Object.fromEntries(Object.entries(a).filter(([k]) => k !== hook.without)));
+    if (p === '/app') return say({ events: hook.events, permissions: hook.asks });
+    if (p === '/app/hook/config') return say({ url: hook.url, content_type: hook.content_type });
+    return p === `/repos/${GRANTED}/installation` ? say({ id: INSTALLATION, suspended_at: hook.suspended, permissions: hook.given, html_url: SETTINGS }) : no(404);
   }
   if (p.startsWith(`/app/installations/${INSTALLATION}`)) {
     if (!signedByUs(bearer)) return no(401);
@@ -127,7 +133,7 @@ beforeAll(async () => {
   web.route('/v1/apps', appsRoute);
 });
 afterAll(async () => {
-  spy.mockRestore();
+  spy.mockRestore(); breaksOff.stop(true);
   if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); }
   await pg.end(); rmSync(dir, { recursive: true, force: true });
 });
@@ -312,9 +318,14 @@ dbTest('a permission is said to be missing, and where to accept it when the App 
 });
 
 dbTest('what GitHub does not say is unknown, and not missing', async () => {
-  expect(await says({ silent: { '/app': 'error' } })).toEqual({ ...YES, pushes: 'unknown', pull_requests: 'unknown' });
-  expect(await says({ silent: { '/app/hook/config': 'error' } })).toEqual({ ...YES, pushes: 'unknown', pull_requests: 'unknown' });
-  expect(await says({ silent: { installation: 'error' } })).toEqual(UNKNOWN);
+  const noEvents: RepoAccess = { ...YES, pushes: 'unknown', pull_requests: 'unknown' };
+  for (const how of ['error', 'breaks off'] as const) for (const [which, want] of [['/app', noEvents], ['/app/hook/config', noEvents], ['installation', UNKNOWN]] as const) {
+    expect([how, which, await says({ silent: { [which]: how } })]).toEqual([how, which, want]);
+  }
+  // An answer that lacks one of the things it was asked for.
+  for (const [without, want] of [['events', noEvents], ['url', noEvents], ['content_type', noEvents], ['id', UNKNOWN], ['suspended_at', UNKNOWN], ['permissions', UNKNOWN]] as const) {
+    expect([without, await says({ without })]).toEqual([without, want]);
+  }
   // One thing that is known to be missing is enough.
   expect(await says({ silent: { installation: 'error' }, events: ['push'] })).toEqual({ ...UNKNOWN, pull_requests: 'no' });
   // Nor does a page wait for it for long.
