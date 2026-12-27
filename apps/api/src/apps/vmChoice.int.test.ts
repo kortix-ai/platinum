@@ -49,7 +49,7 @@ dbTest('an app with one VM: as before, and the answer names it', async () => {
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();
   const m = (await rig.call('GET', `/${a.id}/metrics`)).body;
-  expect(m).toEqual({ points: [{ t: expect.any(Number), cpu_pct: 40, mem_mb: 100, vms: 1, mem_limit_mb: 512, ...noDisk }], step_s: 60, mem_limit_mb: 512, vms: 1 });
+  expect(m).toEqual({ points: [{ t: expect.any(Number), cpu_pct: 40, mem_mb: 100, vms: 1, mem_limit_mb: 512, ...noDisk }], step_s: 60, disk_unavailable: false, mem_limit_mb: 512, vms: 1 });
   await rig.call('DELETE', `/${a.id}`);
 });
 
@@ -129,10 +129,10 @@ dbTest('the metrics of three: their memory and its limit together, their CPU on 
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();
   const three = { t: expect.any(Number), cpu_pct: 60, mem_mb: 600, vms: 3, mem_limit_mb: 1536, ...noDisk };
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, mem_limit_mb: 1536, vms: 3 });
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, disk_unavailable: false, mem_limit_mb: 1536, vms: 3 });
   // One of them goes: the limit is what runs now, and an earlier point still says what it was of.
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vms[2]!}`;
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, mem_limit_mb: 1024, vms: 2 });
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, disk_unavailable: false, mem_limit_mb: 1024, vms: 2 });
   // One reports no memory: that part of the point is of those that do, and its limit theirs.
   await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ res: { cpuPct: 10, at: new Date().toISOString() } })} WHERE id = ${a.vms[1]!}`;
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;

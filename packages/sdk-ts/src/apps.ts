@@ -327,6 +327,8 @@ export interface AppMetrics {
   points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null; disk_used_mb?: number | null; disk_limit_mb?: number | null }>;
   /** Seconds between two points, while the app runs. */
   step_s?: number;
+  /** How full the disks are could not be read just now. */
+  disk_unavailable?: boolean;
   mem_limit_mb: number | null;
 }
 

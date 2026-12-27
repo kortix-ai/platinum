@@ -41,7 +41,7 @@ storeTest('of several VMs: CPU on average, memory added up, the fullest disk; by
   await put(rows);
   const r = await read(app, { range: '6h' });
   // CPU: (30 + 90) / 2, not (10 + 50 + 90) / 3. Memory: (400 of 1024 + 200 of 512) / 2. Disk: 70 % is fuller than 900 of 2000.
-  expect(r).toEqual({ points: [{ t, cpu_pct: 60, mem_mb: 300, vms: 2, mem_limit_mb: 768, disk_used_mb: 700, disk_limit_mb: 1000 }], step_s: 300, mem_limit_mb: null, vms: 0 });
+  expect(r).toEqual({ points: [{ t, cpu_pct: 60, mem_mb: 300, vms: 2, mem_limit_mb: 768, disk_used_mb: 700, disk_limit_mb: 1000 }], step_s: 300, disk_unavailable: false, mem_limit_mb: null, vms: 0 });
   expect((await read(app, { range: '6h', vm: VM[1]! })).points).toEqual([{ t, cpu_pct: 50, mem_mb: 300, vms: 1, mem_limit_mb: 512, disk_used_mb: 700, disk_limit_mb: 1000 }]);
   expect((await read(app, { range: '6h', vm: VM[2]! })).points).toEqual([]);
 });
@@ -71,16 +71,21 @@ storeTest('every range holds what is in it, one VM\'s hour too, and nothing olde
   }
 });
 
-storeTest('the last hour and day are the app\'s own, as without a store, with the disks beside them', async () => {
+storeTest('the last hour and day are the app\'s own, as without a store, with the disks beside them, or word that they could not be read', async () => {
   const app = await on.app(), n = now(), kept = [{ t: n - 5 * MIN, cpu_pct: 1.5, mem_mb: 10, vms: 1, mem_limit_mb: 512 }, { t: n - 2 * MIN, cpu_pct: 2, mem_mb: 11 }];
   await keep(app, kept);
   await put([row(app, n - 5 * MIN, 0, uses(99, 99, 250))]);
-  const no = { disk_used_mb: null, disk_limit_mb: null }, of = (d0: object) => ({ points: [{ ...kept[0], ...d0 }, { ...kept[1], ...no }], step_s: 60, mem_limit_mb: null, vms: 0 }) as AppMetrics;
+  const no = { disk_used_mb: null, disk_limit_mb: null }, of = (d0: object, disk_unavailable = false) => ({ points: [{ ...kept[0], ...d0 }, { ...kept[1], ...no }], step_s: 60, disk_unavailable, mem_limit_mb: null, vms: 0 }) as AppMetrics;
   expect(await read(app)).toEqual(of({ disk_used_mb: 250, disk_limit_mb: 1000 }));
   expect((await read(app, { range: '24h' })).points[0]).toMatchObject({ cpu_pct: 1.5, disk_used_mb: 250 });
-  // A store that is slow, or fails, costs the disks and little time; none at all is no different.
-  await on.through(() => Bun.sleep(20_000), async () => { const t0 = Date.now(); expect(await read(app)).toEqual(of(no)); expect(Date.now() - t0).toBeLessThan(DISK_MS + 1_000); });
-  await on.through(() => Observed.tooBroad('reads'), async () => expect(await read(app)).toEqual(of(no)));
+  // A disk is read in the step it is shown in, or not at all.
+  const other = await on.app();
+  await keep(other, [{ t: n - 31 * MIN, cpu_pct: 1, mem_mb: 1 }, { t: n - 5 * MIN, cpu_pct: 1, mem_mb: 1 }, { t: n - 4 * MIN, cpu_pct: 1, mem_mb: 1 }]);
+  await put([row(other, n - 31 * MIN, 0, uses(1, 1, 100)), row(other, n - 5 * MIN, 0, uses(1, 1, 200))]);
+  expect((await read(other)).points.map((p) => p.disk_used_mb)).toEqual([100, 200, null]);
+  // A store that is slow, or fails, costs the disks and little time, and the answer says so; none at all never knew.
+  await on.through(() => Bun.sleep(20_000), async () => { const t0 = Date.now(); expect(await read(app)).toEqual(of(no, true)); expect(Date.now() - t0).toBeLessThan(DISK_MS + 1_000); });
+  await on.through(() => Observed.tooBroad('reads'), async () => expect(await read(app)).toEqual(of(no, true)));
   const was = process.env.PT_TELEMETRY_READ_URL;
   try { delete process.env.PT_TELEMETRY_READ_URL; expect(await read(app)).toEqual(of(no)); }
   finally { process.env.PT_TELEMETRY_READ_URL = was; }

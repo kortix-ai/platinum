@@ -5,9 +5,9 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { FILTERS, RANGE, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { AGAIN_MS, FILTERS, RANGE, asksForSecret, filterParams, rangeOf } from './logFilters';
 import { type Missing, lacking } from './missing';
-import { isoOf } from './params';
+import { isoOf, keptSince } from './params';
 import { inTime, observe } from './read';
 
 export const BUCKETS_MAX = 48;
@@ -21,6 +21,7 @@ export type LogSummary = {
   step_s: number;
   /** Every bucket of the time asked for, the oldest first. */
   buckets: Array<{ t: string; info: number; warn: number; error: number }>;
+  /** All of the buckets together. */
   total: number;
   /** When lines were left out, the oldest first: a bucket there holds fewer than were printed, and an empty one says nothing. */
   missing: Missing[];
@@ -29,7 +30,7 @@ export type LogSummary = {
   /** The VMs these lines are of, whichever `vm` was asked for, the last to print first. */
   vms: Array<{ id: string; release: number | null; last_at: string }>;
 };
-type Counted = { t_s: number; whole: number; info: number; warn: number; error: number; total: number };
+type Counted = { t_s: number; info: number; warn: number; error: number };
 
 const Summary = z.strictObject({ ...RANGE, ...FILTERS });
 
@@ -42,19 +43,19 @@ export function bucketsOf(since: number, until: number): { step: number; starts:
 }
 
 async function summary(app: AppRow, p: z.infer<typeof Summary>, signal: AbortSignal): Promise<LogSummary> {
-  const { since, until } = rangeOf(p, Date.now()), { step, starts } = bucketsOf(since, until), filters = filterParams(p);
+  const now = Date.now(), { since, until } = rangeOf(p, now), { step, starts } = bucketsOf(since, until), filters = filterParams(p);
   const time = AbortSignal.timeout(COUNT_MS), by = AbortSignal.any([signal, time]);
   const range = { app: app.id, since: new Date(since), until: new Date(until) };
   const none = asksForSecret(filters.q, appSecrets(app, await liveRelease(app)));
   // One after the other: an organization has two at a time, and the search is the other one.
-  const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, step, ...filters }, { signal: by }));
+  const counted = none ? [] : await inTime(time, signal, () => query<Counted>(app.orgId, 'logs_counted', { ...range, from: new Date(Math.max(keptSince('logs', now), since - AGAIN_MS)), step, ...filters }, { signal: by }));
   const vms = none ? [] : await inTime(time, signal, () => query<{ vm: string; release_seq: number; last_ms: number }>(app.orgId, 'logs_vms', { ...range, ...filters, vm: '', limit: VMS_MAX }, { signal: by }));
   const { missing, uncertain_before } = await inTime(time, signal, () => lacking(app, 'logs', range, step, by));
-  const at = new Map(counted.filter((r) => !r.whole).map((r) => [r.t_s, r]));
+  const at = new Map(counted.map((r) => [r.t_s, r]));
   return {
     step_s: step,
     buckets: starts.map((s) => { const r = at.get(s); return { t: isoOf(s * 1000), info: r?.info ?? 0, warn: r?.warn ?? 0, error: r?.error ?? 0 }; }),
-    total: counted.find((r) => r.whole)?.total ?? 0,
+    total: counted.reduce((n, r) => n + r.info + r.warn + r.error, 0),
     missing, uncertain_before,
     vms: vms.map((v) => ({ id: v.vm, release: v.release_seq || null, last_at: isoOf(v.last_ms) })),
   };

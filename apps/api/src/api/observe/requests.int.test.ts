@@ -45,6 +45,9 @@ test('whole steps up to now, and percentiles within 9.1 %', () => {
   for (let ms = 1; ms <= 10_000; ms++) waited.set(latencyBucket(ms), (waited.get(latencyBucket(ms)) ?? 0) + 1);
   for (const [part, ms] of [[0.5, 5_000], [0.95, 9_500], [0.99, 9_900]] as const) expect(Math.abs(percentile(waited, part)! / ms - 1)).toBeLessThan(0.0915);
   expect(percentile(new Map(), 0.5)).toBeNull();
+  // The one number of a wait alone, from 1 ms on and at both ends of each bucket.
+  const ends = Array.from({ length: 60 }, (_, i) => [2 ** (i / 4), 2 ** ((i + 1) / 4) * 0.999999]).flat();
+  for (const ms of [...ends, ...Array.from({ length: 200 }, (_, i) => 1 + i / 10)]) expect([ms, Math.abs(percentile(new Map([[latencyBucket(ms), 1]]), 0.5)! / ms - 1) <= 0.091]).toEqual([ms, true]);
 });
 
 storeTest('known traffic gives known numbers, and a row sent twice counts once', async () => {
@@ -69,7 +72,7 @@ storeTest('known traffic gives known numbers, and a row sent twice counts once',
   expect(b!.p99_ms!).toBeLessThan(4);
   expect(r.total).toMatchObject({ requests: 136, errors: 11 });
   expect(r.points[0]).toMatchObject({ requests: 0, p50_ms: null, bytes_out: 0 });
-  expect([r.capped, r.missing, r.releases]).toEqual([null, [], []]);
+  expect([r.capped, r.missing, r.releases]).toEqual([[], [], []]);
 });
 
 storeTest('two processes that count at once add up, and every range holds what is in it', async () => {
@@ -93,12 +96,16 @@ storeTest('what was served and not counted is said, not shown as a dip', async (
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
   const iso = (ms: number) => new Date(ms).toISOString(), some = await read(app);
-  expect(some.capped).toEqual({ since: iso(m(20 * MIN)), until: iso(m(10 * MIN) + MIN), requests: 42 });
+  expect(some.capped).toEqual([{ since: iso(m(20 * MIN)), until: iso(m(20 * MIN) + MIN), requests: 30 }, { since: iso(m(10 * MIN)), until: iso(m(10 * MIN) + MIN), requests: 12 }]);
   // The steps in between are zeros too, and those are true.
   expect(some.missing).toEqual([{ since: iso(m(20 * MIN)), until: iso(m(20 * MIN) + MIN) }, { since: iso(m(10 * MIN)), until: iso(m(10 * MIN) + MIN) }]);
   expect(some.total.requests).toBe(0);
   await on.store.insert('usage', [usage(2 * MIN, 'app_day', 5)]);
-  expect((await read(app)).capped).toMatchObject({ requests: 47, until: new Date(Math.floor(m(2 * MIN) / DAY) * DAY + DAY).toISOString() });
+  // Over the day's limit it goes on until the day ends, and another day is a time of its own.
+  const ends = Math.floor(m(2 * MIN) / DAY) * DAY + DAY, before = Math.floor(now / DAY) * DAY - 3 * DAY + 5 * 60 * MIN;
+  expect((await read(app)).capped.at(-1)).toEqual({ since: iso(m(2 * MIN)), until: iso(ends), requests: 5 });
+  await on.store.insert('usage', [{ ...usage(0, 'org_day', 7), minute: iso(before) }]);
+  expect((await read(app, { range: '7d' })).capped[0]).toEqual({ since: iso(before), until: iso(Math.floor(before / DAY) * DAY + DAY), requests: 7 });
 });
 
 storeTest('the releases that went live in this time, and not those that never served', async () => {

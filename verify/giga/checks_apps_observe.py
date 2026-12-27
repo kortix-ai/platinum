@@ -270,8 +270,13 @@ def telemetry_usage(ctx):
         p = Printing(ctx, apps, empty)
         if not p.direct:
             apps.visit(p.app, "/")
-            _until("what the app stored today", lambda: read(p.app)[1]["requests"]["stored"]["app"]["rows"], 480, 10)  # it is told every 5 minutes
-            return p.how.replace("lines", "rows")
+            now = _until("what the app stored today", lambda: (lambda s: s if s["requests"]["stored"]["app"]["rows"] else None)(read(p.app)[1]), 480, 10)  # it is told every 5 minutes
+            for name, s in now.items():
+                if s["limit"] != of[name]["limit"] or any(s["stored"][w][k] > s["limit"][w][k] for w in ("app", "org") for k in ("rows", "bytes")):
+                    raise Fail(f"{name}: more was stored than the limit of a day, or the limit changed: {str(s)[:300]}")
+                if s["resumes_at"] and (s["resumes_at"] != day["until"] or not any(x["reason"].endswith("_day") for x in s["left_out"])):
+                    raise Fail(f"{name}: it resumes at {s['resumes_at']} and no limit of the day was reached: {str(s)[:300]}")
+            return "rows came from the app's own visits; no app reaches a day's limit here, so what an answer says once one is reached was not seen"
         row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "signal": "logs", "writer": uuid.uuid4().hex, "flush": 1}
         rows = [row | {"row": 0, "reason": "stored", "rows": 10, "bytes": 1000}, row | {"row": 1, "reason": "app_day", "rows": 4, "bytes": 400}]
         for _ in range(2):  # an insert whose answer was lost is sent again
