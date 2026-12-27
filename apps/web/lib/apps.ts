@@ -57,7 +57,7 @@ export type App = {
 /** A release in the list of every app's: the API says which app it is of. */
 export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name' | 'state'> };
 
-/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/previews/setup, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
 export const APP_TABS = ['overview', 'observability', 'deployments', 'previews', 'logs', 'alerts', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
@@ -71,7 +71,8 @@ export const appTabs = (a: App, telemetry: boolean, previews = false): AppTab[] 
 });
 export type AppsRoute =
   | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
-  | { page: 'app'; id: string; tab: AppTab }
+  /** `setup`: what previews are given and cost, on the Previews tab. */
+  | { page: 'app'; id: string; tab: AppTab; setup?: boolean }
   | { page: 'deployment'; id: string; deployment: string };
 
 /** The dashboard tab a hash belongs to: `#apps/app_1/logs` is the Apps tab. */
@@ -82,7 +83,7 @@ export function parseAppsHash(hash: string): AppsRoute {
   if (!id) return { page: 'list' };
   if (id === 'new' || id === 'deployments' || id === 'github') return { page: id };
   if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
-  return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
+  return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview', ...(tab === 'previews' && sub === 'setup' ? { setup: true } : {}) };
 }
 
 export function appsHref(r: AppsRoute): string {
@@ -90,7 +91,7 @@ export function appsHref(r: AppsRoute): string {
   if (r.page === 'new' || r.page === 'deployments' || r.page === 'github') return `#apps/${r.page}`;
   const base = `#apps/${encodeURIComponent(r.id)}`;
   if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
-  return r.tab === 'overview' ? base : `${base}/${r.tab}`;
+  return r.tab === 'overview' ? base : `${base}/${r.tab}${r.setup ? '/setup' : ''}`;
 }
 
 /** Where a deploy, rollback or save goes: the deployment it answered with. An older API only says "queued", so the
