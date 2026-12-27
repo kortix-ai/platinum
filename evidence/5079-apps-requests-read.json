@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-requests-read",
   "pr": 5079,
-  "commit": "c745fc059690bc7f52db6daa1a9ca78bee47db4e",
+  "commit": "94d6c0dc4519956a0f9e26f9639efee5444a51d9",
   "claim": "The API tells how many visits an app had, how many failed and how long they waited: 136 of 136 stored visits in the test, 0 before; a month of 5,184,002 rows takes 349 ms at the median.",
   "metrics": [
     {
@@ -60,8 +60,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: 5 visits answered 200 and 3 answered 404, each row put in twice, are told as 8 requests, 0 errors, with a latency; a release that never ran has 0.",
-      "source": "giga run 20261227T005141-980488, --target rig --match apps.requests_metrics",
-      "commit": "c745fc059690bc7f52db6daa1a9ca78bee47db4e"
+      "source": "giga run 20261227T022130-66f7ef, --target rig --match apps.requests_metrics",
+      "commit": "94d6c0dc4519956a0f9e26f9639efee5444a51d9"
     },
     {
       "kind": "bench",
