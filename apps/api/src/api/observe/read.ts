@@ -16,7 +16,7 @@ const refusal = (c: any, status: 400 | 404 | 429 | 503, code: string, error: str
 };
 
 /** Answer with what `read` makes of the caller's own app. */
-export async function observe(c: any, read: (app: AppRow, signal: AbortSignal) => Promise<object>): Promise<Response> {
+export async function observe<T extends object>(c: any, read: (app: AppRow, signal: AbortSignal) => Promise<T>): Promise<Response> {
   const g = gate(c); if (g) return g;
   const { app } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
@@ -36,7 +36,7 @@ export async function observe(c: any, read: (app: AppRow, signal: AbortSignal) =
 
 const DAY_MS = 86_400_000;
 /** Whole days before today that are kept: expiry drops a day late, and nothing older is shown meanwhile. */
-export const KEPT_DAYS = { logs: 7, metrics: 31 };
+export const KEPT_DAYS = { logs: 7, traces: 7, metrics: 31 };
 export const keptSince = (what: keyof typeof KEPT_DAYS, now: number): number => Math.floor(now / DAY_MS) * DAY_MS - KEPT_DAYS[what] * DAY_MS;
 export const nextDay = (now: number): number => (Math.floor(now / DAY_MS) + 1) * DAY_MS;
 

@@ -1,4 +1,4 @@
-"""GPU time in usage: recorded beside CPU time, in no cost."""
+"""GPU time in usage: recorded beside CPU time, charged only on a sandbox that has GPUs."""
 from core import Fail, check
 
 
@@ -8,8 +8,8 @@ def _number(v):
 
 @check("billing.gpu_seconds_in_usage", "billing", cost="heavy")
 def gpu_seconds_in_usage(ctx):
-    """A sandbox without a GPU reports 0 GPU-seconds, for itself and in its organization's list; GPU time is no line of
-    its cost, and the lines still add up to it."""
+    """A sandbox without a GPU reports 0 GPU-seconds, for itself and in its organization's list; the GPU line of
+    its cost is 0, and the lines still add up to it."""
     ctx.reserve()
     code, b, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(wait=False), timeout=300)
     if code not in (200, 201, 202) or not b.get("id"):
@@ -22,8 +22,8 @@ def gpu_seconds_in_usage(ctx):
     if not _number(u.get("gpu_seconds")) or u["gpu_seconds"] != 0:
         raise Fail(f"a sandbox without a GPU reports gpu_seconds {u.get('gpu_seconds')!r}, want 0")
     lines = u.get("cost_breakdown_usd") or {}
-    if any("gpu" in k for k in lines):
-        raise Fail(f"GPU time is a line of the cost: {sorted(lines)}")
+    if not _number(lines.get("gpu")) or lines["gpu"] != 0:
+        raise Fail(f"a sandbox without a GPU is charged {lines.get('gpu')!r} for GPU time, want 0")
     if abs(sum(lines.values()) - u["cost_usd"]) > 0.00001:
         raise Fail(f"cost_usd {u['cost_usd']} is not the sum of {lines}")
     code, o, _ = ctx.req("GET", "/v1/billing/usage?group=sandbox")

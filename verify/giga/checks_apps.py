@@ -222,6 +222,8 @@ def recovers(ctx):
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         apps.live(a["id"], a["deployment"]["id"])
+        # Else an address that never answers looks like a recovery that failed.
+        _until("the app to answer at its address before its VM is deleted", lambda: apps.visit(a)[0] == 200, 30)
         vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
         code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vm}", retry_503=False)
         if code not in (200, 202, 204):
