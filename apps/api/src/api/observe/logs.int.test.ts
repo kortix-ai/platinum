@@ -54,7 +54,7 @@ storeTest('newest first, over all VMs, with what each line is; lines of one mill
   expect(texts(r.lines)).toEqual(['deployed', 'from another VM', 'second', 'first']);
   expect(r.lines[1]).toEqual({ id: expect.stringMatching(/^\d+$/), t: new Date(t + 1).toISOString(), level: 'error', source: 'app', text: 'from another VM', vm: VM[1]!, release: 2, trace: 'ab'.repeat(16), cut: 7 });
   expect(r.lines[0]).toMatchObject({ source: 'platform', vm: null, release: null, level: 'info', trace: null, cut: 0 });
-  expect([r.older, r.capped]).toEqual([null, null]);
+  expect([r.older, r.capped]).toEqual([null, []]);
   expect(new Date(r.kept_since).getTime()).toBe(Math.floor(Date.now() / DAY) * DAY - 7 * DAY);
 });
 
@@ -233,12 +233,16 @@ storeTest('over its day, it says since when and how much was left out of the tim
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
   const iso = (t: number) => new Date(t).toISOString(), ends = Math.floor(minute / DAY) * DAY + DAY;
-  expect((await search(app)).capped).toEqual({ since: iso(minute), until: iso(ends), bytes: 1050 });
-  expect((await search(app, { since: iso(minute - HOUR), until: iso(minute - 1) })).capped).toBeNull();
+  expect((await search(app)).capped).toEqual([{ since: iso(minute), until: iso(ends), bytes: 1050 }]);
+  expect((await search(app, { since: iso(minute - HOUR), until: iso(minute - 1) })).capped).toEqual([]);
   // One day over its limit does not make another one short.
   const then = today - 2 * DAY + 5 * HOUR;
   await on.store.insert('usage', [{ ...usage, minute: iso(then), reason: 'app_day', rows: 0, bytes: 7, flush: 2, row: 0 }]);
-  expect((await search(app, { since: iso(then - HOUR), until: iso(then + HOUR) })).capped).toEqual({ since: iso(then), until: iso(today - DAY), bytes: 7 });
+  expect((await search(app, { since: iso(then - HOUR), until: iso(then + HOUR) })).capped).toEqual([{ since: iso(then), until: iso(today - DAY), bytes: 7 }]);
+  // Two days of a week, and the day between them had all its lines; two days that follow each other are one time.
+  expect((await search(app, { since: iso(then - DAY) })).capped).toEqual([{ since: iso(then), until: iso(today - DAY), bytes: 7 }, { since: iso(minute), until: iso(ends), bytes: 1050 }]);
+  await on.store.insert('usage', [{ ...usage, minute: iso(today - DAY), reason: 'app_day', rows: 0, bytes: 1, flush: 3, row: 0 }]);
+  expect((await search(app, { since: iso(then - DAY), until: iso(today - 1) })).capped).toEqual([{ since: iso(then), until: iso(today), bytes: 8 }]);
 });
 
 const follow = async (app: string, tail: string, params: Record<string, string | number> = {}): Promise<LogTail> => {
@@ -289,6 +293,28 @@ storeTest('live: far behind with more to come it goes on from now, and says so; 
   const r = await follow(app, tail, { limit: 10 });
   expect([texts(r.lines), r.skipped, r.more]).toEqual([['new'], true, false]);
   expect((await follow(app, r.tail)).lines).toEqual([]);
+});
+
+storeTest('live: away for longer than it goes back, it says that lines can be missing, however few came', async () => {
+  const app = await on.app(), now = Date.now(), away = (ms: number) => follow(app, sealLive(fromNow(now - ms)));
+  const missed = row(app, now - 18 * MIN, 0, 'missed', came(18 * MIN));
+  await put([missed]);
+  const r = await away(20 * MIN);
+  expect([r.lines, r.skipped, r.more]).toEqual([[], true, false]);
+  expect(await follow(app, r.tail)).toMatchObject({ lines: [], skipped: false });
+  // Not so long: all that came is in the answer.
+  expect(await away(14 * MIN)).toMatchObject({ lines: [], skipped: false });
+  await put([row(app, now - 10 * MIN, 10, 'seen', came(10 * MIN))]);
+  expect([texts((await away(14 * MIN)).lines), (await away(14 * MIN)).skipped]).toEqual([['seen'], false]);
+});
+
+storeTest('live: no cursor it gives is one it refuses, though a line says it was read tomorrow', async () => {
+  const app = await on.app(), now = Date.now(), tail = sealLive(fromNow(now));
+  // More than a cursor holds, all at one moment: it goes on right after the last of them.
+  await put([...Array.from({ length: 700 }, (_, i) => row(app, now - 100, i, `l${i}`, came(50))), row(app, now + 12 * HOUR, 9_000, 'tomorrow', came(50))]);
+  let r = await follow(app, tail, { limit: 600 }), n = r.lines.length;
+  for (let k = 0; k < 5 && r.more; k++) { r = await follow(app, r.tail, { limit: 600 }); n += r.lines.length; }
+  expect([n, r.lines.some((l) => l.text === 'tomorrow')]).toEqual([700, false]);
 });
 
 storeTest('live: the same filters and the same secrets, and nothing of another organization', async () => {

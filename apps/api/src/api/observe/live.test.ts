@@ -85,5 +85,7 @@ test('a cursor this API did not make is refused', () => {
 test('a cursor of a time still to come is refused, but for what clocks may differ', () => {
   const now = Date.now(), of = (at: number, older: Live['older'] = null) => LiveZ.safeParse(sealLive({ ...fromNow(at), older })).success;
   expect([of(now), of(now + 30_000), of(now, { at: now + 30_000, ms: now })]).toEqual([true, true, true]);
+  const read = (at: number) => { const v = fromNow(now); v.from[1] = at; return LiveZ.safeParse(sealLive(v)).success; };
+  expect([read(now + 30_000), read(now + 120_000), read(Date.UTC(2100, 0, 1))]).toEqual([true, false, false]);
   expect([of(now + 120_000), of(Date.UTC(2100, 0, 1)), of(now, { at: now + 120_000, ms: now }), of(now, { at: now, ms: now + 120_000 })]).toEqual([false, false, false, false]);
 });
