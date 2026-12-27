@@ -11,6 +11,8 @@
 
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
+import { GpuCell } from '@/components/gpu';
+import { gpuText } from '@/lib/gpu';
 import { reportPageError } from '@/lib/page-error';
 import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
 import { InlineError } from '@/components/inline-error';
@@ -27,7 +29,7 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './_apps/AppsTab';
+import { AppsTab, OfOrg } from './_apps/AppsTab';
 import { AppsSubnav } from './_apps/across';
 import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
@@ -1505,6 +1507,7 @@ function useApi(onAuthFail) {
         const err = new Error(msg);
         err.status = r.status;
         err.body = body;
+        err.retryAfter = Number(r.headers.get('retry-after')) || undefined;   // seconds
         // A page that reports its own failure (lib/page-error.ts) skips the toast this one already showed.
         err.toasted = toasted;
         throw err;
@@ -2140,6 +2143,8 @@ function Sandboxes({ api, me, authedAt }) {
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
+  // The GPU column: an org with GPU access, or one that still has a GPU sandbox from when it did.
+  const gpuCol = gpuEnabled || data.rows.some(s => s.gpus > 0);
   if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
   // Load templates + secrets once + on org switch. Independent GETs
@@ -2447,6 +2452,7 @@ function Sandboxes({ api, me, authedAt }) {
             // Merged identity col — sorts by name; nameless units last (￿) so named group.
             h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
+            gpuCol && h(SortTh, { sort, onSort, k: gpuText, label: 'GPU' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
@@ -2456,9 +2462,9 @@ function Sandboxes({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, ...(gpuCol ? [{ w: 80 }] : []), { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: gpuCol ? 9 : 8, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -2505,6 +2511,7 @@ function Sandboxes({ api, me, authedAt }) {
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
                     }, '↻') : null,
                   ),
+                  gpuCol && h('td', null, h(GpuCell, { text: gpuText(s) })),
                   // Template — truncated; full on hover.
                   h('td', { className: 'text-zinc-400 text-[13px] max-w-[190px]' },
                     h('div', { className: 'truncate', title: s.templateName || s.template_name || s.template || '' },
@@ -2805,7 +2812,7 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       chip((s.cpu ?? '—') + ' vCPU'),
       chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
       chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
-      (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+      (s.gpus > 0) ? chip(gpuText(s)) : null,
     )),
     // Volumes: live mounts, with attach/unmount (orgs with Volumes; a cell mounts none)
     volumesEnabled && !isCell ? h(SandboxVolumes, { api, sandbox: s, ui: { Modal, confirm, toast } }) : null,
@@ -9739,8 +9746,9 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+      body = h(AppsTab, { api, telemetry: !!me.features.appsTelemetry, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
         orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
+      body = h(OfOrg, { org: me.activeOrgId }, body);
     }
   }
   else if (tab === 'workers') {
