@@ -212,6 +212,8 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       sharedWrites: true,
       // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
       appMarks: chargedTo(app),
+      // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
+      noRoomAuditId: `aud_${vm.key}`,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);

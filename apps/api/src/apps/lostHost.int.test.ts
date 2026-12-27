@@ -278,6 +278,36 @@ describe('no room on any other host', () => {
     await rig.until('two on the other host', async () => { const s = await serving(a.id); return s.length === 2 && s.every((v) => v.host === other); });
   });
 
+  dbTest('a wait is one row in the audit log however often it is asked, the next wait another; whoever asks for a sandbox has a row each time', async () => {
+    const [{ __setAppsPlatformForTests }, { NotYet, platform }, { flushAudit }, { loopback }, { sandboxesRoute }] = await Promise.all([import('./worker'), import('./platform'), import('../audit'), import('./loopback'), import('../api/sandboxes')]);
+    let asked = 0;
+    __setAppsPlatformForTests({ createVm: (...args) => { asked++; return platform.createVm(...args).catch((e) => { throw e instanceof NotYet ? new NotYet(e.message, 50) : e; }); } });
+    const rows = async () => { await flushAudit(); return [...await pg`SELECT metadata FROM audit_events WHERE org_id = ${rig.org} AND action = 'sandbox.create.no_capacity' AND created_at >= ${from} ORDER BY created_at, id`] as any[]; };
+    const waits = async (vm: string, host: string) => {
+      await rig.loseHost(host);
+      await verdict(vm);
+      asked = 0;
+      await monitorPass(at(5 * MIN * (await releases(a.id))));
+      await rig.until('it to be asked for many times', async () => asked >= 6);
+    };
+    const a = await live('x'), [{ now: from }] = await pg`SELECT now()` as any;
+    // Within the time a VM has to boot, and after it.
+    Object.assign(TUNING, { bootMaxMs: 300, roomMs: 50 });
+    await waits(a.vm, rig.host);
+    expect((await rows()).map((r) => r.metadata.requested.cpu)).toEqual([expect.any(Number)]);
+    await open();
+    const [there] = await rig.until('it to serve from the other host', async () => { const s = await serving(a.id); return s.length === 1 && s[0].host === other && s; });
+    await waits(there.vm, other);
+    expect(await rows()).toHaveLength(2);
+
+    const [{ template_id: template }] = await pg`SELECT template_id FROM app_deployments WHERE id = ${a.d}` as any;
+    const auth = { orgId: rig.org, role: 'org', apiKeyId: null, userId: undefined, scopes: ['*'] } as any;
+    for (const n of [3, 4]) {
+      expect((await loopback(sandboxesRoute, auth, 'POST', '/', { body: { template } })).body.code).toBe('capacity');
+      expect(await rows()).toHaveLength(n);
+    }
+  });
+
   dbTest('a deploy of something else still ends, and says why', async () => {
     const a = await live('x');
     Object.assign(TUNING, { bootMaxMs: 300 });
