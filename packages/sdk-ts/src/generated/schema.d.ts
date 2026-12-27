@@ -576,6 +576,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/telemetry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTelemetry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -7572,6 +7588,13 @@ export interface operations {
                             error: number;
                         }[];
                         total: number;
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
                         /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. */
                         vms: {
                             id: string;
@@ -7780,6 +7803,13 @@ export interface operations {
                             /** Format: date-time */
                             at: string;
                         }[];
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
                         /** @description Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on. */
                         capped: {
                             /** Format: date-time */
@@ -7788,6 +7818,131 @@ export interface operations {
                             until: string;
                             requests: number;
                         } | null;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdTelemetry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The UTC day that `stored`, `left_out` and the limits are of. */
+                        day: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        };
+                        signals: {
+                            /**
+                             * @description `samples`: CPU, memory and disk of the VMs.
+                             * @enum {string}
+                             */
+                            signal: "logs" | "requests" | "samples";
+                            kept_days: number;
+                            /** Format: date-time */
+                            kept_since: string;
+                            stored: {
+                                app: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                                org: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                            };
+                            /** @description What one day may hold: of one app, and of all apps of the organization in this region. */
+                            limit: {
+                                app: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                                org: {
+                                    rows: number;
+                                    /** @description As JSON, with the names of its fields. */
+                                    bytes: number;
+                                };
+                            };
+                            /** @description What was not stored, the most bytes first. */
+                            left_out: {
+                                /** @description `app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment. */
+                                reason: string;
+                                /** Format: date-time */
+                                since: string;
+                                /** Format: date-time */
+                                until: string;
+                                /** @description 0 for text that was passed over unread. */
+                                rows: number;
+                                bytes: number;
+                            }[];
+                            /**
+                             * Format: date-time
+                             * @description Over a limit of the day: until then only part is stored, or nothing.
+                             */
+                            resumes_at: string | null;
+                        }[];
                     };
                 };
             };
