@@ -52,7 +52,7 @@ storeTest('newest first, over all VMs, with what each line is; lines of one mill
   expect(texts(r.lines)).toEqual(['deployed', 'from another VM', 'second', 'first']);
   expect(r.lines[1]).toEqual({ id: expect.stringMatching(/^\d+$/), t: new Date(t + 1).toISOString(), level: 'error', source: 'app', text: 'from another VM', vm: VM[1]!, release: 2, trace: 'ab'.repeat(16), cut: 7 });
   expect(r.lines[0]).toMatchObject({ source: 'platform', vm: null, release: null, level: 'info', trace: null, cut: 0 });
-  expect([r.older, r.capped]).toEqual([null, null]);
+  expect([r.older, r.capped]).toEqual([null, []]);
   expect(new Date(r.kept_since).getTime()).toBe(Math.floor(Date.now() / DAY) * DAY - 7 * DAY);
 });
 
@@ -231,12 +231,16 @@ storeTest('over its day, it says since when and how much was left out of the tim
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
   const iso = (t: number) => new Date(t).toISOString(), ends = Math.floor(minute / DAY) * DAY + DAY;
-  expect((await search(app)).capped).toEqual({ since: iso(minute), until: iso(ends), bytes: 1050 });
-  expect((await search(app, { since: iso(minute - HOUR), until: iso(minute - 1) })).capped).toBeNull();
+  expect((await search(app)).capped).toEqual([{ since: iso(minute), until: iso(ends), bytes: 1050 }]);
+  expect((await search(app, { since: iso(minute - HOUR), until: iso(minute - 1) })).capped).toEqual([]);
   // One day over its limit does not make another one short.
   const then = today - 2 * DAY + 5 * HOUR;
   await on.store.insert('usage', [{ ...usage, minute: iso(then), reason: 'app_day', rows: 0, bytes: 7, flush: 2, row: 0 }]);
-  expect((await search(app, { since: iso(then - HOUR), until: iso(then + HOUR) })).capped).toEqual({ since: iso(then), until: iso(today - DAY), bytes: 7 });
+  expect((await search(app, { since: iso(then - HOUR), until: iso(then + HOUR) })).capped).toEqual([{ since: iso(then), until: iso(today - DAY), bytes: 7 }]);
+  // Two days of a week, and the day between them had all its lines; two days that follow each other are one time.
+  expect((await search(app, { since: iso(then - DAY) })).capped).toEqual([{ since: iso(then), until: iso(today - DAY), bytes: 7 }, { since: iso(minute), until: iso(ends), bytes: 1050 }]);
+  await on.store.insert('usage', [{ ...usage, minute: iso(today - DAY), reason: 'app_day', rows: 0, bytes: 1, flush: 3, row: 0 }]);
+  expect((await search(app, { since: iso(then - DAY), until: iso(today - 1) })).capped).toEqual([{ since: iso(then), until: iso(today), bytes: 8 }]);
 });
 
 storeTest('what it cannot read it refuses: a wrong or unknown parameter, a cursor it did not make', async () => {
