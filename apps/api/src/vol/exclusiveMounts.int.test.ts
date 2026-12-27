@@ -5,6 +5,7 @@
 // start re-points it at head only once its last session's writes are saved;
 // and it cannot be deleted, detached, pulled or restored under its sandbox.
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
@@ -622,9 +623,9 @@ dbTest('a holder deleted with its final save in flight keeps the volume until th
   expect(b!.baseCommitId).toBe(final.commitId);
 });
 
-dbTest('a holder whose host was lost is released by the deleted-sandbox reaper, and its late save then cannot move the head', async () => {
+dbTest('a holder whose host was lost is released with that host, and its late save then cannot move the head', async () => {
   const { reapDeletedSandboxMounts } = await import('./gc');
-  const { markHostMountsLost } = await import('./mounts');
+  const { endSoleMountsOnLostHosts, markHostMountsLost } = await import('./mounts');
   const { submitCommit } = await import('./commits');
   const lost = await makeHost(pg, { state: 'lost' });
   try {
@@ -632,12 +633,12 @@ dbTest('a holder whose host was lost is released by the deleted-sandbox reaper, 
     const a = await workSandbox(v.id, v.head, lost, { state: 'mounted', generation: 2 });
     await markHostMountsLost(lost);
     expect((await pg`SELECT state FROM volume_mounts WHERE id = ${a.mount}`)[0]!.state).toBe('lost');
-    // Deleted 5 minutes ago: still held (the reaper waits 10 minutes from the delete).
-    await pg`UPDATE sandboxes SET deleted_at = now() - interval '5 minutes', state = 'deleted' WHERE id = ${a.sbx}`;
+    // Deleted long ago, but that does not release it.
+    await pg`UPDATE sandboxes SET deleted_at = now() - interval '20 minutes', state = 'deleted' WHERE id = ${a.sbx}`;
     await reapDeletedSandboxMounts();
     expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).toBeNull();
-    await pg`UPDATE sandboxes SET deleted_at = now() - interval '11 minutes' WHERE id = ${a.sbx}`;
-    await reapDeletedSandboxMounts();
+    await pg`UPDATE hosts SET last_heartbeat = now() - interval '11 minutes' WHERE id = ${lost}`;
+    await endSoleMountsOnLostHosts(10 * 60_000, sql`h.id = ${lost}`);
     expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).not.toBeNull();
     // B takes the volume and saves.
     const b = await workSandbox(v.id, v.head, hostB, { generation: 1 });

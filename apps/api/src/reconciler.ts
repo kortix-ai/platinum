@@ -264,6 +264,12 @@ export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean
 }
 /** Test-only: set when this CP "started listening" (null = never gate). */
 export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
+
+/** Step 1.49, the volumes' half: a lost host gives up the single-writer mounts deleted sandboxes left on it (vol/mounts.ts). */
+export async function endMountsLeftOnLostHosts(): Promise<number> {
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return 0;
+  return (await import('./vol/mounts')).endSoleMountsOnLostHosts(HOST_LOST_GRACE_MS, regionScope(sql`h.region`));
+}
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -2063,6 +2069,8 @@ async function cycle(): Promise<void> {
   // leave it failed-start behind mounts its dead host can never release.
   try { if (heardSilenceFor(HOST_LOST_GRACE_MS)) await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
   catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
+  try { await endMountsLeftOnLostHosts(); }
+  catch (e: any) { console.warn(`[reconciler] mounts left on lost hosts: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
 
