@@ -1203,6 +1203,15 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   // on the auto-archive timer, must lower a customer's bill, never raise it.
   'pricing.archived_storage_gb_hour_micros': 36,
   'pricing.requests_micros': 0,
+  // GPUs, per GPU-HOUR, on top of the sandbox's vCPU, RAM and disk. By model
+  // name (gpuModels.ts), or by PCI id for one board of a name; `default` is for
+  // a model not listed and for a host that does not say. 0 = not priced: the
+  // GPU-seconds are recorded and cost nothing. All 0 until the rates are set.
+  'pricing.gpu_hour_micros': {
+    default: 0,
+    t4: 0, a10: 0, a40: 0, a100: 0, 'a100-80gb': 0, h100: 0, h200: 0, l4: 0, l40: 0, l40s: 0,
+    'rtx-3090': 0, 'rtx-4090': 0, 'rtx-5090': 0, 'rtx-a6000': 0, 'rtx-6000-ada': 0, 'rtx-pro-4500': 0, 'rtx-pro-6000': 0,
+  },
   // LLM inference, per token (input and output priced separately, as providers
   // do). 0 = free until priced, exactly like requests. At 0 the billing_events
   // rows the proxy writes are recorded but financially inert; a non-zero price
@@ -2176,6 +2185,7 @@ export const K = {
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   ARCHIVED_STORAGE_PRICE: 'pricing.archived_storage_gb_hour_micros',
   REQUESTS_PRICE:   'pricing.requests_micros',
+  GPU_HOUR_PRICES:  'pricing.gpu_hour_micros',
   INPUT_TOKENS_PRICE:  'pricing.input_tokens_micros',
   OUTPUT_TOKENS_PRICE: 'pricing.output_tokens_micros',
   EGRESS_PRICE:       'pricing.egress_gib_micros',
