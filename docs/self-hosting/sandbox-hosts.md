@@ -32,7 +32,7 @@ Open these paths between the machines:
 The one-command install prints an install command. To mint another, run the installer again, or call the admin API with `ADMIN_TOKEN` from `.env`:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/admin/hosts/bootstrap-tokens \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \

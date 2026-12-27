@@ -72,7 +72,7 @@ async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
   for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
     void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
   }
-  for (let i = 0; i < 200 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
+  for (let i = 0; i < 800 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
   if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
   const e = { port, proc, logs: () => out };
   edges.push(e);
@@ -115,7 +115,7 @@ beforeAll(async () => {
     // A legacy host's env names it HOST_ID; enforce with nothing to trust runs as audit.
     spawnEdge({ HOST_ID: HOST_A, EDGE_PEER_GATE: 'enforce' }),
   ]);
-});
+}, 30_000);  // five edges start here, and a busy machine needs more than the default 5 s
 afterAll(() => { for (const e of edges) e.proc.kill(); cp?.stop(true); pg?.stop(); });
 
 /** One raw request from `from` (an address of this machine); status and verdict. */

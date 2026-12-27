@@ -59,6 +59,12 @@ if docker compose version >/dev/null 2>&1; then
       && pass "the host agent reaches the Drive service at its fixed address; it is not published" || fail "metad $(q '.services.metad.ports') $(q '.services.server.environment.PT_SHAREDFS_METAD')"
     [ "$(q '.networks.default.ipam.config[0].subnet')" = 172.31.250.0/24 ] && pass "on the fixed subnet" || fail "subnet $(q '.networks.default.ipam.config[0].subnet')"
   fi
+  # With --build no published image exists at the tag `local`: a service that is not built cannot start.
+  CFG=$(cd "$D" && cp "$HERE/compose/docker-compose.build.yml" . && setup --build --source-version git:0123456789ab >/dev/null \
+    && docker compose --env-file "$ENVF" --profile '*' config --format json 2>"$T/config.err")
+  PULLED=$(printf '%s' "$CFG" | jq -r '[.services | to_entries[] | select((.value.image | test("platinum-(api|web)")) and (.value.build | not)) | .key] | join(" ")' 2>/dev/null) \
+    && printf '%s' "$CFG" | jq -e '.services.metad' >/dev/null 2>&1 && [ -z "$PULLED" ] \
+    && pass "with --build every Platinum service runs a built image" || fail "with --build these are still pulled: ${PULLED:-$(head -c 400 "$T/config.err")}"
 else
   echo "  (no docker compose here: the merged-stack checks are skipped)"
 fi

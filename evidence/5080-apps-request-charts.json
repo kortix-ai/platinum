@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-request-charts",
   "pr": 5080,
-  "commit": "ed68d0f95d9474cd401eaf166ad256dc542308f7",
+  "commit": "9eed2bc4fbbe7d4fcda0bb5aa2bec2c6ed8621d4",
   "claim": "The Observability page shows an app's visits in 4 charts (latency, requests, error rate, traffic); before, it showed none.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 4,
       "n": 1,
       "where": "local",
-      "source": "the dashboard over a fixture API in headless Chromium, the parent commit and this one at the same time: open the page and count the charts; this one says 988 requests and 17 errors for the last hour"
+      "source": "the dashboard over a fixture API in headless Chromium, the parent commit and this one at the same time: open the page and count the charts; this one says 1,079 requests and 19 errors for the last hour"
     }
   ],
   "tests": [
@@ -36,10 +36,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ed68d0f95d9474cd401eaf166ad256dc542308f7",
+      "commit": "9eed2bc4fbbe7d4fcda0bb5aa2bec2c6ed8621d4",
       "result": "pass",
-      "detail": "web.apps_pages passed in 69.6 s against this commit's own dashboard build served on 127.0.0.1.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages, run 20261227T015035-fe87f3"
+      "detail": "web.apps_pages passed in 171.5 s against this commit's own dashboard build served on 127.0.0.1.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages, run 20261227T033523-a3a53d"
     }
   ],
   "not_measured": [

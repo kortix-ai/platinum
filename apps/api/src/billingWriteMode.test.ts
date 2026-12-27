@@ -44,7 +44,7 @@ function bodyOf(src: string, decl: string): string {
 test('a settlement resolves the mode exactly once', () => {
   const cases: Array<[string, string, string]> = [
     ['billing.ts', SAMPLER, 'export async function sampleUptime'],
-    ['billingFinalize.ts', FINALIZE, 'async function finalizeOwnedInterval'],
+    ['billingFinalize.ts', FINALIZE, 'async function settleInterval'],
     ['billingFinalize.ts', FINALIZE, 'export function prepareDeleteInterval'],
   ];
   for (const [name, src, decl] of cases) {
@@ -57,9 +57,10 @@ test('a settlement resolves the mode exactly once', () => {
   // Both entries join the same writer. An owned DELETE carries its one snapshot
   // through readiness; the ordinary path resolves its own, never a second one.
   const entry = bodyOf(FINALIZE, 'export async function finalizeInterval');
-  const owned = bodyOf(FINALIZE, 'async function finalizeOwnedInterval');
+  const owned = bodyOf(FINALIZE, 'async function settleInterval');
   const prepare = bodyOf(FINALIZE, 'export function prepareDeleteInterval');
   expect(entry).toContain('return finalizeOwnedInterval(args)');
+  expect(bodyOf(FINALIZE, 'async function finalizeOwnedInterval')).toContain('await settleInterval(args, owned)');
   expect(entry).not.toMatch(/billingSinks\(\)/);
   expect(owned).toContain('owned?.cachedSinks ?? billingSinks()');
   expect(prepare).toContain('const cachedSinks = billingSinks()');
@@ -86,7 +87,7 @@ test('the flush reads the boundary INSIDE the watermark row lock', () => {
   expect(lock, 'intervalReads must lock the watermark row').toBeGreaterThan(-1);
   expect(read, 'intervalReads must read the boundary from app_config').toBeGreaterThan(-1);
   const prepare = bodyOf(FINALIZE, 'export function prepareDeleteInterval');
-  const owned = bodyOf(FINALIZE, 'async function finalizeOwnedInterval');
+  const owned = bodyOf(FINALIZE, 'async function settleInterval');
   expect(prepare).toContain('await intervalReads(tx, sandboxId, orgId, true)');
   expect(owned).toContain('owned?.initial ?? await intervalReads(tx, spec.sandboxId)');
   expect(read > lock,
