@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-telemetry-usage",
   "pr": 5119,
-  "commit": "802802b583100e85a803565d68e77013e1f2ff31",
+  "commit": "c566458d692f7973e22a4cb66869268fef6f37b8",
   "claim": "The API tells of 3 signals of an app how long they are kept, what was stored today of which limit, and what was left out; before, of 0.",
   "metrics": [
     {
@@ -44,8 +44,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: 10 lines stored and 4 left out over the day's limit, each row put in twice, are told as 10 and 4, resuming when the day ends; an app that never ran has used nothing.",
-      "source": "giga run 20261227T002639-9c96a9, --target rig --match apps.telemetry_usage",
-      "commit": "802802b583100e85a803565d68e77013e1f2ff31"
+      "source": "giga run 20261227T005407-9cb5f9, --target rig --match apps.telemetry_usage",
+      "commit": "c566458d692f7973e22a4cb66869268fef6f37b8"
     }
   ],
   "not_measured": [
