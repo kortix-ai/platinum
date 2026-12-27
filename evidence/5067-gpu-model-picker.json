@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-model-picker",
   "pr": 5067,
-  "commit": "8f84041c259766bb998da04fe3abe1ce5c2a7880",
+  "commit": "6b28122511d6a96e6743b962bcfdfc49c110f1a4",
   "claim": "New sandbox offers each GPU model with its free count and price: 3 of 3 models listed, where it had a bare number field and listed 0.",
   "metrics": [
     {
@@ -13,6 +13,15 @@
       "n": 3,
       "where": "local",
       "source": "a browser on the form, in one build of the four GPU dashboard branches, against a local stand-in API that offers 3 models, 1 of them sold out; the form on the parent commit has one GPUs number field"
+    },
+    {
+      "name": "size fields whose number is cut off at 320 px",
+      "unit": "fields",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "headless Chrome on the real stylesheets and font, in the unit test named in tests[]; before is the same test on this branch before the fix"
     }
   ],
   "tests": [
@@ -30,7 +39,7 @@
       "command": "cd apps/web && bun test ./test/gpu-spawn-wiring.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "(fail) with GPU access the form gets both"
+      "without_change": "(fail) with GPU access the form gets both; (fail) the plan's size limits reach the form, and hold no platform admin"
     },
     {
       "id": "apps/web/test/spawn-sandbox-modal-gpu.test.mjs",
@@ -38,15 +47,15 @@
       "command": "cd apps/web && bun test ./test/spawn-sandbox-modal-gpu.test.mjs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "error: Cannot find module '../lib/gpu-offer.ts': the model choice does not exist"
+      "without_change": "on the first version of this form, with its limit prop renamed, 14 of 23 fail, among them: a model with fewer free takes the most that fits (no number selected, 3 sent); on the parent commit the model choice does not exist"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "8f84041c259766bb998da04fe3abe1ce5c2a7880",
+      "commit": "6b28122511d6a96e6743b962bcfdfc49c110f1a4",
       "result": "pass",
-      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data, at 320, 375, 1024 and 1360 px and for five organizations: with GPUs, at its limit, without prices, on an older API and without GPU access.",
       "source": "the commands in tests[]"
     }
   ],
