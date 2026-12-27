@@ -63,7 +63,7 @@ async function requests(app: AppRow, p: z.infer<typeof Asked>, signal: AbortSign
   const time = AbortSignal.timeout(READ_MS), by = AbortSignal.any([signal, time]), range = { app: app.id, since: new Date(since), until: new Date(now + MIN * 1000) };
   const [rows, left, releases] = await inTime(time, signal, async () => [
     await query<Step>(app.orgId, 'requests_by_time', { ...range, step, vm: p.vm ?? '', release: p.release ?? 0 }, { signal: by }),
-    await leftOut(app, 'requests', range, step, by),
+    await leftOut(app, 'requests', range, by),
     await wentLive(app.id, since, now),
   ] as const);
   const at = new Map(rows.map((r) => [r.t_s, r])), all = new Map<number, number>();

@@ -8,8 +8,8 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
-import { AGAIN_MS, FILTERS, RANGE, SPAN_MAX, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { type Live, type Place, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
+import { FILTERS, RANGE, SPAN_MAX, againFrom, asksForSecret, filterParams, rangeOf } from './logFilters';
 import { cursorZ, isoOf, keptSince, nextDay, sealCursor } from './params';
 import { inTime, late, observe } from './read';
 
@@ -27,7 +27,7 @@ export const ANSWER_MAX = 512 * 1024;
 const NEWS_MS = 15 * MIN;
 
 export type LogLine = {
-  /** The same for one line however often it is asked for. */
+  /** The same for one line however often it is asked for, or was read. */
   id: string;
   /** When it was read from the VM. */
   t: string;
@@ -68,8 +68,6 @@ export type LogTail = {
 };
 
 type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot: string; place: string; event: string; release_seq: number; said_by: 'app' | 'platform'; tone: string; trace: string; body: string; cut: number };
-/** A place in the log: everything before it is older. */
-type Place = [ms: number, vm: string, boot: string, pos: string, event: string];
 
 const Ms = z.number().int().min(0).max(8.64e15);
 const Older = z.strictObject({ s: Ms, u: Ms, p: z.tuple([Ms, z.string().max(128), z.string().max(128), z.string().regex(/^\d{1,20}$/), z.string().max(256)]) })
@@ -86,16 +84,16 @@ const Follow = z.strictObject({ ...FILTERS, limit, tail: LiveZ });
 const before = (ms: number): Place => [ms, '', '', '0', ''];
 const placeOf = (r: Row): Place => [r.at_ms, r.vm, r.vm_boot, r.place, r.event];
 
-/** Without the lines that were read, or stored, before: those are the same line again. A copy from before `kept` is none: nothing shows it. */
+/** Without the lines of which a copy was read, or stored, before: those are the same line again. A copy from before `kept` is none: nothing shows it. */
 async function firsts(app: AppRow, rows: Row[], kept: number, signal: AbortSignal, by: 'at_ms' | 'arrived_ms'): Promise<Row[]> {
   if (!rows.length) return rows;
   const times = rows.map((r) => r.at_ms), places = rows.map((r) => BigInt(r.place));
   const least = (of: bigint[]) => of.reduce((a, b) => (b < a ? b : a)), most = (of: bigint[]) => of.reduce((a, b) => (b > a ? b : a));
-  const seen = await query<{ id: string; at_ms: number; arrived_ms: number }>(app.orgId, 'logs_first', {
-    app: app.id, from: new Date(Math.max(kept, Math.min(...times) - AGAIN_MS)), until: new Date(Math.max(...times) + (by === 'arrived_ms' ? NEWS_MS : 0)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
+  const seen = await query<{ id: string; copies: { at_ms: number; arrived_ms: number }[] }>(app.orgId, 'logs_copies', {
+    app: app.id, from: new Date(Math.max(kept, againFrom(Math.min(...times)))), until: new Date(Math.max(...times) + (by === 'arrived_ms' ? NEWS_MS : 0)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
   }, { signal });
-  const first = new Map(seen.map((s) => [s.id, s[by]]));
-  return rows.filter((r) => r[by] <= (first.get(r.id) ?? Infinity));
+  const copies = new Map(seen.map((s) => [s.id, s.copies]));
+  return rows.filter((r) => !copies.get(r.id)?.some((c) => c[by] < r[by] && c.at_ms >= againFrom(r.at_ms)));
 }
 
 /**
@@ -138,7 +136,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   const now = Date.now(), kept = keptSince('logs', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: p.cursor.u } : rangeOf(p, now);
   const secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
-  const lines: LogLine[] = [], ids = new Set<string>(), read: Row[] = [];
+  const lines: LogLine[] = [], have = new Set<string>(), read: Row[] = [];
   // Everything asked for is after `at` or in `lines`.
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
@@ -170,14 +168,15 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
       taken += size;
     }
     let cut = n < news.length;
-    const places = new Map(news.map((r) => [r.id, r]));
+    // A line that was stored twice as it is comes once. One read again after a day has its id too, and another time.
+    const key = (id: string, t: string) => `${id} ${t}`, places = new Map(news.map((r) => [key(r.id, isoOf(r.at_ms)), r]));
     for (const l of shown(news.slice(0, n), secrets, filters.q)) {
-      if (ids.has(l.id)) continue;
+      if (have.has(key(l.id, l.t))) continue;
       // Masking can make a line longer.
       const size = encoded(l);
       if (lines.length && bytes + size > ANSWER_MAX) { n = 0; cut = true; break; }
-      lines.push(l); ids.add(l.id); bytes += size;
-      at = placeOf(places.get(l.id)!);
+      lines.push(l); have.add(key(l.id, l.t)); bytes += size;
+      at = placeOf(places.get(key(l.id, l.t))!);
     }
     if (cut) { if (n) at = placeOf(news[n - 1]!); break; }
     // Fewer than there is room for: that was all of this time.
@@ -189,7 +188,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   else at = before(since);
   return {
     lines, older: all() ? null : sealCursor({ s: since, u: until, p: at } satisfies z.infer<typeof Older>),
-    tail: p.cursor || p.until !== undefined ? null : sealLive(begin(read, all() ? null : at[0], now)),
+    tail: p.cursor || p.until !== undefined ? null : sealLive(begin(read, at, now)),
     searched_to: isoOf(Math.max(since, Math.min(at[0], until))), kept_since: isoOf(kept),
     capped,
   };
@@ -197,14 +196,14 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
 
 /** The lines still to come of a live view, as they arrived, up to `max` and what one answer may mask. `news`: those that are no copy. */
 async function arrived(app: AppRow, v: Live, max: number, filters: ReturnType<typeof filterParams>, now: number, time: AbortSignal, signal: AbortSignal): Promise<{ read: Row[]; news: Set<string>; more: boolean }> {
-  const read: Row[] = [], news = new Set<string>(), by = AbortSignal.any([signal, time]), older = v.older ?? { at: 0, ms: 0 };
+  const read: Row[] = [], news = new Set<string>(), by = AbortSignal.any([signal, time]), older = v.older ?? { at: 0, p: before(0) };
   for (let from = v.from, bytes = 0, page = CHUNK; ;) {
     const limit = Math.min(page, max - read.length);
     let rows: Row[], first: Set<Row>;
     try {
       rows = await query<Row>(app.orgId, 'logs_after', {
         app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + AHEAD_MS), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
-        seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ms: new Date(older.ms), limit, ...filters,
+        seen: v.seen.map(([, id]) => String(id)), older_at: new Date(older.at), older_ts: new Date(older.p[0]), older_vm: older.p[1], older_boot: older.p[2], older_pos: older.p[3], older_event: older.p[4], limit, ...filters,
       }, { signal: by });
       first = new Set(await firsts(app, rows, keptSince('logs', now), by, 'arrived_ms'));
     } catch (e) {
