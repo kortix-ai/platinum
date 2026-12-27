@@ -190,13 +190,15 @@ dbTest('what each way to end says, and which releases say nothing', async () => 
   ];
   const repos: AppRepo[] = [];
   for (const [, status, o] of cases) { repos.push(await connect()); await release(await newApp(), repos.at(-1)!, status, o); }
-  // No number of the repository, and an installation that only another organization is connected to.
-  const other = await connect(stranger);
+  // No number of the repository, an installation that only another organization is connected to, and a preview.
+  const other = await connect(stranger), preview = await newApp(), previewed = await connect();
   await release(await newApp(), null, 'live');
   await release(await newApp(), other, 'live');
+  await pg`UPDATE apps SET preview_of = 'app_parent', preview_repository = ${previewed.repositoryId}, preview_number = 12 WHERE id = ${preview.id}`;
+  await release(preview, previewed, 'live');
   await s.pass();
   expect(cases.map(([, status, o], i) => [Object.values(shows(repos[i]!))[0] ?? '', status, o])).toEqual(cases.map(([what, status, o]) => [what, status, o]));
-  expect([asked.length, shows(other), 'target_url' in last(repos[0]!.repositoryId, A)[0]!]).toEqual([cases.filter(([what]) => what).length, {}, false]);
+  expect([asked.length, shows(other), shows(previewed), 'target_url' in last(repos[0]!.repositoryId, A)[0]!]).toEqual([cases.filter(([what]) => what).length, {}, {}, false]);
   // Said once.
   expect(await pass(s)).toEqual([]);
 });
