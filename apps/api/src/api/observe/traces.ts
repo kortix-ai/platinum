@@ -7,7 +7,8 @@ import type { AppRow } from '../../apps/state';
 import { keptTo } from '../../telemetry/sampling';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { RANGE, asksForSecret, rangeOf, redactLines } from './logs';
+import { RANGE, rangeOf } from './logFilters';
+import { holdsSecret, redactLines } from './logs';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, DAY = 24 * 60 * MIN;
@@ -92,9 +93,11 @@ async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceLis
   const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept), ...keptIn(kept, now) };
   const [took, us, trace, span] = p.cursor?.p ?? [Number.MAX_SAFE_INTEGER, until * 1000 + 1, '', ''];
   let rows: Row[] = [], beside: Beside[] = [];
-  if (since < until && !asksForSecret(p.route ?? '', secrets)) {
+  // A route that holds a secret does not reach the store, and is answered like any other that it has no request of.
+  const route = holdsSecret(p.route ?? '', secrets) ? crypto.randomUUID() : p.route ?? '';
+  if (since < until) {
     rows = await query<Row>(app.orgId, sort === 'slow' ? 'traces_slow' : 'traces_new', {
-      ...of, vm: p.vm ?? '', release: p.release ?? 0, route: p.route ?? '', min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
+      ...of, vm: p.vm ?? '', release: p.release ?? 0, route, min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
       at_us: us, at_trace: trace, at_span: span, limit: p.limit + 1,
       // Neither its route nor how long it takes is known yet.
       ...(sort === 'slow' ? { at_took: took } : { with_open: p.route || p.min_ms ? 0 : 1 }),

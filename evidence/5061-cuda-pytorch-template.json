@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cuda-pytorch-template",
+  "pr": 5061,
+  "commit": "4e2fdfe96f8a370c978b942422b013f597f941c2",
+  "claim": "A GPU sandbox image has PyTorch 2.16.0 for CUDA 13.2 installed: import torch is done in 2.0 s, where installing it first takes 121.7 s.",
+  "metrics": [
+    {
+      "name": "until PyTorch can be used: the pip install a sandbox runs without this image (before), import torch in the image (after)",
+      "unit": "s",
+      "before": 121.7,
+      "after": 2.0,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "before: the RUN pip install --require-hashes step of docker build --progress=plain, DONE 121.7s; after: python3 -c 'import torch' in a container of the image, median of 2.7, 2.0 and 2.0 s"
+    },
+    {
+      "name": "free space on the 20480 MB template disk with the image on it",
+      "unit": "MB",
+      "after": 12196,
+      "n": 1,
+      "where": "local",
+      "source": "mkfs.ext4 -d the exported image on a 20480M file, booted under KVM: df -BM / says 19987M, 6751M used, 12196M available"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/test/cuda-pytorch-template.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/cuda-pytorch-template.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "its three mutations are refused: another guest kernel, a base image without a digest, a requirements.txt that does not match requirements.in"
+    },
+    {
+      "id": "verify/giga/checks_gpu_template.py::gpu.pytorch_template",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check gpu.pytorch_template --cost heavy (run 20261226T231153-c68f85: passes with nothing to boot, Development has no such template)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "docker build infra/templates/cuda-pytorch",
+      "kind": "integration",
+      "command": "docker build infra/templates/cuda-pytorch: driver 595.112.07 module, user space and firmware match; torch 2.16.0+cu132, CUDA 13.2, driver up to CUDA 13.2",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4e2fdfe96f8a370c978b942422b013f597f941c2",
+      "result": "pass",
+      "detail": "the image as a 20480 MB ext4 disk, booted under KVM with kernel 6.8.0-88-generic and its ecc module: the driver loads and reports No NVIDIA GPU found, import torch prints 2.16.0+cu132 13.2",
+      "source": "qemu-system-x86_64 -enable-kvm -smp 4 -m 4096 with the image's disk: modprobe nvidia; python3 -c 'import torch, torchvision'"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "torch.cuda.is_available(), a matmul on the card and nvidia-smi",
+      "why": "no GPU was available; verify/p1-wave11-gpu-sandbox-e2e.sh is the run on a GPU host"
+    },
+    {
+      "what": "dynamic test of the template in a sandbox",
+      "why": "no target has it built: the Development test organization is at its limit of 10 templates"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the gate is not mandatory per PR and its lane has no GPU host; the release gate runs the giga check of this PR"
+    }
+  ],
+  "rollback": "Revert the PR. Nothing uses the directory until somebody builds a template from it."
+}

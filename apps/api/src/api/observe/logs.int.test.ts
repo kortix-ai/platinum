@@ -7,7 +7,8 @@ import { haveStore } from '../../telemetry/testStore';
 import type { LogRow } from '../../telemetry/rows';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
-import { ANSWER_MAX, LOOK_MS, asksForSecret, redactLines, type LogLine, type LogSearch } from './logs';
+import { LiveZ, fromNow, sealLive } from './live';
+import { ANSWER_MAX, LOOK_MS, holdsSecret, redactLines, type LogLine, type LogSearch, type LogTail } from './logs';
 
 setDefaultTimeout(60_000);
 const READY = DB_READY && haveStore;
@@ -81,6 +82,21 @@ storeTest('a line that was stored again, later too, is one line, at the time it 
   expect((await search(app, { since: new Date(t + 10 * MIN).toISOString() })).lines).toEqual([]);
 });
 
+storeTest('a line read again within a day is one line, whatever the page it is on; after that it is one more', async () => {
+  const app = await on.app(), hour = Math.floor(Date.now() / HOUR) * HOUR - 5 * DAY, at = (h: number, ms = 0) => hour + h * HOUR + ms;
+  // Of a line in this hour, a copy from the start of the hour 24 hours before makes it the same line.
+  await put([row(app, at(0, 5), 0, 'a'), row(app, at(24, 9 * MIN), 0, 'a'), row(app, at(0, 5), 10, 'b'), row(app, at(25), 10, 'b'),
+    // Each of these within a day of the one before: one line, however long that goes on.
+    ...[0, 20, 40, 60].map((h) => row(app, at(h, 7), 20, 'c')),
+    ...Array.from({ length: 30 }, (_, i) => row(app, at(12 + i, 1), 100 + i, 'other'))]);
+  const shown = [['b', at(25)], ['c', at(0, 7)], ['b', at(0, 5)], ['a', at(0, 5)]];
+  for (const limit of [1, 7, 200]) {
+    const { lines } = await all(app, { since: new Date(hour - HOUR).toISOString(), limit });
+    expect([limit, lines.filter((l) => l.text !== 'other').map((l) => [l.text, Date.parse(l.t)])]).toEqual([limit, shown]);
+    expect(new Set(lines.filter((l) => l.text === 'b').map((l) => l.id)).size).toBe(1);
+  }
+});
+
 storeTest('it looks as far back as was asked, and says so; "last hour" does not slide while someone pages', async () => {
   const app = await on.app(), now = Date.now();
   await put([row(app, now - 5 * DAY, 0, 'days ago'), row(app, now - 59 * MIN, 10, 'an hour ago'), row(app, now - MIN, 20, 'now')]);
@@ -150,6 +166,36 @@ storeTest('a secret added since a line was stored is not shown, and cannot be se
     expect([q, r.lines, r.older]).toEqual([q, [], null]);
   }
   expect(texts((await search(app, { q: 'key is' })).lines)).toEqual(['key is [REDACTED] ok']);
+});
+
+storeTest('of a line that is not shown an answer tells nothing: every page is as if it had not been stored', async () => {
+  const env = { KEY: { secret: encrypt('hunter-found-it-SEKRET') } }, app = await on.app(undefined, env), without = await on.app(undefined, env);
+  const until = Date.now() - MIN, t = until - 5 * MIN, long = 'x'.repeat(16_000);
+  const some = (of: string) => [
+    ...Array.from({ length: 45 }, (_, i) => row(of, t + i * 1_000, i, `${i} is found ${i < 40 ? long : ''}`)),
+    row(of, t - 2 * HOUR, 90, 'is found too'), row(of, t - 2 * HOUR, 91, 'something else'),
+  ];
+  // Around them, at the same moments, more than one question returns, and more text than one answer holds.
+  const hidden = Array.from({ length: 700 }, (_, i) => row(app, t + (i % 90) * 500, 1000 + i, `${i < 60 ? long : ''} with hunter-found-it-SEKRET`));
+  await put([...some(app), ...some(without), ...hidden, row(app, t - 3 * HOUR, 5000, 'hunter-found-it-SEKRET')]);
+  const range = { since: new Date(until - DAY).toISOString(), until: new Date(until).toISOString() };
+  const pages = async (of: string, params: Record<string, string | number>) => {
+    const all = [];
+    for (let p = params; ;) { const r = await search(of, p); all.push({ ...r, lines: r.lines.map((l) => [l.id, l.text.length]) }); if (!r.older) return all; p = { ...params, cursor: r.older }; delete (p as any).since; delete (p as any).until; }
+  };
+  for (const p of [{ q: 'found', limit: 1000 }, { q: 'found', limit: 45 }, { q: 'found', limit: 7 }, { q: 'found', limit: 45, level: 'info' }, { q: 'found-it', limit: 1 }, { q: 'found-it-S' }, { q: 'too', limit: 1 }] as Record<string, string | number>[]) {
+    const as = await pages(without, { ...range, ...p });
+    expect([p, await pages(app, { ...range, ...p })]).toEqual([p, as]);
+    if (p.q === 'found') expect(as.flatMap((r) => r.lines)).toHaveLength(46);
+  }
+});
+
+storeTest('a line is not found by the words that stand for what was taken out of it', async () => {
+  const app = await on.app(undefined, { KEY: { secret: encrypt('impact-of-secrets') } }), unread = await on.app(undefined, { KEY: { secret: 'no key opens this' } });
+  await put([row(app, Date.now() - MIN, 0, 'key impact-of-secrets'), row(app, Date.now() - MIN, 1, 'was [REDACTED] before'), row(unread, Date.now() - MIN, 2, 'the credential of this app')]);
+  expect(texts((await search(app, { q: 'act' })).lines)).toEqual(['was [REDACTED] before']);
+  expect((await search(unread)).lines).toHaveLength(1);
+  expect((await search(unread, { q: 'credential' })).lines).toEqual([]);
 });
 
 storeTest('an answer stays under 512 KiB, and the next page goes on from there', async () => {
@@ -227,7 +273,7 @@ storeTest('too much for one question is asked for in smaller ones', async () => 
 storeTest('over its day, it says since when and how much was left out of the time asked for, each count once', async () => {
   const app = await on.app(), today = Math.floor(Date.now() / DAY) * DAY, minute = Math.floor((Date.now() - 2 * MIN) / MIN) * MIN;
   const usage = { org_id: on.orgs[0], app_id: app, minute: new Date(minute).toISOString(), signal: 'logs' as const, writer: 'w', flush: 1 };
-  const rows = [{ ...usage, reason: 'app_day', rows: 0, bytes: 1000, row: 0 }, { ...usage, reason: 'stored', rows: 5, bytes: 9, row: 1 }, { ...usage, reason: 'org_day', rows: 0, bytes: 50, row: 2 }];
+  const rows = [{ ...usage, app_id: await on.app(), reason: 'app_day', rows: 0, bytes: 9999, row: 3 }, { ...usage, reason: 'app_day', rows: 0, bytes: 1000, row: 0 }, { ...usage, reason: 'stored', rows: 5, bytes: 9, row: 1 }, { ...usage, reason: 'org_day', rows: 0, bytes: 50, row: 2 }];
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
   const iso = (t: number) => new Date(t).toISOString(), ends = Math.floor(minute / DAY) * DAY + DAY;
@@ -241,6 +287,168 @@ storeTest('over its day, it says since when and how much was left out of the tim
   expect((await search(app, { since: iso(then - DAY) })).capped).toEqual([{ since: iso(then), until: iso(today - DAY), bytes: 7 }, { since: iso(minute), until: iso(ends), bytes: 1050 }]);
   await on.store.insert('usage', [{ ...usage, minute: iso(today - DAY), reason: 'app_day', rows: 0, bytes: 1, flush: 3, row: 0 }]);
   expect((await search(app, { since: iso(then - DAY), until: iso(today - 1) })).capped).toEqual([{ since: iso(then), until: iso(today), bytes: 8 }]);
+});
+
+const follow = async (app: string, tail: string, params: Record<string, string | number> = {}): Promise<LogTail> => {
+  const r = await on.get(`${app}/logs/search`, { ...params, tail });
+  if (r.status !== 200) throw new Error(`${r.status} ${JSON.stringify(r.body)}`);
+  return r.body;
+};
+/** As it is stored `ago` ms after it was read. */
+const came = (ago: number) => ({ ingested_at: new Date(Date.now() - ago).toISOString() }) as object;
+
+storeTest('live: what came in since, oldest first and once, a late line of another VM too', async () => {
+  const app = await on.app(), t = Date.now() - 5_000;
+  await put([row(app, t, 0, 'shown', came(4_000))]);
+  const first = await search(app);
+  expect(texts(first.lines)).toEqual(['shown']);
+  let r = await follow(app, first.tail!);
+  expect([r.lines, r.more, r.skipped]).toEqual([[], false, false]);
+  const together = came(1_000);
+  await put([row(app, t + 2, 20, 'second', together), row(app, t + 1, 10, 'first', together)]);
+  r = await follow(app, r.tail);
+  expect(texts(r.lines)).toEqual(['first', 'second']);
+  expect(r.lines[0]).toEqual({ id: expect.any(String), t: new Date(t + 1).toISOString(), level: 'info', source: 'app', text: 'first', vm: VM[0]!, release: 1, trace: null, cut: 0 });
+  // Read before those, stored before those, and readable only now.
+  await put([row(app, t - 60_000, 0, 'late', { sandbox_id: VM[1], ...came(3_000) })]);
+  r = await follow(app, r.tail);
+  expect(texts(r.lines)).toEqual(['late']);
+  // The same line, stored again: it was read by a second reader.
+  await put([row(app, t + 500, 10, 'first', came(0)), row(app, t - 30 * MIN, 5, 'no news', came(0))]);
+  r = await follow(app, r.tail);
+  expect([r.lines, r.more]).toEqual([[], false]);
+});
+
+storeTest('live: a small page says there is more; every line comes once', async () => {
+  const app = await on.app(), t = Date.now() - 5_000, first = await search(app);
+  await put(Array.from({ length: 700 }, (_, i) => row(app, t + (i % 9), i * 10, `n${i}`, came(1_000 - Math.floor(i / 100)))));
+  for (const limit of [1000, 90]) {
+    const got: string[] = [];
+    for (let tail = first.tail!, more = true; more;) { const r = await follow(app, tail, { limit }); got.push(...texts(r.lines)); ({ tail, more } = r); expect(r.skipped).toBe(false); }
+    expect([limit, got.length, new Set(got).size]).toEqual([limit, 700, 700]);
+  }
+});
+
+storeTest('live: far behind with more to come it goes on from now, and says so; with little to come it does not', async () => {
+  const app = await on.app(), now = Date.now(), tail = sealLive(fromNow(now - 5 * MIN));
+  await put([...Array.from({ length: 20 }, (_, i) => row(app, now - 4 * MIN + i, i, `old ${i}`, came(4 * MIN - i))), row(app, now - 2_000, 900, 'new', came(1_000))]);
+  const little = await follow(app, tail);
+  expect([little.lines.length, little.skipped, little.more]).toEqual([21, false, false]);
+  const r = await follow(app, tail, { limit: 10 });
+  expect([texts(r.lines), r.skipped, r.more]).toEqual([['new'], true, false]);
+  expect((await follow(app, r.tail)).lines).toEqual([]);
+});
+
+storeTest('live: away for longer than it goes back, it says that lines can be missing, however few came', async () => {
+  const app = await on.app(), now = Date.now(), away = (ms: number) => follow(app, sealLive(fromNow(now - ms)));
+  const missed = row(app, now - 18 * MIN, 0, 'missed', came(18 * MIN));
+  await put([missed]);
+  const r = await away(20 * MIN);
+  expect([r.lines, r.skipped, r.more]).toEqual([[], true, false]);
+  expect(await follow(app, r.tail)).toMatchObject({ lines: [], skipped: false });
+  // Not so long: all that came is in the answer.
+  expect(await away(14 * MIN)).toMatchObject({ lines: [], skipped: false });
+  await put([row(app, now - 10 * MIN, 10, 'seen', came(10 * MIN))]);
+  expect([texts((await away(14 * MIN)).lines), (await away(14 * MIN)).skipped]).toEqual([['seen'], false]);
+});
+
+storeTest('live: no cursor it gives is one it refuses, though a line says it was read tomorrow', async () => {
+  const app = await on.app(), now = Date.now(), tail = sealLive(fromNow(now));
+  // More than a cursor holds, all at one moment: it goes on right after the last of them.
+  await put([...Array.from({ length: 700 }, (_, i) => row(app, now - 100, i, `l${i}`, came(50))), row(app, now + 12 * HOUR, 9_000, 'tomorrow', came(50))]);
+  let r = await follow(app, tail, { limit: 600 }), n = r.lines.length;
+  for (let k = 0; k < 5 && r.more; k++) { r = await follow(app, r.tail, { limit: 600 }); n += r.lines.length; }
+  expect([n, r.lines.some((l) => l.text === 'tomorrow')]).toEqual([700, false]);
+});
+
+storeTest('live: the same filters and the same secrets, and nothing of another organization', async () => {
+  const [, theirs] = on.orgs as [string, string], app = await on.app(undefined, { KEY: { secret: encrypt('hunter2-hunter2') } }), other = await on.app(theirs), { tail } = await search(app);
+  await put([row(app, Date.now() - 2_000, 0, 'key hunter2-hunter2', { level: 'error', ...came(1_000) }), row(app, Date.now() - 2_000, 30, 'plain', came(1_000))]);
+  expect(texts((await follow(app, tail!)).lines)).toEqual(['key [REDACTED]', 'plain']);
+  expect(texts((await follow(app, tail!, { level: 'error' })).lines)).toEqual(['key [REDACTED]']);
+  expect((await follow(app, tail!, { q: 'hunter2-h' })).lines).toEqual([]);
+  expect((await on.get(`${app}/logs/search`, { tail: tail! }, theirs)).status).toBe(404);
+  expect((await on.get(`${other}/logs/search`, { tail: tail! }, theirs)).body.lines).toEqual([]);
+  for (const p of [{ since: new Date().toISOString() }, { cursor: 'x' }, { tail: 'x' }, { until: new Date().toISOString() }]) expect((await on.get(`${app}/logs/search`, { tail: tail!, ...(p as object) })).status).toBe(400);
+  // A time that has an end has nothing to follow.
+  expect((await search(app, { until: new Date().toISOString() })).tail).toBeNull();
+});
+
+storeTest('live: of a line that is not shown neither the answer nor its cursor tells', async () => {
+  const env = { KEY: { secret: encrypt('hunter-found-it-SEKRET') } }, app = await on.app(undefined, env), without = await on.app(undefined, env);
+  const now = Date.now(), t = now - 5_000, tail = sealLive(fromNow(now)), long = 'x'.repeat(16_000), together = Array.from({ length: 4 }, (_, i) => came(4_000 - i));
+  const some = (of: string) => Array.from({ length: 45 }, (_, i) => row(of, t + i, i, `${i} is found ${i < 40 ? long : ''}`, together[i % 4]));
+  // Among them, stored at the same moments, more than one question returns and than a cursor holds, and more text than one answer does.
+  await put([...some(app), ...some(without), ...Array.from({ length: 700 }, (_, i) => row(app, t + (i % 50), 1000 + i, `${i < 60 ? long : ''} with hunter-found-it-SEKRET`, together[i % 4]))]);
+  const kept = (of: string | null) => { const v = LiveZ.parse(of); return [v.seen, v.older && 1, of!.length]; };
+  for (const p of [{ q: 'found', limit: 1000 }, { q: 'found', limit: 45 }, { q: 'found', limit: 7 }, { q: 'found-it', limit: 1 }, { q: 'found-it-S' }] as Record<string, string | number>[]) {
+    const seen = await Promise.all([app, without].map(async (of) => {
+      const from = await search(of, { ...p, limit: 1000 }), all: unknown[] = [[from.lines.length, kept(from.tail)]];
+      for (let at = tail, more = true; more;) { const r = await follow(of, at, p); all.push([r.lines.map((l) => l.id), r.more, r.skipped, kept(r.tail)]); ({ tail: at, more } = r); }
+      return all;
+    }));
+    expect([p, seen[0]]).toEqual([p, seen[1]]);
+  }
+  // Nor does one that holds all of it, of a view that was away.
+  const away = sealLive(fromNow(now - 20 * MIN));
+  expect(await Promise.all(['hunter-found-it-SEKRET', 'hunter-found-it-SEKRXT'].map(async (q) => { const r = await follow(app, away, { q }); return [r.lines, r.more, r.skipped]; }))).toEqual([[[], false, true], [[], false, true]]);
+});
+
+storeTest('live: two lines whose numbers end alike are two lines', async () => {
+  const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000, x = { sandbox_id: 'sbx_a', boot: 'boot-1' };
+  const ids = await on.store.rows(`SELECT toUInt32(cityHash64('sbx_a', 'boot-1', toUInt64(number), '')) AS low, groupArray(number) AS pos FROM numbers(300000) GROUP BY low HAVING count() > 1 LIMIT 1`);
+  const [one, two] = ids[0].pos.map(Number);
+  await put([row(app, t, one, 'one', { ...x, ...came(1_000) })]);
+  const r = await follow(app, tail!);
+  expect(texts(r.lines)).toEqual(['one']);
+  await put([row(app, t, two, 'two', { ...x, ...came(900) })]);
+  expect(texts((await follow(app, r.tail)).lines)).toEqual(['two']);
+});
+
+storeTest('live: a line that can be read late, stored at the moment of the oldest one shown, comes in', async () => {
+  const app = await on.app(), t = Date.now() - 3_000, moment = came(2_000);
+  await put([row(app, t, 0, 'older', moment), row(app, t + 100, 10, 'shown', moment)]);
+  const first = await search(app, { limit: 1 });
+  expect(texts(first.lines)).toEqual(['shown']);
+  await put([row(app, t + 200, 20, 'late', moment)]);
+  const r = await follow(app, first.tail!);
+  expect(texts(r.lines)).toEqual(['late']);
+  expect(texts((await search(app, { cursor: first.older! })).lines)).toEqual(['older']);
+});
+
+storeTest('live: of lines of one moment, each is on an older page or comes live, and none is both', async () => {
+  const app = await on.app(), t = Date.now() - 3_000, moment = came(2_000);
+  await put(Array.from({ length: 6 }, (_, i) => row(app, t, i * 10, `n${i}`, { sandbox_id: VM[i % 2], boot: i < 3 ? 'a' : 'b', ...moment })));
+  const order = texts((await search(app)).lines);
+  for (const limit of [1, 2, 4, 6]) {
+    const first = await search(app, { limit }), live = await follow(app, first.tail!), older = first.older ? (await search(app, { cursor: first.older })).lines : [];
+    expect([limit, texts(first.lines), texts(older), texts(live.lines)]).toEqual([limit, order.slice(0, limit), order.slice(limit), []]);
+    expect((await follow(app, live.tail)).lines).toEqual([]);
+  }
+  // Of the same moment as those, and readable only after the search: it comes live.
+  const first = await search(app, { limit: 1 });
+  await put([row(app, t, 90, 'late', { sandbox_id: VM[1], boot: 'b', ...moment }), row(app, t - 60_000, 95, 'later still', came(0))]);
+  expect(texts((await follow(app, first.tail!)).lines)).toEqual(['late', 'later still']);
+});
+
+storeTest('live: a store that is slow all along answers so in time, and one that says too much is asked for less', async () => {
+  const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000;
+  await put(Array.from({ length: 100 }, (_, i) => row(app, t, i, `n${i}`, came(1_000))));
+  await on.through((p) => p.has('param_seen') && Number(p.get('param_limit')) > 30 ? Observed.tooBroad('answers') : undefined, async () => {
+    expect((await follow(app, tail!)).lines.length).toBe(100);
+  });
+  await on.through(() => Bun.sleep(2_500), async () => {
+    const at = Date.now(), r = await on.get(`${app}/logs/search`, { tail: tail! });
+    expect([r.status, Date.now() - at < LOOK_MS.max + 1_000]).toEqual([503, true]);
+  });
+});
+
+storeTest('live: an answer stays under 512 KiB', async () => {
+  const app = await on.app(), { tail } = await search(app), t = Date.now() - 2_000;
+  await put(Array.from({ length: 100 }, (_, i) => row(app, t, i, `${i} ${'x'.repeat(16_000)}`, came(1_000))));
+  const got: string[] = [];
+  for (let at = tail!, more = true; more;) { const r = await follow(app, at, { limit: 1000 }); expect(JSON.stringify(r).length).toBeLessThan(ANSWER_MAX + 8_000); got.push(...r.lines.map((l) => l.id)); ({ tail: at, more } = r); }
+  expect([got.length, new Set(got).size]).toEqual([100, 100]);
 });
 
 storeTest('what it cannot read it refuses: a wrong or unknown parameter, a cursor it did not make', async () => {
@@ -295,7 +503,7 @@ test('lines are cleaned in one pass, and stay as many as they were', () => {
   const key = '-----BEGIN KEY-----\nabcdefghijkl\n}\n-----END KEY-----';
   expect(redactLines(['a abcdefghijkl b', '}', '', '-----BEGIN KEY-----'], [key])).toEqual(['a [REDACTED] b', '}', '', '[REDACTED]']);
   expect(redactLines(['x ab y', 'cab'], ['ab'])).toEqual(['x [REDACTED] y', 'cab']);
-  expect(asksForSecret('order 12', ['tok-123456'])).toBe(false);
-  expect(asksForSecret('is tok-123456 it', ['tok-123456\n'])).toBe(true);
-  expect(asksForSecret('tok-12', ['tok-123456'])).toBe(false);
+  expect(holdsSecret('order 12', ['tok-123456'])).toBe(false);
+  expect(holdsSecret('is tok-123456 it', ['tok-123456\n'])).toBe(true);
+  expect(holdsSecret('tok-12', ['tok-123456'])).toBe(false);
 });

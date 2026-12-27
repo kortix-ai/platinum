@@ -2,7 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
+import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
 import { AppPage } from '../app/dashboard/_apps/app-page';
+import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
 import { held, mount } from './apps-rig';
@@ -361,6 +363,35 @@ test('with one VM throughout, and with an API that gives no limit with a sample,
   assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
 });
 
+test('CPU and memory are read at the same moment, by keyboard, and a finger lifted keeps it', async () => {
+  const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 180;
+  const points = [0, 1, 2].map((i) => ({ t: t0 + 60 * i, cpu_pct: 10 * (i + 1), mem_mb: 100 * (i + 1) }));
+  await mount({ get: reads(() => ({ ...APP, ramMb: 1024, currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: 1024 } : undefined)) }, page('overview'), async ({ node }) => {
+    const plots = [...node.querySelectorAll('.ap-plot')], shown = () => [...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent);
+    const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    await send(plots[0], 'keydown', { key: 'Home' });
+    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB']);
+    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB at /);
+    await send(plots[1], 'keydown', { key: 'ArrowRight' });
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    await send(plots[1], 'pointerout', { pointerType: 'touch' });
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    await send(plots[1], 'pointerout', { pointerType: 'mouse' });
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+  });
+});
+
+test('a chart of several lines names each, says which one has no sample, and breaks a line where samples are missing', async () => {
+  const points = [0, 1, 2, 3, 20, 21, 22, 23].map((t) => ({ t, p50: t, p95: t === 23 ? null : 2 * t }));
+  await mount({}, <Chart label="Latency" over="last hour" points={points} from={0} to={23} max={50} fmt={(v) => `${v} ms`} at={null} onAt={() => {}}
+    series={[{ label: 'p50', look: 'quiet', value: (p) => p.p50 }, { label: 'p95', value: (p) => p.p95 }]} />, async ({ node }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent), ['p50 23 ms', 'p95 No sample']);
+    assert.equal(node.querySelector('[role="slider"]').getAttribute('aria-valuetext').split(' at ')[0], 'p50 23 ms, p95 no sample');
+    assert.deepEqual([...node.querySelectorAll('path')].map((p: any) => p.getAttribute('d').split('M').length - 1), [2, 2]);
+  });
+});
+
 test('the release command is saved from Settings', async () => {
   let app: App = { ...APP, release_cmd: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
@@ -413,4 +444,27 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
       assert.match(node.textContent, /Payload URL/);
     });
   }
+});
+
+test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
+  const late = held(), asked: string[] = []; let org = 'org_a';
+  const api = { get: async (p: string) => {
+    asked.push(`${org} ${p}`);
+    if (p === '/v1/apps') return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
+    return p === '/v1/apps/app_1' ? (asked.length > 1 ? late.promise : APP) : p.includes('/metrics') ? { points: [] } : [];
+  } };
+  const ui: any = { confirm: null, toast: {}, fmtDate: String, SearchInput: () => null };
+  const pages = () => <OfOrg org={org}><AppsTab api={api} ui={ui} login="" /></OfOrg>;
+  await mount({}, null, async ({ text, show, settle }) => {
+    window.location.hash = '#apps/app_1';
+    await show(pages());
+    assert.match(text(), /shop/);
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    org = 'org_b'; await show(pages()); await settle();
+    assert.equal(window.location.hash, '#apps');
+    assert.match(text(), /blog/); assert.doesNotMatch(text(), /shop/);
+    await late.answer(APP); await settle();
+    assert.doesNotMatch(text(), /shop/);
+    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps'], 'the old app is not asked for again');
+  });
 });

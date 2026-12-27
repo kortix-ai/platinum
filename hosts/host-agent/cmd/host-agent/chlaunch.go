@@ -70,7 +70,9 @@ func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*
 func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exec.Cmd, error) {
 	for attempt := 0; ; attempt++ {
 		cmd := build()
-		cmd.Stdout, cmd.Stderr = chLog, chLog
+		if chLog != nil { // nil: build has set where the output goes
+			cmd.Stdout, cmd.Stderr = chLog, chLog
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			return nil, err

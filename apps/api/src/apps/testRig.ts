@@ -62,6 +62,7 @@ export class Rig {
     this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
     const { appsRoute } = await import('../api/apps');
+    const { appAlertsRoute } = await import('../api/observe/alerts');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     this.org = await makeOrg(this.pg);
@@ -75,6 +76,7 @@ export class Rig {
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
     this.api.route('/', appsRoute);
+    this.api.route('/', appAlertsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
@@ -97,13 +99,13 @@ export class Rig {
       await t`SET LOCAL session_replication_role = replica`;
       await t`DELETE FROM app_deployment_logs WHERE deployment_id IN (SELECT id FROM app_deployments WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_site_files WHERE site_id IN (SELECT id FROM app_sites WHERE org_id = ${this.org})`;
-      for (const tbl of ['app_runtime', 'app_vms']) await t`DELETE FROM ${t(tbl)} WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
+      for (const tbl of ['app_runtime', 'app_vms', 'app_alert_events', 'app_alert_state']) await t`DELETE FROM ${t(tbl)} WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_custom_domains WHERE org_id = ${this.org}`;
       for (const tbl of ['sandbox_billing_watermark', 'sandbox_idempotency_keys', 'billing_events']) {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
       await t`DELETE FROM host_commands WHERE host_id = ${this.host}`;
-      for (const tbl of ['app_deployments', 'app_sites', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
       await t`DELETE FROM host_recent_reservations WHERE host_id = ${this.host}`;
       await t`DELETE FROM hosts WHERE id = ${this.host}`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;

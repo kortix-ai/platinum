@@ -56,6 +56,38 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  AppAlert: {
+    type: 'object',
+    properties: {
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      on: { type: 'boolean' },
+      is_default: { type: 'boolean', description: 'Nothing about it was changed, or it was changed back.' },
+      threshold: { type: ['number', 'null'], description: 'The limit, in `unit`; null for a kind that measures no number.' },
+      unit: { type: ['string', 'null'] },
+      for_minutes: { type: ['integer', 'null'], description: 'How long it lasts before it is told of; null for a kind that is a moment.' },
+      email: { type: 'boolean', description: 'Told to the organization\'s owners and admins by mail.' },
+      webhook: { type: 'boolean', description: 'Told to the organization\'s webhooks.' },
+      state: { type: 'string', enum: ['ok', 'firing', 'off', 'no_data'], description: '`no_data`: nothing has been measured yet to judge by.' },
+      since: { type: ['string', 'null'], format: 'date-time', description: 'Since when it is in that state, where that is known.' },
+      value: { type: ['number', 'null'], description: 'What was measured when it fired.' },
+    },
+    required: ['kind', 'on', 'is_default', 'threshold', 'unit', 'for_minutes', 'email', 'webhook', 'state', 'since', 'value'],
+  },
+  AppAlertEvent: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      kind: { type: 'string', enum: ['app_down', 'deploy_failed'] },
+      ref: { type: ['string', 'null'], description: 'For `deploy_failed`, the deployment that failed.' },
+      fired_at: { type: 'string', format: 'date-time' },
+      resolved_at: { type: ['string', 'null'], format: 'date-time' },
+      resolution: { type: ['string', 'null'], enum: ['recovered', 'asleep', 'stopped', 'off', null], description: 'Why it is over; null while it lasts.' },
+      value: { type: ['number', 'null'] },
+      limit: { type: ['number', 'null'] },
+      detail: { type: ['string', 'null'] },
+    },
+    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail'],
+  },
   // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
   RunnerSpec: {
     type: 'object', additionalProperties: false, required: ['size'],
@@ -1032,7 +1064,7 @@ export const COMPONENTS: Record<string, JSON> = {
       cursor: { type: 'string', description: 'Pass back as `?cursor=` to read the events after this one.' },
       sandbox_id: { type: ['string', 'null'] },
       event_type: { type: 'string', description: 'The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.' },
-      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.' },
+      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.' },
       quantity: { type: 'number', description: 'Units of size_class. GiB-hours for `volume.storage`.' },
       unit_price_micros: { type: 'number', description: 'µ$ per unit (per GiB-hour for `volume.storage`).' },
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
@@ -1048,6 +1080,10 @@ export const COMPONENTS: Record<string, JSON> = {
           required: ['id', 'metadata', 'profile_id'],
         }, { type: 'null' }],
         description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
+      },
+      app: {
+        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'slug'] }, { type: 'null' }],
+        description: 'Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.',
       },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
@@ -1304,6 +1340,7 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       gpus: { type: 'integer', description: 'GPUs held while it runs.' },
       gpuType: { type: ['string', 'null'], description: 'The gpu_type it was created with, kept for every later start; null = any model, or no GPU.' },
+      gpu_model: { type: ['string', 'null'], description: 'The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
@@ -1417,6 +1454,28 @@ export const COMPONENTS: Record<string, JSON> = {
       api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
+  },
+  GpuCapacity: {
+    type: 'object',
+    description: 'GPUs a sandbox can be placed on in this region now.',
+    properties: {
+      gpuTotal: { type: 'integer' }, gpuAllocated: { type: 'integer' }, gpuFree: { type: 'integer' },
+      models: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: 'What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.' },
+            total: { type: 'integer' }, allocated: { type: 'integer' }, free: { type: 'integer' },
+            price_usd_hour: { type: ['number', 'null'], description: 'USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.' },
+            price_usd_hour_min: { type: 'number', description: 'The lowest price of a board of this type.' },
+            price_usd_hour_max: { type: 'number', description: 'The highest price of a board of this type.' },
+          },
+          required: ['type', 'total', 'allocated', 'free', 'price_usd_hour', 'price_usd_hour_min', 'price_usd_hour_max'],
+        },
+      },
+    },
+    required: ['gpuTotal', 'gpuAllocated', 'gpuFree', 'models'],
   },
   TemplateInfo: {
     type: 'object',
@@ -2139,6 +2198,19 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
     required: ['used', 'cap'],
   },
+  // apps/github.ts repoAccess.
+  AppGithubAccess: {
+    type: 'object',
+    description: 'What the app\'s connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.',
+    properties: {
+      pushes: { ...ref('GithubAllowed'), description: 'The GitHub App is set up to send the repository\'s pushes here. Whether its webhook is active, GitHub does not say.' },
+      commit_statuses: { ...ref('GithubAllowed'), description: 'The GitHub App may set statuses on the repository\'s commits.' },
+      pull_requests: { ...ref('GithubAllowed'), description: 'The GitHub App is set up to send the repository\'s pull requests here, and may comment on them.' },
+      approve_url: { type: ['string', 'null'], description: 'Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.' },
+    },
+    required: ['pushes', 'commit_statuses', 'pull_requests', 'approve_url'],
+  },
+  GithubAllowed: { type: 'string', enum: ['yes', 'no', 'unknown'] },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -2776,6 +2848,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'PUT /v1/apps/{id}/alerts/{kind}': {
+    type: 'object',
+    description: 'Only the fields that are sent change. A field the kind does not have is refused.',
+    properties: {
+      on: { type: 'boolean' },
+      for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
+      email: { type: 'boolean' },
+      webhook: { type: 'boolean' },
+    },
+    additionalProperties: false,
+  },
   'POST /v1/apps/{id}/exec': {
     type: 'object',
     description: 'Runs in one of the app\'s VMs, never in all of them; the answer\'s `vm` says which.',
@@ -3301,6 +3384,9 @@ const OBSERVE_REFUSALS: Record<string, JSON> = {
   '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON,
   '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again.' } as JSON,
 };
+const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
+  since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+}, required: ['since', 'until'] } };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -3634,24 +3720,92 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
+    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has no `app_down`.' },
+    events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
+    channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
+      email: { type: 'boolean' }, webhook: { type: 'boolean' },
+    }, required: ['email', 'webhook'] },
+  }, required: ['alerts', 'events', 'channels'] } },
+  'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
+  'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
+  'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
+    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+    github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
+  }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
+    lines: { type: 'array', items: APP_LOG_LINE },
+    older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
+    searched_to: { type: 'string', format: 'date-time' },
+    tail: { type: ['string', 'null'], description: 'Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`.' },
+    kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
+    capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
+    }, required: ['since', 'until', 'bytes'] } },
+  }, required: ['lines', 'older', 'searched_to', 'tail', 'kept_since', 'capped'] }, { type: 'object', description: 'With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.', properties: {
+    lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
+    tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
+    more: { type: 'boolean', description: 'There are others already: ask again at once.' },
+    skipped: { type: 'boolean', description: 'It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them.' },
+  }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters, each in the bucket of its time.', properties: {
+    step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
+    not_counted: { type: ['string', 'null'], description: 'Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted.' },
+    buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too. None when nothing is counted.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
+    }, required: ['t', 'info', 'warn', 'error'] } },
+    total: { type: ['integer', 'null'], description: 'Null when nothing is counted.' },
+    missing: TELEMETRY_MISSING,
+    vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too.', items: { type: 'object', properties: {
+      id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
+    }, required: ['id', 'release', 'last_at'] } },
+  }, required: ['step_s', 'not_counted', 'buckets', 'total', 'missing', 'vms'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/requests': { '200': { type: 'object', description: 'Visits to the app by steps of time, as they were counted on their way to it. Not counted: health probes, visitors its access rule turned away, and what was refused for overload.', properties: {
+    from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, step_s: { type: 'integer', description: 'Seconds a step lasts.' },
+    points: { type: 'array', description: 'Every step, the oldest first, those without a visit too. The last one is still going on.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, requests: { type: 'integer' }, s2: { type: 'integer', description: 'Answered 2xx.' }, s3: { type: 'integer' },
+      s4: { type: 'integer', description: 'Answered 4xx, and visitors who left before an answer.' }, s5: { type: 'integer', description: 'Answered 5xx by the app.' },
+      no_answer: { type: 'integer', description: 'The app\'s VM did not answer, and the platform answered 502, 503 or 504 for it.' },
+      wakes: { type: 'integer', description: 'Of `requests`, those that found the app asleep. In no latency.' },
+      p50_ms: { type: ['number', 'null'], description: 'Time to the first byte, within 9.1 %. Null: nothing was measured.' }, p95_ms: { type: ['number', 'null'] }, p99_ms: { type: ['number', 'null'] },
+      bytes_in: { type: 'integer', description: 'Sent by visitors, over WebSockets too.' }, bytes_out: { type: 'integer', description: 'Sent to visitors, over WebSockets too.' },
+    }, required: ['t', 'requests', 's2', 's3', 's4', 's5', 'no_answer', 'wakes', 'p50_ms', 'p95_ms', 'p99_ms', 'bytes_in', 'bytes_out'] } },
+    total: { type: 'object', properties: { requests: { type: 'integer' }, errors: { type: 'integer', description: '`s5` and `no_answer` together.' }, p95_ms: { type: ['number', 'null'] } }, required: ['requests', 'errors', 'p95_ms'] },
+    releases: { type: 'array', description: 'Releases that went live in this time, the oldest first.', items: { type: 'object', properties: { number: { type: 'integer' }, id: { type: 'string' }, at: { type: 'string', format: 'date-time' } }, required: ['number', 'id', 'at'] } },
+    missing: TELEMETRY_MISSING,
+    capped: { type: 'array', description: 'Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on.', items: { type: 'object', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, requests: { type: 'integer' },
+    }, required: ['since', 'until', 'requests'] } },
+  }, required: ['from', 'to', 'step_s', 'points', 'total', 'releases', 'missing', 'capped'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
   'GET /v1/apps/{id}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
-    logs: { type: 'string' }, exit_code: { type: 'integer' },
+    logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
-  }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/logs/search': { '200': { type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first.', properties: {
-    lines: { type: 'array', items: APP_LOG_LINE },
-    older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
-    searched_to: { type: 'string', format: 'date-time' },
-    kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
-    capped: { type: 'array', description: 'When lines were left out of the time asked for, because the app or its organization had used up its day, the oldest first. Between two of these all is there. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
-      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
-    }, required: ['since', 'until', 'bytes'] } },
-  }, required: ['lines', 'older', 'searched_to', 'kept_since', 'capped'] }, ...OBSERVE_REFUSALS },
+  }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
+  'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
+    exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
+    truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/vms/{vm}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
+    logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
+    points: { type: 'array', items: { type: 'object', properties: {
+      t: { type: 'integer', description: 'Epoch seconds.' },
+      cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
+      mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
+      vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
+      mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
+    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
+    mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
+    vms: { type: 'integer', description: 'How many VMs run now.' },
+  }, required: ['points', 'mem_limit_mb', 'vms'] } },
   'GET /v1/apps/{id}/traces': { '200': { type: 'object', description: 'The requests the app served, as its own OpenTelemetry SDK told of them.', properties: {
     traces: { type: 'array', items: APP_TRACE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all.' },
@@ -3672,26 +3826,6 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     truncated: { type: 'boolean', description: 'There is more than one answer holds. The spans from `span` on are here first, or without it the first of the trace.' },
     spans: { type: 'array', items: APP_SPAN },
   }, required: ['id', 'partial', 'incomplete', 'truncated', 'spans'] }, ...OBSERVE_REFUSALS },
-  'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
-    exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
-    truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
-    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
-  }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/vms/{vm}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
-    logs: { type: 'string' }, exit_code: { type: 'integer' },
-    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
-  }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
-    points: { type: 'array', items: { type: 'object', properties: {
-      t: { type: 'integer', description: 'Epoch seconds.' },
-      cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
-      mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
-      vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
-      mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
-    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
-    mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
-    vms: { type: 'integer', description: 'How many VMs run now.' },
-  }, required: ['points', 'mem_limit_mb', 'vms'] } },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
@@ -4178,6 +4312,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/gpu/capacity': { '200': ref('GpuCapacity') },
   'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
   'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
   'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
@@ -4237,7 +4372,19 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     ...LOG_FILTERS,
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
+    q('tail', 'string', false, { description: '`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`.' }),
   ],
+  'GET /v1/apps/{id}/logs/summary': [
+    q('since', 'string', false, { format: 'date-time', description: 'Default: an hour before `until`. At most 31 days before it.' }),
+    q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
+    ...LOG_FILTERS,
+  ],
+  'GET /v1/apps/{id}/requests': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM answered. None of a static site\'s.' }),
+    q('release', 'integer', false, { minimum: 1, description: 'What the release with this number answered.' }),
+  ],
+  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/apps/{id}/traces': [
     q('since', 'string', false, { format: 'date-time', description: 'Requests that began after this. Default: an hour before `until`. At most 31 days before it.' }),
     q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
@@ -4251,7 +4398,6 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it.' }),
   ],
   'GET /v1/apps/{id}/traces/{trace}': [q('span', 'string', false, { description: 'The request it is opened at, 16 hex digits: `span` of a row in the list. A trace can hold several. It is here even where not all of the trace is.' })],
-  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
   ],
@@ -4279,7 +4425,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
-    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+    q('include', 'string', false, { description: 'Comma-separated. `app`: each event names the app its sandbox is a VM of (`app`). `browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [

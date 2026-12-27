@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/apps/{id}/alerts/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1AppsIdAlertsKind"];
+        post?: never;
+        delete: operations["deleteV1AppsIdAlertsKind"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts/{id}": {
         parameters: {
             query?: never;
@@ -496,6 +512,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdAlerts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/logs": {
         parameters: {
             query?: never;
@@ -528,6 +576,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/metrics": {
         parameters: {
             query?: never;
@@ -536,6 +600,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1AppsIdMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdRequests"];
         put?: never;
         post?: never;
         delete?: never;
@@ -888,6 +968,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1DeployPlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/gpu/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GpuCapacity"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2844,6 +2940,53 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AppAlert: {
+            /** @enum {string} */
+            kind: "app_down" | "deploy_failed";
+            on: boolean;
+            /** @description Nothing about it was changed, or it was changed back. */
+            is_default: boolean;
+            /** @description The limit, in `unit`; null for a kind that measures no number. */
+            threshold: number | null;
+            unit: string | null;
+            /** @description How long it lasts before it is told of; null for a kind that is a moment. */
+            for_minutes: number | null;
+            /** @description Told to the organization's owners and admins by mail. */
+            email: boolean;
+            /** @description Told to the organization's webhooks. */
+            webhook: boolean;
+            /**
+             * @description `no_data`: nothing has been measured yet to judge by.
+             * @enum {string}
+             */
+            state: "ok" | "firing" | "off" | "no_data";
+            /**
+             * Format: date-time
+             * @description Since when it is in that state, where that is known.
+             */
+            since: string | null;
+            /** @description What was measured when it fired. */
+            value: number | null;
+        };
+        AppAlertEvent: {
+            id: string;
+            /** @enum {string} */
+            kind: "app_down" | "deploy_failed";
+            /** @description For `deploy_failed`, the deployment that failed. */
+            ref: string | null;
+            /** Format: date-time */
+            fired_at: string;
+            /** Format: date-time */
+            resolved_at: string | null;
+            /**
+             * @description Why it is over; null while it lasts.
+             * @enum {string|null}
+             */
+            resolution: "recovered" | "asleep" | "stopped" | "off" | null;
+            value: number | null;
+            limit: number | null;
+            detail: string | null;
+        };
         /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
         RunnerSpec: {
             /**
@@ -3822,7 +3965,7 @@ export interface components {
             sandbox_id: string | null;
             /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
             event_type: string;
-            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            /** @description The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind. */
             size_class: string | null;
             /** @description Units of size_class. GiB-hours for `volume.storage`. */
             quantity: number;
@@ -3845,6 +3988,11 @@ export interface components {
                 };
                 /** @description The saved profile (bpf_…) the browser started from; null when none. */
                 profile_id: string | null;
+            } | null;
+            /** @description Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days. */
+            app?: {
+                id: string;
+                slug: string;
             } | null;
         };
         BillingEventPage: {
@@ -4112,6 +4260,8 @@ export interface components {
             gpus?: number;
             /** @description The gpu_type it was created with, kept for every later start; null = any model, or no GPU. */
             gpuType?: string | null;
+            /** @description The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models. */
+            gpu_model?: string | null;
             /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
@@ -4248,6 +4398,25 @@ export interface components {
             gpuAvailable?: boolean;
             /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
             api_url?: string;
+        };
+        /** @description GPUs a sandbox can be placed on in this region now. */
+        GpuCapacity: {
+            gpuTotal: number;
+            gpuAllocated: number;
+            gpuFree: number;
+            models: {
+                /** @description What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one. */
+                type: string;
+                total: number;
+                allocated: number;
+                free: number;
+                /** @description USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max. */
+                price_usd_hour: number | null;
+                /** @description The lowest price of a board of this type. */
+                price_usd_hour_min: number;
+                /** @description The highest price of a board of this type. */
+                price_usd_hour_max: number;
+            }[];
         };
         TemplateInfo: {
             id: string;
@@ -5096,6 +5265,19 @@ export interface components {
             used: number;
             cap: number;
         };
+        /** @description What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute. */
+        AppGithubAccess: {
+            /** @description The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say. */
+            pushes: components["schemas"]["GithubAllowed"];
+            /** @description The GitHub App may set statuses on the repository's commits. */
+            commit_statuses: components["schemas"]["GithubAllowed"];
+            /** @description The GitHub App is set up to send the repository's pull requests here, and may comment on them. */
+            pull_requests: components["schemas"]["GithubAllowed"];
+            /** @description Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting. */
+            approve_url: string | null;
+        };
+        /** @enum {string} */
+        GithubAllowed: "yes" | "no" | "unknown";
         OidcTrust: {
             id: string;
             name?: string | null;
@@ -5123,6 +5305,79 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    putV1AppsIdAlertsKind: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    on?: boolean;
+                    /**
+                     * @description Not for `deploy_failed`.
+                     * @enum {integer}
+                     */
+                    for_minutes?: 1 | 2 | 5 | 10 | 15 | 30;
+                    email?: boolean;
+                    webhook?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppAlert"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1AppsIdAlertsKind: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppAlert"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AuthOidcTrustsId: {
         parameters: {
             query?: never;
@@ -7335,6 +7590,89 @@ export interface operations {
             };
         };
     };
+    getV1AppsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @description Its name in its URL. */
+                        slug: string;
+                        /** @description Absent for an app that is not built from a repository on GitHub. */
+                        github_access?: components["schemas"]["AppGithubAccess"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdAlerts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One of each kind that can be told of this app: a static site has no `app_down`. */
+                        alerts: components["schemas"]["AppAlert"][];
+                        /** @description The last 50 that fired, newest first. */
+                        events: components["schemas"]["AppAlertEvent"][];
+                        /** @description What can be sent to now: false when mail is not set up, or no webhook of the organization would get it. */
+                        channels: {
+                            email: boolean;
+                            webhook: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AppsIdLogs: {
         parameters: {
             query?: {
@@ -7356,6 +7694,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;
@@ -7385,6 +7725,7 @@ export interface operations {
                 trace?: string;
                 limit?: number;
                 cursor?: string;
+                tail?: string;
             };
             header?: never;
             path: {
@@ -7432,6 +7773,8 @@ export interface operations {
                         older: string | null;
                         /** Format: date-time */
                         searched_to: string;
+                        /** @description Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`. */
+                        tail: string | null;
                         /**
                          * Format: date-time
                          * @description Nothing from before this is kept.
@@ -7445,6 +7788,147 @@ export interface operations {
                             until: string;
                             /** @description Bytes of log text left out. */
                             bytes: number;
+                        }[];
+                    } | {
+                        /** @description One can come twice; its `id` is then the same. */
+                        lines: {
+                            /** @description The same for one line however often it is asked for. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it was read from the VM, usually within seconds of being printed.
+                             */
+                            t: string;
+                            /**
+                             * @description As the line says it; one that says nothing is info.
+                             * @enum {string}
+                             */
+                            level: "info" | "warn" | "error";
+                            /**
+                             * @description `platform`: said about the app, not printed by it.
+                             * @enum {string}
+                             */
+                            source: "app" | "platform";
+                            text: string;
+                            /** @description Null when it is about the app and not one VM. */
+                            vm: string | null;
+                            /** @description The release's number. */
+                            release: number | null;
+                            trace: string | null;
+                            /** @description Bytes left out at the end of a line too long to keep. */
+                            cut: number;
+                        }[];
+                        /** @description For the next time. Ask every two seconds or so. */
+                        tail: string;
+                        /** @description There are others already: ask again at once. */
+                        more: boolean;
+                        /** @description It was so far behind that lines before these were left out, or can have been: more than 30 s with more to come than fits, or more than 15 minutes. The search has them. */
+                        skipped: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdLogsSummary: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                q?: string;
+                level?: string;
+                vm?: string;
+                release?: number;
+                trace?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Seconds a bucket lasts. */
+                        step_s: number;
+                        /** @description Why nothing is counted, to be shown as it is: for an app that has secrets a search by text (`q`) is not, whatever the text. The other filters are. Null: it is counted. */
+                        not_counted: string | null;
+                        /** @description At most 48, the oldest first, empty ones too. None when nothing is counted. */
+                        buckets: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            info: number;
+                            warn: number;
+                            error: number;
+                        }[];
+                        /** @description Null when nothing is counted. */
+                        total: number | null;
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. When nothing is counted, whatever the text too. */
+                        vms: {
+                            id: string;
+                            /** @description The number of the release it ran. */
+                            release: number | null;
+                            /** Format: date-time */
+                            last_at: string;
                         }[];
                     };
                 };
@@ -7539,6 +8023,138 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdRequests: {
+        parameters: {
+            query?: {
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
+                release?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        from: string;
+                        /** Format: date-time */
+                        to: string;
+                        /** @description Seconds a step lasts. */
+                        step_s: number;
+                        /** @description Every step, the oldest first, those without a visit too. The last one is still going on. */
+                        points: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            requests: number;
+                            /** @description Answered 2xx. */
+                            s2: number;
+                            s3: number;
+                            /** @description Answered 4xx, and visitors who left before an answer. */
+                            s4: number;
+                            /** @description Answered 5xx by the app. */
+                            s5: number;
+                            /** @description The app's VM did not answer, and the platform answered 502, 503 or 504 for it. */
+                            no_answer: number;
+                            /** @description Of `requests`, those that found the app asleep. In no latency. */
+                            wakes: number;
+                            /** @description Time to the first byte, within 9.1 %. Null: nothing was measured. */
+                            p50_ms: number | null;
+                            p95_ms: number | null;
+                            p99_ms: number | null;
+                            /** @description Sent by visitors, over WebSockets too. */
+                            bytes_in: number;
+                            /** @description Sent to visitors, over WebSockets too. */
+                            bytes_out: number;
+                        }[];
+                        total: {
+                            requests: number;
+                            /** @description `s5` and `no_answer` together. */
+                            errors: number;
+                            p95_ms: number | null;
+                        };
+                        /** @description Releases that went live in this time, the oldest first. */
+                        releases: {
+                            number: number;
+                            id: string;
+                            /** Format: date-time */
+                            at: string;
+                        }[];
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
+                        /** @description Requests of the whole app that were served and not counted, for want of room: each time without a gap for itself, the oldest first, and at most 100 as in `missing`. The last `until` is ahead of now while that goes on. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            requests: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -7802,6 +8418,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         logs: string;
+                        /** @description The app printed more than this: earlier lines, or part of the first. */
+                        truncated: boolean;
                         exit_code?: number;
                         /** @description The VM this is of. */
                         vm: string;
@@ -8937,6 +9555,33 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GpuCapacity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GpuCapacity"];
+                };
             };
             /** @description Unauthorized */
             401: {
