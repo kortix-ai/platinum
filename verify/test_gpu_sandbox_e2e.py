@@ -31,6 +31,7 @@ PRICES = {"unpriced": (0, 0, 0), "unpriced costs": (0, 0, 0), "unpriced without 
           "price varies": (None, 1.25, 2), "varies from nothing": (None, 0, 2), "varies, and this one is free": (None, 0, 2), "varies, and only the organization pays": (None, 0, 2),
           "varies, and this one costs more": (None, 0.5, 1.25), "varies, and this one costs less": (None, 1.75, 3), "varies, and is free all the same": (None, 0.5, 2),
           "varies, and the organization pays another": (None, 0.5, 2), "price null, and yet one": (None, 1.5, 1.5), "price of a range": (1.5, 1.5, 2), "price beside its range": (1.5, 2, 2),
+          "varies from next to nothing, and is free": (None, 0.00002, 2), "varies from nothing, to less": (None, 0, 2),
           "range upside down": (None, 2, 1), "price below nothing": (None, -1, 2)}
 THEIRS, NEAR = "sbx_SOMEONEELSES0000000000", "sbx_THEIRSTOONEARNAME00000"
 
@@ -185,10 +186,14 @@ class Cloud:
             self.n += 1
             secs = 5 if br == "no usage" else 5 + round(clock.now - b["born"])
             cost = {"cpu": .01, "gpu": secs / 3600 * (1.5 if "price" in self.has else 0)}
-            if br in ("gpu is free", "varies, and is free all the same", *FREE):
+            if br in ("gpu is free", "varies, and is free all the same", "varies from next to nothing, and is free", *FREE):
                 cost["gpu"] = 0
             if br == "charged, no price published":
                 cost["gpu"] = .02
+            if br == "varies from nothing, to less":
+                cost["gpu"] = -1e-6
+            if br == "another part below nothing":
+                cost["cpu"] = -.01
             if br == "charged twice":
                 cost["gpu"] *= 2
             hours = {"gpu_hours": 0 if br == "no gpu_hours" else round(secs / 3600, 4)} if "price" in self.has and not br.endswith("without gpu_hours") else {}
@@ -397,9 +402,9 @@ class Script(unittest.TestCase):
             "torch stays on the cpu": "multiplied on every one", "torch is wrong": "to the bit", "torch crashes": "no kernel image",
             "no price for the model": "not one price", "price is text": "is '1.50'", "price without its range": "from 'missing' to 'missing'",
             **{b: "the price of rtx-pro-4500 is" for b in ("price null, and yet one", "price of a range", "price beside its range", "range upside down", "price below nothing")},
-            **{b: "GPU-seconds at $" for b in ("varies, and this one costs more", "varies, and this one costs less", "varies, and is free all the same", "no breakdown", "no gpu cost")},
+            **{b: "GPU-seconds at $" for b in ("varies, and this one costs more", "varies, and this one costs less", "varies, and is free all the same", "varies from next to nothing, and is free", "varies from nothing, to less", "no breakdown", "no gpu cost")},
             "varies, and the organization pays another": "by what they cost at $0.5 to $2/h", "varies, and only the organization pays": "not charged for it either", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
-            "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
+            "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "another part below nothing": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
             "limit counts nothing": "counts the one GPU", "limit not on create": "one over the limit", "limit not on start": "a start over the limit",
             "refused start runs": "is still stopped", "limit names cpu": "over the organization's limit of 2", "hosts before the limit": "one over the limit", "hosts before the limit on start": "a start over the limit", "limit counts one": "at its limit of 2", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
@@ -745,7 +750,9 @@ class Script(unittest.TestCase):
         text = "[gpu] 0000:01:00.0 memory cleared: 9 of 10 MiB written and read back in 7 ms (" + CARDS[0] + ")"
         line = "1.500000 h platinum-host-agent[9]: "
         self.assertEqual(e2e.receipts(f"{line}2026/12/27 10:00:00 {text}", 1, 2), {BDFS[0]: (9, 10, CARDS[0])})
-        for bad in (f"{line}a guest said: {text}", f"{line}{text} or so", text, f"{line}{text.replace('cleared', 'kept')}", f"0.900000{line[8:]}{text}", f"2.100000{line[8:]}{text}"):
+        for more in (f"{text} nonce=1f", f"{text}, nonce 1f", text[:-1] + ", nonce 1f)", text[:-1] + " nonce=1f) image=2"):
+            self.assertEqual(e2e.receipts(line + more, 1, 2), {BDFS[0]: (9, 10, CARDS[0])}, more)
+        for bad in (f"{line}a guest said: {text}", f"{line}{text}x", f"{line}{text[:-1]}0)", line + text[:-1], f"{line}{text.replace('in 7 ms ', '')} nonce=1f", f"{line}{text.replace(CARDS[0], 'nonce=1f')}", text, f"{line}{text.replace('cleared', 'kept')}", f"0.900000{line[8:]}{text}", f"2.100000{line[8:]}{text}"):
             self.assertEqual(e2e.receipts(bad, 1, 2), {}, bad)
 
     def test_the_names_come_from_the_control_plane(self):

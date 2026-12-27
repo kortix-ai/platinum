@@ -66,7 +66,8 @@ FAILED_STATES = {"failed-start", "deleted", "lost"}
 SCRUB_COVERAGE = 90
 # journalctl -o short-unix, and in it the line of the host agent (gpu_scrub_vm.go) for one card cleared.
 JOURNAL = re.compile(r"^(\d+\.\d+) \S+ [^\s\[]+\[\d+\]: (?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d+)? )?(.*)$")
-RECEIPT = re.compile(r"^\[gpu\] (\S+) memory cleared: (\d+) of (\d+) MiB written and read back in \d+ ms \((GPU-[0-9a-f-]{36})\)$")
+# More may follow the UUID, in its brackets or after them: a later agent can add to the line, never take from it.
+RECEIPT = re.compile(r"^\[gpu\] (\S+) memory cleared: (\d+) of (\d+) MiB written and read back in \d+ ms \((GPU-[0-9a-f-]{36})(?:[ ,;][^()]*)?\)(?:[ ,;].*)?$")
 MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../apps/api/src/gpuModels.ts")
 
 
@@ -1121,11 +1122,12 @@ class Run:
         def fits(usd, secs, low, high):   # GPU-seconds are rounded to a second, dollars to a millionth
             return number(usd) and low * (secs - 1) / 3600 * 0.999 - 2e-6 <= usd <= high * (secs + 1) / 3600 * 1.001 + 2e-6
         what = f"{u1:.0f} GPU-seconds at {rate} cost ${low * u1 / 3600:.4f}" + (f" to ${high * u1 / 3600:.4f}" if low != high else "")
-        if not self.check(what, fits(cost, u1, low, high), cost):
+        # What rounding forgives must not hide a charge that is missing, or below nothing.
+        if not self.check(what, fits(cost, u1, low, high) and (cost > 0 or low == 0 == cost), cost):
             return
         total = b.get("cost_usd")
         self.check("the sandbox's cost is the sum of its parts, the GPU's too",
-                   number(total) and all(map(number, costs.values())) and abs(total - sum(costs.values())) <= 1e-5, (total, costs))
+                   number(total) and all(number(v) and v >= 0 for v in costs.values()) and abs(total - sum(costs.values())) <= 1e-5, (total, costs))
         if low == 0 == cost:   # a board of this type may be free. That this one is, or that nobody charged for it, look the same
             org = self.charged()
             self.check("the organization is not charged for it either", org == org0, (org0, org))
