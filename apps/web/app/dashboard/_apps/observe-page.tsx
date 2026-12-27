@@ -56,7 +56,7 @@ function Observed({ app, only, view: { range, setRange, span, setSpan, filter, s
       {!only && <Traces app={app} slowest={slowest} range={range} span={span} vm={filter.vm} onRange={wide} onOpen={setTrace} />}
       <TraceDrawer app={app} t={trace} onClose={() => setTrace(null)} onLogs={(f, during) => { setFilter({ ...NO_FILTER, ...f }); pick(during); }} />
       {unsaved ? vmLog : (
-        <ObserveLogs app={app} only={only} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={pick} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={wide} onVmLog={onVmLog}
+        <ObserveLogs app={app} only={only} noted={requests.data?.unsure} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={pick} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={wide} onVmLog={onVmLog}
           onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); pick([l.t - 30_000, l.t + 30_000]); }} />
       )}
     </div>

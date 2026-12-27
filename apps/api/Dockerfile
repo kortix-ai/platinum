@@ -15,6 +15,8 @@
 #       agents served to new sandbox hosts by GET /install/source.tar.gz
 #   /app/dist/pt-volfs, /app/dist/pt-ka          the volume helper and the guest
 #       keepalive, in the same bundle
+#   /app/dist/pt-sharedfs                        the Drive client, in the same bundle,
+#       and the Drive metadata service (pt-sharedfs metad)
 #   /app/dist/vmlinux, /app/dist/modules-<kver>.tar.zst   the fleet guest kernel
 #       (stage 2), shipped in the same bundle so every host stages the same one
 #   /app/infra, /app/apps/edge                   host side of the bundle
@@ -39,9 +41,13 @@ ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-buildvcs=false
 WORKDIR /src
 COPY hosts/host-agent/go.mod hosts/host-agent/go.sum hosts/host-agent/
 COPY hosts/invm-agent/go.mod hosts/invm-agent/go.sum hosts/invm-agent/
+# Whole trees: sharedfs replaces two modules with local ones (volfmt, third_party).
+COPY hosts/volfmt hosts/volfmt
+COPY hosts/sharedfs hosts/sharedfs
 RUN --mount=type=cache,target=/root/go/pkg/mod \
     (cd hosts/host-agent && go mod download) && \
-    (cd hosts/invm-agent && go mod download)
+    (cd hosts/invm-agent && go mod download) && \
+    (cd hosts/sharedfs && go mod download)
 COPY hosts/host-agent hosts/host-agent
 COPY hosts/invm-agent hosts/invm-agent
 COPY hosts/pt-ka hosts/pt-ka
@@ -49,7 +55,8 @@ RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.
     mkdir -p /out && \
     (cd hosts/host-agent && go build -trimpath -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent) && \
     (cd hosts/invm-agent && go build -trimpath -ldflags="-s -w" -o /out/invm-agent ./cmd/invm-agent) && \
-    (cd hosts/pt-ka && go build -trimpath -ldflags="-s -w" -o /out/pt-ka .)
+    (cd hosts/pt-ka && go build -trimpath -ldflags="-s -w" -o /out/pt-ka .) && \
+    (cd hosts/sharedfs && go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/pt-sharedfs ./cmd/sharedfs)
 
 # ── 1b. pt-volfs, the volume helper (C, libext2fs linked statically) ─────────
 # Shipped to sandbox hosts; a host without it takes no sandboxes with volumes.
@@ -146,11 +153,11 @@ COPY --chown=root:root packages/pi-worker/src /app/packages/pi-worker/src
 # Host side of the install bundle; never run in this container.
 COPY --chown=root:root infra /app/infra
 COPY --chown=root:root apps/edge /app/apps/edge
-COPY --from=agents --chown=root:root /out/host-agent /out/invm-agent /out/pt-ka /app/dist/
+COPY --from=agents --chown=root:root /out/host-agent /out/invm-agent /out/pt-ka /out/pt-sharedfs /app/dist/
 COPY --from=volfs --chown=root:root /out/pt-volfs /app/dist/
 COPY --from=guest-kernel --chown=root:root /out/ /app/dist/
 
-RUN chmod 0755 /app/dist/host-agent /app/dist/invm-agent /app/dist/pt-ka /app/dist/pt-volfs /app/infra/scripts/migrate-all.sh \
+RUN chmod 0755 /app/dist/host-agent /app/dist/invm-agent /app/dist/pt-ka /app/dist/pt-volfs /app/dist/pt-sharedfs /app/infra/scripts/migrate-all.sh \
  && install -d -o bun -g bun -m 0750 /var/lib/platinum
 
 # Declared here, after the last RUN, not at the top of the stage: a build arg

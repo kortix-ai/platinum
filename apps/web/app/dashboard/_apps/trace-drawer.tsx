@@ -9,8 +9,8 @@ import { Sheet, SheetPopup, SheetTitle } from '@/components/base/sheet';
 import { Button } from '@/components/ui/button';
 import { Skeleton, Status } from '@/components/ui/feedback';
 import { usePortalContainer } from '@/components/ui/portal';
-import { fmtAt, fmtSpan, logPage, NO_FILTER, problemOf, searchPath, vmName, vmRuns, type LogFilter, type LogPage, type Span } from '@/lib/appObserve';
-import { ARRIVING, arrived, covered, entryOf, fmtTook, stepRows, tracePath, whereItWent, wholeTrace, type SpanStep, type StepRow, type Trace, type WholeTrace } from '@/lib/appTraces';
+import { cappedAt, fmtAt, logPage, NO_FILTER, problemOf, searchPath, vmName, vmRuns, type LogFilter, type LogPage, type Span } from '@/lib/appObserve';
+import { ARRIVING, arrived, covered, entryOf, fmtTook, INCOMPLETE, stepRows, tracePath, whereItWent, wholeTrace, type SpanStep, type StepRow, type Trace, type WholeTrace } from '@/lib/appTraces';
 import { appsHref, type App } from '@/lib/apps';
 import { useApps } from './parts';
 import { gaveUp, PARTIAL, pause, readPatiently } from './use-traces';
@@ -29,7 +29,7 @@ function useTrace(app: string, t: Trace) {
     (async () => {
       try {
         for (const again of [...PARTIAL, null]) {
-          const trace = wholeTrace(await readPatiently(api, tracePath(app, t.id, t.span), signal, (p, n) => { if (n > 2) setS((v) => ({ ...v, says: p.says })); }));
+          const trace = wholeTrace(await readPatiently(api, tracePath(app, t.id, t.span), signal, (p) => setS((v) => ({ ...v, says: p.says }))));
           if (signal.aborted) return;
           setS({ trace, says: trace ? '' : 'Its steps are not kept.', retry: false });
           if (again == null || !trace?.partial || t.t < Date.now() - ARRIVING) return;
@@ -65,7 +65,7 @@ function unseen({ older, searchedTo, capped, keptSince }: LogPage, from: number)
   const now = Date.now();
   return [
     older && `The search stopped ${searchedTo == null ? 'early' : `at ${fmtAt(searchedTo, now, true)}`}. Earlier lines can be missing.`,
-    capped && `Only part of the log is kept ${capped.until == null ? `since ${fmtAt(capped.since, now)}` : `from ${fmtSpan([capped.since, capped.until], now)}`}.`,
+    capped.length > 0 && `Only part of the log is kept ${cappedAt(capped, now)}.`,
     keptSince != null && keptSince > from && `Kept since ${fmtAt(keptSince, now)}.`,
   ].filter(Boolean).join(' ');
 }
@@ -95,7 +95,7 @@ export function TraceDrawer({ app, t, onClose, onLogs }: { app: App; t: Trace | 
 /** What the drawer holds. */
 export function Request({ app, t: row, title, onLogs }: { app: App; t: Trace; title?: RefObject<HTMLHeadingElement | null>; onLogs: (f: Partial<LogFilter>, during: Span) => void }) {
   const { trace, says, retry, again } = useTrace(app.id, row);
-  const entry = trace && entryOf(trace, row.span), t = trace ? arrived(row, trace, entry) : row, { ms } = t, partial = t.partial || !!trace?.partial;
+  const entry = trace && entryOf(trace, row.span), t = trace ? arrived(row, trace, entry) : row, { ms } = t, { partial, incomplete } = trace ?? row;
   const during: Span = [t.t - 60_000, t.t + Math.max(600_000, (t.ms ?? 0) + 60_000)];
   const log = useLines(app.id, t.id, during), { found } = log, short = found && unseen(found, during[0]);
   const release = app.deployments?.find((d) => d.seq === t.release), went = trace && whereItWent(trace, entry);
@@ -116,7 +116,8 @@ export function Request({ app, t: row, title, onLogs }: { app: App; t: Trace; ti
         {says && <p className="td-note" role="status">{says} {retry && <button type="button" className="ap-link hit-area-y-3" onClick={again}>Try again</button>}</p>}
         {went && <p className="td-went" data-bad={t.error || undefined}>{went.name && <code>{went.name}</code>} {went.says}</p>}
         {partial && <p className="td-note">Its first step has not arrived. These are the steps so far. <button type="button" className="ap-link hit-area-y-3" onClick={again}>Look again</button></p>}
-        {trace?.truncated && <p className="td-note">Showing {trace.spans.length.toLocaleString()} steps. Some were left out.</p>}
+        {incomplete && <p className="td-note">{INCOMPLETE}.</p>}
+        {trace?.truncated && <p className="td-note">It has more steps than fit here. {trace.spans.length.toLocaleString()} are shown.</p>}
         {trace ? <Steps trace={trace} entry={entry} /> : !says && <div className="grid gap-2" aria-label="Loading the steps">{[70, 52, 60, 38].map((w) => <Skeleton key={w} className="h-4" style={{ width: `${w}%` }} />)}</div>}
         <section className="td-lines">
           <div className="ap-hrow"><h3 className="ap-h">Logs</h3><div className="flex flex-wrap gap-2">

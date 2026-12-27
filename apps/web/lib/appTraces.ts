@@ -1,7 +1,7 @@
 // The logic of an app's traced requests: what the page asks the API and how it reads the answers. No React, no fetch
 // (test/app-traces.test.tsx). The page is app/dashboard/_apps/trace-*.tsx; time, reading and failures are appObserve.ts's.
 
-import { RANGES, type Range, type Span } from './appObserve';
+import { cappedAt, RANGES, stretches, type Range, type Span, type Stretch } from './appObserve';
 
 /* ── the list: GET /v1/apps/:id/traces ────────────────────────────────────── */
 
@@ -11,7 +11,11 @@ export type Trace = {
   id: string; /** The step this row is: the request itself, or of a partial one the first that arrived. */ span: string; t: number; title: string; status: number | null; ms: number | null; error: boolean; spans: number; vm: string; release: number | null;
   /** Its first step has not arrived, and may never. */
   partial: boolean;
+  /** Some of the app's steps were left out while it came in, and some of them can have been its own. */
+  incomplete: boolean;
 };
+/** What is said of an incomplete one, in the list and when it is open. */
+export const INCOMPLETE = 'Some of its steps may be missing';
 export type TraceFilter = { show: 'all' | 'slow' | 'errors'; route: string; sort: 'slow' | 'new'; /** Picked for the whole page, not here. */ vm: string };
 export const ANY_TRACE: TraceFilter = { show: 'all', route: '', sort: 'slow', vm: '' };
 export const tracesFiltered = (f: TraceFilter): boolean => f.show !== 'all' || !!f.route;
@@ -27,8 +31,10 @@ export type TracePage = {
   /** Where to go on; null: that is all there is in the range. */
   older: string | null;
   keptSince: number | null;
-  /** Over the daily limit only some are kept: one for each such day, the last one last. `until` is null while that goes on. */
-  capped: { since: number; until: number | null }[];
+  /** When the daily limit was used up and what came after it was left out, one for each such day, the oldest first. `until` is null while that goes on. */
+  capped: Stretch[];
+  /** When the app was so busy that only one trace in `oneOf` was kept, but whole. That is on purpose, and no error. */
+  sampled: Array<Stretch & { oneOf: number }>;
   routes: string[];
   /** What the app runs now was told where to send traces. */
   sends: boolean;
@@ -46,7 +52,7 @@ export function trace(r: any): Trace {
   const id = String(r.id);
   return {
     key: `${id} ${r.span || r.t}`, id, span: r.span || '', t: at(r.t) ?? 0, title: traceTitle(r.name, r.route), status: num(r.status) || null, ms: num(r.ms), error: r.error === true, spans: num(r.spans) ?? 0, vm: r.vm || '', release: num(r.release) || null,
-    partial: r.partial === true,
+    partial: r.partial === true, incomplete: r.incomplete === true,
   };
 }
 /** Null: not an answer about traces, so there are none to speak of here. */
@@ -54,11 +60,14 @@ export function tracePage(raw: any): TracePage | null {
   if (!Array.isArray(raw?.traces)) return null;
   return {
     traces: raw.traces.map(trace), older: raw.older || null, keptSince: at(raw.kept_since),
-    capped: (Array.isArray(raw.capped) ? raw.capped : []).flatMap((c: any) => { const since = at(c?.since), until = at(c?.until); return since == null ? [] : [{ since, until: until != null && until < Date.now() ? until : null }]; }),
+    capped: stretches(raw.capped, Date.now(), () => ({})), sampled: stretches(raw.sampled, Date.now(), (s) => ({ oneOf: Math.round(Number(s.one_of)) || 0 })).filter((s) => s.oneOf > 1),
     routes: Array.isArray(raw.routes) ? raw.routes.filter((x: unknown) => typeof x === 'string' && x) : [],
     sends: raw.sends === true,
   };
 }
+/** `1 in 4 traces kept from 10:05 to 11:40, 1 in 8 since 14:00`: three times at most. */
+export const sampledAt = (all: TracePage['sampled'], now: number): string =>
+  all.slice(0, 3).map((s, i) => `1 in ${s.oneOf.toLocaleString()}${i ? '' : ' traces kept'} ${cappedAt([s], now)}`).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
 /** The next page under what is shown. Only the first says what was left out, and which routes there are. */
 export function withMoreTraces(shown: TracePage, next: TracePage | null): TracePage {
   if (!next) return { ...shown, older: null };
@@ -103,7 +112,7 @@ export type SpanStep = {
   what: string;
   attributes: [string, string][]; events: SpanEvent[]; entry: boolean; vm: string; release: number | null;
 };
-export type WholeTrace = { id: string; partial: boolean; /** Not all of its steps are here: there were too many. */ truncated: boolean; t: number; ms: number; spans: SpanStep[] };
+export type WholeTrace = { id: string; partial: boolean; /** Some of its steps may never have been kept. */ incomplete: boolean; /** They were, but there are more than one answer holds. */ truncated: boolean; t: number; ms: number; spans: SpanStep[] };
 
 const WHAT = ['db.query.text', 'db.statement', 'url.full', 'http.url', 'url.path', 'http.target', 'messaging.destination.name', 'rpc.method'];
 const pairs = (o: any): [string, string][] => (o && typeof o === 'object' ? Object.entries(o).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v) ?? '']) : []);
@@ -120,7 +129,7 @@ export function wholeTrace(raw: any): WholeTrace | null {
       entry: s.entry === true, vm: s.vm || '', release: num(s.release) || null,
     };
   }).sort((a: SpanStep, b: SpanStep) => a.from - b.from || b.ms - a.ms);
-  return { id: String(raw.id), partial: raw.partial === true, truncated: raw.truncated === true, t: t0, ms: spans.reduce((n, s) => Math.max(n, s.from + s.ms), 0), spans };
+  return { id: String(raw.id), partial: raw.partial === true, incomplete: raw.incomplete === true, truncated: raw.truncated === true, t: t0, ms: spans.reduce((n, s) => Math.max(n, s.from + s.ms), 0), spans };
 }
 
 /** A row of the steps: one step, or a step that ran again and again, folded into one. */
@@ -191,14 +200,14 @@ export function arrived(row: Trace, t: WholeTrace, entry: SpanStep | null): Trac
   const has = new Map(entry.attributes), of = (...keys: string[]) => keys.map((k) => has.get(k)).find(Boolean) ?? '';
   return {
     ...row, title: traceTitle(entry.name, [of('http.request.method', 'http.method'), of('http.route')].filter(Boolean).join(' ')), t: Math.floor(t.t + entry.from), ms: entry.ms,
-    status: Number(of('http.response.status_code', 'http.status_code')) || null, error: entry.error, vm: entry.vm, release: entry.release, partial: t.partial,
+    status: Number(of('http.response.status_code', 'http.status_code')) || null, error: entry.error, vm: entry.vm, release: entry.release, partial: t.partial, incomplete: t.incomplete,
   };
 }
 
 /** What to look at first in a request: the step of it that failed, the one that ran again and again, or the one most of
  *  its time went to. Null: nothing stands out, or not all of it is here. */
 export function whereItWent(t: WholeTrace, entry: SpanStep | null): { name: string; says: string } | null {
-  if (!entry || t.partial || t.truncated) return null;
+  if (!entry || t.partial || t.incomplete || t.truncated) return null;
   const { under } = childrenOf(t.spans);
   if (entry.error) {
     // The deepest one: those above it failed because it did.
