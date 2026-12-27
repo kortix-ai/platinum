@@ -271,7 +271,7 @@ function MeterRow({ label, used, cap, unit, has }: {
         : (
           <span className="dx-meter" data-hot={ratio >= 0.9 ? '' : undefined}>
             {capped && (
-              <span className="dx-meter-track" role="meter" aria-label={label} {...meterValue(used, cap!)}>
+              <span className="dx-meter-track" role="meter" aria-label={label} aria-valuenow={Math.min(used, cap!)} {...meterValue(used, cap!)}>
                 <span className="dx-meter-fill" style={{ width: `${ratio * 100}%` }} />
               </span>
             )}
