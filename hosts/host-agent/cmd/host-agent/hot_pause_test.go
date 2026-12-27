@@ -623,6 +623,9 @@ func TestHotPauseRefusedLeavesTheStopAsBefore(t *testing.T) {
 	if !errors.Is(err, errHotPauseRefused) || !strings.Contains(err.Error(), "GPU") {
 		t.Fatalf("err = %v", err)
 	}
+	if why := hotPauseRefusal("sbx_gpu", &vmEntry{gpus: 1}); why != "it has a GPU" {
+		t.Fatalf("refusal of a VM with a GPU = %q", why)
+	}
 	if err := hotPauseVM("sbx_none", "cmd_p5", 30*time.Second, false, hotPauseRefusal); !errors.Is(err, errHotPauseRefused) {
 		t.Fatalf("a sandbox with no VM here: %v", err)
 	}

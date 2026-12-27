@@ -1089,6 +1089,10 @@ export const COMPONENTS: Record<string, JSON> = {
         }, { type: 'null' }],
         description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
       },
+      app: {
+        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'slug'] }, { type: 'null' }],
+        description: 'Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.',
+      },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
   },
@@ -3651,6 +3655,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
+    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
+    events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
+    channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
+      email: { type: 'boolean' }, webhook: { type: 'boolean' },
+    }, required: ['email', 'webhook'] },
+  }, required: ['alerts', 'events', 'channels'] } },
+  'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
+  'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
@@ -3661,27 +3674,18 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
   'GET /v1/apps/{id}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
-    logs: { type: 'string' }, exit_code: { type: 'integer' },
+    logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
-  }, required: ['logs', 'vm', 'other_vms'] } },
+  }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
   'GET /v1/apps/{id}/vms/{vm}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
-    logs: { type: 'string' }, exit_code: { type: 'integer' },
+    logs: { type: 'string' }, truncated: { type: 'boolean', description: 'The app printed more than this: earlier lines, or part of the first.' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
-  }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
-    alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
-    events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
-    channels: { type: 'object', description: 'What can be sent to now: false when mail is not set up, or no webhook of the organization would get it.', properties: {
-      email: { type: 'boolean' }, webhook: { type: 'boolean' },
-    }, required: ['email', 'webhook'] },
-  }, required: ['alerts', 'events', 'channels'] } },
-  'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
-  'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
+  }, required: ['logs', 'truncated', 'vm', 'other_vms'] } },
   'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
     points: { type: 'array', items: { type: 'object', properties: {
       t: { type: 'integer', description: 'Epoch seconds.' },
@@ -4251,7 +4255,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
-    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+    q('include', 'string', false, { description: 'Comma-separated. `app`: each event names the app its sandbox is a VM of (`app`). `browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [

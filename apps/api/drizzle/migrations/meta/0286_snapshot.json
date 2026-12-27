@@ -1,5 +1,5 @@
 {
-  "id": "a6c84025-36d8-400a-9801-4878ad8159c2",
+  "id": "248629c4-86f9-44e5-b97d-419747eeb8e8",
   "prevId": "b9aa87c4-a68c-41e4-af28-f99c2a631387",
   "version": "7",
   "dialect": "postgresql",
@@ -1354,12 +1354,6 @@
         "ref": {
           "name": "ref",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ref_seq": {
-          "name": "ref_seq",
-          "type": "integer",
           "primaryKey": false,
           "notNull": false
         },
@@ -23570,6 +23564,12 @@
         },
         "gpu_type": {
           "name": "gpu_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "gpu_model": {
+          "name": "gpu_model",
           "type": "text",
           "primaryKey": false,
           "notNull": false

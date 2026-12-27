@@ -13,7 +13,7 @@ import { GitHubError, appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as e
 import type { gitConnections } from './schema';
 
 type Conn = typeof gitConnections.$inferSelect;
-const UA = 'Platinum-Apps';
+export const UA = 'Platinum-Apps';
 
 /** All that an install takes: the slug opens it, the OAuth client says who finished it, the id and key read what it gave. */
 const INSTALL_KEYS = [K.GITHUB_APP_ID, K.GITHUB_APP_SLUG, K.GITHUB_APP_PRIVATE_KEY, K.GITHUB_APP_CLIENT_ID, K.GITHUB_APP_CLIENT_SECRET];

@@ -4,7 +4,12 @@
 #
 #   1. a box without a store: not a word, not a command;
 #   2. a box with one: the schema step runs once, before the swap, and no login is in a command line;
-#   3. a step that fails, or cannot start: the session goes on and says so.
+#   3. a step that fails, or cannot start: the session goes on and says so;
+#   4. the process: installed and restarted after the swap where a store is written to, with the few settings it needs,
+#      removed where it was, and neither can fail the deploy;
+#   5. a systemd that never answers: the step is over in its time.
+# systemd is a stand-in here: that the unit starts, stays within its limits and is not started again without its program
+# is not shown by this test.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -27,8 +32,9 @@ cat > "$TMP/bin/systemd-run" <<'STUB'
 printf '%s\n' "$*" >> "$CALLS"
 exit "$(cat "$RC" 2>/dev/null || echo 0)"
 STUB
-# macOS has no timeout(1); the bound itself is asserted in the text below.
-printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$TMP/bin/timeout"
+# macOS has no timeout(1): there the bound is only asserted in the text, and part 5 is left out.
+timeout=yes
+command -v timeout >/dev/null || { timeout=; printf '#!/usr/bin/env bash\nwhile [ "${1#-}" != "$1" ]; do shift; done\nshift\nexec "$@"\n' > "$TMP/bin/timeout"; }
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH" SESSIONS="$TMP/sessions" CALLS="$TMP/calls" RC="$TMP/rc"
 
@@ -64,5 +70,47 @@ echo "== 3. a step that fails never fails the deploy =="
 echo 1 > "$RC"; step
 grep -q 'WARNING: the telemetry store.s schema step failed' "$TMP/out" || fail "a failed step was not said"
 grep -q went-on "$TMP/out" || fail "a failed step stopped the session"
+
+echo "== 4. the telemetry process follows the write URL =="
+mkdir -p "$TMP/etc/systemd/system"
+unit="$TMP/etc/systemd/system/platinum-telemetry.service"
+sed -n '/^# The telemetry process, only where/,$p' "$swap" | sed "s#/etc/platinum#$TMP/etc/platinum#g; s#/etc/systemd#$TMP/etc/systemd#g; s#/opt/platinum#$root#g" > "$TMP/step"
+[ "$(grep -c 'timeout --kill-after=5 60 bash -c' "$TMP/step")" -eq 2 ] && ! grep -v 'timeout\|^#' "$TMP/step" | grep -q systemctl || fail "a systemctl of the step is not bounded"
+grep -q 'systemctl restart platinum-telemetry.service' "$TMP/step" || fail "the process is not restarted after the swap"
+cat > "$TMP/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CALLS"
+exit "$(cat "$RC" 2>/dev/null || echo 0)"
+STUB
+chmod +x "$TMP/bin/systemctl"
+echo 0 > "$RC"
+printf 'A=1\nPT_TELEMETRY_WRITE_URL=""\n' > "$TMP/etc/platinum.env"; step
+[ "$(cat "$TMP/out")" = went-on ] && [ ! -s "$CALLS" ] || fail "a box without a store touched the process"
+mine="$TMP/etc/platinum/telemetry.env"
+printf 'DATABASE_URL="postgres://x"\nADMIN_TOKEN=x\nPT_TELEMETRY_READ_URL="https://r"\nPT_TELEMETRY_WRITE_URL=""\nPT_SENTRY_DSN="https://dsn"\nPT_SOURCE_VERSION=git:1\nXPT_ENV=x\n' > "$TMP/etc/platinum.env"
+printf 'PT_REGION=eu\nPT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum/node.env"; step
+[ "$(cut -d= -f1 "$mine" | tr '\n' ' ')" = 'PT_TELEMETRY_WRITE_URL PT_SENTRY_DSN PT_SOURCE_VERSION PT_REGION PT_TELEMETRY_WRITE_URL ' ] || fail "the process got other settings than it needs: $(cut -d= -f1 "$mine" | tr '\n' ' ')"
+[ "$(tail -1 "$mine")" = 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"' ] || fail "node.env must win, as it is written there"
+[ "$(ls -l "$mine" | cut -c1-10)" = -rw------- ] || fail "others can read its settings"
+[ "$(grep '^EnvironmentFile=' "$unit")" = 'EnvironmentFile=-/etc/platinum/telemetry.env' ] || fail "the unit reads other files than its own"
+[ -f "$unit" ] && grep -q 'restart platinum-telemetry.service' "$CALLS" || fail "a box with a store did not get the process"
+grep -q 's3cret' "$CALLS" "$TMP/out" && fail "a login is on a command line or in the output"
+echo 1 > "$RC"; step
+grep -q 'WARNING: the telemetry process did not restart' "$TMP/out" || fail "a failed restart was not said"
+echo 0 > "$RC"; printf 'PT_TELEMETRY_WRITE_URL=\n' > "$TMP/etc/platinum/node.env"
+printf 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum.env"; step
+[ ! -e "$unit" ] && [ ! -e "$mine" ] && grep -q 'disable --now platinum-telemetry.service' "$CALLS" || fail "an empty line in node.env must win and remove the process"
+step; [ ! -s "$CALLS" ] || fail "a box without a store touched the process"
+
+if [ -n "$timeout" ]; then
+  echo "== 5. a systemd that never answers =="
+  printf '#!/usr/bin/env bash\nexec sleep 100\n' > "$TMP/bin/systemctl"
+  sed 's/--kill-after=5 60 /--kill-after=1 1 /' "$TMP/step" > "$TMP/step.short"; mv "$TMP/step.short" "$TMP/step"
+  printf 'PT_TELEMETRY_WRITE_URL="https://writer:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum/node.env"
+  t=$SECONDS; step
+  grep -q 'WARNING: the telemetry process did not restart' "$TMP/out" && [ $((SECONDS - t)) -lt 10 ] || fail "a restart that hangs held the deploy"
+  : > "$TMP/etc/platinum/node.env"; : > "$TMP/etc/platinum.env"; t=$SECONDS; step
+  grep -q 'WARNING: the telemetry process could not be removed' "$TMP/out" && [ $((SECONDS - t)) -lt 10 ] || fail "a removal that hangs held the deploy"
+fi
 
 echo "deploy-bundle-telemetry: pass"
