@@ -10,7 +10,7 @@ sys.path.insert(0, __import__("os").path.dirname(__file__))
 import checks_gpu_install as gi  # noqa: E402
 from core import Fail  # noqa: E402
 
-SCRIPT = f'if [ "$PT_ARG" = --gpu ]; then PT_GPU_PREP=1; fi\n{gi.PREP}\n'
+SCRIPT = f'if [ "$PT_ARG" = --gpu ]; then PT_GPU_PREP=1; fi\n{gi.PREP}\n{gi.SCRUB}\n'
 
 
 class FakeCtx:
@@ -47,7 +47,11 @@ class GpuInstall(unittest.TestCase):
         ctx = FakeCtx()
         self.run_check(ctx)
         self.assertEqual((ctx.n, ctx.live), (2, set()))
-        self.assertEqual(ctx.metrics["installer_runs_gpu_prep"], 1)
+        self.assertEqual((ctx.metrics["installer_runs_gpu_prep"], ctx.metrics["installer_builds_gpu_scrub_image"]), (1, 1))
+
+    def test_an_installer_that_builds_no_scrub_image_fails(self):
+        with self.assertRaisesRegex(Fail, "would quarantine every GPU"):
+            self.run_check(FakeCtx(), SCRIPT.replace(gi.SCRUB, ""))
 
     def test_an_api_that_ignores_gpu_fails_and_still_revokes(self):
         ctx = FakeCtx(knows_gpu=False)

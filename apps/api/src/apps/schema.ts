@@ -13,6 +13,7 @@
 import { boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
+import type { AppRepo } from './github';
 
 // A deploy source is a tagged union. image + source (build-from-context) +
 // git (clone). Either is built from its Dockerfile, or without one by Railpack.
@@ -44,7 +45,11 @@ export type DeployStep = {
 };
 export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
 export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
-export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+export type DeployCommit = {
+  sha: string; branch: string | null; message: string | null; author: string | null;
+  /** The repository it is in, which its address does not say for good: another can be given that. Absent: not known. */
+  repo?: AppRepo;
+};
 /**
  * A volume an app mounts, keyed by its guest path. `volume` is the volume's id,
  * never its name: a rename must not move what a release or a rollback mounts.

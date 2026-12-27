@@ -44,6 +44,7 @@ import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
 import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
+import { appsOfSandboxes } from './apps/charges';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -1936,7 +1937,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // billed like any other; its runner_vms row (keyed by sandbox id, written by
   // the runner controller, never deleted) marks it, so its row carries the
   // label and repository it ran for, and `runners` totals every runner VM in
-  // the window, past the row limit too.
+  // the window, past the row limit too. An app's VM likewise carries the app it
+  // is for (apps/charges.ts).
   const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
@@ -1968,14 +1970,17 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
        AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
   `) as any[];
   const truncated = (rows as any[]).length > lim;
+  const shown = (rows as any[]).slice(0, lim);
+  const byApp = await appsOfSandboxes(orgId, shown.map((r) => r.sandbox_id), ex);
   return {
     since: since.toISOString(),
     truncated,
     runners: { sandboxes: Number(runners?.sandboxes ?? 0), cost_usd: +(Number(runners?.micros ?? 0) / 1_000_000).toFixed(6) },
-    by_sandbox: (rows as any[]).slice(0, lim).map((r) => ({
+    by_sandbox: shown.map((r) => ({
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
       runner: r.runner_label ? { label: r.runner_label, repo: r.runner_repo } : null,
+      app: byApp.get(r.sandbox_id) ?? null,
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
       gpu_seconds: Math.round(Number(r.gpu_seconds)),
