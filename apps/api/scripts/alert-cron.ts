@@ -1283,6 +1283,13 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
           AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- …and so is a build without a Dockerfile whose own step failed, or whose
+          -- source could not be planned (host-agent build_railpack.go; buildRetry.ts
+          -- railpack_failed). Matched from the start of the last line, which the
+          -- control plane writes (buildLogsForCompletion): the error in it can end
+          -- with something a step printed. Railpack failing for a reason of ours is
+          -- worded otherwise, and still pages.
+          AND COALESCE(build_logs, '') !~ '(^|\\n)\\[build failed\\] Railpack build failed: [^\\n]*$'
           -- …and so is a Containerfile the host refused before podman ran
           -- (host-agent containerfile_guard.go; buildRetry.ts
           -- containerfile_refused). Matched on the "[build failed] <error>"
