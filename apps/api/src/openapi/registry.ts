@@ -3655,9 +3655,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     traces: { type: 'array', items: APP_TRACE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all.' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
-    capped: { type: ['object', 'null'], description: 'When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first.', properties: {
+    capped: { type: 'array', description: 'When spans of the time asked for were left out: one for each day that the app or its organization had used up, to the end of that day. The last `until` is ahead of now while that goes on. Empty on the pages after the first.', items: { type: 'object', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
-    }, required: ['since', 'until'] },
+    }, required: ['since', 'until'] } },
     routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
     sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
   }, required: ['traces', 'older', 'kept_since', 'capped', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },

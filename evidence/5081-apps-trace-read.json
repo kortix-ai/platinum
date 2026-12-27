@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-trace-read",
   "pr": 5081,
-  "commit": "26b4e3ed60d84cfdfc96ffd965d54760d84cf0d4",
+  "commit": "463d4a707babca12263dbf4bf2e3b0bfa2a8871d",
   "claim": "Where spans of apps are saved, the API answers one trace with its spans in order: 2,000 of a trace of 3,000 with the request it was opened at always among them, and says there are more; 0 before.",
   "metrics": [
     {
@@ -53,8 +53,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a trace whose 2 spans were put in twice comes back with each once, the second under the first; an unknown id and the same id in another app answer 404 trace_not_found.",
-      "source": "giga run 20261227T001356-ebcb4c, --target rig --match apps.traces_read",
-      "commit": "26b4e3ed60d84cfdfc96ffd965d54760d84cf0d4"
+      "source": "giga run 20261227T004827-a42834, --target rig --match apps.traces_read",
+      "commit": "463d4a707babca12263dbf4bf2e3b0bfa2a8871d"
     },
     {
       "kind": "bench",
