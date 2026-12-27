@@ -29,12 +29,14 @@ function placed(marks: Array<Mark & { at: number }>): Array<Mark & { at: number;
   return out;
 }
 
-export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, missing = [], picked, onPick, at, onAt }: {
+export function Chart<P extends { t: number }>({ label, over, points, bucket, from, to, max, series, fmt, note, whole, marks = [], named, missing = [], picked, onPick, at, onAt }: {
   label: string;
   /** The range in words, for a screen reader: `last hour`. */
   over: string;
   /** In time order. */
   points: P[]; from: number; to: number; max: number; series: Series<P>[];
+  /** How long each of them counted for (ms), where they are counts. */
+  bucket?: number;
   fmt: (v: number) => string;
   /** Said after the value: `of 1 GiB`. */
   note?: (p: P) => string;
@@ -73,7 +75,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   const after = !sampled ? '' : all ? all.note : cur && note?.(cur);
   const when = at != null && cur ? clock(cur.t) : all ? '' : 'Now';
   const said = sampled ? series.map((s, k) => `${s.label ? `${s.label} ` : ''}${values[k] == null ? 'no sample' : fmt(values[k])}`).join(', ') + (after ? ` ${after}` : '') : 'no sample';
-  const peak = Math.max(0, ...seen.flatMap((p) => series.map((s) => s.value(p) ?? 0)));
+  const known = seen.flatMap((p) => series.map((s) => s.value(p)).filter((v) => v != null)), peak = known.length ? `, peak ${fmt(Math.max(0, ...known))}` : '';
 
   const [drawn, setDrawn] = useState<Span | null>(null), start = useRef<{ t: number; x: number }>(null);
   const time = (e: PointerEvent<HTMLDivElement>) => {
@@ -94,7 +96,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   const key = (e: KeyboardEvent) => {
     const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: last }[e.key];
     if (e.key === 'Escape') onAt(null);
-    else if (e.key === 'Enter' && onPick && at != null && cur) onPick([cur.t, (seen[i + 1]?.t ?? to) - 1]);
+    else if (e.key === 'Enter' && onPick && at != null && cur) onPick([cur.t, Math.max(cur.t + 1, Math.min(cur.t + (bucket ?? Infinity), seen[i + 1]?.t ?? to, to) - 1)]);
     else if (next != null && seen.length) { e.preventDefault(); onAt(seen[Math.min(last, Math.max(0, next))].t); }
   };
   const left = cur ? `${(x(cur.t) / W) * 100}%` : 0, shown = drawn ?? picked, pct = (t: number) => (Math.min(W, Math.max(0, x(t))) / W) * 100;
@@ -111,7 +113,7 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
         <span className="ap-chart-t tabular-nums">{when}</span>
       </figcaption>
       {/* A slider over the samples, so a screen reader says each one it is moved to. */}
-      <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}, peak ${fmt(peak)}`}
+      <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}${peak}`}
         aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={all ? `${said}, ${over}` : cur ? `${said} at ${clock(cur.t)}` : said}
         onPointerMove={move} onPointerDown={down} onPointerUp={() => done(true)} onPointerCancel={() => done(false)} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
         {missing.filter(([a, b]) => b > from && a < to).map(([a, b]) => <span key={a} className="ap-missing" style={{ left: `${pct(a)}%`, width: `${pct(b) - pct(a)}%` }} />)}

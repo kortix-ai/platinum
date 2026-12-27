@@ -97,7 +97,7 @@ export function requestCounts(o: Observed, q: URLSearchParams, now: number): any
     total.requests += requests; total.errors += failed; slow += requests * (p95 ?? 0);
   }
   if (total.requests) total.p95_ms = Math.round(slow / total.requests);
-  return { from: iso(from), to: iso(to), step_s: step / S, points, total, releases: o.releases.filter((r) => r.at > from).map((r) => ({ ...r, at: iso(r.at) })), missing: leftOut(o, now), capped: o.saved === 'capped' ? { since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), requests: 4210 } : null };
+  return { from: iso(from), to: iso(to), step_s: step / S, points, total, releases: o.releases.filter((r) => r.at > from).map((r) => ({ ...r, at: iso(r.at) })), missing: leftOut(o, now), capped: o.saved === 'capped' ? [{ since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), requests: 4210 }] : [] };
 }
 
 /** It looks back a day at a time, so a search for something rare stops on the way, as the real one does. */
@@ -116,6 +116,6 @@ export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {
   return {
     lines: lines.map(shown), older: full ? btoa(JSON.stringify([since, end.t, end.id])) : look > start ? btoa(JSON.stringify([since, look, null])) : null,
     searched_to: iso(full ? end.t : look), tail: String(now), kept_since: iso(now - KEPT),
-    capped: o.saved === 'capped' ? { since: iso(now - CAPPED), until: null, bytes: 3_412_000_000 } : null,
+    capped: o.saved === 'capped' ? [{ since: iso(now - CAPPED), until: iso(Math.ceil(now / DAY) * DAY), bytes: 3_412_000_000 }] : [],
   };
 }

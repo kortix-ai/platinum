@@ -19,7 +19,7 @@ const day = (t: number) => new Date(t).toLocaleDateString('en-US', { month: 'sho
 export const fmtAt = (t: number, now: number, seconds = false): string => (now - t > 20 * 3_600_000 ? `${day(t)} ` : '') + clock(t, seconds);
 export function fmtSpan([a, b]: Span, now: number): string {
   const seconds = b - a < 180_000;
-  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? clock(b, seconds) : fmtAt(b, now, seconds)}`;
+  return `${fmtAt(a, now, seconds)} to ${day(a) === day(b) ? '' : `${day(b)} `}${clock(b, seconds)}`;
 }
 
 export function fmtBytes(n: number): string {
@@ -38,30 +38,32 @@ export function axisTop(v: number, least: number): number {
 /* ── requests: GET /v1/apps/:id/requests ──────────────────────────────────── */
 
 /** One step. `errors` are the app's 5xx and the visits its VM did not answer. What woke the app is in no latency. */
-export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** many of them were not counted: `requests`, `in` and `out` say too little */ short: boolean };
+export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** how many there were is not known: many were not counted, or some where it has none */ short: boolean };
 export type Visits = {
   from: number; to: number; step: number; points: Visit[];
   total: { requests: number; errors: number; p95: number | null };
   releases: Array<{ number: number; t: number }>;
   /** When visits were not counted: no line is drawn there. */
   missing: Span[];
+  /** Some were lost, last then, and nobody knows whose: a count of an earlier time can be too low. */
+  unsure: number | null;
   /** Visits there was no room to count; `until` is null while that goes on. */
-  capped: { since: number; until: number | null; requests: number } | null;
+  capped: Array<Stretch & { requests: number }>;
 };
 export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
 export function visits(raw: any): Visits {
   const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
   const missing = spans(raw?.missing), step = n(raw?.step_s) * 1000;
-  // A minute without counts is nothing in a step of hours, and everything in one of minutes.
-  const short = (t: number) => missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0) > step / 20;
+  // A minute without counts is nothing in a step of hours that has others, and everything in one of minutes.
+  const short = (t: number, requests: number) => { const lost = missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0); return lost > (requests ? step / 20 : 0); };
   const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
-    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t) })).sort((a, b) => a.t - b.t);
-  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until), to = ms(raw?.to) ?? 0;
+    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t, p.requests) })).sort((a, b) => a.t - b.t);
+  const to = ms(raw?.to) ?? 0;
   return {
-    points, from: ms(raw?.from) ?? 0, to, step, missing,
+    points, from: ms(raw?.from) ?? 0, to, step, missing, unsure: ms(raw?.uncertain_before),
     total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
     releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
-    capped: since == null ? null : { since, until: until != null && until < to ? until : null, requests: n(raw.capped.requests) },
+    capped: stretches(raw?.capped, to, (c) => ({ requests: n(c.requests) })),
   };
 }
 
@@ -80,8 +82,8 @@ export type LogPage = {
   /** How far back it looked, for a search that stopped before the range did. */
   searchedTo: number | null;
   keptSince: number | null;
-  /** Over the daily limit only some lines are kept, from `since` on. `until` is null while that goes on. */
-  capped: { since: number; until: number | null; bytes: number } | null;
+  /** When the daily limit was passed and only some lines were kept, the oldest first. `until` is null while that goes on. */
+  capped: Array<Stretch & { bytes: number }>;
   /** Where to ask for what comes in after this. An older API has none. */
   tail: string | null;
   /** The oldest line's time, once lines before it were dropped from the page: reading back goes on from there. */
@@ -99,11 +101,20 @@ export const logLine = (l: any): LogLine => ({
   id: String(l.id), t: ms(l.t) ?? 0, level: l.level === 'error' || l.level === 'warn' ? l.level : 'info', platform: l.source === 'platform', text: logLines(String(l.text ?? '')).join('\n'), cut: Number(l.cut) || 0,
   vm: l.vm || '', release: typeof l.release === 'number' ? l.release : null, trace: l.trace || null,
 });
+/** A time over a daily limit; `until` is null while it goes on. */
+export type Stretch = { since: number; until: number | null };
+/** An API says one, or a list of them; `of` reads what each left out. */
+const stretches = <T>(raw: any, now: number, of: (c: any) => T): Array<Stretch & T> => [raw ?? []].flat().flatMap((c: any) => {
+  const since = ms(c?.since), until = ms(c?.until);
+  return since == null ? [] : [{ since, until: until != null && until < now ? until : null, ...of(c) }];
+});
+/** When that was, in words: three times at most. */
+export const cappedAt = (all: Stretch[], now: number): string =>
+  all.slice(0, 3).map((c) => (c.until == null ? `since ${fmtAt(c.since, now)}` : `from ${fmtSpan([c.since, c.until], now)}`)).join(', ') + (all.length > 3 ? ` and ${all.length - 3} more` : '');
 export function logPage(raw: any): LogPage {
-  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until);
   return {
     lines: (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine), older: raw?.older || null, searchedTo: ms(raw?.searched_to), keptSince: ms(raw?.kept_since),
-    capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null, bytes: Number(raw.capped.bytes) || 0 },
+    capped: stretches(raw?.capped, Date.now(), (c) => ({ bytes: Number(c.bytes) || 0 })),
     tail: raw?.tail || null,
   };
 }
@@ -129,12 +140,13 @@ export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX)
   return { fresh: all.slice(0, max), over: all.length > max };
 }
 /** The new lines on top, a late one where its time is. Past `max` the oldest go, to be read again from `cutAt` back
- *  while that is in the range. */
+ *  while that is in the range, or from where the search stopped if that is later. */
 export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
-  const lines = latest([...fresh, ...shown.lines]);
+  // One that waited can have come with an older page since.
+  const have = new Set(shown.lines.map((l) => l.id)), lines = latest([...fresh.filter((l) => !have.has(l.id)), ...shown.lines]);
   if (lines.length <= max) return { ...shown, lines };
   const cutAt = lines[max - 1].t;
-  return { ...shown, lines: lines.slice(0, max), ...(cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
+  return { ...shown, lines: lines.slice(0, max), ...(shown.older && shown.searchedTo != null && shown.searchedTo > cutAt ? { cutAt: undefined } : cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
 }
 
 /** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
@@ -164,24 +176,30 @@ function setFilter(p: URLSearchParams, f: LogFilter) {
 /* ── how many lines, and when: GET /v1/apps/:id/logs/summary ──────────────── */
 
 export type LogBar = { t: number; info: number; warn: number; error: number; /** lines of this time were left out: there were more, or some where it has none */ part: boolean };
-export type LogCounts = { step: number; bars: LogBar[]; vms: Array<{ id: string; release: number | null }> };
-/** Counted over every level, so that picking one changes no bar and asks for nothing. */
-export function countsPath(app: string, f: LogFilter, during: During): string {
-  const p = new URLSearchParams();
-  setTime(p, during);
+export type LogCounts = { step: number; /** some were lost, last then, and nobody knows whose: a count of an earlier time can be too low */ unsure: number | null; /** the time that was counted */ during: Span; bars: LogBar[]; vms: Array<{ id: string; release: number | null }> };
+/** Counted over every level, so that picking one changes no bar and asks for nothing. `to` null: up to now. */
+export function countsPath(app: string, f: LogFilter, from: number, to: number | null): string {
+  const p = new URLSearchParams({ since: new Date(from).toISOString(), ...(to != null && { until: new Date(to).toISOString() }) });
   setFilter(p, { ...f, level: '' });
   return `/v1/apps/${encodeURIComponent(app)}/logs/summary?${p}`;
 }
 /** The bars as the API has them: one for every step of the time it counted, which begins no earlier than what is kept. */
-export function logCounts(raw: any): LogCounts {
+export function logCounts(raw: any, during: Span): LogCounts {
   const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
   const step = (Number(raw?.step_s) || 0) * 1000, missing = spans(raw?.missing);
   return {
-    step,
+    step, during, unsure: ms(raw?.uncertain_before),
     bars: list(raw?.buckets).flatMap((b) => { const t = ms(b.t); return t == null ? [] : [{ t, info: Number(b.info) || 0, warn: Number(b.warn) || 0, error: Number(b.error) || 0, part: touches(missing, t, t + step) }]; }),
     vms: list(raw?.vms).map((v) => ({ id: String(v.id), release: typeof v.release === 'number' ? v.release : null })),
   };
 }
+/** What a bar counted: its step, but for what is before or after the time asked for. */
+export function barSpan({ step, during }: LogCounts, { t }: LogBar): Span {
+  const from = Math.max(t, during[0]), end = t + step - 1, to = Math.min(end, during[1]);
+  // The API's clock can be ahead of this one.
+  return [from, to > from ? to : end];
+}
+export const mayBeLow = (unsure: number, now: number): string => `Counts before ${fmtAt(unsure, now)} may be too low`;
 /** The lines of a bar, or of all, that a level shows. */
 export const linesIn = (bars: LogBar[], level: LogFilter['level']): number =>
   bars.reduce((n, b) => n + b.error + (level === 'error' ? 0 : b.warn) + (level ? 0 : b.info), 0);
@@ -218,34 +236,62 @@ export function problemOf(e: any): Problem {
   return { kind: 'failed', again: null, says: errText(e) };
 }
 
+/** How long to wait after so many failures in a row: twice as long each time, a minute at most. */
+export const nextIn = ({ again }: Problem, failures: number): number | null => again && Math.min(60_000, again * 2 ** (failures - 1));
+
 /** Reads of saved data that run at once: as many as the API lets an organization have. The others wait their turn here. */
 export const AT_ONCE = 2;
+/** After this long a read is given up. The API ends its own sooner, so only one that hangs gets here. */
+const READ_MS = 10_000;
+/** Whose turn comes first, before all others. */
+const FIRST = ['/logs/search', '/requests'];
 let running = 0;
-const waiting: Array<() => void> = [];
-async function inTurn<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+const waiting: Array<{ rank: number; go: () => void }> = [];
+function letIn() {
+  while (running < AT_ONCE && waiting.length) {
+    const rank = Math.min(...waiting.map((w) => w.rank)), [next] = waiting.splice(waiting.findIndex((w) => w.rank === rank), 1);
+    running++;
+    next.go();
+  }
+}
+/** What `p` comes to, unless `signal` ends the wait for it first. */
+const unless = <T>(signal: AbortSignal, p: Promise<T>) => new Promise<T>((go, no) => {
+  const leave = () => no(signal.reason);
+  signal.addEventListener('abort', leave, { once: true });
+  p.then(go, no).finally(() => signal.removeEventListener('abort', leave));
+});
+async function inTurn<T>(path: string, read: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
-  if (running < AT_ONCE) running++;
-  // Who is let in takes over the place of the one that is done.
-  else await new Promise<void>((go, no) => {
-    const enter = () => { signal?.removeEventListener('abort', leave); go(); };
-    const leave = () => { waiting.splice(waiting.indexOf(enter), 1); no(signal!.reason); };
-    waiting.push(enter);
+  await new Promise<void>((go, no) => {
+    const at = FIRST.findIndex((p) => path.includes(p)), mine = { rank: at < 0 ? FIRST.length : at, go: () => { signal?.removeEventListener('abort', leave); go(); } };
+    const leave = () => { waiting.splice(waiting.indexOf(mine), 1); no(signal!.reason); };
+    waiting.push(mine);
     signal?.addEventListener('abort', leave, { once: true });
+    // What a page asks for at the same time is all here before the first of it goes.
+    queueMicrotask(letIn);
   });
-  try { return await read(); } finally { const next = waiting.shift(); if (next) next(); else running--; }
+  // Nobody can tell when the API stops a read it was sent. So it is not cancelled: whoever asked goes, and it keeps its
+  // place until it ends.
+  const time = AbortSignal.timeout(READ_MS), sent = unless(time, (async () => read(time))()), free = () => { running--; letIn(); };
+  sent.then(free, free);
+  return signal ? unless(signal, sent) : sent;
 }
 const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((go, no) => {
   const t = setTimeout(go, ms);
   signal?.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); }, { once: true });
 });
-/** One read of saved data, in its turn. An API that is busy or down is asked again after the time it names, `tries`
- *  times in all; `signal` ends the read, the waiting too. */
+/** How often a busy API is asked before that is told. */
+const BUSY_TRIES = 10;
+/** One read of saved data, in its turn. Busy, the API answers someone else of the organization and is soon free: it is
+ *  asked again after the time it names, and nobody is told. Down, it is asked `tries` times in all. `signal` ends the
+ *  wait for it, in the queue too: an answer that comes later is thrown away. */
 export async function readSaved(api: any, path: string, signal?: AbortSignal, tries = 1): Promise<any> {
-  for (let n = 1; ; n++) {
-    try { return await inTurn(() => api.get(path, { quiet: true, signal }), signal); } catch (e) {
-      const { kind, again } = problemOf(e);
-      if (signal?.aborted || n >= tries || again == null || (kind !== 'busy' && kind !== 'down')) throw e;
-      await pause(again, signal);
+  for (let busy = 0, down = 0; ;) {
+    try { return await inTurn(path, (time) => api.get(path, { quiet: true, signal: time }), signal); } catch (e) {
+      const { kind, again } = problemOf(e), more = kind === 'busy' ? ++busy < BUSY_TRIES : kind === 'down' && ++down < tries;
+      if (signal?.aborted || again == null || !more) throw e;
+      // Two pages that were refused together do not ask together again.
+      await pause(kind === 'busy' ? again * (1 + Math.random() / 2) : again, signal);
     }
   }
 }

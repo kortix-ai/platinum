@@ -13,6 +13,7 @@
     "domains-tls",
     "object-storage",
     "building-templates",
+    "optional-features",
     "upgrades",
     "backups",
     "hardening",
