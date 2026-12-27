@@ -42,7 +42,7 @@ beforeAll(() => {
     if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     if (u.pathname.endsWith('/traces/gone')) return Response.json({ error: 'this trace is not kept', code: 'trace_not_found' }, { status: 404 });
     if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
-    if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: null, routes: ['GET /orders/:id'], ...traced });
+    if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
     if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
     if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
@@ -250,7 +250,7 @@ describe('pt app', () => {
     const { out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1');
     expect(out).toMatch(/2026-12-27 08:05:00 +GET \/orders\/:id +503 +2\.04s +4 +abc1/);
     expect(out).toMatch(/08:05:01 +- +partial +- +2 +abc2/);
-    expect(err).toContain('there are more');
+    expect(err).toContain('there are more'); expect(err).not.toContain('kept');
     const asked = () => Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams);
     const { since, ...rest } = asked();
     expect(rest).toEqual({ sort: 'new', limit: '50' });
@@ -260,9 +260,11 @@ describe('pt app', () => {
     traced = { traces: [], older: null };
     expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', '--errors')).err).toContain('no requests with traces in the last 1h match');
     const capped = { since: '2026-12-26T10:00:00.000000Z', until: '2026-12-27T00:00:00.000000Z' };
-    traced = { capped };
+    traced = { capped: [capped] };
     expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toContain('only some requests are kept from 2026-12-26 10:00:00 to 2026-12-27 00:00:00');
-    traced = { capped: { ...capped, until: '2999-01-01T00:00:00Z' } };
+    traced = { capped: [{ since: '2026-12-24T09:00:00Z', until: '2026-12-25T00:00:00Z' }, capped] };
+    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toContain('only some requests are kept on 2 days, the last from 2026-12-26 10:00:00 to 2026-12-27 00:00:00');
+    traced = { capped: [{ ...capped, until: '2999-01-01T00:00:00Z' }] };
     expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1')).err).toMatch(/only some requests are kept since 2026-12-26 10:00:00\n/);
   }, 30_000);
 

@@ -604,7 +604,8 @@ const traces = defineCommand({
       since: new Date(Date.now() - since).toISOString(), min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, sort: slow === undefined ? 'new' : 'slow', limit: 50,
     }).catch(orNoTraces);
     if (ctx.output !== 'table') return render(r, ctx.output);
-    if (r.capped) note(ctx, paint.yellow('•') + ` only some requests are kept ${Date.parse(r.capped.until) < Date.now() ? `from ${clock(r.capped.since)} to ${clock(r.capped.until)}` : `since ${clock(r.capped.since)}`}`);
+    const days = r.capped ?? [], cut = days.at(-1);   // one for each day over the limit
+    if (cut) note(ctx, paint.yellow('•') + ` only some requests are kept ${days.length > 1 ? `on ${days.length} days, the last ` : ''}${Date.parse(cut.until) < Date.now() ? `from ${clock(cut.since)} to ${clock(cut.until)}` : `since ${clock(cut.since)}`}`);
     if (!r.traces.length) return note(ctx, `no requests with traces in the last ${args.since ?? '1h'}${slow || args.errors || args.route ? ' match' : ''}`);
     render(r.traces, ctx.output, TRACE_COLS);
     if (r.older) note(ctx, paint.dim('there are more: narrow it with --since, --slow, --errors or --route'));
