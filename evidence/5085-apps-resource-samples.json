@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-resource-samples",
   "pr": 5085,
-  "commit": "33dff70204582e57ae00279005f0ef3ec8ca673d",
+  "commit": "390ea2b99e6952a5e56682e7e992e4387ccf2ff0",
   "claim": "Each minute the CPU, memory and disk of a VM that serves an app go to the telemetry store, and /metrics gives them back: 2 of 2 minutes in the live check, 0 before.",
   "metrics": [
     {
@@ -54,8 +54,8 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane, telemetry process and store on one build machine, with a stand-in for the host: two minutes of one VM, 96 of 512 MB and disk 700 of 2,000 MB as the host reported them, come back over /metrics for the last hour and for 6 hours, and agree with the app's own record.",
-      "source": "giga run 20261227T022018-88f174, --target rig --match apps.metrics_sampled",
-      "commit": "33dff70204582e57ae00279005f0ef3ec8ca673d"
+      "source": "giga run 20261227T032002-0ae90a, --target rig --match apps.metrics_sampled",
+      "commit": "390ea2b99e6952a5e56682e7e992e4387ccf2ff0"
     }
   ],
   "not_measured": [
