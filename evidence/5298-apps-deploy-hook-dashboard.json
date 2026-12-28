@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-deploy-hook-dashboard",
   "pr": 5298,
-  "commit": "f011369fe306fc4550848dd9b73bf5a5f139e84b",
-  "claim": "An app's settings have a section for its deploy hook: make it, copy the address, which is shown once, replace it and remove it. A release that it started says so.",
+  "commit": "7ce0d75f76fceffeca40e1f4b4b49595fadb0f1a",
+  "claim": "An app's settings have a section for its deploy hook: make it, copy the command or the address, which are shown once, replace it and remove it. A release that it started says so.",
   "metrics": [
     {
       "name": "things a user can do with a deploy hook in the dashboard",
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "f011369fe306fc4550848dd9b73bf5a5f139e84b",
+      "commit": "7ce0d75f76fceffeca40e1f4b4b49595fadb0f1a",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit, in 53.8 s.",
+      "detail": "web.apps_pages passed on a production build of this commit, in 59.1 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
     }
   ],
