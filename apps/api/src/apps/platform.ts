@@ -28,6 +28,7 @@ import { chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
+import { askInside, type Health, type Inside } from './health';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -508,6 +509,9 @@ export const platform = {
   probe(sandboxId: string, o: { port: number; path: string; host: string }): Promise<AppProbe> {
     return probeAppVm(sandboxId, o);
   },
+
+  /** Whether the app in a VM is well, where nothing asks it over HTTP. */
+  inside: (sandboxId: string, health: Exclude<Health, { by: 'http' }>): Promise<Inside> => askInside(sandboxId, health),
 
   /** Whether the VM itself says something, by a way that is not the app's: its agent, through the host's own agent. */
   vmAnswers: async (sandboxId: string): Promise<boolean> => await pingInvm(sandboxId, 3000) === 'alive',

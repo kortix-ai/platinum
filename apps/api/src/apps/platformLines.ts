@@ -8,14 +8,15 @@
 import { offer } from '../telemetry/client';
 import type { DeployErrorCode } from './schema';
 
-/** `unreachable`: the health check broke off on our side of the app. Whether the app had the request is not known. */
-export type Why = DeployErrorCode | 'unreachable';
+/** `unreachable`: the health check broke off on our side of the app. Whether the app had the request is not known. `ended`: its program did. */
+export type Why = DeployErrorCode | 'unreachable' | 'ended';
 const WHY: Record<Why, string> = {
   build_failed: 'the image could not be built or pulled',
   release_failed: 'the release command did not succeed',
   boot_failed: 'its VM did not start, or did not stay up',
   health_failed: 'the app did not pass its health check',
   unreachable: 'Platinum could not complete the health check',
+  ended: 'its program ended',
   quota: 'a limit was reached, or credits have run out',
   cancelled: 'it was cancelled',
   internal: 'something went wrong on our side',
@@ -25,8 +26,8 @@ const because = (why: Why): string => (Object.hasOwn(WHY, why) ? WHY[why] : WHY.
 
 /** What was wrong with a VM that serves: what its health check was answered with, or why there was no answer. `silent`: its
  *  VM does not answer either, which may as well be the network, so it is not said to be the app's. */
-export type Wrong = number | 'no_answer' | 'silent' | 'gone' | 'down' | 'host_lost';
-const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', gone: 'the VM no longer exists', down: 'the VM was down', host_lost: 'the host of the VM was lost' };
+export type Wrong = number | 'no_answer' | 'ended' | 'not_running' | 'cmd_failed' | 'silent' | 'gone' | 'down' | 'host_lost';
+const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', ended: 'the program ended', not_running: 'the program did not run', cmd_failed: 'the health command did not succeed', gone: 'the VM no longer exists', down: 'the VM was down', host_lost: 'the host of the VM was lost' };
 const ASKED = { restart: 'a restart of its VM was requested', start: 'a start was requested', boot: 'a new one was requested' };
 const REFUSED = { restart: 'its VM could not be restarted now', start: 'it could not be started now', boot: 'a new one could not be made now' };
 
