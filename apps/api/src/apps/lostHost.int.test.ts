@@ -7,7 +7,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } f
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { proxyAdmissionStats, proxyWebSocketStats } from '../proxyAdmission';
+import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import { isShunned } from './spread';
 import { Rig, openAppSocket, serveAppSockets } from './testRig';
 
 // Volumes need object storage configured (config.ts volumesAvailable); nothing here reaches it.
@@ -299,6 +301,81 @@ describe('a visit to an app that sleeps on a host which will not start it again'
     const start = Date.now();
     await rig.call('DELETE', `/${a.id}`);
     expect([(await visitor).status, Date.now() - start < 5_000]).toEqual([503, true]);
+  });
+
+  /** It is on its way to the other host, which says nothing until `go`. */
+  const onItsWay = async (vm: string) => {
+    await rig.until('it to move', async () => (await vmRow(vm)).state === 'migrating');
+    return { go: () => { rig.dark.delete(other); } };
+  };
+
+  dbTest('its name is another app\'s by the time it runs: that one gets nothing of the visit, whoever it belongs to', async () => {
+    const { K, cfgJson, setConfig } = await import('../config'), overrides = cfgJson<any>(K.ORG_OVERRIDES);
+    const srv = await serveAppSockets(), stranger = await makeOrg(pg), templateId = await makeTemplate(pg), b = `app_${ulid()}`;
+    const vms: string[] = [];
+    try {
+      await setConfig(K.ORG_OVERRIDES, { ...overrides, [stranger]: { apps: 20 } }, 'apps-rig');
+      for (const orgId of [rig.org, stranger]) {
+        const a = await sleeps(), vm = await makeSandbox(pg, { orgId, templateId, hostId: other }, { state: 'running', id: `sbx_${ulid()}` });
+        vms.push(vm);
+        await pg`UPDATE sandboxes SET internal_ip = '10.99.7.9', exposed_ports = ${pg.json([8080])} WHERE id = ${vm}`;
+        await silent(); rig.dark.add(other);
+        const posted = rig.request(a.slug, '/', { method: 'POST', body: 'for a alone' }), socket = openAppSocket(srv.port!, a.slug).then(() => 'open', () => 'refused');
+        const { go } = await onItsWay(a.vm), seen = rig.seen.length;
+        await pg`UPDATE apps SET slug = ${`${a.slug}-was`} WHERE id = ${a.id}`;
+        await pg`INSERT INTO apps (id, org_id, slug, source, port, current_sandbox_id) VALUES (${b}, ${orgId}, ${a.slug}, ${pg.json({ kind: 'image', image: 'web:1' })}, 8080, ${vm})`;
+        go();
+        expect([(await posted).status, await socket, rig.seen.slice(seen)]).toEqual([503, 'refused', []]);
+        expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${vm}` });
+        await pg`DELETE FROM apps WHERE id = ${b}`;
+        rig.dark.clear();
+      }
+    } finally {
+      srv.stop(true);
+      await setConfig(K.ORG_OVERRIDES, overrides, 'apps-rig');
+      await pg`DELETE FROM apps WHERE id = ${b}`;
+      await pg`DELETE FROM sandboxes WHERE id = ANY(${vms})`;
+      await pg`DELETE FROM templates WHERE id = ${templateId}`;
+      await cleanupOrg(pg, stranger);
+    }
+  });
+
+  dbTest('the token it was let in with stays here, though its owner opened the app to all while it waited', async () => {
+    const a = await sleeps({ access_mode: 'token', access_secret: 'hunter2-hunter2' }), srv = await serveAppSockets();
+    await silent(); rig.dark.add(other);
+    const headers = { authorization: 'Bearer hunter2-hunter2' };
+    try {
+      const visitors = Promise.all([rig.request(a.slug, '/', { headers }).then((r) => r.status), openAppSocket(srv.port!, a.slug, headers).then((s) => s.echo('hello'))]);
+      const { go } = await onItsWay(a.vm), seen = rig.seen.length;
+      expect((await rig.call('PATCH', `/${a.id}`, { access_mode: 'public' })).status).toBe(200);
+      go();
+      expect((await visitors)[0]).toBe(200);
+      expect(rig.seen.slice(seen).map((s) => [s.sandboxId, 'authorization' in s.received])).toEqual([[a.vm, false], [a.vm, false]]);
+    } finally { srv.stop(true); }
+  });
+
+  dbTest('a visitor who leaves gives their place back at once, and the others still get their app', async () => {
+    const a = await sleeps(), srv = await serveAppSockets();
+    await silent(); rig.dark.add(other);
+    try {
+      const patient = rig.visit(a.slug), leaving = new AbortController();
+      const crowd = Array.from({ length: 255 }, () => rig.request(a.slug, '/', { method: 'POST', body: 'x', signal: leaving.signal }));
+      const sockets = Array.from({ length: 3 }, () => new WebSocket(`ws://127.0.0.1:${srv.port}/?slug=${a.slug}`));
+      const { go } = await onItsWay(a.vm);
+      await rig.until('all to wait', async () => proxyAdmissionStats().active === 256 && proxyWebSocketStats().active === 3);
+      expect((await rig.visit(a.slug)).status).toBe(503);
+      leaving.abort();
+      for (const s of sockets) s.terminate();
+      expect((await Promise.all(crowd)).every((r) => r.status === 499)).toBe(true);
+      await rig.until('their places', async () => proxyAdmissionStats().active === 1 && proxyWebSocketStats().active === 0, 2_000);
+      expect(await (await import('./wakeElsewhere')).wakeElsewhere(a.vm, leaving.signal), 'one who had left before').toBe(false);
+      expect(isShunned(a.vm, 8080), 'avoided, as if it could not be woken').toBe(false);
+      expect((await vmRow(a.vm)).state).toBe('migrating');
+      const late = rig.visit(a.slug), answered = { status: 200, body: `sandbox ${a.vm}` };
+      go();
+      expect(await Promise.all([patient, late])).toEqual([answered, answered]);
+      expect((await told(a.vm, 'sandbox.start')).length).toBe(1);
+    } finally { srv.stop(true); }
   });
 
   dbTest('another control plane is moving it already: who visits meanwhile waits for that', async () => {

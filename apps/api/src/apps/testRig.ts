@@ -330,7 +330,7 @@ export class Rig {
     const { appHost } = await import('../appDomain');
     const headers = new Headers(init.headers);
     headers.set('host', appHost(slug));
-    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }));
+    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }), init.signal ?? undefined);
   }
   async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 45_000): Promise<T> {
     const by = Date.now() + ms;
@@ -362,7 +362,7 @@ export async function serveAppSockets() {
       const headers = new Headers(req.headers);
       const host = slug.includes('.') ? slug : appHost(slug); // or a custom domain
       headers.set('host', host);
-      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }));
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }), undefined, req.signal);
       if (r.kind === 'response') return r.response;
       const up = await p.prepareSandboxProxyUpstream(r.data);
       if (!up.ok) { r.data.release?.(); return up.response; }

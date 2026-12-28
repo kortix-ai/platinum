@@ -18,10 +18,17 @@ import { loopback, refusalText } from './loopback';
 /** By VM: one wake for all who visit meanwhile. One that failed answers for a while too, since anyone can visit as often as they like. */
 const wakes = new Map<string, Promise<boolean>>();
 
-/** Wake a sleeping app's VM on another host than its own, as long as a visitor waits. Whether it runs. */
-export function wakeElsewhere(id: string): Promise<boolean> {
-  const known = wakes.get(id);
-  if (known) return known;
+/** Wake a sleeping app's VM on another host than its own. Whether it runs; a visitor who leaves is told at once that it does not, and the wake goes on for the others. */
+export function wakeElsewhere(id: string, visitor?: AbortSignal): Promise<boolean> {
+  const wake = wakes.get(id) ?? begin(id);
+  if (!visitor) return wake;
+  return Promise.race([wake, new Promise<boolean>((up) => {
+    const left = () => up(false);
+    if (visitor.aborted) left(); else visitor.addEventListener('abort', left, { once: true });
+  })]);
+}
+
+function begin(id: string): Promise<boolean> {
   const start = Date.now(), said = (what: string) => console.log(`[app-wake] ${id}: ${what} after ${Date.now() - start} ms`);
   const wake = attempt(id).then(
     (failed) => { said(failed ?? 'runs on another host'); return failed === null; },

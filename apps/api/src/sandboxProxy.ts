@@ -332,6 +332,21 @@ function appRouteOf(r: any, port: number): RouteRow {
 
 /** It sleeps, and no edge can wake it for a visitor: this process has it woken on another host (apps/wakeElsewhere.ts). */
 const asleepAway = (route: RouteRow): boolean => route.hostUnavailable === true && route.autoResume && route.state !== 'running';
+/** A visit to an app that is judged once more: to go to another VM of it, or because its VM was just woken for it on another host. */
+type Again = {
+  /** The app that let it in: the name it came by may be another app's by now. */
+  appId: string; orgId: string;
+  /** Its Authorization was for that app's gate, and stays with this hop whatever the gate says now. */
+  dropAuthorization: boolean;
+  /** What it is told when there is nothing to send it to. */
+  answer: () => Response;
+  /** The VM that did not answer it. Another one is tried once. */
+  tried?: string;
+  woken?: boolean;
+};
+/** Nothing at this name is for it: no app or another one, or the app has no other VM. */
+const notForIt = (again: Again, route: RouteRow | null): boolean =>
+  !route || route.orgId !== again.orgId || route.appAccess?.appId !== again.appId || (again.tried !== undefined && route.sbxId === again.tried);
 
 // ── custom domains for apps (apps/domains.ts) ───────────────────────────
 // A verified hostname of the customer's own resolves to its app's live release the
@@ -1223,17 +1238,17 @@ export async function signedPreviewGrant(req: Request): Promise<{ sbxId: string;
 
 /** `early`: this request's revocation read, started before its route was read (previewRevocation.ts
  *  startRevocationRead); judged at its usual place, after the route. */
-export function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<UpgradeVerdict> {
-  if (!telemetryOn()) return resolveUpgrade(req, early);
+export function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation, signal?: AbortSignal): Promise<UpgradeVerdict> {
+  if (!telemetryOn()) return resolveUpgrade(req, early, signal);
   const visit = new Visit(true);
-  return resolveUpgrade(req, early, visit).then((r) => {
+  return resolveUpgrade(req, early, signal, visit).then((r) => {
     if (r.kind === 'response') visit.answered(r.response.status);
     else if (visit.to?.appAccess) r.data.visit = visit;
     return r;
   });
 }
 type UpgradeVerdict = { kind: 'response'; response: Response } | { kind: 'upgrade'; data: SandboxProxyWSData };
-async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Visit, woken = false): Promise<UpgradeVerdict> {
+async function resolveUpgrade(req: Request, early?: EarlyRevocation, signal?: AbortSignal, visit?: Visit, again?: Again): Promise<UpgradeVerdict> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   // App-slug host (<slug>.apps.<domain>) or a custom domain resolves to the
@@ -1251,6 +1266,7 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Vis
     if (!(e instanceof RouteUnavailableError)) throw e;
     return { kind: 'response', response: routeUnavailable(e) };
   }
+  if (again && notForIt(again, route)) return { kind: 'response', response: again.answer() };
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   // An app's own gate, before anything counts this as activity or reaches its host.
   const access = await checkAppAccess(req, route.appAccess, url);
@@ -1307,7 +1323,7 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Vis
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
     if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
-    if (lk === 'authorization' && access.dropAuthorization) continue;
+    if (lk === 'authorization' && (access.dropAuthorization || again?.dropAuthorization)) continue;
     if (lk === 'cookie') {
       // The platform's own session cookies never leave this hop (platformCookies.ts,
       // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
@@ -1366,11 +1382,13 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Vis
     return { kind: 'response', response: r };
   }
   if (asleepAway(route)) {
-    const up = !plumbing && !woken && await wakeElsewhere(route.sbxId);
+    const up = !plumbing && !again && await wakeElsewhere(route.sbxId, signal);
     release();
-    if (up) return resolveUpgrade(req, early, visit, true);
+    if (signal?.aborted) return { kind: 'response', response: notFound('client-aborted', 499) };
+    const answer = () => appVmGone('not-running');
+    if (up) return resolveUpgrade(req, early, signal, visit, { appId: route.appAccess!.appId, orgId: route.orgId, dropAuthorization: access.dropAuthorization, answer, woken: true });
     shun(route.sbxId);
-    return { kind: 'response', response: appVmGone('not-running') };
+    return { kind: 'response', response: answer() };
   }
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
@@ -2013,9 +2031,6 @@ export const APP_CONNECT_MS = 2_000;
 const repeatable = (req: Request) => (req.method === 'GET' || req.method === 'HEAD') && !req.body
   && !Number(req.headers.get('content-length') ?? 0) && !req.headers.has('transfer-encoding');
 
-/** The VM of an app that did not answer a request, and what the request is answered when there is no other to send it to. */
-type Tried = { sbxId: string; appId: string; orgId: string; answer: () => Response; dropAuthorization: boolean };
-
 /** A request to a sandbox's preview or to an app. A visit to an app is counted (telemetry/requests.ts), when there is a store for it. */
 export function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
   if (!telemetryOn()) return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout);
@@ -2026,8 +2041,8 @@ export function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendI
   );
 }
 
-/** `tried`: this request goes to another VM of the same app. Once, and it is still the same `visit`. `woken`: its VM was just woken for it, on another host. */
-async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, tried?: Tried, woken = false): Promise<Response> {
+/** `again`: it was judged before, and is still the same `visit`. */
+async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, again?: Again): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -2039,23 +2054,22 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
   let route: RouteRow | null;
   try {
     const missKey = previewMissKey(clientKey);
-    route = appHost ? await lookupAppTarget(appHost, missKey, tried?.sbxId) : await lookupRoute(parsed!.shortId, { missKey });
+    route = appHost ? await lookupAppTarget(appHost, missKey, again?.tried) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
   }
   marks.route = performance.now();
-  // The name was looked up again, and may be another app's by now: this request was let in to the first one. Or the app has no other VM left.
-  if (tried && (!route || route.sbxId === tried.sbxId || route.orgId !== tried.orgId || route.appAccess?.appId !== tried.appId)) {
+  if (again && notForIt(again, route)) {
     void req.body?.cancel().catch(() => {});
-    return tried.answer();
+    return again.answer();
   }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);
   // Whom the app's gate turns away, or its owner by stopping it, did not visit it. One that woke it counts as that.
-  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : woken ? visit.to : route;
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : again?.woken ? visit.to : route;
   if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (route.staticSite) {
@@ -2077,10 +2091,11 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
   // up during that window has an ALREADY-aborted signal, and addEventListener
   // never fires for one of those, so bail here rather than opening a fresh
   // upstream socket for a caller that is gone.
-  if (signal?.aborted) {
+  const clientLeft = () => {
     void req.body?.cancel(new Error('client aborted before proxy admission')).catch(() => {});
     return notFound('client-aborted', 499);
-  }
+  };
+  if (signal?.aborted) return clientLeft();
   // Clear or TLS to the host edge (edgeTls.ts). A host that must be TLS and cannot be gets nothing.
   const leg = edgeLeg(route, EDGE_PORT);
   if (leg.scheme === 'refused') {
@@ -2117,7 +2132,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
     // An app's gate credentials are for this hop, not for the app.
-    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && (access.dropAuthorization || tried?.dropAuthorization))) continue;
+    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && (access.dropAuthorization || again?.dropAuthorization))) continue;
     // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
     // it to every preview, and the guest is whoever owns the sandbox: forwarding
     // it handed any tenant the session of anyone who opened their link (C1,
@@ -2219,11 +2234,13 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
   holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
   if (asleepAway(route)) {
     // Judged once more from the start when it runs, now with where it is. The body was not read.
-    const up = !woken && await wakeElsewhere(route.sbxId);
+    const up = !again?.woken && await wakeElsewhere(route.sbxId, signal);
     releaseTransfer();
-    if (up) return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, tried, true);
+    if (signal?.aborted) return clientLeft();
     const answer = () => appVmGone('not-running');
-    return tried ? answer() : proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId: route.sbxId, appId: route.appAccess!.appId, orgId: route.orgId, answer, dropAuthorization: access.dropAuthorization });
+    if (!up && again?.tried) return answer();
+    return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { appId: route.appAccess!.appId, orgId: route.orgId, answer,
+      dropAuthorization: access.dropAuthorization || !!again?.dropAuthorization, tried: up ? again?.tried : route.sbxId, woken: up });
   }
 
   let reservation: RequestReservation;
@@ -2262,7 +2279,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
-      ...(among && appId !== undefined && tried === undefined ? { connectMs: APP_CONNECT_MS } : {}),
+      ...(among && appId !== undefined && !again?.tried ? { connectMs: APP_CONNECT_MS } : {}),
     });
     marks.headers = performance.now();
     marks.connected = timing.connectedAt;
@@ -2274,10 +2291,10 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
       // Its host could not reach it, or this process not its host. The next requests go elsewhere, and this one too
       // if it may be sent again: the VM may have acted on it before its host knew.
       shun(sbxId, verdict === 'upstream-unreachable' ? route.exposedPorts[0] : undefined);
-      if (gone && tried === undefined && repeatable(req)) {
+      if (gone && !again?.tried && repeatable(req)) {
         void res.body?.cancel().catch(() => {});
         reservation.release();
-        return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
+        return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { tried: sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization || !!again?.dropAuthorization });
       }
     }
     if (gone) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
@@ -2292,7 +2309,7 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
       // Nothing was sent, and the body was not read.
       shun(sbxId);
       reservation.release();
-      return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
+      return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { tried: sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!again?.dropAuthorization });
     }
     throw e;
   } finally {
