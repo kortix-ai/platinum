@@ -245,3 +245,10 @@ test('a result refused for a moment is sent again, and the tool is not run again
   expect((await (await w.session()).run('pay', { approve: () => true, tools: { pay: () => { ran++; return 'ok'; } } })).text).toBe('paid');
   expect({ ran, refused }).toEqual({ ran: 1, refused: 1 });
 });
+
+test('a message that was taken stays so, whatever the next answer says', async () => {
+  const stop = new AbortController();
+  const w = world((say, e) => { if (e.type === 'user.message') say({ type: 'session.status_running' }); if (e.type === 'user.interrupt') say(idle('interrupted')); },
+    { post: (n, commit) => { if (n === 2) return Response.json({ error: 'slow down' }, { status: 429 }); const r = commit(); if (n > 1) return r; stop.abort(); return Response.json({ error: 'timeout' }, { status: 524 }); } });
+  expect((await (await w.session()).run('go', { signal: stop.signal })).stop_reason.type).toBe('interrupted');
+});

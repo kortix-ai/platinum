@@ -221,7 +221,7 @@ export interface AgentSessionFile { name: string; type: string; size: number; mo
 
 const MAX_FAILURES = 5;
 const QUIET_MS = 10_000;
-/** Custom tools running now, by session and call: two runs of one client on a session run a call once. */
+/** Custom tools run, by session and call: two runs of one client on a session run a call once. */
 const running = new WeakMap<Platinum, Set<string>>();
 /** Refusals that pass: the session is changing, or too many requests. */
 const PASSING = new Set([408, 409, 429]);
@@ -285,13 +285,14 @@ export class AgentSession {
     // Only a message has an id to send it again under.
     const repeatable = events.every((e) => e.type === 'user.message');
     const deadline = Date.now() + (opts.startTimeoutMs ?? START_TIMEOUT_MS);
+    let lost = false;
     for (let failures = 0; ;) {
       try {
         const r = await this.client.requestOnce<{ data: AgentSessionEvent[] }>('POST', `${this.path}/events`, { events }, { timeoutMs: SEND_TIMEOUT_MS });
         return r.data;
       } catch (e) {
         // The session may have taken a message whose answer was lost: that is settled before giving up, or it would run on unseen.
-        const lost = repeatable && unsure(e);
+        lost ||= repeatable && unsure(e);
         if (!lost) opts.signal?.throwIfAborted();
         const refused = e instanceof PlatinumError && (e.status === 429 || e.code === 'session_busy');
         const starting = e instanceof PlatinumError && e.code === 'session_provisioning' && Date.now() < deadline;
@@ -368,20 +369,21 @@ export class AgentSession {
         } else if (call.type === 'agent.custom_tool_use' && !ran.has(id)) {
           const tool = opts.tools && Object.hasOwn(opts.tools, call.name) ? opts.tools[call.name]! : null;
           if (!tool) { out.pending.push(call); continue; }
-          const inFlight = running.get(this.client) ?? new Set<string>();
-          running.set(this.client, inFlight);
+          const taken = running.get(this.client) ?? new Set<string>();
+          running.set(this.client, taken);
           const key = `${this.id} ${id}`;
-          if (inFlight.has(key)) continue;
-          inFlight.add(key);
+          if (taken.has(key)) continue;
+          taken.add(key);
           ran.add(id);
-          answer(async () => { try {
+          answer(async () => {
             let result: { text: string; failed: boolean };
             try {
               const v = await tool(call.input, call);
               result = { text: typeof v === 'string' ? v : JSON.stringify(v) ?? 'done', failed: false };
             } catch (err) { result = { text: err instanceof Error ? err.message : String(err), failed: true }; }
-            await this.send({ type: 'user.custom_tool_result', custom_tool_use_id: id, content: textContent(result.text || '(empty)'), ...(result.failed ? { is_error: true } : {}) });
-          } finally { inFlight.delete(key); } });
+            // Kept once the result is in: another run may have read the log just before.
+            try { await this.send({ type: 'user.custom_tool_result', custom_tool_use_id: id, content: textContent(result.text || '(empty)'), ...(result.failed ? { is_error: true } : {}) }); } catch (e) { taken.delete(key); throw e; }
+          });
         }
       }
       if (out.pending.length) out.stop_reason = { type: 'requires_action', event_ids: ids };
