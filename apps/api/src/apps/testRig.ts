@@ -46,7 +46,7 @@ export class Rig {
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
   /** What the agent in a VM says it and its image can do; an error: it does not answer. */
-  caps: string[] | Error = ['vol1', 'vol1.await'];
+  caps: string[] | Error = ['vol1', 'vol1.nodefs', 'vol1.await'];
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */

@@ -50,7 +50,7 @@ const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await
 const step = (d: any, name: string) => d.steps.find((s: any) => s.name === name).status;
 const live = async (id: string) => rig.release((await rig.app(id)).current_deployment_id);
 /** The image of this release as one built before images could wait: its VM said so, or nobody asked. */
-const makeOld = (d: any, caps: string[] | null = ['vol1']) => pg`UPDATE templates SET guest_caps = ${caps && pg.json(caps)} WHERE id = ${d.template_id}`;
+const makeOld = (d: any, caps: string[] | null = ['vol1', 'vol1.nodefs']) => pg`UPDATE templates SET guest_caps = ${caps && pg.json(caps)} WHERE id = ${d.template_id}`;
 /** What the host was asked to do with this VM. */
 const askedOf = async (vm: string) => (await pg`SELECT op FROM host_commands WHERE sandbox_id = ${vm} AND op IN ('sandbox.create', 'sandbox.stop', 'sandbox.start') ORDER BY created_at`).map((c) => c.op.slice('sandbox.'.length)).join(' ');
 const onVolume = async () => ({ volumes: { '/data': { volume: await shared() } } });
@@ -207,7 +207,7 @@ dbTest('an app that went down by itself is brought back from the image it has', 
 });
 
 dbTest('a deploy that built an image which does not wait fails, and says why; an app without volumes runs on it', async () => {
-  rig.caps = ['vol1'];
+  rig.caps = ['vol1', 'vol1.nodefs'];
   const app = await rig.create('web:after-host', 'host');
   const one = await rig.ended(app.d);
   const add = async (volumes: unknown) => rig.ended((await rig.call('PATCH', `/${app.id}`, { volumes })).body.deployment.id);
