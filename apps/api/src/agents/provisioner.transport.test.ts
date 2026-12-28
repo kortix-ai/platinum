@@ -95,3 +95,27 @@ test('the rest of a session\'s platform calls are routes the in-process transpor
   expect(sent.length).toBeGreaterThan(8);
   expect(unserved).toEqual([]);
 });
+
+test('bringing a session\'s worker up (built, started, already running) uses only routes the in-process transport serves', async () => {
+  const health = Bun.serve({ port: 0, fetch: () => new Response('ok') });
+  try {
+    const url = `http://127.0.0.1:${health.port}`;
+    let state = 'stopped';
+    const { api, sent, unserved } = inProcessShaped((kind, method, path) => {
+      if (kind !== 'sandboxes') return { status: 500, body: { error: `unexpected ${kind} ${method} ${path}` } };
+      if (method === 'POST' && path === '/') return { status: 201, body: { id: 'sbx_new', state: 'running', exposed: [{ port: 7700, url, token: 't' }] } };
+      if (method === 'GET') return path === '/sbx_gone' ? { status: 404, body: { code: 'not_found' } } : { status: 200, body: { id: path.slice(1), state } };
+      if (method === 'POST' && path.endsWith('/start')) { state = 'running'; return { status: 200, body: { state } }; }
+      if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: { url, token: 't' } };
+      return { status: 500, body: { error: `unexpected ${method} ${path}` } };
+    });
+    const p = new PlatinumProvisioner(api);
+    const input = { session: session, token: 'tok', apiUrl: 'http://cp', secrets: [], sandbox: { setup: [], cwd: '/workspace' }, mounts: [] };
+    const key = p.imageKey(auth, input);
+    expect((await p.ensureWorker(auth, { ...session, sandboxId: 'sbx_gone' }, input)).how).toBe('built');
+    expect((await p.ensureWorker(auth, { ...session, imageKey: key }, input)).how).toBe('started');
+    expect((await p.ensureWorker(auth, { ...session, imageKey: key }, input)).how).toBe('running');
+    expect(sent.some((s) => s.endsWith('/start'))).toBe(true);
+    expect(unserved).toEqual([]);
+  } finally { health.stop(true); }
+});
