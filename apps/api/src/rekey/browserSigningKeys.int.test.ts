@@ -9,7 +9,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 const rig = new RekeyRig('browser-signing-keys'), { pg } = rig, kid = (n: number) => `kid${n}-${process.pid}`;
 let other = '';
 beforeAll(async () => { if (DB_READY) { await rig.up(); other = await makeOrg(pg); } }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_signing_keys WHERE org_id = ANY(${[rig.org, other]})`; await cleanupOrg(pg, other); await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_signing_keys WHERE org_id = ANY(${[rig.org, other]})`; await cleanupOrg(pg, other); await rig.down(); } }, 30_000);
 const rows = () => pg`SELECT * FROM browser_signing_keys WHERE org_id = ANY(${[rig.org, other]}) ORDER BY kid, org_id = ${other}`;
 const read = (r: any, keys = KEYS.settled) => opens(r.private_key_enc, keyAad(r.org_id, r.kid), keys);
 
