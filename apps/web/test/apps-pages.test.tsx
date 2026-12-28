@@ -118,6 +118,21 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
 });
+test('an app that is asleep has a button that wakes it, on its overview and in its logs; a preview has none', async () => {
+  for (const tab of ['overview', 'logs'] as const) {
+    let now: any = { ...APP, state: 'sleeping', health: 'sleeping', currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }] };
+    const sent: string[] = [], started = held();
+    await mount({ get: reads(() => now, (p) => (p.endsWith('/logs?lines=2000') ? { logs: 'hello' } : undefined)), post: (p: string) => { sent.push(p); return started.promise; } }, page(tab), async ({ press, button, text }) => {
+      await press(/^Wake$/); await press(/^Wake$/);
+      assert.deepEqual(sent, ['/v1/apps/app_1/start'], 'once, while it is on its way');
+      now = { ...now, state: 'running', health: 'healthy' };
+      await started.answer({ id: 'app_1', op: 'start', state: 'running' });
+      assert.doesNotMatch(text(), /asleep/); assert.throws(() => button(/^Wake$/));
+    });
+    const preview = { ...now, state: 'sleeping', health: 'sleeping', preview_of: { app_id: 'app_0', app_slug: 'shop', pull_request: 7 } };
+    if (tab === 'overview') await mount({ get: reads(() => preview) }, page(tab), async ({ text, button }) => { assert.match(text(), /asleep/); assert.throws(() => button(/^Wake$/)); });
+  }
+});
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };

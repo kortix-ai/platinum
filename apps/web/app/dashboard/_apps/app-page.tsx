@@ -5,7 +5,7 @@
 // and any unsaved edits.
 
 import { useState } from 'react';
-import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Terminal } from '@phosphor-icons/react';
+import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Sun, Terminal } from '@phosphor-icons/react';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
@@ -131,7 +131,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
   const running = !!live && app.state !== 'stopped';
   return (
     <div className="ap-stack">
-      <Notice app={app} change={change} />
+      <Notice app={app} change={change} actions={actions} />
       {live ? (
         <section className="ap-live">
           <h2 className="ap-h">{app.state === 'stopped' ? 'Release' : 'Live release'}</h2>
@@ -173,7 +173,7 @@ function Facts({ app }: { app: App }) {
 }
 
 /** The one thing worth knowing first: stopped, unhealthy, a failed deploy, pushes that no longer deploy, or asleep. */
-function Notice({ app, change }: { app: App; change: Change<App> }) {
+function Notice({ app, change, actions }: { app: App; change: Change<App>; actions: AppActions }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
   const all = app.deployments ?? [], last = all[0];
@@ -198,9 +198,13 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
     return <Alert title={rolled ? 'Rolled back, and auto-deploy is off' : 'Auto-deploy is off'} media={<GitBranch size={16} aria-hidden />}
       actions={<Button size="sm" loading={busy} onClick={on}>Turn on</Button>}>A push does not change what is live.</Alert>;
   }
-  if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />}>The next request wakes it.</Alert>;
+  if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />} actions={<Wake app={app} actions={actions} />}>The next request wakes it.</Alert>;
   return null;
 }
+
+/** Up again without a visit: the same as Start. A preview has no actions of its own. */
+const Wake = ({ app, actions }: { app: App; actions: AppActions }) => (app.preview_of ? null
+  : <Button size="sm" loading={actions.busy === 'start'} disabled={!!actions.busy} onClick={actions.start}><Sun aria-hidden />Wake</Button>);
 
 /* ── deployments ──────────────────────────────────────────────────────────── */
 
@@ -218,7 +222,7 @@ function RuntimeLogs({ app, actions }: { app: App; actions: AppActions }) {
   const up = !!app.currentDeploymentId && app.state !== 'stopped' && !asleep;
   const { data, error, reload } = useLive<string>(`logs:${app.id}:${up}`, async () => (up ? (await api.get(`/v1/apps/${app.id}/logs?lines=2000`, { quiet: true }))?.logs || '' : ''), () => (up ? 3000 : null));
   if (app.state === 'stopped') return <Blank icon={<MoonStars size={28} />} title="The app is stopped" action={<Button variant="accent" loading={actions.busy === 'start'} onClick={actions.start}><Play aria-hidden />Start</Button>}>Start it to see its output.</Blank>;
-  if (asleep) return <Blank icon={<MoonStars size={28} />} title="The app is asleep">Its output shows up here once a request wakes it.</Blank>;
+  if (asleep) return <Blank icon={<MoonStars size={28} />} title="The app is asleep" action={<Wake app={app} actions={actions} />}>Its output shows up here once a request wakes it.</Blank>;
   if (!up) return <Blank icon={<Terminal size={28} />} title="Nothing is running yet">The app’s output shows up here once a deployment is live. Build output is on each deployment.</Blank>;
   if (data === undefined && error) return error.status === 409
     ? <Blank icon={<HeartBreak size={28} />} title="The app is not running right now" action={<Button onClick={reload}>Try again</Button>}>Its output comes back when it is up.</Blank>
