@@ -646,7 +646,29 @@ const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.se
   // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
   websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
-const server = EDGE_ROLE === 'direct' ? null : proxyServe(PORT);
+/**
+ * The main listener. When another program has its port (a web server that came up first after a reboot, an edge
+ * somebody left running), wait here until it is free. Do not exit instead: systemd stops the unit for good after
+ * 10 quick starts (platinum-edge-proxy.service), and every restart of it cuts the direct connections, which work
+ * without this port.
+ */
+async function listenOnMainPort(): Promise<ReturnType<typeof proxyServe>> {
+  let waitingSince = 0;
+  for (;; await Bun.sleep(1_000)) {
+    try {
+      const listener = proxyServe(PORT);
+      if (waitingSince) console.log(`[edge-proxy] got :${PORT} after waiting ${Math.round((performance.now() - waitingSince) / 1_000)} s: the previews on this host are served`);
+      return listener;
+    } catch (e: any) {
+      if (e?.code !== 'EADDRINUSE') throw e;
+      if (waitingSince) continue;
+      waitingSince = performance.now();
+      captureException(e, { source: 'mainListener' });
+      console.error(`[edge-proxy] :${PORT} is taken by another program: no preview on this host is served until it is free (trying every second)`);
+    }
+  }
+}
+const server = EDGE_ROLE === 'direct' ? null : await listenOnMainPort();
 
 /** The WebSocket leg: dial the guest, then answer the client's upgrade (wsProxy.ts). */
 async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c: GuestCall): Promise<Response> {
