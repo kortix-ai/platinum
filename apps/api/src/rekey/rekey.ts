@@ -25,7 +25,9 @@ export type Kind<R extends Record<string, unknown> = any> = {
   places: string[];
   /** Global tables are written in the home region's database, whichever region this runs in. */
   scope: 'global' | 'regional';
-  table: PgTable; id: PgColumn;
+  table: PgTable;
+  /** What tells a row from all others, and is printed. */
+  id: PgColumn | SQL<string>;
   /** Those of its columns that `again` reads. Of a jsonb one, NULL is undefined, and null is a JSON null that somebody stored. */
   columns: { [K in keyof R]: PgColumn };
   /** Those that secrets are in. A row where all of them are null is not read. */
