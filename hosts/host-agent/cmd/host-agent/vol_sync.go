@@ -1973,9 +1973,11 @@ type volGuestFS struct {
 	// swap: the guest agent has swap_files (vol_swap.go). mountID: whose
 	// files in use it counts, and whose tree it has searched after a failure.
 	// held: the hold of the commits it runs under.
-	swap    bool
-	mountID string
-	held    *volHeld
+	// leaveOpen: it moves no file that is open, however long that takes.
+	swap      bool
+	leaveOpen bool
+	mountID   string
+	held      *volHeld
 	// sqlite: it has swap_sqlite (vol_sync_sqlite.go).
 	sqlite bool
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):

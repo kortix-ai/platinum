@@ -159,7 +159,7 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 		part := files[i:min(i+volSyncChunkFiles, len(files))]
 		for j := range part {
 			at := volSwapStateOf(g.mountID, part[j].Path).busySince
-			part[j].Force = !at.IsZero() && time.Since(at) >= volSwapBusyFor
+			part[j].Force = !g.leaveOpen && !at.IsZero() && time.Since(at) >= volSwapBusyFor
 		}
 		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: volSwapLabel()})
 		if err != nil {

@@ -42,6 +42,7 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 	}
 	never := func(string) error { return errors.New("asked to make it all the same") }
 	copied := func(x string) error { return os.WriteFile(x+" ("+volSwapLabel()+")", []byte("mine"), 0o644) }
+	database := func(x string) error { return os.WriteFile(x+"-wal", []byte("log"), 0o644) }
 	allCopied := func(x string) error {
 		for n := 2; n <= volAsideNames; n++ {
 			if err := os.WriteFile(fmt.Sprintf("%s (%s %d)", x, volSwapLabel(), n), []byte("mine"), 0o644); err != nil {
@@ -71,14 +72,15 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 
 		{"open, to folder", "old", "/", "BUSY", "mkdir x", never, "x=old", [2]int{0, 1}},
 		{"open, to link", "old", "->to", "BUSY", "link", never, "x=old", [2]int{0, 1}},
-		{"open for long, to folder", "old", "/", "BUSY, KEPT", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
-		{"open for long, to link", "old", "->to", "BUSY, KEPT", "", nil, "x->to x (conflict)=old", [2]int{1, 0}},
-		{"open for long, and there is a copy", "old", "->to", "BUSY, KEPT", "aside", copied, "x->to x (conflict)=old x (conflict)=mine", [2]int{1, 0}},
-		{"open for long, and no name is free", "old", "/", "BUSY, KEPT", "aside", allCopied, "x=old" + strings.Repeat(" x (conflict)=mine", volAsideNames), [2]int{0, 1}},
-		{"open for long, and saved just then", "old", "/", "BUSY, KEPT", "aside", saved, "x=mine", [2]int{0, 1}},
-		{"the same, and the sync after it", "old", "/", "BUSY, KEPT, ", "aside", saved, "x=mine", [2]int{0, 0}},
+		{"open for long, to folder", "old", "/", "BUSY, BUSY", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
+		{"open for long, to link", "old", "->to", "BUSY, BUSY", "", nil, "x->to x (conflict)=old", [2]int{1, 0}},
+		{"open for long, and there is a copy", "old", "->to", "BUSY, BUSY", "aside", copied, "x->to x (conflict)=old x (conflict)=mine", [2]int{1, 0}},
+		{"open for long, and no name is free", "old", "/", "BUSY, BUSY", "aside", allCopied, "x=old" + strings.Repeat(" x (conflict)=mine", volAsideNames), [2]int{0, 1}},
+		{"open for long, and changed since", "old", "/", "BUSY, KEPT", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
+		{"open for long, and saved just then", "old", "/", "BUSY, BUSY", "aside", saved, "x=mine", [2]int{0, 1}},
+		{"the same, and the sync after it", "old", "/", "BUSY, BUSY, ", "aside", saved, "x=mine", [2]int{0, 0}},
 		{"open, and changed before the 5 s", "old", "/", "KEPT", "aside", never, "x=old", [2]int{0, 0}},
-		{"a database open for long", "old", "/", "BUSY, BUSY BUSY", "", nil, "x=old", [2]int{0, 1}},
+		{"a database open for long", "old", "/", "BUSY, BUSY", "aside", database, "x=old x-wal=log", [2]int{0, 1}},
 		{"changed before it is removed", "old", "/", "KEPT", "", nil, "x=old", [2]int{0, 0}},
 		{"changed before it is removed, an older agent", "old", "->to", "", "D", mine, "x=mine", [2]int{0, 0}},
 		{"changed before the sync", "old", "/", "", "commit", mine, "x=mine", [2]int{0, 0}},
@@ -279,10 +281,7 @@ func TestVolSyncEndsWhileItSetsAFileAside(t *testing.T) {
 			defer volSwapNote(mount, d.root+"/x", volSwapState{})
 			var n atomic.Int32
 			turnGuest(t, sbx, true, func() bool { return int(n.Add(1)) >= cut }, func(string) string { return "" }, func(f volSwapReq) string {
-				if !f.Del || !f.Force {
-					t.Errorf("asked for %+v", f)
-				}
-				return "KEPT" // it is open
+				return "BUSY"
 			})
 			r, failed := d.rig.run()
 			over = r["applied"] == 1
@@ -298,8 +297,51 @@ func TestVolSyncEndsWhileItSetsAFileAside(t *testing.T) {
 	}
 }
 
+// A file that was open for long and cannot be set aside is still in the way, and
+// the mount is behind until it is gone. Nothing may touch it meanwhile: the
+// agent, asked to take an open file by force, renames it and puts it back. Its
+// ctime is another one then, so the sync after that took it for the guest's own
+// change and called the mount current.
+func TestVolSyncStaysBehindUntilTheFileIsAside(t *testing.T) {
+	const sbx, mount = "sbx_stays", "vm_stays"
+	defer func(d time.Duration) { volSwapBusyFor = d }(volSwapBusyFor)
+	d := newSwapDrive(t, sbx, mount)
+	x := filepath.Join(d.root, "x")
+	d.base = d.commit("vc_base", d.has("x"))
+	d.head = d.commit("vc_head", &volimg.Entry{Path: "x", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{2}})
+	turnGuest(t, sbx, true, nil, func(string) string { return "" }, func(f volSwapReq) string {
+		if got := swapStamp(t, x); *got != *f.Expect {
+			return "KEPT"
+		} else if !f.Force {
+			return "BUSY"
+		}
+		if err := errors.Join(os.Rename(x, x+".kept"), os.Rename(x+".kept", x)); err != nil {
+			t.Error(err)
+		}
+		return "KEPT"
+	})
+	path, bin := os.Getenv("PATH"), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "mv"), []byte("#!/bin/sh\n[ \"$1\" = --help ] && echo ' -T'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+path) // mv does nothing
+	for pass := 1; pass <= 4; pass++ {
+		if r := d.rig.sync(t); r["behind"] != 1 || r["mountedCommitId"] != nil || turnTree(d.root) != "x=old" {
+			t.Fatalf("pass %d: result %v, there is %q", pass, r, turnTree(d.root))
+		}
+		volSwapBusyFor = 0
+	}
+	t.Setenv("PATH", path)
+	if r := d.rig.sync(t); r["applied"] != 1 || r["behind"] != nil || r["mountedCommitId"] != "vc_head" || turnTree(d.root) != "x/ x (conflict)=old" {
+		t.Errorf("result %v, there is %q", r, turnTree(d.root))
+	}
+	if st := volSwapStateOf(mount, x); st != (volSwapState{}) {
+		t.Errorf("it still counts as open: %+v", st)
+	}
+}
+
 // The agent may say of a database that a program has open that it has changed,
-// before it looks what it is. It stays with that program all the same, which
+// as it looks at that first. It stays with that program all the same, which
 // goes on with it: SQLite refuses to write to a database that was moved, and
 // without its -wal the last commits are gone.
 func TestVolSyncLeavesADatabaseToItsProgram(t *testing.T) {
@@ -374,33 +416,62 @@ c.close(); c=sqlite3.connect(sys.argv[1]); print(c.execute('select count(*) from
 
 // Setting a file aside is one mv, and a program may come right before it. mv is
 // what the guest has as one: at runs first, unless it is only asked for help.
+// One of busybox has no -T, and its stat does not say when a file was made. With
+// "same", every file has the same inode number.
 func TestVolSetAside(t *testing.T) {
 	const sbx = "sbx_mv"
 	mv, err := exec.LookPath("mv")
-	if err != nil {
+	stat, serr := exec.LookPath("stat")
+	if err := errors.Join(err, serr); err != nil {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("\u00e9", 125) + ".md" // 253 bytes
 	for _, tc := range []struct {
-		name, file, help, at string
-		aside, logged        bool
-		want                 string
+		name, file, has, at string
+		logged, want        string // logged unless it is set aside, or belongs to a database
 	}{
-		{"nobody comes", "x", "-T", "", true, false, "x (conflict)=old"},
-		{"mv fails", "x", "-T", "exit 1", false, true, "x=old"},
-		{"another file is there by then", "x", "-T", `printf mine > new; "$MV" new x`, true, true, "x (conflict)=mine"},
-		{"it is gone by then", "x", "-T", "rm x", false, true, ""},
-		{"a folder has the name by then", "x", "-T", `mkdir "$to"`, false, true, "x=old x (conflict)/"},
-		{"the same, and the guest ends there", "x", "-T", `mkdir "$to"; "$MV" "$@"; kill -9 $PPID; exit`, false, true, "x=old x (conflict)/"},
-		{"a folder has the name by then, and mv has no -T", "x", "", `mkdir "$to"`, false, true, "x=old x (conflict)/"},
-		{"a file has the name by then", "x", "-T", `printf mine > "$to"`, false, true, "x=old x (conflict)=mine"},
-		{"the -wal of a database", "x-wal", "-T", "", false, false, "x=db x-wal=old"},
-		{"a long name", long, "-T", "", true, false, strings.Repeat("\u00e9", 112) + " (conflict).md=old"},
+		{"nobody comes", "x", "-T", "", "", "x (conflict)=old"},
+		{"mv fails", "x", "-T", "exit 1", "STAYS\\n", "x=old"},
+		{"another file is there by then", "x", "-T", `printf mine > new; "$MV" new x`, "STAYS\\n", "x=mine"},
+		{"another file is there by then, the same inode number", "x", "-T, same", `rm x; printf mine > x`, "STAYS\\n", "x=mine"},
+		{"a database is there by then", "x", "-T", `printf 'SQLite format 3' > new; "$MV" new x; printf log > x-wal`, "STAYS\\n", "x=SQLite format 3 x-wal=log"},
+		{"a link is there by then", "x", "same", `rm x; ln -s to x`, "STAYS\\n", "x->to"},
+		{"a link to a file is there by then", "x", "same", `rm x; printf mine > to; ln -s to x`, "STAYS\\n", "to=mine x->to"},
+		{"a folder is there by then", "x", "same", `rm x; mkdir x; printf mine > x/kid`, "STAYS\\n", "x/ x/kid=mine"},
+		{"a folder was there all the time", "x/", "-T", "printf called > called", "STAYS\\n", "x/"},
+		{"another file is there by then, and one more after the mv", "x", "-T", `printf mine > new; "$MV" new x; "$MV" "$@"; printf more > x; exit`, "STAYS, and there is another ", "x=more x (conflict)=mine"},
+		{"another file is there by then, and a folder has the name, busybox", "x", "", `printf mine > new; "$MV" new x; mkdir "$to"`, "STAYS, and there is another ", "x=mine x (conflict)/"},
+		{"it is gone by then", "x", "-T", "rm x", "STAYS\\n", ""},
+		{"a folder has the name by then", "x", "-T", `mkdir "$to"`, "STAYS, and there is another ", "x=old x (conflict)/"},
+		{"the same, and the guest ends there", "x", "-T", `mkdir "$to"; "$MV" "$@"; kill -9 $PPID; exit`, "exit -1", "x=old x (conflict)/"},
+		{"a folder has the name by then, busybox", "x", "", `mkdir "$to"`, "STAYS, and there is another ", "x=old x (conflict)/"},
+		{"a file has the name by then", "x", "-T", `printf mine > "$to"`, "STAYS, and there is another ", "x=old x (conflict)=mine"},
+		{"the -wal of a database", "x-wal", "-T", "", "", "x=db x-wal=old"},
+		{"a long name", long, "-T", "", "", strings.Repeat("\u00e9", 112) + " (conflict).md=old"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, bin := t.TempDir(), t.TempDir()
-			script := "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'mv " + tc.help + "'; exit 0; fi\nfor to; do :; done\nif [ ! -e " + bin + "/came ]; then touch " + bin + "/came; cd " + root + " || exit 1\n" + tc.at + "\nfi\nexec \"$MV\" \"$@\"\n"
-			if err := errors.Join(os.WriteFile(filepath.Join(bin, "mv"), []byte(script), 0o755), os.WriteFile(filepath.Join(root, tc.file), []byte("old"), 0o644)); err != nil {
+			script := "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'mv " + tc.has + "'; exit 0; fi\nfor to; do :; done\nif [ ! -e " + bin + "/came ]; then touch " + bin + "/came; cd " + root + " || exit 1\n" + tc.at + "\nfi\nexec \"$MV\" \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "mv"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			format := "f=$2; "
+			if !strings.Contains(tc.has, "-T") {
+				format += "f=${f% %w}; "
+			}
+			if strings.Contains(tc.has, "same") {
+				format += "f=7${f#%i}; "
+			}
+			if err := os.WriteFile(filepath.Join(bin, "stat"), []byte("#!/bin/sh\n"+format+"shift 2; exec "+stat+" -c \"$f\" \"$@\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			file, isDir := strings.CutSuffix(tc.file, "/")
+			if isDir {
+				err = os.Mkdir(filepath.Join(root, file), 0o755)
+			} else {
+				err = os.WriteFile(filepath.Join(root, file), []byte("old"), 0o644)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if db, ok := strings.CutSuffix(tc.file, "-wal"); ok {
@@ -412,12 +483,51 @@ func TestVolSetAside(t *testing.T) {
 			var logged strings.Builder
 			log.SetOutput(&logged)
 			defer log.SetOutput(os.Stderr)
-			aside, err := volGuestFS{sandboxID: sbx, root: root}.setAside(t.Context(), tc.file, swapStamp(t, filepath.Join(root, tc.file)).Ino)
-			if err != nil || aside != tc.aside || (logged.Len() > 0) != tc.logged {
+			ino := swapStamp(t, filepath.Join(root, file)).Ino
+			if strings.Contains(tc.has, "same") {
+				ino = 7
+			}
+			aside, err := volGuestFS{sandboxID: sbx, root: root}.setAside(t.Context(), file, ino)
+			if err != nil || aside != (tc.logged == "" && !strings.HasSuffix(tc.file, "-wal")) || !strings.Contains(logged.String(), tc.logged) || tc.logged == "" && logged.Len() > 0 {
 				t.Errorf("aside: %v, %v; logged %q", aside, err, logged.String())
 			}
 			if got := turnTree(root); got != tc.want {
 				t.Errorf("there is %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the script's own answer, for the file and a name it was given, says that
+// the file is gone from its path.
+func TestVolSetAsideAnswer(t *testing.T) {
+	const sbx = "sbx_says"
+	for _, tc := range []struct {
+		name, says string // %s: the first name
+		exit       int
+		aside      bool
+	}{
+		{"as asked", "ASIDE 7 %s\n", 0, true},
+		{"and then it fails", "ASIDE 7 %s\n", 1, false},
+		{"another file", "ASIDE 8 %s\n", 0, false},
+		{"another name", "ASIDE 7 %s 3\n", 0, false},
+		{"cut off", "ASIDE 7 %.9s", 0, false},
+		{"no name", "ASIDE 7 \n", 0, false},
+		{"and more", "ASIDE 7 %s\nSTAYS\n", 0, false},
+		{"nothing", "", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+				var cmd []string
+				_ = json.Unmarshal(req["cmd"], &cmd)
+				says := tc.says
+				if strings.Contains(says, "%") {
+					says = fmt.Sprintf(says, cmd[6])
+				}
+				_ = writeJSON(c, volGuestFileResp{OK: tc.exit == 0, ExitCode: tc.exit, Stdout: says})
+			})
+			if aside, err := (volGuestFS{sandboxID: sbx, root: "/data"}).setAside(t.Context(), "x", 7); err != nil || aside != tc.aside {
+				t.Errorf("aside: %v, %v", aside, err)
 			}
 		})
 	}
