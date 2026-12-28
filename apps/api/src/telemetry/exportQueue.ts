@@ -23,8 +23,8 @@ import { type Body, headed, readHead, writeWhole } from './spool';
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 
 /** Why lines are gone: no memory, no room, a day old, a disk that does not write, a file that is not as it was written, a
- *  receiver that will not have them, a target that was switched off. */
-export type Gone = 'memory' | 'full' | 'old' | 'disk' | 'damaged' | 'refused' | 'off';
+ *  receiver that will not have them, a target that was switched off, or that no list has for a day. */
+export type Gone = 'memory' | 'full' | 'old' | 'disk' | 'damaged' | 'refused' | 'off' | 'missing';
 /** A body as it is sent: gzipped, and the sizes of its chunks. */
 export type Part = { gz: Uint8Array<ArrayBuffer>; sizes: Head['sizes'] };
 /** `at`: when its first line came, in ms. `bytes` before gzip. `sizes`: of each chunk, so that a body can be split without reading it. */
