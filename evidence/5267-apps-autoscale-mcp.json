@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-autoscale-mcp",
+  "pr": 5267,
+  "commit": "abb173392808c3e44f075f6c01b29f4f222e8330",
+  "claim": "Over MCP an agent gives an app a range of VMs, sees it and ends it: 3 of 3 steps on the hosted endpoint, where the tool before this drops the field.",
+  "metrics": [
+    {
+      "name": "steps of an app's VMs over MCP: made with a range, a number refused while it is on, a number that ends it",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps_mcp_autoscale_steps of apps.mcp_autoscale on a control plane of this commit on a build machine, with Postgres and no VM host, #5262, #5264 and #5265; before: the same check with the packages/mcp/src and packages/sdk-ts/src of #5262, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_autoscale",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_autoscale",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the packages/mcp of #5262: app_get shows 1 VM and no range after app_deploy was given one"
+    },
+    {
+      "id": "packages/mcp/test/appAutoscale.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appAutoscale.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the packages/mcp of #5262: 0 pass, 3 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "abb173392808c3e44f075f6c01b29f4f222e8330",
+      "result": "pass",
+      "detail": "apps.mcp_autoscale passed once, in 45.4 s, of which most is switching Apps on and off. The app has no source, so no VM runs.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_autoscale"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "more and fewer VMs under real load, set up through this client",
+      "why": "the client only sends the range; the scaling itself was run on real VMs through the API, see evidence/5264-apps-autoscale.json of #5264"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the number or range they have."
+}
