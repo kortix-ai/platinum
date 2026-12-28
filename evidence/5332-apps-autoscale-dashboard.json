@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-autoscale-dashboard",
+  "pr": 5332,
+  "commit": "d9e3935183cb367aed7dfc0292dc6ef7b40d6a30",
+  "claim": "Settings have a switch Automatic beside the number of VMs. On, the owner sets from how many to how many VMs, and the CPU to stay under. Off, they set the number, as before.",
+  "metrics": [
+    {
+      "name": "of the three fields of an app's range, those that the dashboard can set",
+      "unit": "fields",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx: min, max and cpu in what a save sends. Before: the pages of #5261, 1dfd885e3"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 1dfd885e3: the dashboard lacks 'Automatic number of VMs'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 1dfd885e3: 46 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "d9e3935183cb367aed7dfc0292dc6ef7b40d6a30",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 84.0 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page against a real API",
+      "why": "the API that takes a range is #5264, a draft. The unit test covers what a save sends, by that PR's rules"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Settings have the number of VMs only. An app with a range keeps it, and the API answers 409 to a number sent for it."
+}
