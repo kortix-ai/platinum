@@ -2,17 +2,17 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-new-app-access",
   "pr": 5240,
-  "commit": "6d8a0feb48cb35438aad39990bb2c7dbb62c8ed2",
-  "claim": "The form for a new app says who can open it: with a password or a token chosen, the one request that creates the app has it, where main's form has no such choice.",
+  "commit": "8aeb6a8d5dfe9ec42421e4f30f8e478abc6a7062",
+  "claim": "The form for a new app sets its access: with a password or a token chosen, the one request that creates the app has it, where main's form has no such choice.",
   "metrics": [
     {
-      "name": "ways to say who can open an app that the form for a new app sends with its create",
+      "name": "kinds of access that the form for a new app can create an app with",
       "unit": "choices",
-      "before": 0,
+      "before": 1,
       "after": 3,
       "n": 3,
       "where": "local",
-      "source": "the new test in apps/web/test/apps-pages.test.tsx: a password, a token, and public, for which nothing is sent as it is what an app is without. Before: main 1552f18f5, whose form has no such buttons"
+      "source": "the new test in apps/web/test/apps-pages.test.tsx: a password, a token, and public, for which nothing is sent as it is what an app is without. Before: main 1552f18f5, whose form has no choice, so every app it makes is public"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with apps/web of main: the dashboard lacks ['label:\"Who can open it\"']"
+      "without_change": "with apps/web of main: the dashboard lacks both the section's name in an app's settings and the section in the form for a new app"
     },
     {
       "id": "apps/web/test/apps-pages.test.tsx",
@@ -30,15 +30,15 @@
       "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with main's form: 44 pass, 1 fail. There is no Password button"
+      "without_change": "with main's pages: 42 pass, 3 fail. The form for a new app has no Password button, and the settings of a static site have no section called Access"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "6d8a0feb48cb35438aad39990bb2c7dbb62c8ed2",
+      "commit": "8aeb6a8d5dfe9ec42421e4f30f8e478abc6a7062",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit, in 40.8 s.",
+      "detail": "web.apps_pages passed on a production build of this commit, in 42.6 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
     }
   ],
