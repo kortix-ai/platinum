@@ -2003,6 +2003,13 @@
       "when": 1798432685000,
       "tag": "0301_app_watch_paths",
       "breakpoints": true
+    },
+    {
+      "idx": 303,
+      "version": "7",
+      "when": 1798433719000,
+      "tag": "0303_app_deploy_hook",
+      "breakpoints": true
     }
   ]
 }

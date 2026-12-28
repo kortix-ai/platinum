@@ -35,7 +35,7 @@ export type AppSource =
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
 export type AppEnvValue = { value: string } | { secret: { n: string; c: string } };
 
-export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback';
+export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback' | 'hook';
 export type DeployStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type DeployStep = {
   name: DeployStepName;
@@ -145,6 +145,12 @@ export type PullRequestComment = { id?: number; hash: string; at: string; gone?:
 /** The last push that was not deployed, as none of its files is in the app's watch paths (apps/watchPaths.ts). `release`: the commit of the release it came after. */
 export type SkippedPush = { sha: string; message: string | null; author: string | null; files: number; at: string; release: string };
 
+/**
+ * An app's deploy hook (api/appDeployHook.ts): what its key hashes to, never the key. `volumes`: the mounts the app had,
+ * of one made with a key that may not mount every volume. It ends when they change.
+ */
+export type AppDeployHook = { hash: string; created_at: string; volumes?: AppVolumesMap };
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -199,6 +205,7 @@ export const apps = pgTable('apps', {
   // The folders and files of the repository that a push has to touch to be deployed. Null = every push is.
   watchPaths: jsonb('watch_paths').$type<string[] | null>(),
   skippedPush: jsonb('skipped_push').$type<SkippedPush | null>(),
+  deployHook: jsonb('deploy_hook').$type<AppDeployHook | null>(),
   // Scale to zero: idle this many minutes, the VM stops with its memory and the
   // next request wakes it. Null = always on. Changing it rebuilds nothing.
   sleepAfterMinutes: integer('sleep_after_minutes'),

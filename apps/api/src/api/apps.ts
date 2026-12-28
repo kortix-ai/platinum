@@ -68,6 +68,7 @@ import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
+import { hookView, makeHook, removeHook } from './appDeployHook';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
@@ -246,7 +247,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, portTaken: _portTaken, watchPaths, skippedPush: _skipped,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, portTaken: _portTaken, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -269,6 +270,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     auto_deploy_paused_by: autoDeployHold,
     // What a push has to touch to be deployed; none = every push is.
     watch_paths: watchPaths ?? [],
+    // Its address is shown once, when it is made: here only whether there is one.
+    deploy_hook: hookView(deployHook),
     stopped_at: stoppedAt,
     // Idle minutes before the VM sleeps until the next request; null = always on.
     sleep_after_minutes: sleepAfterMinutes ?? null,
@@ -637,7 +640,7 @@ export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect |
 }
 
 /** The database refuses a text with a NUL in it, so no row has such an id. */
-const noRowId = (id: string): boolean => id.includes('\0');
+export const noRowId = (id: string): boolean => id.includes('\0');
 
 /** The answer to what needs the app's VM, when it has none. */
 const noVm = async (app: AppRow) => ({ error: (await liveRelease(app))?.siteId ? 'a static site has no VM: nothing runs in it, and nothing is logged' : 'the app has no live release yet', code: 'not_running' });
@@ -693,7 +696,7 @@ const GIT_PORT = 3000;
 const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
 const STATIC_PRESIGN_S = 900;
 const FOREIGN_UPLOAD = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
-const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
+export const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
@@ -1227,6 +1230,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(auth, 'app.deploy', app.id, c);
     return queued(c, d);
   }))
+
+  // A secret address that deploys the app with one POST: made or replaced, and removed. The address itself is runHook's.
+  .post('/:id/deploy-hook', (c) => makeHook(c))
+  .delete('/:id/deploy-hook', (c) => removeHook(c))
 
   .get('/:id/deployments', async (c) => {
     const g = gate(c); if (g) return g;
