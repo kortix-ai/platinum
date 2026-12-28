@@ -156,6 +156,28 @@ dbTest('two control planes that look at once make one step', async () => {
   await remove(a.id);
 });
 
+dbTest('a look that writes after another has made a step does not undo what that one wrote', async () => {
+  const a = await live();
+  const { autoscale } = await import('./autoscale'), { liveRelease, asItIs } = await import('./deploys');
+  const app = (await asItIs(a.id))!, d = (await liveRelease(app))!;
+  const newer = { last: { at: new Date().toISOString(), from: 1, to: 2, reason: 'another look' }, adding: new Date().toISOString() };
+  // One look that has only to clear why nothing was added, one that would make a step itself.
+  for (const pct of [50, 95]) {
+    await cpu(a.id, pct);
+    await pg`UPDATE app_runtime SET autoscale = '{"waits":"no credits"}' WHERE app_id = ${a.id}`;
+    let slow: Promise<void> | undefined;
+    // The other has written, and commits once this one has read and is at its own write.
+    await pg.begin(async (tx) => {
+      await tx`UPDATE app_runtime SET autoscale = ${tx.json(newer)} WHERE app_id = ${a.id}`;
+      slow = autoscale(app, d);
+      await Bun.sleep(1000);
+    });
+    await slow;
+    expect([pct, await note(a.id), await wants(a.id)]).toEqual([pct, newer, 1]);
+  }
+  await remove(a.id);
+});
+
 dbTest('visitors whom access control turns away never reach a VM, however many: there is nothing to scale for', async () => {
   const a = await live({ access_mode: 'password', access_secret: 'correct horse battery' });
   rig.seen.length = 0;

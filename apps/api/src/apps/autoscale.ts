@@ -17,7 +17,7 @@
 // A number outside the range is brought into it whatever the CPU: whoever wrote it may not have known of the range.
 //
 // It moves apps.replicas and nothing else. The deploy worker makes and drains the VMs, as for a number set by hand.
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { act, makeDue, pendingRelease, type Tx } from './deploys';
@@ -108,7 +108,9 @@ async function cpuOf(vms: VmRow[], now: number): Promise<{ cpu: number | null; s
   }), now);
 }
 
-const noted = (appId: string, autoscale: AppAutoscaleNote, ex: Tx | typeof db = db) => ex.update(appRuntime).set({ autoscale }).where(eq(appRuntime.appId, appId));
+/** Write what became of the range over what was `read` of it. False: another look has written since, and knows more. */
+const noted = async (appId: string, read: AppAutoscaleNote | null, autoscale: AppAutoscaleNote, ex: Tx | typeof db = db): Promise<boolean> => (await ex.update(appRuntime).set({ autoscale })
+  .where(and(eq(appRuntime.appId, appId), read ? sql`${appRuntime.autoscale} = ${JSON.stringify(read)}::jsonb` : isNull(appRuntime.autoscale))).returning({ id: appRuntime.appId })).length > 0;
 
 /** Its owner took the range away: what became of it says nothing about the next one. */
 export const forget = (tx: Tx, appId: string) => tx.update(appRuntime).set({ autoscale: null }).where(eq(appRuntime.appId, appId));
@@ -138,7 +140,7 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   if (!step) {
     // Those it added are here, or none is wanted any more.
     const says = known.silent ? `the CPU of ${vmsOf(known.silent)} was not reported for ${SCALE.silentMs / 60_000} minutes; until it is, none is taken away` : undefined;
-    if (adding ? vms.length >= n : waits !== says) await noted(app.id, says ? { ...kept, waits: says } : kept);
+    if (adding ? vms.length >= n : waits !== says) await noted(app.id, rt.note, says ? { ...kept, waits: says } : kept);
     return;
   }
   let to = step.to;
@@ -147,7 +149,7 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
     // Room for one of several is better than for none.
     if (no && (no.status !== 429 || to === n + 1 || await moreVmsRefusal(1, app))) {
       const why = String(no.body.error);
-      if (why !== waits) await noted(app.id, { ...note, waits: why });
+      if (why !== waits) await noted(app.id, rt.note, { ...note, waits: why });
       return;
     }
     if (no) to = n + 1;
@@ -157,8 +159,9 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
     const a = x.app, r = a.autoscale;
     // Changed by its owner, or by a deploy, since it was read.
     if (a.replicas !== n || a.stoppedAt || a.currentDeploymentId !== d.id || !r || r.min !== rule.min || r.max !== rule.max || r.cpu !== rule.cpu || await busy(x.tx)) return false;
+    const made = { ...kept, last: { at, from: n, to, reason: step.reason }, ...(to > n ? { adding: at } : {}), ...(step.late ? { gave_up: at } : {}) };
+    if (!await noted(app.id, rt.note, made, x.tx)) return false;
     await x.save({ replicas: to });
-    await noted(app.id, { ...kept, last: { at, from: n, to, reason: step.reason }, ...(to > n ? { adding: at } : {}), ...(step.late ? { gave_up: at } : {}) }, x.tx);
     return true;
   });
   if (moved) await makeDue(d.id);
