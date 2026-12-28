@@ -28,7 +28,7 @@ import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -245,7 +245,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd: _start, alerts: _alerts,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -262,6 +262,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     has_access_secret: !!accessSecretEnc,
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
+    start_cmd: startCmd ?? null,
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
@@ -648,21 +649,32 @@ const ExecBody = z.object({
 const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
 const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
 
+/** Every release keeps its own copy of the app's commands, hence a cap on the whole of each. */
+const CMD_MAX_BYTES = 16 * 1024;
+const fitsCmd = (cmd: string[]) => Buffer.byteLength(cmd.join('')) <= CMD_MAX_BYTES;
+const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a script in the image`;
 /**
  * A command run once per release before it serves, as an argv: no shell unless
  * it names one (["sh", "-c", "npm run migrate"]). NUL cannot be stored in jsonb.
- * Every release keeps its own copy, hence a cap on the whole of it.
  */
-const RELEASE_CMD_MAX_BYTES = 16 * 1024;
 const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
-  .refine((cmd) => Buffer.byteLength(cmd.join('')) <= RELEASE_CMD_MAX_BYTES, `at most ${RELEASE_CMD_MAX_BYTES} bytes in all; put a longer one in a script in the image`);
-/** A deploy runs the command the app has. One given here was ignored, and the old one ran. */
-const NotOnDeployZ = z.never({ message: 'a deploy runs the release command the app has; change that with PATCH /v1/apps/:id' }).optional();
+  .refine(fitsCmd, LONG_CMD);
 /**
- * A release can be started with a command of its own (apps/startCmd.ts), but not every control plane does it yet, and
- * one that does not would start the image's own and say nothing. Null asks for that one, so it is taken.
+ * What starts the app in place of the image's own command, as an argv: in the image's folder, as its user. The image's
+ * /bin/sh starts it and interprets nothing in it (apps/startCmd.ts); to have it read by a shell, name one. An argument
+ * may be empty; the program may not, and one that starts with "-" would be an option to that shell.
  */
-const NoStartCmdYetZ = z.null({ message: 'not available yet; the app starts with the command its image names' }).optional();
+const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
+  .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"')
+  .refine(fitsCmd, LONG_CMD);
+/** A deploy runs the commands the app has. One given here was ignored, and the old one ran. */
+const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
+
+/**
+ * A release can answer on a port beside its main one, but not every control plane sends a visitor there yet, and one
+ * that does not would answer that there is no such app. Null asks for none, so it is taken.
+ */
+const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -678,7 +690,9 @@ const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit')
-    .refine((slug) => !isPreviewSlug(slug), 'a name that ends like -pr-12-1a2b3c4d is kept for the preview of a pull request; pick another'),
+    .refine((slug) => !isPreviewSlug(slug), 'a name that ends like -pr-12-1a2b3c4d is kept for the preview of a pull request; pick another')
+    // <slug>--<name> is where an app answers on another port than its main one. Apps from before keep such a slug.
+    .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
   // Required unless the source is static.
@@ -686,7 +700,8 @@ const CreateBody = z.object({
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
-  start_cmd: NoStartCmdYetZ,
+  start_cmd: StartCmdZ.nullable().optional(),
+  ports: NoPortsYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -717,7 +732,8 @@ const PatchBody = z.object({
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
-  start_cmd: NoStartCmdYetZ,
+  start_cmd: StartCmdZ.nullable().optional(),
+  ports: NoPortsYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -901,7 +917,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
         port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
-        releaseCmd: body.release_cmd ?? null,
+        releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
@@ -1110,6 +1126,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
+        ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
         ...size,
         ...(volumes !== undefined ? { volumes } : {}),
         ...(previews !== undefined ? { previews } : {}),
@@ -1169,7 +1186,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ, start_cmd: NoStartCmdYetZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({
+      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ,
+    }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
@@ -1260,7 +1279,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
       return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
@@ -1684,7 +1703,7 @@ async function startApp(c: any): Promise<Response> {
     if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);
-    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
+    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : stoppedAt && await startsEarly(d, x.app, x.tx) ? await restoreLive(x, d, auth) : null };
   });
   if (t instanceof Response) return t;
   const { app, d, vms, auth, out: { stoppedAt, next } } = t;
@@ -1727,22 +1746,27 @@ async function startApp(c: any): Promise<Response> {
  * disk. A start from the memory a stop keeps brings a crashed or wedged process
  * back exactly as it was. It runs the live release again, not edits saved since.
  * Of several VMs, one goes down at a time (apps/monitor.ts step).
+ * An image from before an app could wait for its volumes is not booted again: the release is built again, beside what serves.
  */
 async function restartApp(c: any): Promise<Response> {
   const t = await appOp(c, 'restart', async (x, d, auth) => {
-    if (x.app.stoppedAt) return;
+    if (x.app.stoppedAt) return null;
+    if (await startsEarly(d, x.app, x.tx)) return restoreLive(x, d, auth);
     await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx);
     await comingUp(x, true);
+    return null;
   });
   if (t instanceof Response) return t;
   const { app, d } = t;
+  const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(n) }, 202);
+  if (t.out) return deploying(t.out);
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
   // A static site has no process: it is serving, which is what a restart is asked for.
   if (d.siteId) return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id), sandbox: null });
   if (!t.vms[0]?.perVm && (!t.vms.length || (await platform.vmState(t.vms[0]!.sandboxId)).state === 'gone')) {
     const next = await rebuild(app.id, d, t.auth);
     if (!next) throw movedOn();
-    return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
+    return deploying(next);
   }
   if (await wanted(app.id, d) !== 'up') throw movedOn();
   const r = await carryOut(app.id);

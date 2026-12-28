@@ -281,7 +281,7 @@ test('no traces: that and no more while the app cannot send any; how to begin on
 });
 
 test('the daily limit, one in so many and fewer days than asked for are each said in words of their own', async () => {
-  const at = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000) }), notes = (list: any) => [...list.querySelectorAll('.tr-note')].map((n: any) => n.textContent.replace(/\b\d\d:\d\d(:\d\d)?/g, '00:00'));
+  const at = (from: number, to: number) => ({ since: iso(NOW - from * 60_000), until: iso(NOW - to * 60_000) }), notes = (list: any) => [...list.querySelectorAll('.tr-note')].map((n: any) => n.textContent.replace(/\b(\w+ \d+ )?\d\d:\d\d(:\d\d)?/g, '00:00')); // a day too, around midnight
   const said = async (more: any, says: string[]) => open(() => page([req(1)], more), async ({ list }) => assert.deepEqual(notes(list()), says));
   await said({ capped: [at(1, -60)] }, ['The daily limit was used up since 00:00. Requests of that time can be missing.']);
   await said({ capped: [at(50, 40), at(30, 20)] }, ['The daily limit was used up from 00:00 to 00:00, from 00:00 to 00:00. Requests of that time can be missing.']);

@@ -711,7 +711,7 @@ describe('a VM whose host cannot be reached', () => {
         expect(rig.seen.at(-1)!.body).toBe(body);
       }
       expect(rig.seen.length - n).toBe(12);
-      expect(isShunned(lost!)).toBe(true);
+      expect(isShunned(lost!, 8080)).toBe(true);
     } finally { await back(); }
     await remove(a.id);
   });
@@ -832,7 +832,7 @@ describe('a VM whose host cannot be reached', () => {
         expect((await answer).status).toBe(499);
         await Bun.sleep(100);
         expect([openTo(lost!), openTo(there!), sandboxProxyMeteringDiagnostics().activeTcpForwards, cancelled]).toEqual([0, 0, was, true]);
-        expect([dials, isShunned(there!)]).toEqual([[SILENT, HERE], false]);
+        expect([dials, isShunned(there!, 8080)]).toEqual([[SILENT, HERE], false]);
       });
     } finally { rig.answers.clear(); await back(); }
     await remove(a.id);
@@ -860,7 +860,7 @@ describe('a VM whose host cannot be reached', () => {
     const back = await moveTo(vm!, '127.0.0.77');
     try {
       expect((await rig.visit(a.slug)).status).toBe(502);
-      expect(isShunned(vm!)).toBe(false);
+      expect(isShunned(vm!, 8080)).toBe(false);
     } finally { await back(); }
     await remove(a.id);
   });
@@ -878,7 +878,7 @@ describe('a VM that its host says is gone, before anyone here knows', () => {
       const n = rig.seen.length, got: string[] = [];
       for (let i = 0; i < 12; i++) { const r = await rig.visit(a.slug); got.push(r.status === 200 ? r.body : String(r.status)); }
       expect([how, new Set(got)]).toEqual([how, new Set([`sandbox ${there}`])]);
-      expect([rig.seen.length - n, isShunned(gone!)]).toEqual([12, true]);
+      expect([rig.seen.length - n, isShunned(gone!, 8080)]).toEqual([12, true]);
       __forgetShunnedForTests();
       // A GET may bring a body too.
       const once: RequestInit[] = [{ method: 'POST', body: 'once' }, { headers: { 'content-length': '4' } }, { headers: { 'transfer-encoding': 'chunked' } }];

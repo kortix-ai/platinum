@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
-  accessProblem, releaseCmd, releaseLine, releaseProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
+  accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
@@ -157,23 +157,25 @@ describe('custom domains', () => {
   });
 });
 
-describe('release command', () => {
+describe('start and release command', () => {
   test('plain words are sent as they are, anything a shell must read goes through sh, and both read back as typed', () => {
     for (const [line, cmd] of [['npm run migrate', ['npm', 'run', 'migrate']], ['./bin/release --to=v2', ['./bin/release', '--to=v2']], ['a && b', ['sh', '-c', 'a && b']], ['echo $HOME', ['sh', '-c', 'echo $HOME']],
       ['ENV=prod migrate', ['sh', '-c', 'ENV=prod migrate']], ['a\nb', ['sh', '-c', 'a\nb']], ["echo 'a  b'", ['sh', '-c', "echo 'a  b'"]]] as const) {
-      assert.deepEqual(releaseCmd(` ${line}\n`), cmd); assert.equal(releaseLine([...cmd]), line);
+      assert.deepEqual(cmdWords(` ${line}\n`), cmd); assert.equal(cmdLine([...cmd]), line);
     }
-    assert.equal(releaseCmd('  '), null); assert.equal(releaseLine(null), '');
-    assert.equal(releaseLine(['bash', '-c', "it's $1", '']), `bash -c 'it'\\''s $1' ''`);
-    assert.match(releaseProblem('x'.repeat(4097))!, /4,096/); assert.equal(releaseProblem('npm run migrate'), null);
+    assert.equal(cmdWords('  '), null); assert.equal(cmdLine(null), '');
+    assert.equal(cmdLine(['bash', '-c', "it's $1", '']), `bash -c 'it'\\''s $1' ''`);
+    assert.match(cmdProblem('start', 'x'.repeat(4097))!, /start command under 4,096/); assert.equal(cmdProblem('start', 'node server.js'), null);
   });
   test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
-    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'] };
-    const patch = (a: App, release: string) => settingsPatch(a, { ...draftOf(a), release });
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'], start_cmd: ['node', 'a b'] };
     assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
-    assert.deepEqual(patch(app, 'npm run migrate'), { body: { release_cmd: ['npm', 'run', 'migrate'] }, deploys: true });
-    assert.deepEqual(patch(app, '').body, { release_cmd: null });
-    assert.deepEqual(patch({ ...app, release_cmd: undefined }, 'x').body, {}, 'an API that does not know it');
+    for (const [field, of] of [['release_cmd', 'release'], ['start_cmd', 'start']] as const) {
+      const patch = (a: App, line: string) => settingsPatch(a, { ...draftOf(a), [of]: line });
+      assert.deepEqual(patch(app, 'npm run it'), { body: { [field]: ['npm', 'run', 'it'] }, deploys: true });
+      assert.deepEqual(patch(app, '').body, { [field]: null });
+      assert.deepEqual(patch({ ...app, [field]: undefined }, 'x').body, {}, 'an API that does not know it');
+    }
   });
   test('its step is there when it ran or the app has one, and not otherwise', () => {
     const of = (release: Step['status'], status = 'live') => d({ status, steps: [{ name: 'build', status: 'done' }, { name: 'release', status: release }] });

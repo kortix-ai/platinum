@@ -44,6 +44,7 @@ const PULLS = [
   pull(9, { waits: FULL }), pull(10, { waits: FULL }), pull(11, { title: null, sha: null, held: true }),
 ];
 let previews: Record<string, unknown> = {};
+let notYet = false; // the API knows the start command and does not take it
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -54,6 +55,7 @@ beforeAll(() => {
     const body = req.method === 'GET' ? null : await req.json().catch(() => null);
     calls.push({ method: req.method, path: u.pathname + u.search, body });
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
+    if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
     if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
@@ -93,17 +95,18 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
+    if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null }) });
-    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd)) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null }) });
+    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd)) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; traced = {}; previews = {}; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; traced = {}; previews = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -526,6 +529,32 @@ describe('pt app', () => {
     expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   }, 30_000);
 
+  test('set --start-cmd is run by a shell, as one string, and deploys again; --clear-start-cmd goes back to the image\'s', async () => {
+    const start_cmd = ['sh', '-c', 'node worker.js --name "a b"'];
+    const r = await pt('set', 'app_1', '--start-cmd', start_cmd[2]!);
+    expect([last('PATCH').body, r.code, r.err.includes('saved, deploying as release 4')]).toEqual([{ start_cmd }, 0, true]);
+    expect((await pt('set', 'app_1', '--clear-start-cmd', '--port', '90')).code).toBe(0);
+    expect(last('PATCH').body).toEqual({ start_cmd: null, port: 90 });
+    calls = [];
+    for (const [flags, says] of [
+      [['--start-cmd', 'x', '--clear-start-cmd'], 'give one'], [['--start-cmd', ''], '--start-cmd needs a value'], [['--start-cmd', '  \n'], '--start-cmd needs a value'],
+      [['--start-cmd', 'x'.repeat(4097)], '--start-cmd is 4097 characters; the most is 4096'], [['--clear-start-cmd=false'], 'nothing to change'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    // One that would ignore it is sent nothing: the rest of the edit would deploy. One that refuses it says so itself.
+    old = true;
+    for (const flags of [['--start-cmd', 'x', '--port', '90'], ['--clear-start-cmd']]) {
+      const no = await pt('set', 'app_1', ...flags);
+      expect([no.code, no.err.includes('does not support start commands, so nothing was changed')]).toEqual([1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+    old = false; notYet = true;
+    const no = await pt('set', 'app_1', '--start-cmd', 'x');
+    expect([no.code, no.err.includes('start_cmd: not available yet')]).toEqual([1, true]);
+  }, 30_000);
+
   test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
     const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };
     await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--volume', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
@@ -667,6 +696,36 @@ describe('pt app deploy <folder>', () => {
       }
     }
   }, 60_000);
+
+  test('a first deploy with --start-cmd sends its source only once the answer shows the command; any other API is left with no app', async () => {
+    const dir = folder('sc-first', APP), start_cmd = ['sh', '-c', 'node worker.js'], source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
+    const made = { method: 'POST', path: '/v1/apps', body: { slug: 'sc-first', port: 8080, start_cmd } };
+    for (const [api, wrote, says] of [
+      ['new', [made, { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source } }], 'created sc-first'],
+      ['old', [made, { method: 'DELETE', path: '/v1/apps/app_1', body: null }], 'does not support start commands, so nothing was deployed'],
+      ['not yet', [made], 'start_cmd: not available yet'],
+    ] as const) {
+      old = api === 'old'; notYet = api === 'not yet'; calls = []; uploaded = null;
+      const r = await pt('deploy', dir, '--start-cmd', 'node worker.js');
+      expect([api, r.code, calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')]).toEqual([api, api === 'new' ? 0 : 1, wrote as any]);
+      expect([api, r.err.includes(says), uploaded === null]).toEqual([api, true, api !== 'new']);
+    }
+  }, 30_000);
+
+  test('--start-cmd changes the one an app has, in the release that brings the folder; an API that would ignore it gets nothing', async () => {
+    const dir = folder('sc-again', APP), source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, start_cmd = ['sh', '-c', 'node worker.js'];
+    for (const [has, wrote] of [
+      [{ start_cmd: null }, [{ method: 'PATCH', path: '/v1/apps/app_9', body: { start_cmd, source } }]],
+      [{ start_cmd }, [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source } }]],
+      [{}, []],
+    ] as const) {
+      mine = [{ id: 'app_9', slug: 'sc-again', source: { kind: 'source' }, ...has }]; calls = [];
+      const r = await pt('deploy', dir, '--start-cmd', 'node worker.js');
+      expect([has, r.code, r.err.includes('does not support start commands')]).toEqual([has, wrote.length ? 0 : 1, !wrote.length]);
+      expect(calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')).toEqual(wrote as any);
+      expect(calls.some((c) => c.path === '/upload')).toBe(wrote.length > 0);
+    }
+  }, 30_000);
 
   test('--release-cmd changes the one an app has, in the release that brings the folder; an API that would ignore it gets nothing', async () => {
     const dir = folder('rc-again', APP), line = ['deploy', dir, '--release-cmd', 'npm run migrate'];
@@ -858,7 +917,7 @@ describe('pt app deploy <folder>', () => {
     calls = []; uploaded = null;
     expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
     expect(uploaded).toBeNull();
-    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x'], ['--start-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 

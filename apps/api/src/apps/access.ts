@@ -214,11 +214,15 @@ async function readBounded(req: Request, max: number): Promise<string | null> {
 /**
  * A login posted from another origin is refused: nobody signs a visitor in on
  * someone else's behalf. The whole origin counts, scheme and port included.
+ * A front door that sets `Referrer-Policy: no-referrer` on every answer makes
+ * a browser post the app's own form with `Origin: null`: then Sec-Fetch-Site
+ * decides, which the browser sets and no page can.
  */
 function crossSite(req: Request, url: URL): boolean {
-  if (req.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') return true;
+  const site = req.headers.get('sec-fetch-site')?.toLowerCase();
+  if (site === 'cross-site') return true;
   const origin = req.headers.get('origin');
-  if (origin === null) return false;
+  if (origin === null || (origin === 'null' && site === 'same-origin')) return false;
   try { return new URL(origin).origin !== new URL(`${isHttps(req, url) ? 'https' : 'http'}://${req.headers.get('host') ?? ''}`).origin; }
   catch { return true; }
 }

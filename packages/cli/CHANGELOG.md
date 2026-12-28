@@ -15,6 +15,9 @@
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
+  of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
+  told apart, and nothing is deployed there.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

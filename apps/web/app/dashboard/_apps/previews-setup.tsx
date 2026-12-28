@@ -55,7 +55,7 @@ export function PreviewsSetup({ app, d, blocked, form, domains }: { app: App; d:
             onChange={(e) => edit({ on: e.target.checked === is ? null : e.target.checked })} />
           <Facts of={[
             ['Repository', repo, <GithubMark key="i" size={15} />], ['Size', previewSize(d.estimate), <Cpu key="i" size={15} aria-hidden />], ['Up at once', `${d.limits.at_once} of this app`, <Stack key="i" size={15} aria-hidden />],
-            ['Sleep', fmtSleep(d.limits.sleep_after_minutes), <MoonStars key="i" size={15} aria-hidden />], ['Who can open one', OPENED_BY[mode], mode === 'public' ? <GlobeSimple key="i" size={15} aria-hidden /> : <Lock key="i" size={15} aria-hidden />],
+            ['Sleep', fmtSleep(d.limits.sleep_after_minutes), <MoonStars key="i" size={15} aria-hidden />], ['Access', OPENED_BY[mode], mode === 'public' ? <GlobeSimple key="i" size={15} aria-hidden /> : <Lock key="i" size={15} aria-hidden />],
             ['Left out', leftOut(app, domains), <Prohibit key="i" size={15} aria-hidden />],
           ]} />
         </section>

@@ -41,7 +41,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
+import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -56,6 +56,7 @@ import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
 import { drain, drainsOf, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
+import { GUEST_AWAIT_CAP, recordGuestCaps } from '../vol/mounts';
 
 export const TUNING = {
   leaseMs: 60_000,
@@ -332,7 +333,7 @@ async function step(c: Claim): Promise<Next> {
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
   const site = c.d.source.kind === 'static';
-  const ready = site ? null : await reusableTemplate(c.d);
+  const ready = site ? null : await reusableTemplate(c.d, app);
   // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
   if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
     return end(c, 'failed', { code: 'release_failed', message: new RestoreRefused().message });
@@ -370,10 +371,11 @@ const afterBuild = (d: DeploymentRow, app: AppRow) =>
 /**
  * A template this release can run without building: the one it restores, or,
  * when only the environment changed, the one an earlier release built from the
- * same things, unless its template takes only bigger VMs than this release's. A
- * manual deploy always builds: a pinned tag or a base image can have moved.
+ * same things, unless its template takes only bigger VMs than this release's, or
+ * would start the app before the volumes this one mounts. A manual deploy always
+ * builds: a pinned tag or a base image can have moved.
  */
-async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
+async function reusableTemplate(d: DeploymentRow, app: AppRow): Promise<string | null> {
   const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
   if (d.templateId) return usable(d.templateId);
   if (d.trigger !== 'env' || !d.buildKey) return null;
@@ -381,6 +383,7 @@ async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
   const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
     eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
     lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
+    hasVolumes(d, app) ? WAITS_FOR_VOLUMES : undefined,
   )).orderBy(desc(appDeployments.seq)).limit(5);
   for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
   return null;
@@ -418,7 +421,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const secrets = await buildSecrets(c.d, templateId);
   const close = closeBuild(c.d, templateId, b.logs, secrets);
   if (b.state === 'ready') {
-    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }) }, { also: close });
+    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }) },
+      { also: async (tx) => { await close(tx); if (c.d.restoreOf) await appendLog(tx, c.d.id, BUILT_AGAIN); } });
     return 0;
   }
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(maxMs / 60_000)} minutes` }, close);
@@ -433,6 +437,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }, close);
 }
 
+/** Why going back to a release took a build, as its log has it (deploys.ts queue). */
+const BUILT_AGAIN = '\n[platinum] This release was built again: the image it had is gone, or is from before an app could wait for its volumes.\n';
 /** What a running build's output was when this process last looked. In memory only: it is not redacted. */
 const lastLook = new Map<string, string>();
 
@@ -607,6 +613,12 @@ export function healthHint(seen: { kind: string; status?: number }, cfg: { port:
   return 'The app is up but answers with an error. Its own log is below the build log.';
 }
 
+/** The platform's last word in the app's own log, when it is why the app does not run (hosts/invm-agent volwait.go). */
+export function platformSaid(printed: string): string | null {
+  const last = printed.match(/^\[platinum\] .*$/gm)?.at(-1)?.slice('[platinum] '.length) ?? '';
+  return /^The (program|image) /.test(last) ? last.slice(0, 500) : null;
+}
+
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
 type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
 /** One VM after a look at it: what it came to, or why it will not serve. */
@@ -619,6 +631,15 @@ type Look = { v: VmRow } | { v: VmRow; failed: Failure };
  */
 const waitsForRoom = (d: DeploymentRow, app: AppRow): boolean =>
   d.status === 'live' || (!!d.restoreOf && !d.rollbackOf && d.restoreOf === app.currentDeploymentId);
+/**
+ * Whether this is the live release built again because its image starts the app too early (deploys.ts startsEarly), while
+ * the VM it has is still there. That one serves, or is started once this has ended (monitor.ts startLive).
+ */
+async function besideItsVm(d: DeploymentRow, app: AppRow): Promise<boolean> {
+  const live = await liveRelease(app);
+  return !!live && live.id !== d.id && live.templateId !== d.templateId && await startsEarly(live, app)
+    && !!app.currentSandboxId && (await on.vmState(app.currentSandboxId)).state !== 'gone';
+}
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path.
@@ -633,7 +654,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     if (!v.sandboxId) {
       // No capacity for this long, or a volume that never closed: say so, rather than wait without end.
       const refused = (why: string): Look => ({ v, failed: { code: 'boot_failed', message: why, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } });
-      const waits = waitsForRoom(c.d, app);
+      const waits = waitsForRoom(c.d, app) && !await besideItsVm(c.d, app);
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
@@ -668,7 +689,25 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (spent() < TUNING.healthMaxMs) return { v };
   const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
-  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
+  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, cfg)].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
+}
+
+const NOT_WAITING: Failure = {
+  code: 'boot_failed', message: 'this image would start the app before its volumes are mounted: the host that built it has not been updated yet',
+  hint: 'Nothing is wrong with the app. Deploy again later.',
+};
+/**
+ * Whether the image this release built may run the app: with volumes, only if it waits for them. Its first VM is asked,
+ * and what it says is kept for every later start of the image (deploys.ts startsEarly). An app without volumes is asked
+ * too, whatever comes of it: a volume added later then needs no new image.
+ */
+async function mayRun(c: Claim, app: AppRow, vm: string): Promise<boolean> {
+  const volumes = hasVolumes(c.d, app);
+  let caps: string[];
+  try { caps = await on.guestCaps(vm); }
+  catch (e) { if (volumes) throw e; return true; }
+  await recordGuestCaps(c.d.templateId!, caps);
+  return !volumes || caps.includes(GUEST_AWAIT_CAP);
 }
 
 /** Refused for now: asked again when it said, but not later than the time to start is over. That ends the release. */
@@ -711,6 +750,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
   if (c.d.status === 'booting') {
     if (done.some((l) => l.v.state === 'starting')) return TUNING.pollMs / 2;
+    if (stepOf(c.d, 'build')?.status === 'done' && !await mayRun(c, app, done[0]!.v.sandboxId!)) return end(c, 'failed', NOT_WAITING);
     await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
     return 0;
   }
