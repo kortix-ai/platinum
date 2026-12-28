@@ -69,6 +69,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   no_release: 'the app has no live release yet: deploy it first',
   not_running: "the app's VM is not running",
   app_stopped: 'the app is stopped: start it with app_lifecycle',
+  autoscale_on: 'the platform chooses how many VMs this app has: change autoscale, or send autoscale: null with replicas',
   already_live: 'that release is the one running',
   no_rollback_target: 'there is no earlier release that can be restored',
   not_cancellable: 'the release can no longer be cancelled',
@@ -469,19 +470,27 @@ const volumesSchema = firstIssue(z.record(
 const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"').nullable());
-/** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
-const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
-const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+const autoscaleSchema = z.object({ min: z.number().int().min(1).max(10), max: z.number().int().min(1).max(10), cpu: z.number().int().min(10).max(90).optional() }).strict()
+  .refine((r) => r.min <= r.max, 'min must not be more than max').nullable();
+/** Only an API that can set one shows it in an app. One from before either refuses it or drops it without a word. */
+const NOT_YET = {
+  start_cmd: "start_cmd is not available yet on this API: the app starts with its image's own command",
+  autoscale: 'autoscale is not available yet on this API: set replicas, a fixed number of VMs',
+} as const;
+type Newer = keyof typeof NOT_YET;
+const NEWER = Object.keys(NOT_YET) as Newer[];
+const refusedNewer = (e: unknown): Newer | undefined => (e instanceof PlatinumError && e.status === 400
+  ? NEWER.find((k) => String((e.body as { error?: unknown } | null)?.error).startsWith(`${k}: not available yet`)) : undefined);
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'autoscale',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'autoscale', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -540,6 +549,9 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
     `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'} replicas=${a.replicas ?? 1}${a.region ? ` region=${a.region}` : ''}`,
   ];
+  if (a.autoscale) lines.push(`autoscale: the platform keeps replicas from ${a.autoscale.min} to ${a.autoscale.max}, for a CPU load under ${a.autoscale.cpu} %`);
+  if (a.autoscale_last) lines.push(`replicas last changed: ${a.autoscale_last.from} to ${a.autoscale_last.to} at ${a.autoscale_last.at}: ${scrubLogText(a.autoscale_last.reason)}`);
+  if (a.autoscale_waits) lines.push(`autoscale is held up: ${scrubLogText(a.autoscale_waits)}`);
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
   lines.push(`volumes: ${namesLine(mountNames(a))}`);
@@ -584,7 +596,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command and its latest releases.",
+    description: "An app's settings: source, port, size, number of VMs, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -601,6 +613,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return cut ? [`[NOT all volumes are shown: the app has ${mounts.length} mounts. app_deploy replaces every mount, so do not send this list back]`, ...lines] : lines;
       }, {
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, replicas: a.replicas ?? 1,
+        autoscale: a.autoscale, autoscale_last: a.autoscale_last, autoscale_waits: a.autoscale_waits,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
         volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
@@ -821,7 +834,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
-      + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
+      + 'autoscale, sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
@@ -842,8 +855,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       cpu: z.number().int().min(1).max(16).optional(),
       ram_mb: z.number().int().min(384).max(32768).optional(),
       disk_gb: z.number().int().min(2).max(100).optional(),
-      replicas: z.number().int().min(1).max(10).optional().describe('How many VMs run the app, each of its whole size and billed as one. A new app has 1.'),
+      replicas: z.number().int().min(1).max(10).optional().describe('How many VMs run the app, each of its whole size and billed as one. A new app has 1. Refused alone while autoscale is on.'),
       region: z.string().min(1).max(64).optional().describe('New app only.'),
+      autoscale: autoscaleSchema.optional().describe("Let the platform choose replicas from min to max (1-10), to keep the app's CPU load under cpu percent (10-90, default 70). "
+        + 'The app needs to run well on several VMs. null: off; it keeps the number it has, or takes replicas.'),
       sleep_after_minutes: sleepSchema,
       access_mode: z.enum(APP_ACCESS_MODES).optional()
         .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
@@ -871,17 +886,21 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }
         if (a.env) spec.runtime_env = a.env;
-        const r = await client.apps.create(spec, wait).catch((e) => { throw refusesStartCmd(e) ? refuse(`${NO_START_CMD}. Nothing was created: leave start_cmd out`) : e; });
+        const r = await client.apps.create(spec, wait).catch((e) => { const k = refusedNewer(e); throw k ? refuse(`${NOT_YET[k]}. Nothing was created: leave ${k} out`) : e; });
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
-          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
+        const ignored = NEWER.filter((k) => a[k] && r[k] === undefined).map((k) => NOT_YET[k]);
+        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((n) => `[${n}]`)],
+          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
-      if (a.start_cmd !== undefined && (await client.apps.get(app_id)).start_cmd === undefined) throw refuse(`${NO_START_CMD}. Nothing was changed: leave start_cmd out`);
+      const newer = NEWER.filter((k) => a[k] !== undefined);
+      if (newer.length) {
+        const had = await client.apps.get(app_id), no = newer.find((k) => had[k] === undefined);
+        if (no) throw refuse(`${NOT_YET[no]}. Nothing was changed: leave ${no} out`);
+      }
       const patch: AppUpdateOptions = {};
       for (const k of ['port', ...SETTINGS] as const) {
         if (a[k] !== undefined) (patch as Record<string, unknown>)[k] = a[k];
