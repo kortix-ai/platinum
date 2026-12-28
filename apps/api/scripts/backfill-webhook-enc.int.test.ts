@@ -23,8 +23,8 @@ let org = '';
 const role = `pt_regional_whenc_${process.pid}`;
 const password = 'regional-whenc-test';
 const hook = `wh_backfill_${process.pid}_${Date.now().toString(36)}`;
-const SECRETS_KEY = 'ab'.repeat(32);
-process.env.PT_SECRETS_KEY = SECRETS_KEY;   // this process seals the legacy fixtures below
+// This process seals the legacy fixtures below, and reads its key only once: with another suite in it, that one's stays.
+const SECRETS_KEY = process.env.PT_SECRETS_KEY ||= 'ab'.repeat(32);
 const FLAG = 'flags.webhook_secret_aad';
 const legacyHook = `${hook}_legacy`;
 const otherHook = `${hook}_other`;
@@ -240,6 +240,22 @@ dbTest('rotation: a row that was changed meanwhile is left, and the exit code sa
   expect([r.code, r.stdout.trim().split('\n').at(-1)]).toEqual([1, 'still sealed under PT_SECRETS_PREVIOUS_KEY: 1, and 1 changed meanwhile: run this again']);
   expect(decrypt(await enc(legacyHook))).toBe('changed-meanwhile-0003');
   await pg!`UPDATE webhooks SET secret_enc = ${pg!.json(encrypt(LEGACY_FIXTURE) as any)} WHERE id = ${legacyHook}`;
+}, 60_000);
+
+dbTest('rotation: an error of the database is told by what it is, never by its message, which can have the row in it', async () => {
+  const name = `whenc_quotes_${process.pid}`, before = await enc(legacyHook);
+  await pg!.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'row: % %', OLD.secret_enc, NEW.secret_enc USING ERRCODE = TG_ARGV[0]; END $$`);
+  try {
+    for (const [code, words] of [['P0001', 'an error that this command has no name for, so it does not show it'], ['57014', 'statement timeout (57014)']]) {
+      await pg!.unsafe(`CREATE OR REPLACE TRIGGER ${name} BEFORE UPDATE ON webhooks FOR EACH ROW WHEN (NEW.id = '${legacyHook}') EXECUTE FUNCTION ${name}('${code}')`);
+      const r = await run('./backfill-webhook-enc.ts', [], rotation), out = r.stdout + r.stderr;
+      expect([r.code, r.stdout.split('\n').filter((l) => l.startsWith('FAILED ') && l.includes(legacyHook))]).toEqual([1, [`FAILED ${legacyHook}: ${words}`]]);
+      expect([before.c, 'row: ', '"n"'].filter((s) => out.includes(s))).toEqual([]);
+    }
+  } finally { await pg!.unsafe(`DROP FUNCTION ${name} CASCADE`); }
+  expect(await enc(legacyHook)).toEqual(before);
+  const none = await run('./backfill-webhook-enc.ts', [], { ...rotation, PT_DATABASE_URL_GLOBAL: 'postgres://someone:a-password@127.0.0.1:1/x' });
+  expect([none.code === 0, `${none.stdout}${none.stderr}`.includes('a-password')]).toEqual([false, false]);
 }, 60_000);
 
 dbTest('rotation: rows sealed under the previous key are re-keyed in their own format, once', async () => {
