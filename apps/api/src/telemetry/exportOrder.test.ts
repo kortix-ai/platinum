@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Listed, type Order, type ReadAt, lacks, maySend, nothing, older, takeAddresses, takeList } from './exportOrder';
+import { type Listed, type Order, type ReadAt, lacks, lost, maySend, nothing, older, takeAddresses, takeList } from './exportOrder';
 import { LogExport } from './logExport';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -49,9 +49,10 @@ test('an address that was asked for before a list that lacked its target is not 
 test('missing for a day: what waits is given up. For two: it goes. A list that has it again brings it back', () => {
   const r = rule(), a = t('a');
   r.feed(list(10, a)); r.now += 2 * MIN; r.feed(list(9));
-  const at = r.now, up = () => r.o.targets.get('a')!.lost;
+  const at = r.now, up = () => lost(r.o.targets.get('a')!, r.now);
   r.now = at + DAY; r.feed(list(9)); expect(up()).toBe(false);
-  r.now += 1; r.feed(list(9)); expect(up()).toBe(true);
+  // By the clock, also when no list comes.
+  r.now += 1; expect(up()).toBe(true); r.feed(list(9)); expect(up()).toBe(true);
   r.feed(list(9, a)); expect(up()).toBe(true);
   r.tell(r.o.ticket, a); expect([up(), r.sends('a')]).toEqual([false, true]);
   r.feed(list(9)); r.now += 2 * DAY; r.feed(list(9)); expect(r.gone).toEqual([]);
@@ -64,6 +65,26 @@ test('sealed again it is the same target at a new version; changed it begins ane
   const by = takeList(r.o, list(2, t('a', 'v2', 'v1')), 0)!;
   expect([by.deeds, maySend(by.order, 'a', 'v2', 0)]).toEqual([{ gone: [], forget: ['a'], anew: [], off: [] }, false]);
   expect(takeList(by.order, list(3, t('a', 'v2', 'v2')), 0)!.deeds).toEqual({ gone: [], forget: ['a'], anew: ['a'], off: [] });
+});
+
+test('a late list that has a target before a change begins nothing anew; once somebody looked and it is so, it does', () => {
+  const r = rule(), was = t('a', 'v1'), now = t('a', 'v2'), anew = (l: ReturnType<typeof list>) => { const by = takeList(r.o, l, r.now)!; r.o = by.order; return by.deeds.anew; };
+  r.feed(list(9, was));
+  expect(anew(list(10, now))).toEqual(['a']);
+  r.now += 61_000;
+  expect([anew(list(9, was)), lacks(r.o), anew(list(10, now))]).toEqual([[], ['a'], []]);
+  // The database was put back.
+  r.now += 61_000;
+  expect(anew(list(9, was))).toEqual([]);
+  const by = takeAddresses(r.o, r.o.ticket, { a: 'v1' });
+  expect([by.anew, takeAddresses(by.order, r.o.ticket, { a: 'v1' }).anew, takeList(by.order, list(9, was), r.now)!.deeds.anew]).toEqual([['a'], [], []]);
+});
+
+test('off as the first that is heard of a target: what waits for it is given up by the second list that says so', () => {
+  const r = rule(), off = t('a', 'v1', 'v1', true), deeds = (waits: boolean) => { const by = takeList(r.o, list(5, off), r.now, () => waits)!; r.o = by.order; return [by.deeds.off, maySend(r.o, 'a', 'v1', r.now)]; };
+  expect([deeds(true), deeds(true)]).toEqual([[[], false], [['a'], false]]);
+  r.o = nothing(r.now);
+  expect(deeds(false)).toEqual([['a'], false]);
 });
 
 test('off by a late list: nothing is sent and nothing is given up. By one that is as new as the newest that had it, it is off', () => {
@@ -145,12 +166,15 @@ function world(seed: number) {
 }
 
 test('lists and addresses in any order, late, twice, of a database that is put back: never to a target that the newest list lacks, but where somebody looked since, and nothing is given up that need not be', () => {
-  let sent = 0, offs = 0, held = 0, back = 0, deleted = 0, looked = 0;
+  let sent = 0, offs = 0, held = 0, back = 0, deleted = 0, looked = 0, restarts = 0;
   for (let seed = 1; seed <= 3_000; seed++) {
     const w = world(seed);
     let now = 1_000, o: Order = nothing(now), silence = now, last = list(0);
     /** The newest list of those gone by that had it, and since when it is missing. */
     const had = new Map<string, ReadAt>(), missing = new Map<string, number>();
+    /** The change that how it does is of: as the newest list that had it says, or whoever looked since. */
+    const begun = new Map<string, string>();
+    const begins = (id: string, change: string, anew: string[]) => { if (anew.includes(id) !== (begun.has(id) && begun.get(id) !== change)) w.say(`${id} ${anew.includes(id) ? 'begins' : 'does not begin'} anew at ${change}, after ${begun.get(id)}`); if (anew.includes(id)) restarts++; begun.set(id, change); };
     for (let i = 0; i < 60; i++) {
       const { list: l, ask, ms = 0 } = w.next();
       now += ms;
@@ -160,20 +184,20 @@ test('lists and addresses in any order, late, twice, of a database that is put b
         if (!!by !== (!older(l.read, was.read) || now - silence > MIN)) w.say(`${l.read} is ${by ? '' : 'not '}gone by after ${was.read}`);
         if (!by) continue;
         o = by.order; silence = now; last = l;
-        for (const x of l.targets) if (!had.has(x.id) || !older(l.read, had.get(x.id)!)) { had.set(x.id, l.read); missing.delete(x.id); }
+        for (const x of l.targets) if (!had.has(x.id) || !older(l.read, had.get(x.id)!)) { had.set(x.id, l.read); missing.delete(x.id); begins(x.id, x.change, by.deeds.anew); } else if (by.deeds.anew.includes(x.id)) w.say(`${x.id} begins anew by an older list`);
         for (const x of l.targets) if (!o.targets.has(x.id)) w.say(`${x.id} is not there`);
         for (const id of by.deeds.off) { offs++; w.judgeOff(id); }
         for (const x of l.targets) if (x.off && !by.deeds.off.includes(x.id)) { held++; if (!older(l.read, had.get(x.id)!)) w.say(`${x.id} is not off`); }
         for (const id of was.targets.keys()) if (!l.targets.some((x) => x.id === id)) {
           const goes = older(had.get(id)!, l.read) || now - (missing.get(id) ?? now) > 2 * DAY;
           if (by.deeds.gone.includes(id) !== goes || o.targets.has(id) === goes) w.say(`${id} is ${o.targets.has(id) ? 'kept' : 'deleted'}`);
-          if (goes) { deleted++; w.deleted(id); had.delete(id); missing.delete(id); } else missing.set(id, missing.get(id) ?? now);
+          if (goes) { deleted++; w.deleted(id); had.delete(id); missing.delete(id); begun.delete(id); } else missing.set(id, missing.get(id) ?? now);
         }
         if (lacks(o).length) w.asked(o.ticket);
       } else if (ask) {
         const all = takeAddresses(o, ask.ticket, versions(ask.read));
         o = all.order; looked += all.took.length;
-        for (const id of all.took) { w.given(id, ask); missing.delete(id); }
+        for (const id of all.took) { w.given(id, ask); missing.delete(id); begins(id, ask.read.get(id)!.change, all.anew); }
       }
       for (const [id, k] of o.targets) {
         if (!!k.paused !== missing.has(id)) w.say(`${id} is ${k.paused ? '' : 'not '}paused`);
@@ -192,7 +216,7 @@ test('lists and addresses in any order, late, twice, of a database that is put b
     back += w.back;
   }
   // So that it is no test of nothing.
-  expect([sent > 10_000, back > 1_000, deleted > 1_000, looked > 3_000, offs > 1_000, held > 100]).toEqual([true, true, true, true, true, true]);
+  expect([sent > 10_000, back > 1_000, deleted > 1_000, looked > 3_000, offs > 1_000, held > 100, restarts > 1_000]).toEqual([true, true, true, true, true, true, true]);
 });
 const versions = (of: Map<string, Listed> | Listed[]) => Object.fromEntries((Array.isArray(of) ? of : [...of.values()]).map((x) => [x.id, x.version]));
 

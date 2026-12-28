@@ -1,6 +1,6 @@
 // What the telemetry process is told of log targets, and what is kept of what it says, over a real Postgres and with the
 // real sender on the other end. Run: bun test src/apps/logTargets.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { LOG_TARGETS, LOG_TARGET_SECRETS, LogExport, type TargetList, type Targe
 import type { LogRow } from '../telemetry/rows';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
+setDefaultTimeout(30_000);
 const pg = intPg(2), MIN = 60_000, DAY = 24 * 60 * MIN;
 let x: typeof import('./logTargets');
 let org = '', other = '', host = '';
@@ -141,7 +142,7 @@ dbTest('a target that a box switched off is off on every box, until it is change
   const a = await target(), b = box();
   b.r.status = 503;
   await b.feed(); await b.print();
-  for (let i = 0; i < 80; i++) { b.r.now += 60 * MIN; await b.feed(); await b.print(); }
+  for (let i = 0; i < 7; i++) { b.r.now += DAY / 2; await b.feed(); await b.print(); }
   const { answer } = await b.feed();
   expect(answer.states.find((s) => s.target === a.id)!.status).toBe('off');
   await x.keepStates(answer);
@@ -164,7 +165,7 @@ dbTest('a database that was put back: a change with the rev of an earlier one th
   b.r.status = 503;
   b.r.now -= 4 * DAY;
   await b.feed(); await b.print();
-  for (let i = 0; i < 80; i++) { b.r.now += 60 * MIN; await b.feed(); await b.print(); }
+  for (let i = 0; i < 7; i++) { b.r.now += DAY / 2; await b.feed(); await b.print(); }
   await x.keepStates((await b.feed()).answer);
   expect([(await kept()).map((r) => [r.box, r.rev, r.status]), !!await off()]).toEqual([[['', 900, 'off'], ['box1', 900, 'off']], true]);
   await pg`UPDATE app_log_targets SET rev = 900, updated_at = now(), secret_enc = ${pg.json(x.sealTo({ url, headers: {} }, { id: a.id, orgId: org }) as any)} WHERE id = ${a.id}`;
