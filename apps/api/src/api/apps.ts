@@ -47,7 +47,7 @@ import { APPS_PAGE_MAX, appsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
-import { appTemplates, templateView } from '../apps/templates';
+import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/templates';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
@@ -727,6 +727,16 @@ const CreateBody = z.object({
   if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
 });
 
+/** What a deploy of a template takes. Everything else is the template's, and the app's own to change afterwards. */
+const TemplateDeployBody = z.strictObject({
+  slug: CreateBody.shape.slug,
+  name: CreateBody.shape.name,
+  region: CreateBody.shape.region,
+  // Its answers to what the template asks for (apps/templates.ts).
+  env: z.record(EnvKeyZ, z.string()).default({}),
+  access_secret: z.string().min(8).max(512).optional(),
+});
+
 const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
   source: SourceZ.optional(),
@@ -858,91 +868,92 @@ async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> =
   return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
 }
 
+/** Make an app and queue its first release, or say why not. `beside` goes into the answer with it. */
+async function create(c: any, body: z.infer<typeof CreateBody>, beside: Record<string, unknown> = {}): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
+  if (bad) return c.json(bad, 400);
+  const access = accessEdit(PUBLIC, body) ?? PUBLIC;
+  // Its template and its VM are made by this control plane, where the app's
+  // releases live; another region's would be asked without this caller's credentials.
+  if (body.region && !servedHere(body.region)) {
+    return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
+  }
+  const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
+  const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
+  if (no) return c.json(no.body, no.status);
+
+  // Per-org live-app quota. A preview is not counted: previews have limits of their own.
+  if (auth.role !== 'admin') {
+    const [{ count }] = await db.execute(sqlExpr`
+      SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL AND preview_of IS NULL`) as any[];
+    const max = orgMaxApps(auth.orgId);
+    if (Number(count) >= max) {
+      return c.json({ error: `org app quota reached (${count}/${max}); delete one first`, code: 'org_app_quota_exceeded', quota: max, used: Number(count) }, 429);
+    }
+  }
+
+  // Slugs are GLOBALLY addressable — the app URL is `<slug>.apps.<domain>`
+  // and carries no org — while the unique index behind the 23505 below is
+  // per-(org_id, slug). So a duplicate across orgs used to insert cleanly and
+  // then contend for one hostname, which the resolver silently awarded to the
+  // older org (see lookupAppRoute in sandboxProxy.ts). That let any member of
+  // an app-enabled org squat another org's hostname and receive its traffic
+  // and cookies. Reject the collision here so no new one can form.
+  //
+  // Two orgs claiming the same new slug in the same instant both pass this
+  // check; apps_live_slug_uniq (migrations/2026-12-21) then fails the second
+  // insert, answered with the same 409 below.
+  // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
+  // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
+  // webhook registrations elsewhere, and a new owner claiming it at once
+  // would receive that traffic (review 2026-11-16).
+  const [taken] = await db.execute(sqlExpr`
+    SELECT org_id FROM apps
+     WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
+       AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
+     LIMIT 1`) as any[];
+  if (taken) {
+    return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
+  }
+
+  const source = body.source && sealSource(body.source);
+  if (await uploadGone(null, source)) return c.json(UPLOAD_GONE, 409);
+  const id = `app_${ulid()}`;
+  let d: DeploymentRow | null;
+  try {
+    // With deploy #1 when a source was given. A repository or branch that is
+    // not there is the answer to this request, not a release that fails a
+    // moment later; refused, there is no app, and its slug is free.
+    d = await createApp({
+      id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+      source: source ?? { kind: 'image', image: '' },
+      buildEnv: sealEnv(body.build_env),
+      runtimeEnv: sealEnv(body.runtime_env),
+      port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+      releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
+      autoDeploy: body.auto_deploy ?? true,
+      cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
+      region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
+      ...access,
+      state: 'created', createdBy: auth.userId ?? null,
+    }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
+  } catch (e) {
+    // This org's own index or the global one: the answer does not say which org holds it.
+    if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
+    throw e;
+  }
+  await audit(auth, 'app.create', id, c);
+  // ?wait_for_state=live holds the answer until it ended.
+  if (!d) return c.json({ ...await currentView(id), ...beside }, 201);
+  if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d), ...beside }, 201);
+  const end = await waitForEnd(d.id);
+  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
+}
+
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
-  .post('/', (c) => refusals(c, async () => {
-    const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
-    if (bad) return c.json(bad, 400);
-    const access = accessEdit(PUBLIC, body) ?? PUBLIC;
-    // Its template and its VM are made by this control plane, where the app's
-    // releases live; another region's would be asked without this caller's credentials.
-    if (body.region && !servedHere(body.region)) {
-      return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
-    }
-    const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
-    const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
-    if (no) return c.json(no.body, no.status);
-
-    // Per-org live-app quota. A preview is not counted: previews have limits of their own.
-    if (auth.role !== 'admin') {
-      const [{ count }] = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL AND preview_of IS NULL`) as any[];
-      const max = orgMaxApps(auth.orgId);
-      if (Number(count) >= max) {
-        return c.json({ error: `org app quota reached (${count}/${max}); delete one first`, code: 'org_app_quota_exceeded', quota: max, used: Number(count) }, 429);
-      }
-    }
-
-    // Slugs are GLOBALLY addressable — the app URL is `<slug>.apps.<domain>`
-    // and carries no org — while the unique index behind the 23505 below is
-    // per-(org_id, slug). So a duplicate across orgs used to insert cleanly and
-    // then contend for one hostname, which the resolver silently awarded to the
-    // older org (see lookupAppRoute in sandboxProxy.ts). That let any member of
-    // an app-enabled org squat another org's hostname and receive its traffic
-    // and cookies. Reject the collision here so no new one can form.
-    //
-    // Two orgs claiming the same new slug in the same instant both pass this
-    // check; apps_live_slug_uniq (migrations/2026-12-21) then fails the second
-    // insert, answered with the same 409 below.
-    // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
-    // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
-    // webhook registrations elsewhere, and a new owner claiming it at once
-    // would receive that traffic (review 2026-11-16).
-    const [taken] = await db.execute(sqlExpr`
-      SELECT org_id FROM apps
-       WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
-         AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
-       LIMIT 1`) as any[];
-    if (taken) {
-      return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
-    }
-
-    const source = body.source && sealSource(body.source);
-    if (await uploadGone(null, source)) return c.json(UPLOAD_GONE, 409);
-    const id = `app_${ulid()}`;
-    let d: DeploymentRow | null;
-    try {
-      // With deploy #1 when a source was given. A repository or branch that is
-      // not there is the answer to this request, not a release that fails a
-      // moment later; refused, there is no app, and its slug is free.
-      d = await createApp({
-        id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
-        source: source ?? { kind: 'image', image: '' },
-        buildEnv: sealEnv(body.build_env),
-        runtimeEnv: sealEnv(body.runtime_env),
-        port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
-        releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
-        autoDeploy: body.auto_deploy ?? true,
-        cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
-        ...access,
-        state: 'created', createdBy: auth.userId ?? null,
-      }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
-    } catch (e) {
-      // This org's own index or the global one: the answer does not say which org holds it.
-      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
-      throw e;
-    }
-    await audit(auth, 'app.create', id, c);
-    // ?wait_for_state=live holds the answer until it ended.
-    if (!d) return c.json(await currentView(id), 201);
-    if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d) }, 201);
-    const end = await waitForEnd(d.id);
-    return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage } }, end.status === 'live' ? 201 : 502);
-  }))
+  .post('/', (c) => refusals(c, async () => gate(c) ?? create(c, CreateBody.parse(await c.req.json()))))
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
@@ -957,6 +968,20 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Programs that are ready to run as an app (apps/templates.ts). Static: it outranks '/:id'.
   .get('/templates', (c) => gate(c) ?? c.json({ templates: appTemplates().map(templateView) }))
+
+  // An app from a template: the same create, with what the template says filled in. What the server made up for it is in
+  // this answer and in no other.
+  .post('/templates/:id/deploy', (c) => refusals(c, async () => {
+    const g = gate(c); if (g) return g;
+    const t = appTemplates().find((x) => x.id === c.req.param('id'));
+    if (!t) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
+    const { env, access_secret, ...own } = TemplateDeployBody.parse(await c.req.json());
+    const wrong = answersRefusal(t, env);
+    if (wrong) return c.json(wrong, 400);
+    const { settings, generated } = fillIn(t, env, appUrl(own.slug).replace(/\/$/, ''), access_secret);
+    c.header('cache-control', 'no-store');
+    return create(c, CreateBody.parse({ ...settings, ...own, name: own.name ?? t.name }), { generated });
+  }))
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
   // this org: create, deploy and the worker refuse it from any other. It can be
