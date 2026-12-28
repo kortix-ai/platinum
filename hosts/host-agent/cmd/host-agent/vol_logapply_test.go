@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -256,6 +258,106 @@ func TestVolStageFilesPartialFailure(t *testing.T) {
 	}
 }
 
+// A change-log run whose agent does not say what it can do changes nothing,
+// and is run again. It does not take the agent for an old one: an old one's
+// script looks at a file and then renames over it, and what a program wrote in
+// between is lost.
+func TestVolLogApplyAsksAgainWhatTheAgentCanDo(t *testing.T) {
+	sbx, mount := "sbx_logcaps", "vm_logcaps"
+	d := newSwapDrive(t, sbx, mount)
+	d.base = d.commit("vc_base", d.has("f"))
+	info := d.rig.info
+	d.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
+	f := filepath.Join(d.root, "f")
+
+	// A program writes to f after the script looked at it, before its rename.
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "mv"), []byte("#!/bin/sh\nfor t; do :; done\nprintf mine >\"$t\"\nexec "+mv+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	var asked, swaps atomic.Int32
+	volExecGuest(t, sbx, func(op string, req map[string]json.RawMessage, c net.Conn) {
+		switch op {
+		case "agent_info":
+			if asked.Add(1) == 1 {
+				_ = writeJSON(c, volGuestResp{Error: "try again"})
+				return
+			}
+			_ = writeJSON(c, volGuestResp{OK: true, Caps: []string{vold.GuestCap, volGuestStageCap, volGuestSwapCap}})
+		case "replace_file":
+			var p string
+			var size, mtime int64
+			_ = json.Unmarshal(req["path"], &p)
+			_ = json.Unmarshal(req["size"], &size)
+			_ = json.Unmarshal(req["mtime_ns"], &mtime)
+			b := make([]byte, size)
+			_, _ = io.ReadFull(c, b)
+			_ = os.WriteFile(p, b, 0o644)
+			_ = os.Chtimes(p, time.Unix(0, mtime), time.Unix(0, mtime))
+			_ = writeJSON(c, volGuestFileResp{OK: true})
+		case "stage_files":
+			var files []volStageFileReq
+			_ = json.Unmarshal(req["files"], &files)
+			for _, x := range files {
+				b := make([]byte, x.Size)
+				_, _ = io.ReadFull(c, b)
+				_ = os.WriteFile(x.Path, b, 0o644)
+				_ = os.Chtimes(x.Path, time.Unix(0, x.MtimeNs), time.Unix(0, x.MtimeNs))
+			}
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: make([]string, len(files))})
+		case "swap_files":
+			// The agent sees the program's write, and leaves the file.
+			swaps.Add(1)
+			_ = os.WriteFile(f, []byte("mine"), 0o644)
+			_ = writeJSON(c, volGuestFileResp{OK: true, Results: []string{"KEPT"}})
+		default:
+			t.Errorf("asked %s", op)
+			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + op})
+		}
+	})
+	next := make(chan json.RawMessage, 1)
+	prevRun, prevMin := volLogRetryRun, volLogRetryMin
+	volLogRetryRun, volLogRetryMin = func(p json.RawMessage) { next <- p }, time.Millisecond
+	t.Cleanup(func() {
+		volLogFollowUp(mount, nil, nil)
+		volLogRetryRun, volLogRetryMin = prevRun, prevMin
+		volLogSettle(sbx, mount, false)
+	})
+
+	e := volLogEntry{Seq: 1, Path: "f", Op: "put", Vid: volimg.VidString([16]byte{2}), BaseVid: volimg.VidString([16]byte{1}), Size: 4, Inline: true, Mode: 0o100644, MtimeNs: 5, Data: []byte("head")}
+	p, err := json.Marshal(volApplyTarget{SandboxID: sbx, MountID: mount, From: 1, Last: 1, Entries: []volLogEntry{e}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := volCmdLogApply(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(f); string(b) != "old" {
+		t.Fatalf("f holds %q after a run whose agent did not say what it can do (%v): what the program wrote is gone", b, res)
+	}
+	if res.(map[string]any)["deferred"] != "guest_busy" {
+		t.Fatalf("the run ended with %v", res)
+	}
+	select {
+	case p = <-next:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no run follows")
+	}
+	if res, err = volCmdLogApply(context.Background(), p); err != nil || swaps.Load() != 1 {
+		t.Fatalf("the next run: %v, %v; swap_files asked %d times", res, err, swaps.Load())
+	}
+	if b, _ := os.ReadFile(f); string(b) != "mine" {
+		t.Errorf("f holds %q, want what the program wrote", b)
+	}
+}
+
 // An agent without vol1.stage (or one too old to answer agent_info) stages
 // one file per call; only one that names the cap gets batches.
 func TestVolGuestStageCapsFallback(t *testing.T) {
@@ -272,7 +374,11 @@ func TestVolGuestStageCapsFallback(t *testing.T) {
 		fakeGuest(t, "sbx_caps", func(req map[string]json.RawMessage, c net.Conn) {
 			_ = writeJSON(c, tc.answer)
 		})
-		noRep, batch, swap, move := volGuestStageCaps(context.Background(), "sbx_caps")
+		caps, err := (volGuest{}).nativeCaps(context.Background(), "sbx_caps")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noRep, batch, swap, move := volStageCaps(caps)
 		if noRep != tc.noReplace || batch != tc.wantBatch || swap != tc.wantSwap || move != tc.wantMove {
 			t.Errorf("caps %v: noReplace=%v batch=%v swap=%v move=%v", tc.answer.Caps, noRep, batch, swap, move)
 		}
