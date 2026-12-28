@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-replicas-cli",
+  "pr": 5269,
+  "commit": "92da538d171cb69f11acf7623b4034ab69731131",
+  "claim": "pt app set, create and deploy take --replicas, and platinum.toml takes replicas: the number of VMs of an app, 1 to 10, that only the API could set until now.",
+  "metrics": [
+    {
+      "name": "ways the CLI has to say how many VMs run an app",
+      "unit": "ways",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "packages/cli/test: --replicas on set, on create and on a folder's deploy, and replicas in platinum.toml. Before: main 9b7b341c0, where the flag and the key are unknown"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_replicas_cli.py::apps.cli_set_replicas",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_replicas",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI: 'pt app set --replicas 1 exited 1', unknown flag --replicas"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 75 pass, 5 fail. The flag and the key are unknown"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "92da538d171cb69f11acf7623b4034ab69731131",
+      "result": "pass",
+      "detail": "apps.cli_set_replicas passed once: three numbers are saved, and 0 and 11 are refused and change nothing.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_replicas, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that runs on the VMs asked for from the CLI",
+      "why": "the build machine has no VM host. The request is the API's own, whose live check apps.several_vms runs such an app"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the number of VMs they have."
+}
