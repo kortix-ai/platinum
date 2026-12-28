@@ -964,7 +964,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // (its own folders' times), and the side commit it made fenced every
     // later commit. An exclusive mount's is refused below instead.
     const rootDisk = !!root && root.mountPath === '/' && !!args.mountId && root.id === args.mountId;
-    foreignOnly = args.foreignOnly === true && !rootDisk && !ended && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    foreignOnly = args.foreignOnly === true && !rootDisk && !ended && removedCopiesOf(args.stats).length === 0;
     foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
@@ -1029,7 +1029,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const given = args.mountId && !root && !ended ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId, givenRead) : null;
     // Copies the mount removed before any of its commits indexed them, kept
     // only where the mount could have held that version (givenRemovedCopies).
-    let removed = subPath === '' ? removedCopiesOf(args.stats) : [];
+    let removed = removedCopiesOf(args.stats);
     if (removed.length && args.mountId) {
       const f = await givenRemovedCopies(tx, vol.id, args.mountId, given, removed);
       removed = f.kept;
@@ -1499,7 +1499,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      const removed = vol.syncMode === 'drive' && !j.subPath ? mine?.removedCopies ?? removedCopiesOf(side.stats) : [];
+      const removed = vol.syncMode === 'drive' ? mine?.removedCopies ?? removedCopiesOf(side.stats) : [];
       const foreignRemoved = vol.syncMode === 'drive' ? mine?.foreignRemoved ?? foreignRemovedOf([side.stats]) : [];
       const ownCommits = mine?.ids ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
