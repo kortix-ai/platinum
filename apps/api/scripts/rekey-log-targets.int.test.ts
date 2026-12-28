@@ -30,6 +30,9 @@ async function opens(keys: Record<string, string>): Promise<Record<string, unkno
   if (!line) throw new Error(err.slice(-500));
   return JSON.parse(line.slice(5));
 }
+const COUNTS = ([current, raced, failed, unreadable]: [number, number, number, number]) => `rekeyed, ${current} were under PT_SECRETS_KEY, ${raced} raced, ${failed} failed, ${unreadable} that neither key opens`;
+const DONE = 'PT_SECRETS_KEY opens every log target. This says nothing of what else is sealed under the previous key';
+const KEEP = (n: number) => `KEEP EVERY OLD KEY: ${n} cannot be read here. Is PT_SECRETS_PREVIOUS_KEY the key that was there before? If it is, only their owners can set these again`;
 const rows = () => pg`SELECT id, rev, updated_at, secret_enc FROM app_log_targets WHERE org_id = ${org} ORDER BY id`;
 const add = (id: string, slot: number, sealed: object) => pg`INSERT INTO app_log_targets (id, org_id, slot, format, host, header_names, secret_enc) VALUES (${id}, ${org}, ${slot}, 'jsonl', 'logs.example.test', '["authorization"]'::jsonb, ${pg.json(sealed as any)})`;
 
@@ -62,21 +65,39 @@ dbTest('every address opens under the new key alone after one run, is the same, 
   expect(await opens({ PT_SECRETS_KEY: NEW })).toEqual({ alt_1: null, alt_2: null });
   const first = await rekey();
   expect([first.code, first.err]).toEqual([0, '']);
-  expect(first.said).toEqual(['rekeyed alt_1', 'rekeyed alt_2', '2 rekeyed, 0 were under PT_SECRETS_KEY, 0 raced, 0 failed (of 2)', 'still sealed under PT_SECRETS_PREVIOUS_KEY: 0']);
+  expect(first.said).toEqual(['rekeyed alt_1', 'rekeyed alt_2', `2 log targets: 2 ${COUNTS([0, 0, 0, 0])}`, DONE]);
   expect(await opens({ PT_SECRETS_KEY: NEW })).toEqual({ alt_1: to(1), alt_2: to(2) });
   const after = await rows();
   expect(after.map((r) => ({ ...r, secret_enc: 0 }))).toEqual(before.map((r) => ({ ...r, secret_enc: 0 })));
   const second = await rekey();
-  expect([second.code, second.said[0]]).toEqual([0, '0 rekeyed, 2 were under PT_SECRETS_KEY, 0 raced, 0 failed (of 2)']);
+  expect([second.code, second.said]).toEqual([0, [`2 log targets: 0 ${COUNTS([2, 0, 0, 0])}`, DONE]]);
   expect(await rows()).toEqual(after);
 }, 60_000);
 
-dbTest('a row that neither key opens is told, left as it is, and fails the run; the others are sealed again', async () => {
+dbTest('a row that neither key opens is told, left as it is, and fails the run, which says to keep the keys; the others are sealed again', async () => {
   // The ciphertext of another row, which is bound to that one.
   await add('alt_3', 3, x.sealTo(to(1), { id: 'alt_1', orgId: org }));
   const [, , was] = await rows(), r = await rekey();
-  expect([r.code, r.said]).toEqual([1, ['rekeyed alt_1', 'rekeyed alt_2', 'FAILED alt_3: neither key opens it', '2 rekeyed, 0 were under PT_SECRETS_KEY, 0 raced, 1 failed (of 3)', 'still sealed under PT_SECRETS_PREVIOUS_KEY: 0']]);
+  expect([r.code, r.said]).toEqual([1, ['rekeyed alt_1', 'rekeyed alt_2', 'UNREADABLE alt_3: neither key opens it', `3 log targets: 2 ${COUNTS([0, 0, 0, 1])}`, KEEP(1)]]);
   expect((await rows())[2]).toEqual(was);
+}, 60_000);
+
+dbTest('with a previous key that is not the one from before, or with none, nothing is changed, and it never says that a key may go', async () => {
+  const before = await rows();
+  const [wrong, none] = await Promise.all([rekey({ PT_SECRETS_KEY: NEW, PT_SECRETS_PREVIOUS_KEY: 'ef'.repeat(32) }), rekey({ PT_SECRETS_KEY: NEW })]);
+  const says = ['UNREADABLE alt_1: neither key opens it', 'UNREADABLE alt_2: neither key opens it', `2 log targets: 0 ${COUNTS([0, 0, 0, 2])}`, KEEP(2)];
+  expect([wrong.code, wrong.said]).toEqual([1, says]);
+  expect([none.code, none.said]).toEqual([1, ['PT_SECRETS_PREVIOUS_KEY is not set: this only looks whether PT_SECRETS_KEY opens every row', ...says]]);
+  expect(await rows()).toEqual(before);
+}, 60_000);
+
+dbTest('more rows than are read at once are all sealed again, each once', async () => {
+  await add('alt_3', 3, x.sealTo(to(3), { id: 'alt_3', orgId: org }));
+  for (const size of ['1', '2', '3']) {
+    await pg`UPDATE app_log_targets SET secret_enc = CASE id WHEN 'alt_1' THEN ${pg.json(x.sealTo(to(1), { id: 'alt_1', orgId: org }) as any)} WHEN 'alt_2' THEN ${pg.json(x.sealTo(to(2), { id: 'alt_2', orgId: org }) as any)} ELSE ${pg.json(x.sealTo(to(3), { id: 'alt_3', orgId: org }) as any)} END WHERE org_id = ${org}`;
+    const r = await rekey({ ...rotating, REKEY_PAGE: size });
+    expect([size, r.said]).toEqual([size, ['rekeyed alt_1', 'rekeyed alt_2', 'rekeyed alt_3', `3 log targets: 3 ${COUNTS([0, 0, 0, 0])}`, DONE]]);
+  }
 }, 60_000);
 
 dbTest('a target that its owner changes meanwhile keeps the change', async () => {
@@ -96,7 +117,7 @@ dbTest('a target that its owner changes meanwhile keeps the change', async () =>
     await change`COMMIT`;
   } catch (e) { await change`ROLLBACK`; throw e; } finally { change.release(); }
   const r = await running;
-  expect([r.code, r.said]).toEqual([0, ['raced alt_1: changed or deleted since it was read, left as it is', 'rekeyed alt_2', '1 rekeyed, 0 were under PT_SECRETS_KEY, 1 raced, 0 failed (of 2)', 'still sealed under PT_SECRETS_PREVIOUS_KEY: 1 (run it again before the key is removed)']]);
+  expect([r.code, r.said]).toEqual([1, ['raced alt_1: changed or deleted since it was read, left as it is', 'rekeyed alt_2', `2 log targets: 1 ${COUNTS([0, 1, 0, 0])}`, 'KEEP THE PREVIOUS KEY: 1 may still be sealed under it. Run this again']]);
   await rekey();
   expect(await opens({ PT_SECRETS_KEY: NEW })).toEqual({ alt_1: to(9), alt_2: to(2) });
 }, 60_000);
