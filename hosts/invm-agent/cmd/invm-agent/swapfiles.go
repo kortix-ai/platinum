@@ -410,8 +410,9 @@ func (x *swap) finish(w *fileWatch) string {
 }
 
 // keptName is the name of a file taken from its path, or of the staged copy
-// just before: an id of its own and the conflict copy name it may get.
-var keptName = regexp.MustCompile(`^\.pt-keep\.[0-9a-f]{16}\.(.*) \((conflict [^()]*)\)([^()]*)$`)
+// just before: an id of its own and, after keptPrefix bytes, the conflict copy
+// name it may get.
+var keptName = regexp.MustCompile(`(?s)^\.pt-keep\.[0-9a-f]{16}\..* \(conflict `)
 
 const keptPrefix = len(".pt-keep.") + 16 + len(".")
 
@@ -421,15 +422,18 @@ func newKeptName(path, label string) string {
 	return filepath.Join(filepathDir(path), ".pt-keep."+hex.EncodeToString(id)+"."+conflictName(path, label, 1))
 }
 
-// settle gives a file an agent left at a kept name its conflict copy name.
+// settle gives a file an agent left at a kept name its conflict copy name, or
+// one with this call's label if that is taken by now.
 func (x *swap) settle() (string, error) {
 	st, err := x.d.lstat(x.Path)
-	m := keptName.FindStringSubmatch(filepath.Base(x.Path))
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || m == nil || disposable(m[1]+m[3]) {
+	name := filepath.Base(x.Path)
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || !keptName.MatchString(name) || disposable(name[keptPrefix:]) {
 		return "KEPT", nil // gone, or not one of ours
 	}
-	name := filepath.Join(filepathDir(x.Path), m[1]+m[3])
-	to, err := x.d.conflictCopy(x.Path, name, m[2])
+	to := filepath.Join(filepathDir(x.Path), name[keptPrefix:])
+	if err = x.d.renameFlags(x.Path, to, unix.RENAME_NOREPLACE); errors.Is(err, unix.EEXIST) {
+		to, err = x.d.conflictCopy(x.Path, to, x.label)
+	}
 	return "COPY " + to, err
 }
 
@@ -449,7 +453,8 @@ func conflictName(path, label string, n int) string {
 		suffix += fmt.Sprintf(" %d", n)
 	}
 	suffix += ")" + ext
-	return stem[:min(len(stem), 255-keptPrefix-len(suffix))] + suffix
+	// Cut between characters: a name that is not UTF-8 reaches the host changed.
+	return strings.ToValidUTF8(stem[:min(len(stem), 255-keptPrefix-len(suffix))], "") + suffix
 }
 
 // conflictCopy renames from to the first free name of a conflict copy of path.

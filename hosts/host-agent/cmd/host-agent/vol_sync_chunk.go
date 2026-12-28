@@ -954,13 +954,14 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 
 // volTempSweepScript removes every temp file a drive sync, a change-log
 // batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
-// ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
+// ".pt-repl.view*.tmp") under a mount, and prints each, with a NUL after it:
+// a name can have a newline. The guest agent's
 // own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") go once they are
 // an hour old: a younger one may be a replace in flight, an older one is what
 // a VM that was cut off left. A name swap_files gives a file it takes from its
 // path (".pt-keep.*") is printed too, never removed.
-const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + \) 2>/dev/null
-find "$1" -xdev -type f -name '.pt-repl.*.tmp' -mmin +60 -print -exec rm -f -- {} + 2>/dev/null
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-keep.*' -print0 -o \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print0 -exec rm -f -- {} + \) 2>/dev/null
+find "$1" -xdev -type f -name '.pt-repl.*.tmp' -mmin +60 -print0 -exec rm -f -- {} + 2>/dev/null
 exit 0`
 
 // volTempSweepEvery: how often a mount's tree is searched for orphaned temp
@@ -1014,10 +1015,10 @@ func (g volGuestFS) sweepTemps(ctx context.Context) (n int, kept []volSwapReq, e
 	if r.ExitCode != 0 {
 		return 0, nil, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
-	for _, l := range strings.Split(r.Stdout, "\n") {
-		if strings.HasPrefix(volimg.BaseOf(l), ".pt-keep.") {
-			kept = append(kept, volSwapReq{Path: l, Kept: true})
-		} else if l != "" {
+	for _, p := range strings.Split(r.Stdout, "\x00") {
+		if strings.HasPrefix(volimg.BaseOf(p), ".pt-keep.") {
+			kept = append(kept, volSwapReq{Path: p, Kept: true})
+		} else if p != "" {
 			n++
 		}
 	}

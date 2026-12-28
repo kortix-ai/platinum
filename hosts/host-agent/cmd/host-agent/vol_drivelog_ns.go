@@ -564,18 +564,16 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		return err
 	}
 	defer release()
-	recs := volNSRecords(steps, time.Now().UnixMilli())
+	at := time.Now().UnixMilli()
+	recs := volNSRecords(steps, at)
 	if len(recs) > 0 {
 		if err := c.Adopt(ctx, mountID, gen, recs); err != nil {
 			return fmt.Errorf("logapply: record moves: %w", err)
 		}
 	}
 	lines, stepErr := g.runNSSteps(ctx, steps, dirs)
-	var placed []vold.AdoptEntry
-	byPath := map[string]vold.AdoptEntry{}
-	for _, r := range recs {
-		byPath[r.Path] = r
-	}
+	var did []volNSStep
+	ctimes := map[string]int64{} // of the file each path got last
 	now := time.Now()
 	made := volNSMadeRecords(steps, lines, now)
 	vid := func(s string) [16]byte { v, _ := volimg.ParseULID(s); return v }
@@ -587,30 +585,39 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 			continue
 		}
 		n["applied"]++
+		did = append(did, s)
 		switch s.kind {
 		case 'M':
 			ctimeNs, _ := strconv.ParseInt(rest, 10, 64)
+			ctimes[s.e.Path] = ctimeNs
 			if ctimeNs != volSwapTouched {
 				done[s.e.Path] = volSyncedFile{vid: vid(s.e.Vid), raw: s.expSrc}
 			}
 			delete(done, s.e.SrcPath)
 			notes[s.e.SrcPath] = volLogRec{op: "del", vid: vid(s.e.SrcBaseVid), at: now}
 			notes[s.e.Path] = volLogRec{op: "put", vid: vid(s.e.Vid), at: now}
-			if r, ok := byPath[s.e.Path]; ok && !r.Gone {
-				r.CtimeNs = ctimeNs
-				placed = append(placed, r)
-			}
 		case 'K':
 			notes[s.e.Path] = volLogRec{op: "put", vid: vid(s.e.Vid), at: now}
 		case 'R':
 			notes[s.e.Path] = volLogRec{op: "del", vid: vid(s.e.BaseVid), at: now}
 		}
 	}
-	if len(made) > 0 {
-		// Still under the hold: the records by inode replace the ones made
-		// ahead (volNSRecords).
-		if err := c.Adopt(ctx, mountID, gen, made); err != nil {
-			log.Printf("[host-agent] %s: logapply %s: record %d folders: %v", g.sandboxID, mountID, len(made), err)
+	// Still under the hold: where a later step was to bring another version and
+	// did not, the path has the record of what it got after all, and the folders
+	// have theirs by inode in place of the ones made ahead (volNSRecords).
+	var placed, again []vold.AdoptEntry
+	for _, r := range volNSRecords(did, at) {
+		if !slices.Contains(recs, r) {
+			again = append(again, r)
+		}
+		if !r.Gone && !r.Dir {
+			r.CtimeNs = ctimes[r.Path]
+			placed = append(placed, r)
+		}
+	}
+	if again = append(again, made...); len(again) > 0 {
+		if err := c.Adopt(ctx, mountID, gen, again); err != nil {
+			log.Printf("[host-agent] %s: logapply %s: record %d paths: %v", g.sandboxID, mountID, len(again), err)
 		}
 	}
 	volPlaced(ctx, c, mountID, gen, placed)

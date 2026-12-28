@@ -430,37 +430,51 @@ func TestVolLogNSRmdirAfterASyncBroughtTheFolderToANewerVersion(t *testing.T) {
 // those, each with the versions the plan was made on, and in their place among
 // the folders. A file it could not move yet stays for the next sync, one that a
 // program has touched since is not recorded as the writer's, and when it does
-// not answer, what was done before is recorded all the same. An older agent
-// gets the script for all of it.
+// not answer, what was done before is recorded all the same. Of two moves to one
+// name the last that was made has the record. An older agent gets the script for
+// all of it.
 func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
+	type (
+		tree   = map[string]string
+		counts = map[string]int
+		file   struct {
+			vid     byte
+			ctimeNs int64
+		}
+		placed = map[string]file // what the daemon has as the writer's, in place
+	)
+	caps := []string{volGuestMoveCap}
+	all := tree{"n/a": "old a", "c": "old d"}
 	for _, tc := range []struct {
 		name   string
 		caps   []string
-		answer []string // for a -> n/a and b -> c
+		answer []string // for a -> n/a, b -> c and d -> c
 		moved  bool     // by the agent; else by the script
-		tree   map[string]string
-		n      map[string]int
-		ctimes map[string]int64 // reported in place
-		slow   time.Duration    // what the first call takes
+		tree   tree
+		n      counts
+		placed placed
+		slow   time.Duration // what the first call takes
 	}{
-		{"moved", []string{volGuestMoveCap}, []string{"OK 77", "OK 78"}, true, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 77, "c": 78}, 0},
-		{"touched since", []string{volGuestMoveCap}, []string{"OK 0", "OK 78 COPY c (conflict)"}, true, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": volSwapTouched, "c": 78}, 0},
-		{"in use", []string{volGuestMoveCap}, []string{"OK 77", "BUSY"}, true, map[string]string{"n/a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 3, "kept": 1}, map[string]int64{"n/a": 77}, 0},
-		{"no answer", []string{volGuestMoveCap}, nil, true, map[string]string{"a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 1}, nil, 0},
-		{"no time left", []string{volGuestMoveCap}, nil, true, map[string]string{"a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 1}, nil, 8 * time.Second},
-		{"another filesystem", []string{volGuestMoveCap}, []string{errVolNoSwap.Error()}, false, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 0, "c": 0}, 0},
-		{"an older agent", nil, nil, false, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 0, "c": 0}, 0},
+		{"moved", caps, []string{"OK 77", "OK 0", "OK 79"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, 79}}, 0},
+		{"touched since", caps, []string{"OK 0", "OK 0", "OK 0"}, true, all, counts{"applied": 5}, placed{"n/a": {11, volSwapTouched}, "c": {13, volSwapTouched}}, 0},
+		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}}, 0},
+		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}}, 0},
+		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
+		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 8 * time.Second},
+		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
+		{"an older agent", nil, nil, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sbx, mount = "sbx_moves", "vm_moves"
 			d := newSwapDrive(t, sbx, mount)
 			var base []*volimg.Entry
-			for i, p := range []string{"a", "b", "c"} {
+			for i, p := range []string{"a", "b", "c", "d"} {
+				e := d.has(p)
 				if err := os.WriteFile(filepath.Join(d.root, p), []byte("old "+p), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				s, e := swapStamp(t, filepath.Join(d.root, p)), d.file(p, byte(i+1), 5)
-				e.Ino, e.MtimeNs, e.CtimeNs = s.Ino, s.MtimeNs, s.CtimeNs
+				s := swapStamp(t, filepath.Join(d.root, p))
+				e.Vid, e.Size, e.MtimeNs, e.CtimeNs = [16]byte{byte(i + 1)}, 5, s.MtimeNs, s.CtimeNs
 				base = append(base, e)
 			}
 			if err := os.Mkdir(filepath.Join(d.root, "gone"), 0o755); err != nil {
@@ -469,34 +483,35 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 			s := swapStamp(t, filepath.Join(d.root, "gone"))
 			base = append(base, &volimg.Entry{Path: "gone", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{9}, Ino: s.Ino, CtimeNs: s.CtimeNs})
 			d.base = d.commit("vc_base", base...)
-			head := d.commit("vc_head", &volimg.Entry{Path: "n", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{10}}, d.file("n/a", 11, 5), d.file("c", 12, 5))
+			before := d.commit("vc_before", d.file("c", 12, 5))
+			head := d.commit("vc_head", &volimg.Entry{Path: "n", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{10}}, d.file("n/a", 11, 5), d.file("c", 13, 5))
 			info := d.rig.info
 			d.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
 			vid := func(b byte) string { return volimg.VidString([16]byte{b}) }
 			entries := []volLogEntry{
 				{Seq: 1, Path: "n", Op: "mkdir", Vid: vid(10), Commit: head},
 				{Seq: 2, Path: "n/a", Op: "mv", Vid: vid(11), SrcPath: "a", SrcBaseVid: vid(1), Commit: head},
-				{Seq: 3, Path: "c", Op: "mv", Vid: vid(12), BaseVid: vid(3), SrcPath: "b", SrcBaseVid: vid(2), Commit: head},
-				{Seq: 4, Path: "gone", Op: "rmdir", BaseVid: vid(9)},
+				{Seq: 3, Path: "c", Op: "mv", Vid: vid(12), BaseVid: vid(3), SrcPath: "b", SrcBaseVid: vid(2), Commit: before},
+				{Seq: 4, Path: "c", Op: "mv", Vid: vid(13), BaseVid: vid(12), SrcPath: "d", SrcBaseVid: vid(4), Commit: head},
+				{Seq: 5, Path: "gone", Op: "rmdir", BaseVid: vid(9)},
 			}
 
 			var mu sync.Mutex
-			ctimes, madeFolder := map[string]int64{}, false
+			var daemon vold.Mount // the records of a real one
 			d.rig.adopt = func(r *http.Request) {
 				var b struct{ Adopt, Placed []vold.AdoptEntry }
 				_ = json.NewDecoder(r.Body).Decode(&b)
 				mu.Lock()
 				defer mu.Unlock()
-				for _, e := range b.Placed {
-					ctimes[e.Path] = e.CtimeNs
-				}
-				for _, e := range b.Adopt {
-					madeFolder = madeFolder || e.Path == "n" && e.Ino != 0
-				}
+				daemon.Adopt(b.Adopt)
+				daemon.Placed(b.Placed)
 			}
+			noCtime := swapStamp(t, d.root+"/b") // by then b is at c, after a rename
+			noCtime.CtimeNs = 0
 			want := []volSwapReq{
 				{Path: d.root + "/n/a", Tmp: d.root + "/a", Move: true, Staged: swapStamp(t, d.root+"/a")},
 				{Path: d.root + "/c", Tmp: d.root + "/b", Move: true, Staged: swapStamp(t, d.root+"/b"), Expect: swapStamp(t, d.root+"/c")},
+				{Path: d.root + "/c", Tmp: d.root + "/d", Move: true, Staged: swapStamp(t, d.root+"/d"), Expect: noCtime},
 			}
 			scriptMoved := false
 			volStageGuest(t, sbx, append([]string{volGuestStageCap, volGuestSwapCap}, tc.caps...), func(files []volSwapReq) (lines []string, failed string) {
@@ -532,23 +547,34 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(ctimes) != len(tc.ctimes) || len(ctimes) > 0 && !reflect.DeepEqual(ctimes, tc.ctimes) || !madeFolder {
-				t.Errorf("reported in place %v, want %v; the folder recorded: %v", ctimes, tc.ctimes, madeFolder)
+			records := reflect.ValueOf(&daemon).Elem().FieldByName("adopt") // by path; nothing gives them all
+			got := placed{}
+			for _, k := range records.MapKeys() {
+				if r := records.MapIndex(k); r.FieldByName("PlacedAt").Int() != 0 {
+					v, _ := volimg.ParseULID(r.FieldByName("Vid").String())
+					got[k.String()] = file{v[0], r.FieldByName("CtimeNs").Int()}
+				}
+			}
+			if !reflect.DeepEqual(got, tc.placed) {
+				t.Errorf("the daemon has in place %v, want %v", got, tc.placed)
+			}
+			if r := daemon.AdoptedFolders(); len(r) != 1 || r[0].Path != "n" || r[0].Ino == 0 {
+				t.Errorf("the folder made is recorded as %+v", r)
 			}
 			done, _ := volSynced.Load(mount)
-			for p, ct := range tc.ctimes {
-				if _, ok := done.(map[string]volSyncedFile)[p]; ok != (ct != volSwapTouched) {
-					t.Errorf("%s recorded as the writer's: %v", p, ok)
+			for p, f := range tc.placed {
+				if got, ok := done.(map[string]volSyncedFile)[p]; ok != (f.ctimeNs != volSwapTouched) || ok && got.vid[0] != f.vid {
+					t.Errorf("%s known as the writer's: %v %v", p, ok, got.vid)
 				}
 			}
-			got := map[string]string{}
-			for _, p := range []string{"a", "b", "c", "n/a"} {
+			files := tree{}
+			for _, p := range []string{"a", "b", "c", "d", "n/a"} {
 				if b, err := os.ReadFile(filepath.Join(d.root, p)); err == nil {
-					got[p] = string(b)
+					files[p] = string(b)
 				}
 			}
-			if !reflect.DeepEqual(got, tc.tree) {
-				t.Errorf("%v, want %v", got, tc.tree)
+			if !reflect.DeepEqual(files, tc.tree) {
+				t.Errorf("%v, want %v", files, tc.tree)
 			}
 			if _, e := os.Stat(d.root + "/gone"); (e == nil) != (err != nil) {
 				t.Errorf("the folder that goes last: %v", e)
