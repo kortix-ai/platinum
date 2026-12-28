@@ -289,7 +289,8 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 
 // Another sandbox got the database with its journal from a sync, and the
 // journal's removal from the next one. That is no commit of its own: its save
-// leaves the volume's later version alone, and puts no copy beside it.
+// leaves the volume's later version alone, and puts no copy beside it. Where
+// the last sync gave it something else, the removal is its own commit.
 func TestMergeLeavesAJournalsRemovalThatASyncBrought(t *testing.T) {
 	r := newMergeRig(t, 0)
 	fixture := func(name string) []byte {
@@ -300,23 +301,45 @@ func TestMergeLeavesAJournalsRemovalThatASyncBrought(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	t.Cleanup(g.WaitAudits)
-	later := fixture("wal-more.db")
-	inFlight := r.side(foldHead(r), func(fs *volimg.Volfs, img *volimg.Layered) {
-		writeBench(r, fs, img, "a/x.db", fixture("rb.db"))
+	committed, later := fixture("rb.db"), fixture("wal-more.db")
+	empty := foldHead(r)
+	inFlight := r.side(empty, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/x.db", committed)
 		writeBench(r, fs, img, "a/x.db-journal", fixture("rb.db-journal"))
 	})
 	base := r.side(inFlight, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "b/one", benchBytes(1, 1000)) })
-	given := r.side(inFlight, func(fs *volimg.Volfs, img *volimg.Layered) { r.must(fs.Remove("a/x.db-journal", false)) })
-	head := r.side(given, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "a/x.db", later) })
-	job := driveJob("b1", "mB", r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
+	gone := r.side(inFlight, func(fs *volimg.Volfs, img *volimg.Layered) { r.must(fs.Remove("a/x.db-journal", false)) })
+	head := r.side(gone, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "a/x.db", later) })
+	other := benchBytes(3, 4096)
+	noDatabase := r.side(gone, func(fs *volimg.Volfs, img *volimg.Layered) { writeBench(r, fs, img, "a/x.db", other) })
+	side := r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
 		r.must(fs.Remove("a/x.db-journal", false))
 		writeBench(r, fs, img, "b/two", benchBytes(2, 1000))
-	}), base, true)
-	job.Given = &given
-	out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: []MergeJob{job}})
-	r.must(err)
-	tree := headTree(r, out)
-	if !strings.Contains(lineOf(tree, "a/x.db"), sumOf(later)) || strings.Contains(tree, "conflict") || !hasLine(tree, "b/two") {
-		t.Errorf("the volume has\n%s", tree)
+	})
+	for _, c := range []struct {
+		name        string
+		given, head volimg.CommitRef
+		want        [][]byte // the versions of the database the volume has then
+	}{
+		{"the sync brought the removal", gone, head, [][]byte{later}},
+		{"it brought another version", head, head, [][]byte{later, committed}},
+		{"it brought no database yet", empty, empty, [][]byte{committed}},
+		{"what it brought cannot be compared", noDatabase, noDatabase, [][]byte{other}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			job := driveJob("b1", "mB", side, base, true)
+			job.Given = &c.given
+			out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: c.head, NewCommitID: r.commitID(), Jobs: []MergeJob{job}})
+			r.must(err)
+			tree := headTree(r, out)
+			if n := strings.Count(tree, ".db "); n != len(c.want) || !hasLine(tree, "b/two") {
+				t.Errorf("want %d versions, the volume has\n%s", len(c.want), tree)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(tree, sumOf(w)) {
+					t.Errorf("a version is missing, the volume has\n%s", tree)
+				}
+			}
+		})
 	}
 }
