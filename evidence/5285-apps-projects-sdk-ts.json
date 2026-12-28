@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-projects-sdk-ts",
+  "pr": 5285,
+  "commit": "1f76de5b379faf92d9f015a70bc74902f3ad1289",
+  "claim": "The TypeScript SDK makes, reads, edits, deploys and deletes projects, and puts an app in one or takes it out by project_id.",
+  "metrics": [
+    {
+      "name": "steps of the live check of projects in the SDK that pass",
+      "unit": "steps",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "apps_sdk_ts_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects: a name taken, shared variables merged and masked, an app made inside, a deploy with nothing to do, a delete that is refused, the app taken out, the project deleted. Before: the same check with the SDK of #5282"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects_sdk.py::apps.sdk_ts_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of #5282: apps.projects is undefined and the script ends at its first step"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-projects.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-projects.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5282: 0 pass, 4 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1f76de5b379faf92d9f015a70bc74902f3ad1289",
+      "result": "pass",
+      "detail": "apps.sdk_ts_projects passed once, 7 of 7 steps.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "deploying a project with an app that waits, against a real API",
+      "why": "it needs a release that is live, and the build machine has no VM host. The API's own tests cover the answer, and the tests here what is done with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The SDK stores nothing."
+}
