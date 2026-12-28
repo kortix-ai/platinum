@@ -108,7 +108,8 @@ export const makeCron = (c: any): Promise<Response> => withApp(c, async (h) => {
 
 export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => {
   const { app, cron } = h, edit = EditZ.parse(await c.req.json().catch(() => null));
-  await mayRun(h);
+  // Turning it off runs nothing, so nothing that stands in the way of a run stands in the way of that.
+  if (edit.enabled !== false || Object.keys(edit).length > 1) await mayRun(h);
   const next = nextOf(c, edit.schedule ?? cron.schedule, edit.timezone ?? cron.timezone);
   if (next instanceof Response) return next;
   const { timeout_s, enabled, ...rest } = edit;
