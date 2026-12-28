@@ -295,3 +295,74 @@ func TestMergeFoldKeepsLinksWhenGivenIsOwnCommit(t *testing.T) {
 		}
 	}
 }
+
+// The files of a SQLite database stay together through a fold. A save that
+// removes a part of one made no transaction, and merged on its own it changes
+// nothing; folded with a save that wrote the database, it took the database out
+// of head and left its log there alone. Such a chain stops there. Saves that
+// each write the database fold as before, and so does its removal as a whole.
+func TestMergeFoldKeepsADatabaseWithItsLog(t *testing.T) {
+	const db, wal, journal = "a/x.db", "a/x.db-wal", "a/x.db-journal"
+	type save map[string]int // the version of each file written (0: removed)
+	for _, tc := range []struct {
+		name   string
+		base   []string
+		saves  []save
+		folded int
+		want   save // what head has at the end (0: not there)
+	}{
+		{"the log is written, then the database removed", []string{db},
+			[]save{{wal: 1}, {db: 0}}, 0, save{db: 100, wal: 1}},
+		{"both are written, then the database removed", []string{db, wal},
+			[]save{{db: 1, wal: 1}, {db: 0}}, 0, save{db: 1, wal: 1}},
+		{"the database is written, then removed from a log no save changed", []string{db, wal},
+			[]save{{db: 1}, {db: 0}}, 0, save{db: 1, wal: 100}},
+		{"both are written, then the log removed", []string{db},
+			[]save{{db: 1, wal: 1}, {wal: 0}}, 0, save{db: 1, wal: 1}},
+		{"a hot journal is written, then the database removed", []string{db},
+			[]save{{db: 1, journal: 1}, {db: 0}}, 0, save{db: 1, journal: 1}},
+		{"the saves behind such a removal still fold", []string{db},
+			[]save{{wal: 1}, {db: 0}, {"a/y": 3}, {"a/y": 4}}, 3, save{db: 100, wal: 1, "a/y": 4}},
+		{"the log grows, and is checkpointed", []string{db},
+			[]save{{wal: 1}, {wal: 2}, {db: 3, wal: 0}}, 3, save{db: 3, wal: 0}},
+		{"both are written, then both removed", []string{db},
+			[]save{{db: 1, wal: 1}, {db: 0, wal: 0}}, 2, save{db: 0, wal: 0}},
+		{"a file that is no database is written, then removed", []string{db},
+			[]save{{db: 1}, {db: 0}}, 2, save{db: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newMergeRig(t, 0)
+			head := r.genesis(64<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
+				_, err := fs.Mkdir("a", volimg.Attrs{Mode: 0o755})
+				r.must(err)
+				for _, p := range tc.base {
+					writeBench(r, fs, img, p, benchBytes(100, 700))
+				}
+			})
+			var jobs []MergeJob
+			prev := head
+			for i, s := range tc.saves {
+				side := r.side(prev, func(fs *volimg.Volfs, img *volimg.Layered) {
+					for p, v := range s {
+						if v > 0 {
+							writeBench(r, fs, img, p, benchBytes(v, 700))
+						} else {
+							r.must(fs.Remove(p, false))
+						}
+					}
+				})
+				jobs = append(jobs, driveJob(fmt.Sprintf("a%d", i), "mA", side, prev, i > 0))
+				prev = side
+			}
+			tree := mergeBoth(t, r, foldCase{head: head, folded: tc.folded, jobs: jobs})
+			for p, v := range tc.want {
+				if v == 0 && hasLine(tree, p) || v > 0 && !strings.Contains(lineOf(tree, p), sumOf(benchBytes(v, 700))) {
+					t.Fatalf("%s: want version %d (0: none), head:\n%s", p, v, tree)
+				}
+			}
+			if strings.Contains(tree, "conflict") {
+				t.Fatalf("a conflict copy with one writer:\n%s", tree)
+			}
+		})
+	}
+}
