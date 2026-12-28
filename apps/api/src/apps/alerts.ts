@@ -150,7 +150,7 @@ const recovered = (vms: Served[], now: Date) => vms.some((s) => tells(s, false, 
 /** Every app of the region with a live release that has a VM, or with an alert still open. For a kind that is off unless asked for, those that were asked. */
 async function lookAtApps(kind: AppAlertKind) {
   return db.select({
-    id: apps.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, sleepAfterMinutes: apps.sleepAfterMinutes,
+    id: apps.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, sleepAfterMinutes: apps.sleepAfterMinutes, accessMode: apps.accessMode,
     release: appDeployments.id, siteId: appDeployments.siteId, liveAt: appDeployments.finishedAt,
     state: appAlertState.state, since: appAlertState.since, open: appAlertEvents.id,
   }).from(apps)

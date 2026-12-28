@@ -771,6 +771,8 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
   let vms = 0;
+  // Without an address there are no requests to finish, and two of a queue's consumers can do the same work twice.
+  const drainMs = app.accessMode === 'none' ? 0 : TUNING.drainMs;
   const r = await c.whileOurs(async (tx) => {
     // Another control plane may have booted its VM, or checked it, and known nothing of the row.
     const now = await appOf(c.d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
@@ -782,7 +784,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     if (!r.ok) return r;
     await pause('switch:moved', c.d);
     // Whatever else was live was replaced by this, however many switches ago.
-    await tx.update(appDeployments).set({ status: 'superseded', runAt: later(TUNING.drainMs), attempts: 0 })
+    await tx.update(appDeployments).set({ status: 'superseded', runAt: later(drainMs), attempts: 0 })
       .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'live'), ne(appDeployments.id, c.d.id)));
     const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
@@ -790,7 +792,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     // Their VMs keep serving the requests they have until the drain ends. One that a release still waiting has taken
     // over, to go back to what the app ran before, was not replaced by this: it is that one's to switch to.
     await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
-      AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, TUNING.drainMs);
+      AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, drainMs);
     await markLive(tx, c.d, vms = mine.length);
     c.d = row;
     return r;

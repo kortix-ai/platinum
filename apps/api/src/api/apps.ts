@@ -254,7 +254,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
     build_env: maskEnv(buildEnv),
     source: maskSource(a.source),
-    url: appUrl(a.slug),
+    // Empty when it has no address.
+    url: a.accessMode === 'none' ? '' : appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
     health_allow_auth: healthAllowAuth,
     // The secret is write-only: whether one is set, never it or its ciphertext.
@@ -645,7 +646,7 @@ const ExecBody = z.object({
   vm: z.unknown().optional(),
 });
 
-/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site: it has no VM. */
+/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site, which has no VM, and with access `none`: nobody could wake it. */
 const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
 const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
 
@@ -771,7 +772,7 @@ async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'r
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
-  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid', message: string) { super(message); }
+  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid' | 'previews_need_address', message: string) { super(message); }
 }
 
 type StoredAccess = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
@@ -780,15 +781,15 @@ const ruleOf = (a: StoredAccess) => accessRule({ mode: a.accessMode, secretEnc: 
 
 /**
  * What an edit makes of the app's access, or null when the rule stays what it
- * was: the same secret sent again would only be sealed anew. `public` keeps no
- * secret. `password` and `token` need one, sent now or already stored; a secret
+ * was: the same secret sent again would only be sealed anew. `public` and `none`
+ * keep no secret. `password` and `token` need one, sent now or already stored; a secret
  * sent without one of them is refused rather than silently dropped.
  */
 function accessEdit(stored: StoredAccess, edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null }): StoredAccess | null {
   if (edit.access_mode === undefined && edit.access_secret === undefined) return null;
   const mode = edit.access_mode ?? stored.accessMode;
-  let next = PUBLIC;
-  if (mode === 'public') {
+  let next: StoredAccess = { accessMode: mode, accessSecretEnc: null };
+  if (mode === 'public' || mode === 'none') {
     if (typeof edit.access_secret === 'string') throw new AccessRefused('access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
   } else {
     const secret = edit.access_secret === undefined ? openSecret(stored.accessSecretEnc ?? null) : edit.access_secret;
@@ -1141,6 +1142,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Deploys on push back on: a push mounts the app's volumes.
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
+      if (x.app.accessMode === 'none' && x.app.previews?.on_since) {
+        throw new AccessRefused('previews_need_address', 'a preview is there to be looked at, so an app with previews needs an address: turn its previews off, or give it another access_mode');
+      }
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
       const since = x.app.previews?.on_since ?? null;
       if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
@@ -1298,6 +1302,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     // Not an act() (deploys.ts), which refuses it by itself.
     if (app.previewOf) throw new PreviewRefused();
+    if (app.accessMode === 'none') return c.json({ error: "the app has no address: change its access_mode from 'none' first", code: 'app_has_no_address' }, 409);
     const body = await c.req.json().catch(() => null) as { hostname?: unknown } | null;
     const n = normalizeCustomDomain(body?.hostname);
     if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);

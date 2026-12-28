@@ -88,7 +88,8 @@ export type ReleaseConfig = {
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
-export type AppAccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address at all (apps/routeSql.ts). */
+export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
 /**
  * One sample of the VMs that ran: epoch seconds, CPU % of their allocation, resident MB of all of them together.
  * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
@@ -197,7 +198,7 @@ export const apps = pgTable('apps', {
   // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   // Who may open the app's URL (apps/access.ts): anyone, a visitor who knows the
-  // password, or a client sending the token. The secret is encrypted at rest
+  // password, a client sending the token, or nobody: it has no URL then. The secret is encrypted at rest
   // and never returned. Read by the proxy, not by a release: a change applies
   // at once, without a redeploy.
   accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),
