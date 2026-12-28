@@ -444,6 +444,40 @@ describe('a cron job', () => {
     await remove(a.id);
   });
 
+  dbTest('the time limit goes by the clock of the database, whatever this process thinks the time is', async () => {
+    const a = await live();
+    /** One look at the run by a process whose clock is wrong by so many minutes. */
+    const look = async (id: string, minutes: number) => {
+      await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id} AND look_at IS NOT NULL`;
+      setSystemTime(new Date(Date.now() + minutes * 60_000));
+      try { await cron.driveRuns(); } finally { setSystemTime(); }
+      return (await runs(id))[0];
+    };
+    const sentAgo = (id: string, s: number) => pg`UPDATE app_cron_runs SET sent_at = now() - ${`${s} seconds`}::interval WHERE cron_id = ${id}`;
+
+    // A command that runs is not called too long before it is, and is when it is.
+    const long = await job(a.id, { timeoutS: 60 });
+    await letGo(long);
+    cron.CRON.closeMs = -3_600_000; // one look and no more: the clock stands still meanwhile
+    expect(await look(long, 8)).toMatchObject({ status: 'running' });
+    await sentAgo(long, 181);
+    expect(await look(long, -8)).toMatchObject({ status: 'timed_out', error: 'it was still running after 60 s' });
+
+    // A run that is over, whose host does not answer: its job is held until then, and no longer.
+    plan = () => ({ exitCode: 0, timedOut: false, output: '' });
+    rig.holdDeletes = true;
+    const over = await job(a.id, { timeoutS: 60 });
+    await cron.startDue();
+    await rig.until('the run to be over', async () => (await look(over, 0)).status === 'succeeded');
+    expect((await look(over, 8)).look_at).not.toBeNull();
+    await sentAgo(over, 181);
+    expect((await look(over, -8)).look_at).toBeNull();
+
+    rig.holdDeletes = false;
+    await cron.driveRuns();
+    await remove(a.id);
+  });
+
   dbTest('a VM whose delete is refused each time holds the job no longer than the time limit, and goes when its lifetime is over', async () => {
     const a = await live(), { reapExpiredSandboxes } = await import('../sandboxTtl');
     const id = await job(a.id, { timeoutS: 60 });

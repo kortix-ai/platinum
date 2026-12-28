@@ -184,6 +184,13 @@ async function unwanted(cron: CronRow | undefined, app: AppRow | null): Promise<
   return cron ? null : 'the job was deleted';
 }
 
+/** Whether the time limit of a run and the grace are over. The database wrote when it was sent, so its clock says: this one's can be ahead. */
+async function pastLimit(run: CronRunRow): Promise<boolean> {
+  const [past] = await db.select({ id: appCronRuns.id }).from(appCronRuns).where(and(eq(appCronRuns.id, run.id),
+    sql`coalesce(${appCronRuns.sentAt}, ${appCronRuns.createdAt}) + ${`${run.timeoutS * 1000 + CRON.graceMs} milliseconds`}::interval < now()`)).limit(1);
+  return !!past;
+}
+
 /** One step of a run. When to look again, null: never. */
 async function look(run: CronRunRow): Promise<number | null> {
   if (run.status !== 'running') return endVm(run);
@@ -227,16 +234,15 @@ async function look(run: CronRunRow): Promise<number | null> {
     return CRON.pollMs / 2;
   }
   if (!run.process) return finish(run, d, { status: 'failed', error: 'the control plane was replaced just as the command was sent. It may have run' });
-  const overdue = Date.now() - run.sentAt.getTime() > run.timeoutS * 1000 + CRON.graceMs;
   let end: Awaited<ReturnType<Platform['cmdEnd']>>;
   try { end = await on.cmdEnd(run.sandboxId, run.process); }
   catch (e: any) {
-    if (!overdue) return CRON.everyMs;
+    if (!await pastLimit(run)) return CRON.everyMs;
     console.warn(`[apps] cron run ${run.id}: its VM stopped answering: ${e?.message ?? e}`);
     return finish(run, d, { status: 'failed', error: 'its VM stopped answering. It may have finished' });
   }
   const tooLong = `it was still running after ${run.timeoutS} s`;
-  if (!end) return overdue ? finish(run, d, { status: 'timed_out', error: tooLong }) : CRON.pollMs;
+  if (!end) return await pastLimit(run) ? finish(run, d, { status: 'timed_out', error: tooLong }) : CRON.pollMs;
   if ('lost' in end) return finish(run, d, { status: 'failed', error: `its VM started again while it ran: ${end.lost}` });
   if (end.timedOut) return finish(run, d, { status: 'timed_out', error: tooLong, output: end.output });
   return finish(run, d, { status: end.exitCode === 0 ? 'succeeded' : 'failed', exitCode: end.exitCode, output: end.output });
@@ -253,7 +259,7 @@ async function look(run: CronRunRow): Promise<number | null> {
  * A VM that is not deleted by then has its lifetime, and the sweep of those (sandboxTtl.ts) goes on asking.
  */
 async function endVm(run: CronRunRow): Promise<number | null> {
-  const past = Date.now() - (run.sentAt ?? run.createdAt).getTime() > run.timeoutS * 1000 + CRON.graceMs;
+  const past = await pastLimit(run);
   if (run.sandboxId) {
     try {
       if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId);
