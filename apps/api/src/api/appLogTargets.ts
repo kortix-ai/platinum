@@ -4,7 +4,7 @@
 // Whoever sets one decides where everything its apps print goes, so it is for owners and admins, as webhooks are.
 // The address and the headers can hold a token: no answer, log or audit entry has more of them than the host and the
 // names of the headers.
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { z } from 'zod';
@@ -164,7 +164,7 @@ export const appLogTargetsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         to = { url: old.url, headers };
       }
       const [row] = await tx.update(appLogTargets).set({
-        ...(u ? { host: u.host } : {}), ...(to ? { headerNames: Object.keys(to.headers), secretEnc: sealTo(to, t) } : {}), rev: nextRev, updatedAt: new Date(),
+        ...(u ? { host: u.host } : {}), ...(to ? { headerNames: Object.keys(to.headers), secretEnc: sealTo(to, t) } : {}), rev: nextRev, updatedAt: sql`now()`,
       }).where(eq(appLogTargets.id, t.id)).returning();
       return row!;
     });

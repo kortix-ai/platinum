@@ -12,10 +12,7 @@
 // lines and for tests, right before it, and again before each address that is tried. So nothing goes before the first list,
 // or once no control plane is heard, or to a target that is no more, or where it was before a change.
 //
-// What no list can say by itself is whether it is late or of a database that was put back to an earlier day: both are older
-// than the last one. So an older one is taken only once none has come for a minute, and what waits for a target that it
-// lacks is not deleted by it: that target is paused. A target is deleted by a list that is newer than the last one that had
-// it, or after a day on pause. What a late list costs is a pause.
+// Which targets there are after lists that came in any order, and whether one may be sent to, exportOrder.ts says.
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
@@ -24,26 +21,31 @@ import { gzip as gzipCb } from 'node:zlib';
 import { BinaryReader } from '@bufbuild/protobuf/wire';
 import { EgressRefused, type PinnedInit, canonicalIp, firstBytes, pinnedFetch } from '../net/publicEgress';
 import { FORMATS, type Chunk, type LogFormat, encode } from './exportFormats';
+import { type Deeds, type Order, type ReadAt, givenUp, lacks, maySend, nothing, older, takeAddresses, takeList } from './exportOrder';
 import { ExportQueue, type ExportQueueOptions, type Gone, type Part, type Waiting } from './exportQueue';
-import { EXPORT_AT_ONCE, EXPORT_LINGER_MS, EXPORT_LIST_BYTES, EXPORT_LIST_MS, EXPORT_OFF_MS, EXPORT_REPLY, EXPORT_REQUEST_MS, EXPORT_RETRY_MAX_MS, EXPORT_RETRY_MS, EXPORT_SLOW_AT_ONCE, EXPORT_SLOW_MS, EXPORT_TARGET, KiB, MiB } from './limits';
+import { EXPORT_AT_ONCE, EXPORT_LINGER_MS, EXPORT_LIST_BYTES, EXPORT_OFF_MS, EXPORT_REPLY, EXPORT_REQUEST_MS, EXPORT_RETRY_MAX_MS, EXPORT_RETRY_MS, EXPORT_SLOW_AT_ONCE, EXPORT_SLOW_MS, EXPORT_TARGET, KiB, MiB } from './limits';
 import type { Telemetry } from './process';
 import type { LogRow } from './rows';
 
 const gzip = promisify(gzipCb);
 
 /**
- * `rev` is another one after each change of it. `version` is made of all that says what goes where (and of `rev`), so that
- * two that are alike in it are alike: a database that was put back can give the same `rev` to another address.
- * `off`: it was switched off, and has not been changed since.
+ * `version` is made of all that says what goes where, as it is sealed. `change` is another one after each change its owner
+ * makes, and only then: not when the same address is sealed again. `rev` is a number for people and for the rows of
+ * states, and nothing here goes by it, as a database that was put back can count to the same one again.
+ * `off`: since when it is switched off, where that was after its last change. Said as it was found, so that a box that only
+ * heard of it does not say a later time, which could be one after a change.
  */
-export type Target = { id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; off: boolean };
+export type Target = { id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; change: string; off: string | null };
 export type To = { url: string; headers: Record<string, string> };
-/** When the database was read, by its own count: of two, the one with the larger first number is newer, or of the same first the larger second. */
-export type ReadAt = [number, number];
+export type { ReadAt };
 /** Every target there is, the names of the apps they are about, and the addresses that are our own. */
 export type TargetList = { read: ReadAt; targets: Target[]; names: Record<string, string>; ours: string[] };
-/** Where targets are, by id. Sent once for each that the process says it lacks. `to` null: the control plane cannot read it. */
-export type TargetSecrets = Record<string, { version: string; to: To | null }>;
+/**
+ * Where targets are, by id: read after the answer that `ticket` is of, and sent once for each that the process says there it
+ * lacks. `to` null: the control plane cannot read it.
+ */
+export type TargetSecrets = { ticket: string; targets: Record<string, { version: string; to: To | null }> };
 /** Why a request had no answer, in a word. `address`: one of ours, or not a public one. `key`: `to` is null. */
 export type Fault = 'address' | 'name' | 'timeout' | 'certificate' | 'unreachable' | 'key';
 /** How one target does on this box. The receiver's own words are nowhere in it: they can repeat a token. */
@@ -53,27 +55,25 @@ export type TargetState = {
   sent_at: string | null; sent_lines: number; sent_bytes: number; dropped_lines: number;
   waiting_bytes: number; oldest_at: string | null;
 };
-export type TargetAnswer = { box: string; states: TargetState[]; need: string[] };
+export type TargetAnswer = { box: string; states: TargetState[]; need: string[]; ticket: string };
 export type Tried = { ok: boolean; http_status: number | null; error: Fault | null };
 
 /** Headers an owner cannot set: those of the request itself, and those that say on whose behalf it comes. */
 export const RESERVED_HEADER = /^(host|connection|keep-alive|upgrade|te|trailer|expect|via|forwarded|accept-encoding|user-agent|x-real-ip|true-client-ip|(content|transfer|proxy|x-forwarded|cf|x-pt)-.*)$/i;
 
 type Kept = {
-  id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; status: 'ok' | 'failing' | 'off'; since: number;
+  id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; change: string; status: 'ok' | 'failing' | 'off'; since: number;
   http: number | null; error: Fault | null; sentAt: number; lines: number; bytes: number; dropped: number;
   /** Lines that were lost here and that the stream does not say yet, and why. */
   untold: number; why: Gone[];
-  /** Since when the list that is gone by lacks it, though it is no newer than the last one that had it. 0: it has it. */
-  paused: number;
 };
-/** `seen` of a target that is paused; any other is in the list that was read at `read`. */
-type Saved = { v: 1; read: ReadAt; names: Record<string, string>; targets: (Kept & { seen?: ReadAt })[] };
+/** `order` of a target that is paused, or that the list from `read` is not the newest of. */
+type Saved = { v: 1; read: ReadAt; names: Record<string, string>; targets: (Kept & { order?: { seen: ReadAt; paused: number; listed: boolean } })[] };
 type Live = Kept & {
-  /** Undefined: not told yet. */
+  /** Undefined: not known. */
   to: To | null | undefined; failures: number; nextAt: number; lastAt: number; slow: boolean;
-  /** The last list that had it. */
-  seen: ReadAt;
+  /** A test was sent last: what waits goes before the next one. */
+  tested: boolean;
   /** Of the file that goes now: how often the receiver failed on it by itself (HTTP 500), and the most bytes of it at once, after one was too large. */
   file: { id: string; failed: number; most: number };
 };
@@ -85,7 +85,7 @@ const SAVE_MS = 5_000;
 const WHY: Record<Gone, string> = {
   memory: 'too many came at once', full: `more waited than the ${EXPORT_TARGET.bytes / MiB} MiB that are kept`, old: 'they waited for more than 24 hours',
   disk: 'they could not be written to the disk', damaged: 'they could not be read from the disk again',
-  refused: 'it refused them', off: 'sending had been switched off',
+  refused: 'it refused them', off: 'sending had been switched off', missing: 'this target was on no list for 24 hours',
 };
 
 export type LogExportOptions = {
@@ -98,7 +98,11 @@ export type LogExportOptions = {
 };
 
 export class LogExport {
+  /** Of each target in `order`, all else there is of it. */
   private live = new Map<string, Live>();
+  private order: Order;
+  /** Of this process: a ticket of an earlier one says nothing. */
+  private boot = crypto.randomUUID().slice(0, 8);
   private byOrg = new Map<string, Live[]>();
   private names: Record<string, string> = {};
   private ours = new Set<string>();
@@ -106,11 +110,6 @@ export class LogExport {
   private under = new Map<string, { slow: boolean; ended: Promise<unknown> }>();
   /** Targets that a test waits for its turn at, or is sent to. */
   private testing = new Set<string>();
-  /** When a list was last taken. 0: not since the start. */
-  private heardAt = 0;
-  /** Of that list, or of the last one an earlier process had. */
-  private read: ReadAt = [0, 0];
-  private startedAt: number;
   private queue: ExportQueue;
   private now: () => number;
   private file: string;
@@ -119,12 +118,16 @@ export class LogExport {
 
   constructor(private o: LogExportOptions) {
     this.now = o.now ?? Date.now;
-    this.startedAt = this.now();
+    this.order = nothing(this.now());
     this.file = join(o.stateDir, 'log-export.json');
     // Lines are taken for these from the first moment: the list comes only seconds after the reader begins.
     try {
       const s = JSON.parse(readFileSync(this.file, 'utf8')) as Saved;
-      if (s.v === 1) { this.names = s.names; this.read = s.read; for (const { seen, ...k } of s.targets) this.live.set(k.id, alive(k, seen ?? s.read)); }
+      if (s.v === 1) {
+        this.names = s.names;
+        this.order = { ...this.order, read: s.read, targets: new Map(s.targets.map((k) => [k.id, { version: k.version, change: k.change, seen: s.read, listed: true, paused: 0, ...k.order, known: false, from: 0 }])) };
+        for (const { order: _, ...k } of s.targets) this.live.set(k.id, alive(k));
+      }
     } catch { /* there never was a target, or the file is gone: the list says which there are */ }
     this.sort();
     this.queue = new ExportQueue({ ...o.queue, dir: o.dir, now: this.now, dropped: (id, lines, why) => this.dropped(id, lines, why), ready: () => this.soon() });
@@ -138,8 +141,8 @@ export class LogExport {
   // ── lines in ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Takes lines of one org for its targets. Never throws and never waits: a reader calls it. */
   take(rows: readonly LogRow[]): void {
-    const targets = this.byOrg.get(rows[0]?.org_id ?? '');
-    if (!targets) return;
+    const targets = this.byOrg.get(rows[0]?.org_id ?? '')?.filter((l) => !this.lost(l));
+    if (!targets?.length) return;
     try {
       const made = new Map<string, Chunk[]>();
       for (const l of targets) {
@@ -165,51 +168,52 @@ export class LogExport {
   // ── the list ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** The whole list, from a control plane beside this process. Answers how each target does here. */
   async feed(list: TargetList): Promise<TargetAnswer> {
-    if (this.news(list.read)) {
-      const now = this.now(), had = this.live, gone: string[] = [];
-      this.heardAt = now; this.read = list.read;
+    const by = takeList(this.order, list, this.now());
+    if (by) {
+      this.order = by.order;
       this.names = list.names;
       this.ours = new Set(list.ours.map((ip) => canonicalIp(ip) ?? ip));
-      this.live = new Map();
-      let changed = false;
-      for (const { off, ...t } of list.targets) {
-        const l = had.get(t.id) ?? alive({ ...t, status: 'ok', since: now, http: null, error: null, sentAt: 0, lines: 0, bytes: 0, dropped: 0, untold: 0, why: [], paused: 0 }, list.read);
-        if (!had.delete(t.id) || l.paused) changed = true;
-        l.paused = 0; l.seen = list.read;
-        // A change begins anew what failed, and may bring back what was switched off. What waits goes to where it is now.
-        if (l.version !== t.version) { changed = true; Object.assign(l, t, { ...FRESH, status: 'ok', since: now, http: null, error: null }); }
-        if (off && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: now }); }
-        this.live.set(t.id, l);
-      }
-      for (const l of had.values()) {
-        if (older(l.seen, list.read) || (l.paused && now - l.paused > EXPORT_TARGET.ms)) { changed = true; gone.push(l.id); continue; }
-        if (!l.paused) { changed = true; l.paused = now; console.warn(`[telemetry] the list of targets is older than the last one, and lacks ${l.id}: its lines wait`); }
-        this.live.set(l.id, l);
-      }
+      const changed = this.follow(list.targets, by.deeds);
       this.sort();
       this.sweep();
       // So that no older list brings a target back, or takes one away, after a restart.
       if (changed) this.save();
-      await this.queue.end(gone);
+      await this.queue.end(by.deeds.gone);
       this.pump();
     }
     // One that could not be read is asked for each time: the key may be there by now.
-    return { box: this.o.box, states: this.states(), need: [...this.live.values()].filter((l) => !l.to && l.status !== 'off' && !l.paused).map((l) => l.id) };
+    const unread = [...this.live.values()].filter((l) => l.to === null).map((l) => l.id), off = (id: string) => this.live.get(id)!.status === 'off';
+    return { box: this.o.box, states: this.states(), need: [...new Set([...lacks(this.order), ...unread])].filter((id) => !off(id)), ticket: `${this.boot}.${this.order.ticket}` };
   }
-  /**
-   * Whether to go by a list. Several control planes send theirs, and one that took long on its way is older than the last.
-   * One of those is taken only when there has been no other for a while: then it is that or nothing.
-   */
-  private news(read: ReadAt): boolean { return !older(read, this.read) || this.now() - (this.heardAt || this.startedAt) > EXPORT_LIST_MS; }
-  told(secrets: TargetSecrets): void {
-    for (const [id, { version, to }] of Object.entries(secrets)) { const l = this.live.get(id); if (l?.version === version) l.to = to; }
+  /** Does what a list came to. Answers whether that is worth to be written down. */
+  private follow(targets: readonly Target[], { gone, forget, anew }: Deeds): boolean {
+    const now = this.now(), begins = new Set(anew);
+    let changed = gone.length + forget.length + anew.length > 0;
+    for (const id of gone) this.live.delete(id);
+    for (const id of forget) this.live.get(id)!.to = undefined;
+    for (const { off, ...t } of targets) {
+      let l = this.live.get(t.id);
+      if (!l) { changed = true; this.live.set(t.id, l = alive({ ...t, status: 'ok', since: now, http: null, error: null, sentAt: 0, lines: 0, bytes: 0, dropped: 0, untold: 0, why: [] })); }
+      // It begins anew what failed, and may bring back what was switched off. What waits goes to where it is now.
+      else if (begins.has(t.id)) Object.assign(l, FRESH, { status: 'ok', since: now, http: null, error: null });
+      Object.assign(l, t);
+      if (off && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: Date.parse(off) }); }
+    }
+    return changed;
+  }
+  told({ ticket, targets }: TargetSecrets): void {
+    const [boot, n] = ticket.split('.');
+    if (boot !== this.boot) return;
+    const { order, took } = takeAddresses(this.order, Number(n), Object.fromEntries(Object.entries(targets).map(([id, t]) => [id, t.version])));
+    this.order = order;
+    for (const id of took) this.live.get(id)!.to = targets[id]!.to;
     this.pump();
   }
-  /** What waits for a target that is off is lost. What is being written or sent at this moment is looked at the next time. */
-  private sweep(): void { for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); }
-
-  /** Those that are paused, for tests. */
-  waiting(): string[] { return [...this.live.values()].filter((l) => l.paused).map((l) => l.id); }
+  /** What waits for a target that is off, or is missing for too long, is lost. What is being written or sent at this moment is looked at the next time. */
+  private sweep(): void {
+    for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); else if (this.lost(l)) this.queue.empty(l.id, 'missing');
+  }
+  private lost(l: Live): boolean { return givenUp(this.order.targets.get(l.id)!, this.now()); }
 
   states(): TargetState[] {
     const iso = (ms: number | null) => (ms ? new Date(ms).toISOString() : null);
@@ -225,7 +229,7 @@ export class LogExport {
    * so, for lines and for tests. A test may go to one that is off: its owner looks whether it would work again.
    */
   private may(l: Live, version: string, test = false): boolean {
-    return !this.ending.signal.aborted && !!this.heardAt && this.now() - this.heardAt <= EXPORT_LIST_MS && this.live.get(l.id) === l && l.version === version && !l.paused && (test || l.status !== 'off');
+    return !this.ending.signal.aborted && this.live.get(l.id) === l && maySend(this.order, l.id, version, this.now()) && (test || l.status !== 'off');
   }
   /** How many more requests there may be, and how many of them to targets that are slow, or of which nobody knows: tests. */
   private places(): { all: number; slow: number } {
@@ -244,14 +248,14 @@ export class LogExport {
   /** Begins as many requests as there may be: who waited longest goes first. */
   private pump(): void {
     const now = this.now(), free = this.places();
-    for (const l of [...this.live.values()].filter((x) => !this.under.has(x.id) && !this.testing.has(x.id) && x.nextAt <= now && x.to !== undefined && this.may(x, x.version)).sort((a, b) => a.lastAt - b.lastAt)) {
+    for (const l of [...this.live.values()].filter((x) => !this.under.has(x.id) && (!this.testing.has(x.id) || x.tested) && x.nextAt <= now && this.may(x, x.version)).sort((a, b) => a.lastAt - b.lastAt)) {
       if (free.all <= 0) return;
       if (l.slow && free.slow <= 0) continue;
       if (!l.to) { this.failed(l, { ms: 0, status: null, error: 'key', retryMs: EXPORT_RETRY_MAX_MS, rejected: 0 }); continue; }
       const w = this.queue.next(l.id);
       if (!w) continue;
       free.all--; if (l.slow) free.slow--;
-      l.lastAt = now;
+      l.lastAt = now; l.tested = false;
       void this.place(l.id, l.slow, () => this.send(l, w).catch((e) => { console.error('[telemetry] sending to a target failed:', e?.stack ?? e); this.queue.back(w); l.nextAt = this.now() + EXPORT_RETRY_MAX_MS; })
         .finally(() => this.sweep()));
     }
@@ -331,12 +335,14 @@ export class LogExport {
   /** Sends one line to a target and says what came back. Throws when it cannot go now: the target is not known here as `version`, or every place is taken. */
   async test({ id, version }: { id: string; version: string }): Promise<Tried> {
     const l = this.live.get(id);
-    if (!l || l.to === undefined || !this.may(l, version, true)) throw new Error('no list has this target as it is asked for');
+    if (!l || !this.may(l, version, true)) throw new Error('no list has this target as it is asked for');
     if (!l.to) return { ok: false, http_status: null, error: 'key' };
     if (this.testing.has(id)) throw new Error('it is being tested');
-    // No lines of it begin before this has gone, and those that are under way end first.
+    // No lines of it begin before this has gone, and those that are under way end first. After a test, lines that wait have
+    // their turn before the next one, or an owner who tests all the time gets nothing else.
     this.testing.add(id);
     try {
+      if (l.tested) { this.pump(); l.tested = false; }
       while (this.under.has(id)) await this.under.get(id)!.ended;
       const places = this.places();
       if (places.all <= 0 || places.slow <= 0) throw new Error('too many requests at this moment');
@@ -344,7 +350,7 @@ export class LogExport {
       const a = await this.place(id, true, async () => this.request(l, version, { gz: await gzip(c!.bytes), sizes: [[c!.bytes.length, 1]] }, true));
       if (!a) throw new Error('the target was changed');
       return { ok: ok(a.status), http_status: a.status, error: a.error };
-    } finally { this.testing.delete(id); this.soon(); }
+    } finally { l.tested = true; this.testing.delete(id); this.soon(); }
   }
 
   // ── on a clock ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -359,9 +365,12 @@ export class LogExport {
   /** Neither an address nor a header is in it. */
   private save(): boolean {
     this.savedAt = this.now();
-    const targets = [...this.live.values()].map(({ id, org, app, format, rev, version, status, since, http, error, sentAt, lines, bytes, dropped, untold, why, paused, seen }): Saved['targets'][number] => ({ id, org, app, format, rev, version, status, since, http, error, sentAt, lines, bytes, dropped, untold, why, paused, ...(paused ? { seen } : {}) })), text = JSON.stringify({ read: this.read, names: this.names, targets });
+    const { read } = this.order, targets = [...this.live.values()].map(({ to: _to, failures: _f, nextAt: _n, lastAt: _l, slow: _s, tested: _t, file: _file, ...kept }): Saved['targets'][number] => {
+      const { seen, paused, listed } = this.order.targets.get(kept.id)!;
+      return { ...kept, ...(paused || older(read, seen) ? { order: { seen, paused, listed } } : {}) };
+    }), text = JSON.stringify({ v: 1, read, names: this.names, targets } satisfies Saved);
     if (text === this.said) return true;
-    try { writeFileSync(`${this.file}.tmp`, JSON.stringify({ v: 1, read: this.read, names: this.names, targets } satisfies Saved), { mode: 0o600 }); renameSync(`${this.file}.tmp`, this.file); this.said = text; return true; }
+    try { writeFileSync(`${this.file}.tmp`, text, { mode: 0o600 }); renameSync(`${this.file}.tmp`, this.file); this.said = text; return true; }
     catch (e: any) { console.warn(`[telemetry] how the targets of log lines do cannot be written: ${e?.code ?? e}`); return false; }
   }
 
@@ -385,9 +394,8 @@ export class LogExport {
 }
 
 /** Of a target that nothing was sent to since the start, or since a change. */
-const FRESH = { to: undefined, failures: 0, nextAt: 0, slow: false, file: { id: '', failed: 0, most: Infinity } };
-const alive = (k: Kept, seen: ReadAt): Live => ({ ...k, ...FRESH, seen, lastAt: 0 });
-const older = (a: ReadAt, b: ReadAt): boolean => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+const FRESH = { to: undefined, failures: 0, nextAt: 0, slow: false, tested: false, file: { id: '', failed: 0, most: Infinity } };
+const alive = (k: Kept): Live => ({ ...k, ...FRESH, lastAt: 0 });
 const ok = (status: number | null): boolean => !!status && status >= 200 && status < 300;
 const bytesOf = (b: Part) => b.sizes.reduce((n, s) => n + s[0], 0);
 const linesOf = (b: Part) => b.sizes.reduce((n, s) => n + s[1], 0);
