@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-in-a-project",
+  "pr": 5252,
+  "commit": "cfc1e89be5a048e1be0698e473a6a8b6649d7e2f",
+  "claim": "An app is put in a project of its organization, moved and taken out, without a release. A project is not deleted while an app is in it, also when both are asked for at once.",
+  "metrics": [
+    {
+      "name": "rounds of 20 where putting an app in a project and deleting that project were both taken",
+      "unit": "rounds",
+      "before": 1,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "the test that does both at once in apps/api/src/apps/projects.int.test.ts, on a real Postgres. Before: the same code without the lock on the project, where the test stopped at the first such round"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane of #5251: POST /v1/apps with a project_id is a 400, not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/projects.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5251: 1 pass, 6 fail. With only the lock on the project taken out: 6 pass, 1 fails, the one that puts an app in while the project is deleted"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "cfc1e89be5a048e1be0698e473a6a8b6649d7e2f",
+      "result": "pass",
+      "detail": "apps.projects passed once, 8 of 8 steps, in 45.4 s, of which most is switching Apps on and off.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app on a real VM in a project",
+      "why": "being in a project changes nothing about a release yet, and the build machine has no VM host"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the project_id they were given, which nothing else reads."
+}
