@@ -44,6 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
+import { listensInstead } from './listening';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -620,7 +621,7 @@ export function platformSaid(printed: string): string | null {
 }
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
-type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why; listensOn?: number };
 /** One VM after a look at it: what it came to, or why it will not serve. */
 type Look = { v: VmRow } | { v: VmRow; failed: Failure };
 
@@ -688,6 +689,11 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
   if (spent() < TUNING.healthMaxMs) return { v };
   const printed = await on.appLog(v.sandboxId!);
+  const elsewhere = seen.kind === 'no_answer' ? listensInstead(await on.listening(v.sandboxId!), cfg.port) : null;
+  if (elsewhere) {
+    return { v, failed: { code: 'health_failed', message: `the app listens on port ${elsewhere}, but it is set to ${cfg.port}`,
+      hint: `Set the app's port to ${elsewhere}, or have the app listen on the port that PORT names.`, printed, listensOn: elsewhere } };
+  }
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
   return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, cfg)].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
 }
@@ -966,7 +972,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: O
   const said = e && { message: headBytes(storable(e.message.replaceAll('\0', ''), c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
   const patch: Patch = {
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
-    error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
+    error: e && { code: e.code, step: running, ...said!, ...(e.listensOn ? { listens_on: e.listensOn } : {}) }, errorMessage: said?.message ?? null,
   };
   await (ran ? c.writeOutcome(patch, ran) : c.write(patch, { also }));
   const { orgId, appId: id, seq: release } = c.d;

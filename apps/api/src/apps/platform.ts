@@ -21,6 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
+import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -518,5 +519,8 @@ export const platform = {
       return (await readAppLog(sandboxId, lines, 8000))?.text ?? '';
     } catch (e) { return e instanceof AppLogUnreadable ? `${e.message}\n` : ''; }
   },
+
+  /** The ports the programs in this VM listen on; null when it does not say. */
+  listening: readListening,
 };
 export type Platform = typeof platform;
