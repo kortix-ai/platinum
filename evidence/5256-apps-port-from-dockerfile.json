@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-port-from-dockerfile",
+  "pr": 5256,
+  "commit": "ea19f2c6c72858a4d34d4a15e001d59491b28441",
+  "claim": "An app from a repository can be made without a port and takes the one its Dockerfile exposes: one that listens on 80 only is live at its first deploy, where main refuses it.",
+  "metrics": [
+    {
+      "name": "first deploys that are live, for a repository whose program listens on port 80 only and whose owner gives no port",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "the live check apps.port_from_dockerfile on a running control plane with a stand-in for the VM host. Before: a control plane of main 9b7b341c0, which answers HTTP 400, port: Required"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_expose.py::apps.port_from_dockerfile",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_from_dockerfile",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: the app is refused with HTTP 400, port: Required"
+    },
+    {
+      "id": "apps/api/src/apps/expose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/expose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 1 pass, 3 fail. An app without a port cannot be made, and a release keeps port 3000"
+    },
+    {
+      "id": "apps/api/src/apps/expose.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/expose.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ea19f2c6c72858a4d34d4a15e001d59491b28441",
+      "result": "pass",
+      "detail": "apps.port_from_dockerfile passed once, in 59.6 s: made without a port, live, on port 80, and the build log names the port.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_from_dockerfile, on a control plane of this commit with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a build on a real VM host",
+      "why": "the build machine has none. The lines that are read were compared with the output of the same builder, podman 4.9.3, with a first and with a cached build"
+    },
+    {
+      "what": "this control plane beside one of main on one database",
+      "why": "an older one that takes such a build leaves the release on port 3000, as main does today"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The column of migration 0300 can stay, and apps keep the port they have."
+}
