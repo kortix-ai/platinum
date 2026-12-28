@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-vm-health-detail",
+  "pr": 5328,
+  "commit": "5e10fb0d16df19f27c2c962ac96c06a4056c1eda",
+  "claim": "In GET /v1/apps/:id each of vms has a field detail: why its health check fails, at most 500 bytes, without the values of the app's secrets. It is null for a VM that is not unhealthy.",
+  "metrics": [
+    {
+      "name": "unhealthy VMs whose reason the API gives",
+      "unit": "VMs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.vm_health_detail on a control plane of this commit: the VM of an app whose page is gone. Before: main 699567c22, where vms has id, state and health"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_vm_detail.py::apps.vm_health_detail",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.vm_health_detail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main 699567c22: the VMs of an app with one have id, state and health only"
+    },
+    {
+      "id": "apps/api/src/apps/vmDetail.int.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/vmDetail.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's serving.ts: 0 pass, 3 fail. A VM has no detail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5e10fb0d16df19f27c2c962ac96c06a4056c1eda",
+      "result": "pass",
+      "detail": "apps.vm_health_detail passed, in 217.2 s: a healthy VM says nothing. Once its health check got a 503 for a minute it is unhealthy and detail begins with '/ answered 503'.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.vm_health_detail, on a control plane of this commit with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM on a real VM host",
+      "why": "the build machine has none. What an app answers is made up by the stand-in; the monitor, the routes and Postgres are the real ones"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The field goes. Nothing is stored that was not stored before."
+}
