@@ -1,9 +1,9 @@
 // Projects: apps of an organization that belong together, a site with its API and its worker, say.
 // Read and written through dbGlobal only, where apps are (db/ownership.ts).
-import { and, asc, count, eq, sql } from 'drizzle-orm';
+import { and, asc, count, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { dbGlobal } from '../db/global';
-import { appProjects } from './schema';
+import { appProjects, apps } from './schema';
 import type { Tx } from './deploys';
 
 export type ProjectRow = typeof appProjects.$inferSelect;
@@ -14,6 +14,9 @@ export class TooManyProjects extends Error {
   constructor() { super(`an organization can have at most ${MAX_PROJECTS} projects; delete one first`); }
 }
 export class ProjectGone extends Error { constructor() { super('project not found'); } }
+export class ProjectHasApps extends Error {
+  constructor(readonly apps: AppIn[]) { super(`the project still has ${apps.length === 1 ? 'an app' : `${apps.length} apps`}; take ${apps.length === 1 ? 'it' : 'them'} out or delete ${apps.length === 1 ? 'it' : 'them'} first`); }
+}
 
 /** Throws a unique violation when the organization has a project of that name, in capitals or not. */
 export const createProject = (orgId: string, name: string, createdBy: string | null): Promise<ProjectRow> => dbGlobal.transaction(async (tx) => {
@@ -42,6 +45,22 @@ export const onProject = <T>(orgId: string, id: string, work: (p: ProjectRow, tx
 export const saveProject = async (tx: Tx, p: ProjectRow, patch: Partial<Pick<ProjectRow, 'name'>>): Promise<ProjectRow> =>
   (await tx.update(appProjects).set({ ...patch, updatedAt: new Date() }).where(eq(appProjects.id, p.id)).returning())[0]!;
 
-/** The project's row, and no app. */
-export const deleteProject = (orgId: string, id: string): Promise<void> =>
-  onProject(orgId, id, async (p, tx) => { await tx.delete(appProjects).where(eq(appProjects.id, p.id)); });
+/** An app of a project, as the project shows it. */
+export type AppIn = { id: string; slug: string; name: string | null; projectId: string | null };
+/** The apps of an organization that are in a project, or those in `id` only. */
+export const appsIn = (orgId: string, id?: string, on: Pick<Tx, 'select'> = dbGlobal): Promise<AppIn[]> =>
+  on.select({ id: apps.id, slug: apps.slug, name: apps.name, projectId: apps.projectId }).from(apps)
+    .where(and(eq(apps.orgId, orgId), isNull(apps.deletedAt), id ? eq(apps.projectId, id) : isNotNull(apps.projectId))).orderBy(asc(apps.slug));
+
+/** For an app that is put in it: the project is one of `orgId`, and is not deleted before `g` ends. Throws ProjectGone. */
+export async function holdProject(g: Tx, orgId: string, id: string): Promise<void> {
+  const [p] = id.includes('\0') ? [] : await g.select({ id: appProjects.id }).from(appProjects).where(and(eq(appProjects.id, id), eq(appProjects.orgId, orgId))).for('key share').limit(1);
+  if (!p) throw new ProjectGone();
+}
+
+/** A project with no app in it: deleting one deletes no app, and changes none. */
+export const deleteProject = (orgId: string, id: string): Promise<void> => onProject(orgId, id, async (p, tx) => {
+  const left = await appsIn(orgId, p.id, tx);
+  if (left.length) throw new ProjectHasApps(left);
+  await tx.delete(appProjects).where(eq(appProjects.id, p.id));
+});

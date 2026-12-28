@@ -13,6 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
+import { holdProject } from './projects';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -228,6 +229,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
           const x: Acting = {
             app, tx,
             save: async (patch) => {
+              if (patch.projectId) await holdProject(g, x.app.orgId, patch.projectId);
               wrote.push(x.app);
               const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date(Math.max(Date.now(), x.app.updatedAt.getTime() + 1)) }).where(eq(apps.id, appId)).returning();
               return x.app = row!;
@@ -265,11 +267,14 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
  * to be there first; it is taken back only while nothing was released from it.
  */
 export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy'> | null): Promise<DeploymentRow | null> {
-  const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
-  if (!first) { await make(dbGlobal); return null; }
+  const make = async (g: Tx) => {
+    if (row.projectId) await holdProject(g, row.orgId, row.projectId);
+    await g.insert(apps).values(row);
+  };
+  if (!first) { await dbGlobal.transaction(make); return null; }
   const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
   if (!GLOBAL_DB_IS_SEPARATE) return act(row.id, ship, { make });
-  await make(dbGlobal);
+  await dbGlobal.transaction(make);
   try { return await act(row.id, ship); }
   catch (e) {
     await act(row.id, async (x) => { if (!await newestRelease(row.id, x.tx)) await x.unmake(); })

@@ -42,6 +42,7 @@ import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
+import { ProjectGone } from '../apps/projects';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -245,7 +246,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, projectId: _project,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, projectId,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -255,6 +256,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     build_env: maskEnv(buildEnv),
     source: maskSource(a.source),
     url: appUrl(a.slug),
+    project_id: projectId,
     runtime_env: maskEnv(runtimeEnv),
     health_allow_auth: healthAllowAuth,
     // The secret is write-only: whether one is set, never it or its ciphertext.
@@ -676,8 +678,8 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
  */
 const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
 
-/** A control plane from before projects would take one and forget it. */
-const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
+/** The project it is in (apps/projects.ts); null = none. */
+const ProjectIdZ = z.string().min(1).max(64).nullable().optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -705,7 +707,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -738,7 +740,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -761,7 +763,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
+const NOT_IN_RELEASE = new Set(['name', 'project_id', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
 async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
@@ -837,6 +839,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
@@ -917,7 +920,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // not there is the answer to this request, not a release that fails a
       // moment later; refused, there is no app, and its slug is free.
       d = await createApp({
-        id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+        id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null, projectId: body.project_id ?? null,
         source: source ?? { kind: 'image', image: '' },
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
@@ -1126,6 +1129,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const previews = body.previews && await editedPreviews(x, source ?? app.source, body.previews, { bound, merge, by: auth.userId ?? null });
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.project_id !== undefined ? { projectId: body.project_id } : {}),
         ...(source ? { source } : {}),
         ...(body.port !== undefined ? { port: body.port } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
