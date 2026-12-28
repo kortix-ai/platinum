@@ -217,12 +217,12 @@ const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-/** How many VMs: a number, or a range in which the platform sets it. */
+/** How many VMs: a number, or a range in which the platform sets it. In the columns of the size above it. */
 function VmsFields({ vms, auto, onChange }: { vms: string; auto: AutoForm; onChange: (p: Partial<RuntimeForm>) => void }) {
   const change = (p: Partial<AutoForm>) => onChange({ auto: { ...auto, ...p } });
   return (
-    <div className="ap-three ap-four">
-      <div className="ui-field"><span className="ui-label" aria-hidden>VMs</span>
+    <div className="ap-three">
+      <div className={auto.on ? 'ui-field col-span-full' : 'ui-field'}><span className="ui-label" aria-hidden>VMs</span>
         <Switch className="ap-auto" label="Automatic" aria-label="Automatic number of VMs" checked={auto.on} onChange={(e) => change({ on: e.target.checked })} /></div>
       {auto.on ? <>
         <SizeField id="ap-vms-min" label="From" min={1} max={MAX_VMS} value={auto.min} onChange={(min) => change({ min })} />
