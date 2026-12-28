@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-size-in-answer",
+  "pr": 5321,
+  "commit": "ec1937eea2b819605499a4f50362985b65938fe8",
+  "claim": "GET /v1/apps/:id has a field size: the vCPUs, memory and disk that the app's next release gets, also where its owner set none. The spec, the TypeScript SDK and an agent's app_get have it.",
+  "metrics": [
+    {
+      "name": "numbers that the API says about the size of an app without one",
+      "unit": "numbers",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "apps.size_said on a control plane of this commit: 1 vCPU, 512 MB, 2 GB. Before: main 699567c22, where cpu, ramMb and diskGb are null"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_size.py::apps.size_said",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.size_said",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main 699567c22: 'the size of an app without one: None'"
+    },
+    {
+      "id": "apps/api/src/apps/size.int.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/size.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code the new test fails: there is no size"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's tools: 46 pass, 1 fail. app_get has no line size"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ec1937eea2b819605499a4f50362985b65938fe8",
+      "result": "pass",
+      "detail": "apps.size_said passed, in 45.3 s: an app without a size says the one it gets, one with only its memory set says that and the rest, and app_get marks what is the default.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.size_said, on a control plane of this commit with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a VM of that size on a real VM host",
+      "why": "the build machine has none. The size is the return value of vmSize(), which the deploy worker calls to make the VM"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The field goes. Nothing is stored, and no app changes its size."
+}
