@@ -19,7 +19,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { LocalComputer, type Computer } from './computer.ts';
 import type { WorkerBoot } from './protocol.ts';
-import { Journal } from './journal.ts';
+import { Journal, tokenHeaders } from './journal.ts';
 import { WorkerLog } from './log.ts';
 import { WorkerRuntime } from './runtime.ts';
 import { createHandler } from './server.ts';
@@ -30,7 +30,7 @@ const env = process.env;
 async function readBoot(): Promise<WorkerBoot> {
   if (env.PI_WORKER_BOOT_FILE) return JSON.parse(readFileSync(env.PI_WORKER_BOOT_FILE, 'utf8'));
   const res = await fetch(`${required('PT_AGENT_API').replace(/\/$/, '')}/agent-worker/v1/boot`, {
-    headers: { authorization: `Bearer ${required('PT_AGENT_TOKEN')}` }, signal: AbortSignal.timeout(15_000),
+    headers: tokenHeaders(required('PT_AGENT_TOKEN')), signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`boot: HTTP ${res.status} ${await res.text()}`);
   return await res.json() as WorkerBoot;
@@ -48,7 +48,7 @@ async function boot(): Promise<{ boot: WorkerBoot; computer: Computer | null; to
   for (let attempt = 1; ; attempt++) {
     try {
       const b = await readBoot();
-      const heartbeat = async () => { await fetch(`${api}/agent-worker/v1/heartbeat`, { method: 'POST', headers: { authorization: `Bearer ${token}` } }); };
+      const heartbeat = async () => { await fetch(`${api}/agent-worker/v1/heartbeat`, { method: 'POST', headers: tokenHeaders(token) }); };
       const user = env.PI_WORKER_RUN_AS;
       // The control plane's local provisioner gives it a directory instead.
       const computer = new LocalComputer(env.PI_WORKER_COMPUTER_DIR ?? '/', user ? { runAs: { user, home: `/home/${user}` } } : {});

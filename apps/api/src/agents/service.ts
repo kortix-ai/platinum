@@ -277,7 +277,7 @@ export async function createSession(auth: AuthCtx, input: OverridesInput & { age
   if (agent.archivedAt) throw new AgentsError(409, 'agent_archived', 'an archived agent cannot start a session');
   const overrides = applyOverrides({}, input);
   refuseTestModel(effectiveConfig(version.config, overrides));
-  requireSecretUse(auth, version.config, overrides, input.secrets?.length ? 'a secret' : `this agent's model_secret`);
+  requireSecretUse(auth, version.config, overrides, input.secrets?.length ? 'a secret' : `this agent's model_secret or connector secret`);
   const envEnc = mergedEnv({}, input.env ?? {});
   await requireRoom(auth);
   // The volumes it mounts: each one the caller's organization's, checked now
@@ -903,7 +903,7 @@ export async function restartSession(auth: AuthCtx, id: string, opts: { agent_ve
     // A restart cuts a run anyway: no need to wait for idle to change version.
     const { agent, version } = await getAgent(auth, s.agentId, opts.agent_version === 'latest' ? undefined : opts.agent_version);
     if (agent.archivedAt) throw new AgentsError(409, 'agent_archived', 'an archived agent cannot be moved to');
-    requireSecretUse(auth, version.config, s.overrides ?? {}, `version ${version.version}'s model_secret`);
+    requireSecretUse(auth, version.config, s.overrides ?? {}, `version ${version.version}'s model_secret or connector secret`);
     if (version.version !== s.agentVersion) {
       const from = s.agentVersion;
       [s] = await dbGlobal.update(agentSessions).set({ agentVersion: version.version, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();

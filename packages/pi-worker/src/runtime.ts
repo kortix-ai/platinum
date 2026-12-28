@@ -86,6 +86,20 @@ function waiting(map: Map<string, Waiter>, id: string): string | undefined {
   return undefined;
 }
 
+/** PI's own tools over every MCP server: list_mcp_resources, list_mcp_resource_templates, read_mcp_resource. */
+const MCP_RESOURCE_TOOL = /^(list|read)_mcp_resource/;
+
+/**
+ * Whether an MCP tool asks first; undefined for a tool that is not one. PI names
+ * them mcp__<server>__<tool>, so a name can fit two servers (`a` and `a__b`):
+ * it runs unasked only when every server it could be of allows that.
+ */
+export function mcpPolicy(tool: string, servers: AgentConfig['mcp_servers']): PermissionPolicy | undefined {
+  if (!tool.startsWith('mcp__') && !MCP_RESOURCE_TOOL.test(tool)) return undefined;
+  const of = tool.startsWith('mcp__') ? servers.filter((s) => tool.startsWith(`mcp__${s.name.replaceAll('-', '_')}__`)) : servers;
+  return of.length && of.every((s) => s.permission_policy === 'always_allow') ? 'always_allow' : 'always_ask';
+}
+
 /** How long the extensions of a session that ends may take to let go of what they hold. */
 const SHUTDOWN_MS = 3000;
 
@@ -451,7 +465,7 @@ export class WorkerRuntime {
       // A call a tool makes on its own (codemode) is reported by that tool.
       if (e.parentToolCallId) return;
       const name: string = e.toolName;
-      const policy = this.policies.get(name) ?? (name.startsWith('mcp') ? 'always_ask' : 'always_allow');
+      const policy = this.policies.get(name) ?? mcpPolicy(name, this.agent.mcp_servers) ?? 'always_allow';
       const permission = policy === 'always_ask' ? 'ask' : 'allow';
       const custom = this.customTools.has(name);
       const event = this.log.append(custom
@@ -596,7 +610,12 @@ export class WorkerRuntime {
             break;
           }
           const msg = this.forModel(recorded);
-          if (this.running && this.session?.isStreaming) await this.session.steer(msg.text, msg.images);
+          if (this.running && this.session?.isStreaming) {
+            await this.session.steer(msg.text, msg.images);
+            // It is taken up only once the calls that wait are answered: said again,
+            // for a client that follows the session from its own message on.
+            if (this.status === 'requires_action') this.announceWaiting();
+          }
           else { this.inbox.push(msg); if (!this.running) this.drained = this.drain(); }
           break;
         }

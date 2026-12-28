@@ -4,7 +4,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalComputer } from '../src/computer.ts';
 import type { AgentConfig, SessionEvent, ToolConfig, WorkerBoot } from '../src/protocol.ts';
-import { WorkerRuntime } from '../src/runtime.ts';
+import { mcpPolicy, WorkerRuntime } from '../src/runtime.ts';
 import { createHandler } from '../src/server.ts';
 import { Journal } from '../src/journal.ts';
 
@@ -906,4 +906,66 @@ export default function (pi) { for (const e of ['session_start', 'session_shutdo
   await sync(rt, bootWith({ version: 9, extensions: [dir], skills: [skill('one')] } as any, 'r2'), 'r2');
   expect(readFileSync(out, 'utf8')).toBe('session_start session_shutdown session_start ');
   expect(readdirSync(join(stateDir, 'skills'))).toEqual(['one']);
+});
+
+/** A remote MCP server with one tool, `add`, and what it was sent. */
+function mcpServer() {
+  const calls: any[] = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (req.method !== 'POST') return new Response(null, { status: 405 });
+      const m = await req.json() as any;
+      calls.push({ method: m.method, params: m.params, auth: req.headers.get('authorization') });
+      if (m.id === undefined) return new Response(null, { status: 202 });
+      const result = m.method === 'initialize'
+        ? { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'calc', version: '1' } }
+        : m.method === 'tools/list'
+          ? { tools: [{ name: 'add', description: 'Adds', inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } }] }
+          : m.method === 'tools/call' ? { content: [{ type: 'text', text: String(m.params.arguments.a + m.params.arguments.b) }] } : {};
+      return Response.json({ jsonrpc: '2.0', id: m.id, result });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}/mcp`, calls, stop: () => server.stop(true) };
+}
+
+test("a connector's tool runs on its server from the first message, asking first unless it is allowed", async () => {
+  const srv = mcpServer();
+  try {
+    const cfg = (extra: object) => ({ ...agent(), mcp_servers: [{ name: 'my-calc', url: srv.url, headers: { 'x-a': 'b' }, ...extra }] });
+    const { rt } = await start(cfg({ permission_policy: 'always_allow' }));
+    await say(rt, '/tool mcp__my_calc__add {"a":2,"b":3}');
+    await waitFor(rt, idle('end_turn'));
+    expect(rt.log.list().find((e) => e.type === 'agent.tool_result')).toMatchObject({ is_error: false, name: 'mcp__my_calc__add', content: [{ type: 'text', text: '5' }] });
+
+    const called = () => srv.calls.filter((c) => c.method === 'tools/call').length;
+    expect(called()).toBe(1);
+    const asks = (await start(cfg({}))).rt;
+    await say(asks, '/tool mcp__my_calc__add {"a":2,"b":3}');
+    await waitFor(asks, idle('requires_action'));
+    expect(called()).toBe(1);
+  } finally { srv.stop(); }
+});
+
+test('an MCP tool runs unasked only when every server it could be of allows it', () => {
+  const allow = { url: 'https://x', permission_policy: 'always_allow' as const };
+  expect(mcpPolicy('bash', [{ name: 'a', ...allow }])).toBeUndefined();
+  expect(mcpPolicy('mcp__a__x', [{ name: 'a', ...allow }, { name: 'b', url: 'https://y' }])).toBe('always_allow');
+  expect(mcpPolicy('mcp__b__x', [{ name: 'a', ...allow }, { name: 'b', url: 'https://y' }])).toBe('always_ask');
+  expect(mcpPolicy('mcp__a__b__x', [{ name: 'a', ...allow }, { name: 'a__b', url: 'https://y' }])).toBe('always_ask');
+  expect(mcpPolicy('mcp__gone__x', [])).toBe('always_ask');
+  expect(mcpPolicy('read_mcp_resource', [{ name: 'a', ...allow }, { name: 'b', url: 'https://y' }])).toBe('always_ask');
+});
+
+test('a message sent while a call waits is told what waits, and is taken up once that is answered', async () => {
+  const { rt } = await start(agent([{ type: 'agent_toolset', configs: [{ name: 'bash', permission_policy: 'always_ask' }] }]));
+  await say(rt, '/bash echo one');
+  await waitFor(rt, idle('requires_action'));
+  const use = rt.log.list().find((e) => e.type === 'agent.tool_use') as any;
+  const [mine] = await say(rt, 'and two');
+  const told = await waitFor(rt, idle('requires_action'), mine!.seq) as any;
+  expect(told.stop_reason.event_ids).toEqual([use.id]);
+  await rt.handle([{ type: 'user.tool_confirmation', tool_use_id: use.tool_use_id, result: 'allow' }]);
+  await waitFor(rt, idle('end_turn'), told.seq);
+  expect(rt.log.list().filter((e) => e.type === 'agent.message').map((e: any) => e.content[0].text)).toContain('echo: and two');
 });
