@@ -90,6 +90,19 @@ test('a fork of a running session whose sandbox has no mount of a volume is refu
   expect(saved.filter((x) => x.startsWith('/vol_w'))).toEqual([]);
 });
 
+test('a commit still running past the route\'s hold is the caller\'s to retry, not a failed fork', async () => {
+  const { api } = platform(false);
+  api.volumes = async (_a, method, path) => {
+    const v = path.split('/')[1]!;
+    if (method === 'GET') return { status: 200, body: { mounts: [{ id: `vm_${v}`, sandbox_id: 'sbx_1', read_only: false, state: 'mounted' }] } };
+    return v === 'vol_w'
+      ? { status: 503, body: { error: 'the commit is still running; POST again with its command_ids to keep waiting', code: 'commit_failed', reason: 'commit_pending', retryable: true } }
+      : { status: 200, body: { commit_id: 'c' } };
+  };
+  const from = { id: 'ses_01SRC', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' };
+  await expect(new PlatinumProvisioner(api).commitVolumes(auth, from, '/workspace')).rejects.toMatchObject({ status: 409, code: 'volume_busy' });
+});
+
 test('when one volume cannot be made, the other is deleted and the reason is the caller\'s to see', async () => {
   const { api, calls } = platform(false);
   const inner = api.volumes;

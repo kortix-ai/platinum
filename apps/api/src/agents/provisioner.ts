@@ -326,7 +326,8 @@ export class PlatinumProvisioner implements Provisioner {
       if (!volumeId || !mine) throw new ProvisionError(`${path} is not mounted in the session's sandbox; retry shortly`, 409, 'sandbox_not_running');
       // That one mount: POST /v1/volumes/:v/commit with mount_id, the route that replaces the sandbox's.
       const r = await this.api.volumes(auth, 'POST', `/${volumeId}/commit`, { mount_id: mine.id });
-      if (r.status === 202) throw new ProvisionError(`${path} is still being saved; retry shortly`, 409, 'volume_busy');
+      // Still running past the route's hold (a retryable 503, reason commit_pending): the caller's to retry, not a failure.
+      if (r.status === 503 && r.body?.retryable === true) throw new ProvisionError(`${path} is still being saved; retry shortly`, 409, 'volume_busy');
       if (r.status !== 200 || !r.body?.commit_id) fail(`save ${path}`, r);
       return r.body.commit_id as string;
     };
@@ -339,8 +340,9 @@ export class PlatinumProvisioner implements Provisioner {
     const until = Date.now() + SAVE_WAIT_MS;
     const ids = [s.stateVolumeId, s.workspaceVolumeId].filter((v): v is string => !!v);
     for (;;) {
-      const lists = await Promise.all(ids.map((v) => this.mountsOf(auth, v)));
-      const open = lists.some((ms) => (ms ?? []).some((m) => m.sandbox_id === s.sandboxId && (LIVE_MOUNT_STATES as readonly string[]).includes(m.state)));
+      // A read that failed is no answer: looked at again until the wait runs out.
+      const lists = await Promise.all(ids.map((v) => this.mountsOf(auth, v).catch(() => undefined)));
+      const open = lists.some((ms) => ms === undefined || ms?.some((m) => m.sandbox_id === s.sandboxId && (LIVE_MOUNT_STATES as readonly string[]).includes(m.state)));
       if (!open) return;
       if (Date.now() > until) throw new ProvisionError('the session was just stopped and its files are still being saved; retry shortly', 409, 'volume_busy');
       await Bun.sleep(250);
