@@ -281,10 +281,11 @@ func TestVolSwapFilesUnfinished(t *testing.T) {
 	}
 }
 
-// Two mounts got the file an unfinished swap left with a commit, and each
-// gives it its conflict copy name. The merge has one file in the end, and
-// nothing more to do.
-func TestTwoMountsSettleTheSameFile(t *testing.T) {
+// A commit that comes before the host has settled a file that an unfinished swap
+// left has it, under the name it has by then: it could be all there is of what a
+// program wrote. Two mounts get it so, and each gives it its conflict copy name.
+// The merge has one file in the end, and nothing more to do.
+func TestACommitBeforeTheSettlingKeepsTheFile(t *testing.T) {
 	ctx := context.Background()
 	const left, copied = ".pt-keep.0123456789abcdef.f (conflict 2026-12-27 1816).txt", "f (conflict 2026-12-27 1816).txt"
 	entry := func(p string, vid byte) *volimg.Entry {
@@ -294,11 +295,17 @@ func TestTwoMountsSettleTheSameFile(t *testing.T) {
 		}
 		return e
 	}
-	base := volHeadMap{"": entry("", 1), left: entry(left, 1)}
-	head := base
-	for _, vid := range []byte{2, 3} {
-		mine := volHeadMap{"": entry("", 1), copied: entry(copied, vid)}
-		changes := []volimg.Change{{Path: left, Del: true, B: base[left]}, {Path: copied, M: mine[copied]}}
+	empty, has := volHeadMap{"": entry("", 1)}, volHeadMap{"": entry("", 1), left: entry(left, 1)}
+	if ops := volDropTransient([]volimg.EntryOp{{Entry: has[left]}}); len(ops) != 1 {
+		t.Fatal("the commit's index does not have the file")
+	}
+	head := empty
+	for _, vid := range []byte{1, 2, 3} {
+		base, mine, changes := empty, has, []volimg.Change{{Path: left, M: has[left]}}
+		if vid > 1 {
+			base, mine = has, volHeadMap{"": entry("", 1), copied: entry(copied, vid)}
+			changes = []volimg.Change{{Path: left, Del: true, B: base[left]}, {Path: copied, M: mine[copied]}}
+		}
 		plan, err := volimg.PlanJobOpts(ctx, volimg.NewHeadView(head), base, mine, changes, "", volimg.PlanOpts{KeepBoth: true, SideVid: [16]byte{vid},
 			SameBytes: func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error) { return true, nil }})
 		if err != nil {
@@ -315,7 +322,9 @@ func TestTwoMountsSettleTheSameFile(t *testing.T) {
 				t.Errorf("action %+v", a)
 			}
 		}
-		head = next
+		if head = next; vid == 1 && (len(head) != 2 || head[left] == nil) {
+			t.Fatalf("head has %v, want %q", head, left)
+		}
 	}
 	if len(head) != 2 || head[copied] == nil {
 		t.Errorf("head has %v, want %q alone", head, copied)

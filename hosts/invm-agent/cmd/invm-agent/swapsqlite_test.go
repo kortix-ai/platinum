@@ -233,8 +233,9 @@ func inodeAt(f *os.File) uint64 {
 
 // What a program does to the database at any point stands: its file is the one
 // at the path, and nothing of another version is put beside it, or left there
-// when the step had taken the database away. So it is when another program has
-// waited for the database since an earlier point.
+// when the step had taken the database away. Only one that it puts over head's
+// database, when the step is all done, has head's sidecar beside it. So it is
+// when another program has waited for the database since an earlier point.
 func TestSwapSQLiteKeepsWhatAProgramDid(t *testing.T) {
 	lockOutFor = 20 * time.Millisecond
 	t.Cleanup(func() { lockOutFor = time.Second })
@@ -258,14 +259,14 @@ func TestSwapSQLiteKeepsWhatAProgramDid(t *testing.T) {
 			for waits := 0; waits < 10; waits++ { // from that point on, 0: none does
 				for n, end := max(waits, 1), false; !end; n++ {
 					g := newDBGuest(t, shape)
-					points, ok, empty := 0, false, false
+					points, ok, over := 0, false, ""
 					var opened chan *os.File
 					at(t, func(string, string) {
 						if points++; points == waits {
 							opened = g.opener(g.set.Files[0].Was.Ino)
 						}
 						if points == n {
-							empty = inode(g.db) == 0
+							over = g.files[inode(g.db)]
 							ok = f(g)
 						}
 					})
@@ -281,7 +282,7 @@ func TestSwapSQLiteKeepsWhatAProgramDid(t *testing.T) {
 					case what == "removed":
 						ok = db == "" || shape.apart && db == "head" // head's was not in place yet
 					default: // over a database: the -wal of that one is its program's to remove
-						ok = db == "mine" && (wal == "" || g.done(said) || !empty && wal == "old"+shape.here)
+						ok = db == "mine" && (wal == "" || over == "head" && wal == "head"+shape.head || over != "" && over != "head" && wal == "old"+shape.here)
 					}
 					if !ok {
 						t.Errorf("%s, %s at point %d, another waits from %d: %v, left as %q %q", shape.name, what, n, waits, said, db, wal)
@@ -440,6 +441,9 @@ func TestSwapSQLiteThatEndsHalfWay(t *testing.T) {
 				}
 				if put != "" && n > 1 {
 					mine := strings.HasPrefix(s, "mine ")
+					if strings.HasPrefix(s, "mine head") {
+						t.Errorf("%s, killed at point %d: left as %q", shape.name, n, s)
+					}
 					for _, p := range copied {
 						b, _ := os.ReadFile(p)
 						mine = mine || string(b) == "mine"

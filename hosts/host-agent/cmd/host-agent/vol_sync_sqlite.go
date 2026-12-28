@@ -424,10 +424,8 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 
 // planSQLiteFiles is the set of a database whose files do not read as
 // SQLite (an encrypted one, or files that only look like one's): head's
-// members exactly. When only one of them is another, that is one step: so it
-// is for a database in WAL mode, where a transaction writes the -wal alone.
-// Else every sidecar is changed while the database file is absent, so no state
-// pairs one version's database with another's sidecar.
+// members exactly, and every sidecar changed while the database file is
+// absent, so no state pairs one version's database with another's sidecar.
 // One that both have is replaced by one rename, so a program that makes a new
 // database meanwhile finds the one or the other, and SQLite then deletes it.
 func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l [3]volLocal, expect [3]string, src volSQLiteSrc) error {
@@ -449,18 +447,17 @@ func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l 
 		set.acts = append(set.acts, volSQLiteAct{path: mem[i], tmp: tmp, expect: exp, vid: f.h[i].Vid})
 		return nil
 	}
-	var other []int // the files of which head has another version, or none
-	for i := range f.m {
-		if (f.m[i] != nil || f.h[i] != nil) && !same(i) {
-			other = append(other, i)
+	if !l[1].exists && !l[2].exists && f.h[1] == nil && f.h[2] == nil {
+		if same(0) {
+			return nil
 		}
+		return stage(0, expect[0])
 	}
-	if len(other) == 0 {
-		return nil
-	} else if i := other[0]; len(other) == 1 && f.h[i] != nil {
-		return stage(i, expect[i])
-	} else if len(other) == 1 {
-		set.acts = []volSQLiteAct{{rm: true, path: mem[i], expect: expect[i]}}
+	current := same(0)
+	for i := 1; i < 3; i++ {
+		current = current && ((f.m[i] == nil && f.h[i] == nil) || same(i))
+	}
+	if current {
 		return nil
 	}
 	if l[0].exists {

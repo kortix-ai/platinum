@@ -717,8 +717,9 @@ func TestVolSQLiteSetLeavesNoStaleShm(t *testing.T) {
 }
 
 // Files that do not read as SQLite change while there is no database, and a
-// sidecar that both versions have is never missing meanwhile. When one file is
-// all that differs, the others stay where they are.
+// sidecar that both versions have is never missing meanwhile. So it is also when
+// one file is all that differs: with the database at its path, a program could
+// put its own there right before a sidecar of head's goes in beside it.
 func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
 	for _, tc := range []struct {
 		guest, head string // sidecars
@@ -732,10 +733,10 @@ func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
 		{"-wal", "", "", false, "-x.db -x.db-wal +x.db"},
 		{"-wal", "", "", true, "-x.db -x.db-wal"},
 		{"", "", "", false, "+x.db"},
-		{"-wal", "-wal", "x.db", false, "+x.db-wal"},
-		{"", "-wal", "x.db", false, "+x.db-wal"},
-		{"-wal", "", "x.db", false, "-x.db-wal"},
-		{"-wal", "-wal", "x.db-wal", false, "+x.db"},
+		{"-wal", "-wal", "x.db", false, "-x.db +x.db-wal +x.db"},
+		{"", "-wal", "x.db", false, "-x.db +x.db-wal +x.db"},
+		{"-wal", "", "x.db", false, "-x.db -x.db-wal +x.db"},
+		{"-wal", "-wal", "x.db-wal", false, "-x.db +x.db"},
 		{"-wal", "-journal", "x.db", false, "-x.db -x.db-wal +x.db-journal +x.db"},
 	} {
 		r := newSQLiteRig(t)
@@ -761,6 +762,9 @@ func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
 		}
 		if got := strings.Join(acts, " "); got != tc.want {
 			t.Errorf("%q here, %q at head, gone %v: %s, want %s", tc.guest, tc.head, tc.gone, got, tc.want)
+		}
+		if tc.same != "" {
+			continue // the same steps as above
 		}
 		for _, x := range r.run([]*volSQLiteSet{set})[0] { // an older agent's script does it too
 			if !x.done {
