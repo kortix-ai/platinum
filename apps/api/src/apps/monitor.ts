@@ -286,8 +286,9 @@ const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusa
 /**
  * Another VM for the one row `v` lost, if the app should still run it. An app
  * with one VM is deployed again as it was. Of several, only this one is made
- * again, by the deploy worker, which deletes what is left of it: the others
- * serve on. At once: the wait before the next recovery is for the VM this makes.
+ * again, by the deploy worker, which deletes what is left of it and has that end
+ * first (worker.ts tend): the others serve on. No other wait: the one before the
+ * next recovery is for the VM this makes.
  * `away`: its host was lost, which says nothing about the app: the new one has every try a first one has.
  */
 export async function replace(app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<boolean> {

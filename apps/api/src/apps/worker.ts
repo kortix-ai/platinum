@@ -813,6 +813,10 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
  * A VM that cannot be made is tried again as often as a recovery is
  * (apps/monitor.ts) and no more; the others serve on. While another release is
  * on its way nothing is added: that one brings its own.
+ *
+ * A VM given up holds its place until it has ended, for as long as that is
+ * waited for (platform.ts endAwaited): no more of them run than the app wants.
+ * But an app that has none left is given one at once.
  */
 async function tend(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
@@ -839,17 +843,25 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const now = Date.now();
   const wait: number[] = told ? [5 * 60_000] : [];
   const going = rows.filter((v) => v.state === 'draining');
+  let held = 0;
   await Promise.all(going.map(async (v) => {
-    const left = (v.drainUntil?.getTime() ?? 0) - now;
+    const since = v.drainUntil ?? new Date(0), left = since.getTime() - now;
     if (left > 0) return void wait.push(left);
-    if (!await discard(c, v)) wait.push(backoffMs(v.deleteFailures) / 4);
+    const holds = !!v.sandboxId && await on.endAwaited(v.sandboxId, since);
+    if (holds) held++;
+    if (!await discard(c, v, holds)) wait.push(backoffMs(v.deleteFailures) / 4);
+    else if (holds) wait.push(TUNING.pollMs);
     // It may have been the last the rows had to decide about (vms.ts layOut).
     else if (v.perVm) wait.push(0);
   }));
   let came = false;
-  const looks = await Promise.allSettled(rows.filter((v) => v.deploymentId === c.d.id && (v.state === 'starting' || v.state === 'checking' || v.state === 'ready')).map(async (v) => {
+  const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), missing = own.filter((v) => !v.sandboxId).length;
+  // How many of the missing can be made now.
+  let free = Math.max(missing - held, missing === own.length ? 1 : 0);
+  const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
+    if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
     let look: Look;
     try { look = await advance(c, app, cfg, v); }
     catch (e) {
@@ -900,17 +912,17 @@ async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
   return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
 }
 
-/** Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. */
-async function discard(c: Claim, v: VmRow): Promise<boolean> {
+/** Delete a draining row's VM, then the row, unless that is to `stay`. False = not yet: the row stays, and says why and how often. */
+async function discard(c: Claim, v: VmRow, stay = false): Promise<boolean> {
   await db.transaction((tx) => c.hold(tx));
   // What a failed release printed last says why it failed: worth a wait, once.
-  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
+  try { if (v.sandboxId && (await on.vmState(v.sandboxId)).state !== 'gone') await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
   catch (e: any) {
     await setVm(v, { deleteFailures: v.deleteFailures + 1, error: storable(String(e?.message ?? e).slice(0, 500), c.d) });
     console.warn(`[apps] ${v.appId}: ${e?.message ?? e}`);
     return false;
   }
-  await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining')));
+  if (!stay) await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining')));
   return true;
 }
 

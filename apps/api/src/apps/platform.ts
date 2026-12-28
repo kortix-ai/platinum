@@ -442,6 +442,23 @@ export const platform = {
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
   },
+  /**
+   * Whether the end of a VM given up at `since` is waited for before another is made in its place: its host has not said
+   * that it deleted it (a delete that failed is no such word), is not given up, and has had less time than a silent host
+   * has before it is given up. As for the host, that time starts again if nobody was there to hear it (reconciler.ts
+   * heardSilenceFor). After it, or on a host given up, the VM may still run beside the other.
+   */
+  async endAwaited(sandboxId: string, since: Date): Promise<boolean> {
+    const { HOST_LOST_GRACE_MS, heardSilenceFor, onLostHostSql } = await import('../reconciler');
+    if (Date.now() - since.getTime() >= HOST_LOST_GRACE_MS && heardSilenceFor(HOST_LOST_GRACE_MS)) return false;
+    const [s] = await db.select({
+      hostLost: onLostHostSql(sql`${sandboxId}`), deletedAt: sandboxes.deletedAt,
+      told: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s || s.hostLost) return false;
+    // Its host is told as it is deleted. One written off without that, as an admin's sweep does, has no answer to come.
+    return s.told ? s.told !== 'done' : !s.deletedAt;
+  },
 
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
   async vmEnded(sandboxId: string): Promise<boolean> {

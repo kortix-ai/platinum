@@ -197,7 +197,7 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
-const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+export const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
 // predicate below reads this; it is named so the listening floor can use it too.
 const HOST_SILENT_MS = 5 * 60 * 1000;
