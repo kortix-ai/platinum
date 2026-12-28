@@ -1179,7 +1179,8 @@ next:
 //   - A job whose members are copies of head's versions (a drive sync wrote
 //     them), deletions and empty sidecars only, or whose version is a
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
-//     transaction: dropped.
+//     transaction: dropped. One that only takes away (or empties) a journal
+//     with something in it did: that is how SQLite commits.
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base (its committed
 //     content, o.SameSQLiteHead, not only its files), the later
@@ -1215,6 +1216,12 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && o.own(e.Vid) && (i == 0 || e.Size > 0) {
 			own = true
 		}
+	}
+	if j := bs[2]; bs[0] != nil && sameVersion(bs[0], ms[0]) && j != nil && j.Size > 0 && (ms[2] == nil || ms[2].Size == 0) {
+		// SQLite's last step of a commit: the database is written already, in
+		// an earlier job that was dropped or kept with its journal, and the
+		// journal goes. (SameSQLite knows a rollback, and a sync's copy.)
+		own = true
 	}
 	deleted := ms.empty() && !bs.empty()
 	if !own && !deleted {
