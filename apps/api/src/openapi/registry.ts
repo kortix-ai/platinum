@@ -3823,6 +3823,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/apps/{id}/deploy-hook': { '200': { type: 'object', description: 'The app has no deploy hook now. The same when it had none.', properties: { deploy_hook: { type: 'null' } }, required: ['deploy_hook'] }, '404': ref('ApiError') },
   'POST /v1/apps/{id}/deploy-hook/run': { '202': { type: 'object', properties: { queued: { type: 'boolean' }, deployment: { type: 'object', additionalProperties: true } }, required: ['queued', 'deployment'] },
     '402': ref('ApiError'), '404': { ...ref('ApiError'), description: 'There is no such app, it has no deploy hook, or the key is not its key.' } as JSON, '409': { ...ref('ApiError'), description: '`app_stopped`, `rolled_back`, `volumes_changed` or `no_source`: the app is not deployed by its hook as it is now.' } as JSON, '429': ref('ApiError') },
+  'POST /v1/apps/{id}/git-push': { '200': { type: 'object', description: 'The push was taken. `deploying`: a release was queued for it. `ignored`: why none was.', properties: {
+    ok: { type: 'boolean' }, deploying: { type: 'boolean' }, ignored: { type: 'string' }, branch: { type: 'string' }, deployment: { type: 'object', additionalProperties: true }, pong: { type: 'boolean', description: 'The answer to a ping.' },
+  }, required: ['ok'] }, '401': { ...ref('ApiError'), description: 'The signature is not one with the secret of `git_webhook`.' } as JSON, '402': ref('ApiError'), '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: '`volumes_changed`: the app has other volumes now, and `git_webhook` another secret.' } as JSON, '413': ref('ApiError') },
   'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
   'POST /v1/apps/{id}/previews/{number}/deploy': {
     '202': { ...ref('AppPullRequest'), description: 'It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too.' } as JSON,
@@ -4629,13 +4633,17 @@ QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
 QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/apps/{id}/git-push': [
+    { name: 'X-Hub-Signature-256', in: 'header', required: true, schema: { type: 'string' }, description: '`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key.' },
+    { name: 'X-GitHub-Event', in: 'header', required: false, schema: { type: 'string', default: 'push' }, description: '`push` or `ping`. Any other is answered and ignored.' },
+  ],
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };
 
 /** Operations under /v1 that take no API key: what they ask for instead is in their own description. */
-const NO_API_KEY: ReadonlySet<string> = new Set(['POST /v1/apps/{id}/deploy-hook/run']);
+const NO_API_KEY: ReadonlySet<string> = new Set(['POST /v1/apps/{id}/deploy-hook/run', 'POST /v1/apps/{id}/git-push']);
 /** What the spec says of an operation's API key. */
 export const apiKeyOf = (op: string): { security?: JSON[]; asks: boolean } => {
   const path = op.slice(op.indexOf(' ') + 1);
