@@ -288,9 +288,10 @@ def is_ip_host(host):
     """Whether `host` (a URL's hostname, or meta.agents_worker_host) is an IPv4 or IPv6 literal, bracketed or not.
 
     A secret's allow list takes exact hostnames only: POST /v1/secrets refuses an IP and a CIDR alike
-    (parseAllow in apps/api/src/api/secrets.ts, pinned by secrets.validation.test.ts), and a host's lease
-    parse refuses a CIDR again. So no secret can be bound to a worker that calls home to an IP, and the
-    proxy can never write one over that worker's credential.
+    (parseAllow in apps/api/src/api/secrets.ts, pinned by secrets.validation.test.ts), a host's lease parse
+    refuses a CIDR again, and the proxy matches hostnames. So no secret can be bound to a worker that calls
+    home to an IP, and the proxy can never write one over that worker's credential. (The lane's worker calls
+    home over plain HTTP on :3000, which never reaches the proxy anyway: only :80 and :443 are redirected.)
     """
     h = (host or "").strip()
     if h.startswith("[") and h.endswith("]"):
@@ -316,7 +317,7 @@ def agents_secret_on_own_host(ctx):
         code, sec, _ = ctx.req("POST", "/v1/secrets", {
             "name": f"giga-own-host-{mark}", "value": f"Bearer giga-{mark}", "allow": [host], "headers": ["authorization"]})
         refusal = str(sec.get("error", "")) if isinstance(sec, dict) else str(sec)
-        if is_ip_host(host) and code == 400 and host in refusal:
+        if is_ip_host(host) and code == 400 and isinstance(sec, dict) and sec.get("code") == "bad_request" and host in refusal:
             # The refusal is the contract here, asserted rather than assumed. Should the platform ever bind a
             # secret to an IP (201), the session below runs against it as on a named host.
             ctx.note(f"the worker calls home to the IP {host}: POST /v1/secrets refuses an IP in allow (400), "
