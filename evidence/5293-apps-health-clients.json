@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-health-clients",
+  "pr": 5293,
+  "commit": "832024627717d0eabee5f30276c3f2af700ccc08",
+  "claim": "The command line, the TypeScript SDK and MCP can give an app a health command, and make an app with no address without a port. Before, none of them could.",
+  "metrics": [
+    {
+      "name": "clients that can set an app's health command",
+      "unit": "clients",
+      "before": 0,
+      "after": 3,
+      "n": 7,
+      "where": "local",
+      "source": "the 7 new tests: 3 in packages/cli, 2 in packages/mcp, 2 in packages/sdk-ts. Before: the code of #5287, where all 7 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_health_cli.py::apps.cli_health_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_health_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the command line of #5287: the flag is not known and pt exits 1"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5287: 79 pass, 3 fail"
+    },
+    {
+      "id": "packages/mcp/test/appStartCmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appStartCmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5287: 3 pass, 2 fail"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-health-cmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-health-cmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5287: 0 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "832024627717d0eabee5f30276c3f2af700ccc08",
+      "result": "pass",
+      "detail": "apps.cli_health_cmd passed in 46 s, on a control plane of #5292 with Postgres.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_health_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a whole deploy of such an app on a real VM",
+      "why": "no control plane with this code runs on a lane with VM hosts yet; the script that asks the VM was run on two real sandboxes for #5283"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the health check they have, and the API still takes the fields."
+}
