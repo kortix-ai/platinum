@@ -37,6 +37,7 @@ import { hosts, sandboxes, volumeMounts } from '../db/schema';
 import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { VOL_V_ASYNC_INDEX } from './meta';
+import { ownerError } from './ownerError';
 
 /** The mount row fields root_disk is derived from. */
 type RootMountLike = {
@@ -150,7 +151,7 @@ function humanTime(isoTs: string): string {
 }
 
 /**
- * The reason clause of a raw error: its leading `<code>:` and `degraded:`
+ * The reason clause of an error: its leading `<code>:` and `degraded:`
  * tokens dropped, cut at the first ';' or '(' so the sentence stays short.
  */
 function reasonOf(error: string): string {
@@ -187,12 +188,13 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   }
   const code = error.match(CODE_RE)?.[1] ?? 'commit_failed';
   const known = REMEDY[code];
-  const reason = known?.reason ?? reasonOf(error);
+  const detail = ownerError(error, 'the last save did not complete on its host')!;
+  const reason = known?.reason ?? reasonOf(detail);
   const remedy = known?.remedy ?? (WRITING_HARD_RE.test(error) ? WRITING_HARD_REMEDY : FREEZE_RE.test(error) ? FREEZE_REMEDY : GENERIC_REMEDY);
   return {
     code,
     message: `This box's ${what} is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
-    detail: error,
+    detail,
   };
 }
 

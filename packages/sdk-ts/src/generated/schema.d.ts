@@ -4424,7 +4424,7 @@ export interface components {
             code: string;
             /** @description A sentence for humans that leads with the consequence and says how to recover. */
             message: string;
-            /** @description The raw error the host reported. */
+            /** @description What failed, in plain words. */
             detail: string | null;
         };
         SandboxCreated: {

@@ -255,6 +255,11 @@ export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, 
   const st = await hostState(hostId, vol.storageConfigFingerprint, chunkNeed(vol));
   if (!st?.healthy) return { hostId, healthy: false, probe: 'skipped' };
   if (!ask) return { hostId, healthy: true, probe: 'skipped' };
+  // The volume's owner reads `error`; what the host or the dial said is for the log.
+  const unanswered = (error: string, raw?: string): GatewayHealth => {
+    if (raw) console.warn(`[vol] health probe of ${vol.id} on gateway host ${hostId}: ${error}: ${raw.slice(0, 200)}`);
+    return { hostId, healthy: true, probe: 'unreachable', error };
+  };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -271,7 +276,7 @@ export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, 
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      return { hostId, healthy: true, probe: 'unreachable', error: `gateway ${res.status}: ${text.slice(0, 200)}` };
+      return unanswered(`status ${res.status}`, text);
     }
     const b = await res.json() as any;
     const l = b?.lock ?? {};
@@ -286,7 +291,7 @@ export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, 
       })),
     };
   } catch (e: any) {
-    return { hostId, healthy: true, probe: 'unreachable', error: e?.name === 'AbortError' ? `no answer in ${timeoutMs} ms` : String(e?.message ?? e).slice(0, 200) };
+    return e?.name === 'AbortError' ? unanswered(`no answer in ${timeoutMs} ms`) : unanswered('it could not be reached', String(e?.message ?? e));
   } finally {
     clearTimeout(timer);
   }

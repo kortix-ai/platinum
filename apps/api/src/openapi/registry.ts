@@ -1434,7 +1434,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       code: { type: 'string', description: "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet)." },
       message: { type: 'string', description: 'A sentence for humans that leads with the consequence and says how to recover.' },
-      detail: { type: ['string', 'null'], description: 'The raw error the host reported.' },
+      detail: { type: ['string', 'null'], description: 'What failed, in plain words.' },
     },
     required: ['code', 'message', 'detail'],
   },
