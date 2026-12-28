@@ -133,7 +133,7 @@ describe('a cron job', () => {
     const unknown = await job(a.id);
     sent = [];
     await beat(); await beat();
-    expect((await runs(unknown))[0].error).toBe('its VM did not answer when the command was sent, which may have run: timeout');
+    expect((await runs(unknown))[0].error).toBe('its VM did not answer when the command was sent. It may have run');
     expect(sent.length).toBe(1);
     await remove(a.id);
   });

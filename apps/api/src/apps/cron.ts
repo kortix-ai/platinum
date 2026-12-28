@@ -204,7 +204,9 @@ async function look(run: CronRunRow): Promise<number | null> {
     let process: string;
     try { process = await on.startCmd(run.sandboxId, cron!.command, run.timeoutS * 1000); }
     catch (e: any) {
-      return finish(run, d, { status: 'failed', error: e instanceof Refused ? e.message : `its VM did not answer when the command was sent, which may have run: ${e?.message ?? e}` });
+      if (e instanceof Refused) return finish(run, d, { status: 'failed', error: e.message });
+      console.warn(`[apps] cron run ${run.id}: no answer to the send: ${e?.message ?? e}`);
+      return finish(run, d, { status: 'failed', error: 'its VM did not answer when the command was sent. It may have run' });
     }
     await db.update(appCronRuns).set({ process }).where(eq(appCronRuns.id, run.id));
     return CRON.pollMs / 2;
@@ -215,7 +217,8 @@ async function look(run: CronRunRow): Promise<number | null> {
   try { end = await on.cmdEnd(run.sandboxId, run.process); }
   catch (e: any) {
     if (!overdue) return CRON.everyMs;
-    return finish(run, d, { status: 'failed', error: `its VM stopped answering. It may have finished: ${e?.message ?? e}` });
+    console.warn(`[apps] cron run ${run.id}: its VM stopped answering: ${e?.message ?? e}`);
+    return finish(run, d, { status: 'failed', error: 'its VM stopped answering. It may have finished' });
   }
   const tooLong = `it was still running after ${run.timeoutS} s`;
   if (!end) return overdue ? finish(run, d, { status: 'timed_out', error: tooLong }) : CRON.pollMs;
