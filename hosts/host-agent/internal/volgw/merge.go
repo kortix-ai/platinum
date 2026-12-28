@@ -47,6 +47,10 @@ type MergeJob struct {
 	// removed before indexing them (vold RemovedCopy, from the commit's
 	// stats): see volimg.PlanOpts.Removed.
 	Removed []RemovedCopyJSON `json:"removed,omitempty"`
+	// ForeignRemoved (drive mode) are the removals in the side commit that
+	// are not its mount's own (from the commit's stats): see
+	// volimg.ForeignRemoved.
+	ForeignRemoved []string `json:"foreignRemoved,omitempty"`
 	// OwnCommits are the side's mount's other commits whose versions the
 	// side holds as its own: a commit the mount resubmitted after its merge
 	// job failed is a copy of an earlier commit's image under a new id, and
@@ -99,6 +103,14 @@ func removedCopies(in []RemovedCopyJSON) []volimg.RemovedCopy {
 		out = append(out, volimg.RemovedCopy{Path: p, Vid: vid})
 	}
 	return out
+}
+
+func foreignRemoved(job MergeJob) volimg.ForeignRemoved {
+	f := make(volimg.ForeignRemoved, len(job.ForeignRemoved))
+	for _, p := range job.ForeignRemoved {
+		f[p] = true
+	}
+	return f
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -504,7 +516,10 @@ type jobInput struct {
 	// sideReads are the side blocks the apply is going to read.
 	sideReads []int64
 	changes   []volimg.Change
-	err       error
+	// foreign are the paths of the removals that are not the mount's own;
+	// changes is without them.
+	foreign map[string]bool
+	err     error
 	// fold, when set, makes this the folded input of a chain of jobs.
 	fold *foldInput
 }
@@ -593,6 +608,7 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 		return in
 	}
 	if in.changes, in.err = volimg.Diff(ctx, in.b, in.m); in.err == nil {
+		in.changes, in.foreign = foreignRemoved(job).Split(in.changes)
 		in.side = volimg.NewLayered(ctx, st, s.org, in.sideMap, 1)
 		in.sideReads = sideReads(in)
 	}
@@ -722,6 +738,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	if in.fold != nil {
 		b = foldBase{in.fold}
 	}
+	b = volimg.Without(b, in.foreign)
 	m, sideMap, side, guard := in.m, in.sideMap, in.side, in.guard
 	// The images B's entries live in, loaded on first use (one, unless the
 	// job is folded: then a copy's base is a later job's).

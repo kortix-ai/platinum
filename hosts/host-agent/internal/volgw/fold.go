@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 	"sync"
 
@@ -51,6 +52,7 @@ type foldInput struct {
 	paths     map[string]*foldPath
 	removed   []volimg.RemovedCopy
 	removedBy map[string]int
+	foreign   map[string]bool // the jobs' jobInput.foreign
 	b1        *volimg.Index
 	b1Img     imageAt
 	// imgOf is where an eff entry's content lives (its job's base image).
@@ -58,7 +60,7 @@ type foldInput struct {
 }
 
 func newFold(in jobInput) *foldInput {
-	return &foldInput{paths: map[string]*foldPath{}, removedBy: map[string]int{}, imgOf: map[*volimg.Entry]imageAt{},
+	return &foldInput{paths: map[string]*foldPath{}, removedBy: map[string]int{}, foreign: map[string]bool{}, imgOf: map[*volimg.Entry]imageAt{},
 		b1: in.b, b1Img: in.bImg}
 }
 
@@ -73,11 +75,17 @@ func (f *foldInput) own(v [16]byte) bool {
 
 // fits reports whether a job's changes compose with the chain's so far into
 // the change merging them one by one would make. A path whose type changes
-// across the chain's jobs, and a removed copy (PlanOpts.Removed) on a path
-// another of the chain's jobs changed, do not.
+// across the chain's jobs, and a removed copy (PlanOpts.Removed) or a removal
+// that is not the mount's own on a path another of the chain's jobs changed, do
+// not.
 func (f *foldInput) fits(job MergeJob, in jobInput) bool {
+	for p := range in.foreign {
+		if f.paths[p] != nil {
+			return false
+		}
+	}
 	for _, c := range in.changes {
-		if _, ok := f.removedBy[c.Path]; ok {
+		if _, ok := f.removedBy[c.Path]; ok || f.foreign[c.Path] {
 			return false
 		}
 		p := f.paths[c.Path]
@@ -97,7 +105,7 @@ func (f *foldInput) fits(job MergeJob, in jobInput) bool {
 		}
 	}
 	for _, r := range removedCopies(job.Removed) {
-		if _, ok := f.removedBy[r.Path]; ok || f.paths[r.Path] != nil {
+		if _, ok := f.removedBy[r.Path]; ok || f.paths[r.Path] != nil || f.foreign[r.Path] {
 			return false
 		}
 	}
@@ -126,6 +134,7 @@ func (f *foldInput) add(job MergeJob, in jobInput) {
 		f.removed = append(f.removed, r)
 		f.removedBy[r.Path] = pos
 	}
+	maps.Copy(f.foreign, in.foreign)
 }
 
 // errNotChain: the jobs' commits do not chain (a base is not the commit
@@ -147,6 +156,9 @@ func (f *foldInput) changes(ctx context.Context, mn *volimg.Index) ([]volimg.Cha
 	seen := make(map[string]bool, len(d))
 	for _, c := range d {
 		p := f.paths[c.Path]
+		if p == nil && f.foreign[c.Path] {
+			continue
+		}
 		if p == nil {
 			return nil, errNotChain
 		}
@@ -342,7 +354,7 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 				g.cfg.Logf("[volgw] merge: folding %d jobs from %s failed, merging them one by one: %v", len(chain), jobs[i].JobID, err)
 				return
 			}
-			in := jobInput{b: f.b1, bImg: f.b1Img, m: last.m, sideMap: last.sideMap, side: last.side, guard: last.guard, changes: cs, fold: f}
+			in := jobInput{b: f.b1, bImg: f.b1Img, m: last.m, sideMap: last.sideMap, side: last.side, guard: last.guard, changes: cs, foreign: f.foreign, fold: f}
 			in.sideReads = sideReads(in)
 			mu.Lock()
 			built[i] = in

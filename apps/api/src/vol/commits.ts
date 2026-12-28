@@ -374,6 +374,16 @@ function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
   return out;
 }
 
+/**
+ * The removals in a drive mount's commit that are not its own: a sync or the
+ * change log made them (stats.foreign_removed, from the host, which bounds the
+ * list). Each goes to the merge, which leaves the path as head has it.
+ */
+function foreignRemovedOf(stats: unknown): string[] {
+  const list = (stats as Record<string, unknown> | null | undefined)?.foreign_removed;
+  return Array.isArray(list) ? list.filter((p): p is string => typeof p === 'string') : [];
+}
+
 type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
   /**
@@ -1476,9 +1486,11 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
       const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
+      const foreignRemoved = vol.syncMode === 'drive' ? foreignRemovedOf(side.stats) : [];
       const ownCommits = mine?.ids ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
         ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
+        ...(foreignRemoved.length ? { foreignRemoved } : {}),
         ...(ownCommits.length ? { ownCommits } : {}), ...(mine?.resubmitOf ? { resubmitOf: mine.resubmitOf } : {}) });
     }
     if (!payloadJobs.length) return null;

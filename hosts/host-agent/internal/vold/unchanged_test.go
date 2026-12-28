@@ -4,6 +4,7 @@ package vold
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -26,11 +27,12 @@ type flagIndex struct {
 	fakeIndex
 	unchanged, foreign bool
 	removed            []RemovedCopy
+	theirs             []string // ForeignRemoved
 }
 
 func (x flagIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
 	res, err := x.fakeIndex.Build(ctx, r)
-	res.Unchanged, res.ForeignOnly, res.Removed = x.unchanged, x.foreign, x.removed
+	res.Unchanged, res.ForeignOnly, res.Removed, res.ForeignRemoved = x.unchanged, x.foreign, x.removed, x.theirs
 	return res, err
 }
 
@@ -46,6 +48,7 @@ func TestACommitOfNoFileChangeSaysSo(t *testing.T) {
 		{name: "whole volume, metadata only", idx: flagIndex{unchanged: true}, wantUnchanged: true},
 		{name: "sub_path, the sync's copies only", sub: "b", idx: flagIndex{foreign: true}, wantForeign: true},
 		{name: "sub_path, a file of its own", sub: "a", idx: flagIndex{}},
+		{name: "a file of its own, and a removal that a sync made", idx: flagIndex{theirs: []string{"d/"}}},
 		// A placed copy the guest removed is the mount's own change, whatever
 		// the delta says.
 		{name: "a removed copy", sub: "a", idx: flagIndex{unchanged: true, foreign: true, removed: []RemovedCopy{{Path: "x", Vid: "v"}}}},
@@ -69,6 +72,9 @@ func TestACommitOfNoFileChangeSaysSo(t *testing.T) {
 			r := cp.reqs[0]
 			if r.Unchanged != c.wantUnchanged || r.ForeignOnly != c.wantForeign {
 				t.Fatalf("unchanged=%v foreignOnly=%v, want %v %v", r.Unchanged, r.ForeignOnly, c.wantUnchanged, c.wantForeign)
+			}
+			if !slices.Equal(r.Stats.ForeignRemoved, c.idx.theirs) {
+				t.Fatalf("the removals that are not its own: %q, want %q", r.Stats.ForeignRemoved, c.idx.theirs)
 			}
 		})
 	}

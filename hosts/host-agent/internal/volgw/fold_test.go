@@ -3,6 +3,7 @@ package volgw
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -292,6 +293,86 @@ func TestMergeFoldKeepsLinksWhenGivenIsOwnCommit(t *testing.T) {
 	for _, p := range []string{"a/ln10", "a/d1", "a/d1/r319-f56.json"} {
 		if !hasLine(tree, p) {
 			t.Fatalf("%s lost:\n%s", p, tree)
+		}
+	}
+}
+
+// Two saves of a mount are merged at once, and the first has a removal that is
+// not the mount's own: the file stays in the volume, as merging them one by one
+// leaves it. Saves that both say something of one path are not folded.
+func TestMergeFoldLeavesForeignRemovals(t *testing.T) {
+	r := newMergeRig(t, 0)
+	head := foldHead(r)
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		r.must(fs.Remove("a/f0", false))
+		r.must(fs.Remove("a/f1", false))
+		r.must(fs.Remove("b", true))
+		writeBench(r, fs, img, "a/n1", benchBytes(1, 2000))
+	})
+	a2 := r.side(a1, func(fs *volimg.Volfs, img *volimg.Layered) {
+		r.must(fs.Remove("a/f2", false))
+		writeBench(r, fs, img, "a/n2", benchBytes(2, 3000))
+	})
+	again := r.side(a1, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/f0", benchBytes(3, 1500))
+	})
+	gone := r.side(a1, func(fs *volimg.Volfs, img *volimg.Layered) {
+		r.must(fs.Remove("a/n1", false))
+		writeBench(r, fs, img, "a/n2", benchBytes(2, 3000))
+	})
+	first := driveJob("a1", "mA", a1, head, false)
+	first.ForeignRemoved = []string{"a/f0", "b/"}
+	theirs := driveJob("gone", "mA", gone, a1, true)
+	theirs.ForeignRemoved = []string{"a/n1/"}
+	// A sync brought a/f0 back before this save, and the program deleted it.
+	copied := driveJob("copied", "mA", a2, a1, true)
+	copied.Removed = []RemovedCopyJSON{{Path: "a/f0", Vid: volimg.VidString(volimg.VidOf(head.CommitID))}}
+	for _, c := range []struct {
+		name   string
+		second MergeJob
+		folded int
+		gone   []string
+	}{
+		{"another path", driveJob("a2", "mA", a2, a1, true), 2, []string{"a/f1", "a/f2"}},
+		{"the same path", driveJob("again", "mA", again, a1, true), 0, []string{"a/f1"}},
+		{"a file of the first save", theirs, 0, []string{"a/f1"}},
+		{"a copy of it, deleted", copied, 0, []string{"a/f0", "a/f1", "a/f2"}},
+	} {
+		tree := mergeBoth(t, r, foldCase{head: head, folded: c.folded, jobs: []MergeJob{first, c.second}})
+		for _, p := range []string{"a/f0", "a/f1", "a/f2", "a/f3", "a/n1", "b", "b/f0", "b/f3"} {
+			if hasLine(tree, p) == slices.Contains(c.gone, p) {
+				t.Errorf("%s: %s is wrong in\n%s", c.name, p, tree)
+			}
+		}
+	}
+}
+
+// A sync removed the -journal of a database, and the volume is restored to the
+// version with it. The mount's save has a new database file: the -journal is not
+// taken from the volume with the version that this replaces.
+func TestMergeForeignRemovalOfAJournal(t *testing.T) {
+	r := newMergeRig(t, 0)
+	journal := benchBytes(5, 900)
+	head := r.genesis(64<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
+		_, err := fs.Mkdir("a", volimg.Attrs{Mode: 0o755})
+		r.must(err)
+		writeBench(r, fs, img, "a/x.db", benchBytes(4, 4096))
+		writeBench(r, fs, img, "a/x.db-journal", journal)
+	})
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		r.must(fs.Remove("a/x.db-journal", false))
+		r.must(fs.Remove("a/x.db", false))
+		writeBench(r, fs, img, "a/x.db", benchBytes(6, 8192))
+	})
+	a2 := r.side(a1, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/own", benchBytes(1, 2000))
+	})
+	first := driveJob("a1", "mA", a1, head, false)
+	first.ForeignRemoved = []string{"a/x.db-journal/"}
+	tree := mergeBoth(t, r, foldCase{head: head, folded: 2, jobs: []MergeJob{first, driveJob("a2", "mA", a2, a1, true)}})
+	for _, data := range [][]byte{journal, benchBytes(4, 4096), benchBytes(6, 8192), benchBytes(1, 2000)} {
+		if !strings.Contains(tree, sumOf(data)) {
+			t.Errorf("a file of %d bytes is gone from\n%s", len(data), tree)
 		}
 	}
 }

@@ -2997,7 +2997,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		stats.UploadedBytes += int64(len(bjob.Blocks)) * BlockSize
 	}
 	stats.DurationMs = time.Since(t0).Milliseconds()
-	stats.RemovedCopies = idx.Removed
+	stats.RemovedCopies, stats.ForeignRemoved = idx.Removed, idx.ForeignRemoved
 	req.Stats = stats
 	var planned CommitResult
 	if fin != nil {

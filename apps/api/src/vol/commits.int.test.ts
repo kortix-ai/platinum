@@ -649,6 +649,26 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   expect(r2.outcome).toBe('noop');
 });
 
+dbTest('the merge job of a drive commit names the removals that are not its mount\'s own', async () => {
+  const { submitCommit } = await import('./commits');
+  for (const mode of ['drive', 'git']) {
+    const v = await volume();
+    await pg`UPDATE volumes SET sync_mode = ${mode} WHERE id = ${v.id}`;
+    const base = newCommitId(), id = newCommitId();
+    await commit(v.id, { id: base, baseId: v.head });
+    const r = await submitCommit({ volumeId: v.id, commitId: id, baseCommitId: base, mountId: null, imageSha: sha('8'), indexSha: sha('9'),
+      sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', stats: { foreign_removed: ['a/f', 'a/d/', 7] } });
+    expect(r.outcome).toBe('queued');
+    let sent: any;
+    for (let i = 0; i < 50 && !sent; i++) {
+      const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+      sent = rows[0]?.payload.jobs.find((j: any) => j.side.commitId === id);
+      if (!sent) await Bun.sleep(20);
+    }
+    expect(sent.foreignRemoved).toEqual(mode === 'drive' ? ['a/f', 'a/d/'] : undefined);
+  }
+});
+
 dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the next heartbeat, nobody charged', async () => {
   const { dispatchMerge } = await import('./commits');
   const { failVolCommandsOfDeadAgent } = await import('./hostApi');
