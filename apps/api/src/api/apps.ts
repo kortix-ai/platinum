@@ -66,6 +66,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
+import { cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
@@ -657,7 +658,7 @@ const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a s
  * A command run once per release before it serves, as an argv: no shell unless
  * it names one (["sh", "-c", "npm run migrate"]). NUL cannot be stored in jsonb.
  */
-const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
+export const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /**
  * What starts the app in place of the image's own command, as an argv: in the image's folder, as its user. The image's
@@ -1228,6 +1229,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Its previews, the pull requests that wait for one, and what one costs.
   .get('/:id/previews', (c) => appPreviews(c))
   .post('/:id/previews/:number/deploy', (c) => deployPreview(c))
+
+  // Its cron jobs, and what became of their runs (appCrons.ts).
+  .get('/:id/crons', (c) => listCrons(c))
+  .post('/:id/crons', (c) => makeCron(c))
+  .patch('/:id/crons/:cron', (c) => editCron(c))
+  .delete('/:id/crons/:cron', (c) => deleteCron(c))
+  .post('/:id/crons/:cron/run', (c) => runCron(c))
+  .get('/:id/crons/:cron/runs', (c) => cronRuns(c))
+  .get('/:id/crons/:cron/runs/:run', (c) => cronRun(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.

@@ -27,6 +27,7 @@ type Conn = { open: boolean; rest: Buffer | null };
 class Vm {
   private boot: string = crypto.randomUUID();
   private dir: string; readonly log: string;
+  private procs = new Map<string, { running: boolean; exit: number; timedOut: boolean; out: string }>();
   private sock: { stop(force?: boolean): void } | null = null;
   constructor(readonly id: string) { this.dir = join(root, id); this.log = join(this.dir, 'pt-app.log'); mkdirSync(this.dir, { recursive: true }); writeFileSync(this.log, ''); }
   up(cold: boolean): void {
@@ -53,6 +54,21 @@ class Vm {
       const p = Bun.spawn(q.cmd.map((x: string) => x.replaceAll(LOG, this.log)), { stdout: 'pipe', stderr: 'pipe' });
       const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
       return [{ ok: true, exit_code: await p.exited, stdout, stderr }, none];
+    }
+    // A cron job's command, which goes on by itself: the words after the script that becomes the image's user.
+    if (q.op === 'proc_start') {
+      const h = `p_${this.procs.size + 1}`, p = { running: true, exit: 0, timedOut: false, out: '' }, words = q.cmd.slice(q.cmd.indexOf('pt-release') + 1);
+      this.procs.set(h, p);
+      const [{ env_vars }] = await pg`SELECT env_vars FROM sandboxes WHERE id = ${this.id}` as any;
+      const child = Bun.spawn(['/bin/sh', '-c', 'exec "$@" 2>&1', 'sh', ...words], { stdout: 'pipe', detached: true, env: { ...env_vars, PATH: process.env.PATH! } });
+      // With all that it started, as the guest agent ends one.
+      const late = setTimeout(() => { p.timedOut = true; process.kill(-child.pid, 9); }, q.timeout_ms);
+      void new Response(child.stdout).text().then(async (out) => { p.exit = await child.exited; clearTimeout(late); p.out = out; p.running = false; });
+      return [{ ok: true, handle: h, pid: child.pid }, none];
+    }
+    if (q.op === 'proc_logs') {
+      const p = this.procs.get(q.handle);
+      return [p ? { ok: true, stdout: Buffer.from(p.out).toString('base64'), stderr: '', running: p.running, exit_code: p.exit, timed_out: p.timedOut } : { ok: false, error: 'no such process' }, none];
     }
     return [{ ok: true }, none];
   }
