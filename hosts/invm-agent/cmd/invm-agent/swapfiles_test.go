@@ -208,7 +208,11 @@ func TestSwapFilesSettlesOnlyItsOwn(t *testing.T) {
 	g.put(g.dir+"/"+swapID+swapConflict, "guest")
 	g.put(g.dir+"/"+swapConflict, "other")
 	want := map[string]string{swapConflict: "other", "f (" + swapLabel + " 2).txt": "guest"}
-	for _, n := range []string{".pt-keep.notes", ".pt-keep.f (conflict mine).txt", ".pt-keep..pt-repl.syncX (conflict mine).tmp", swapID + ".pt-repl.syncX (conflict mine).tmp"} {
+	const label = " (" + swapLabel + ")"
+	for _, n := range []string{
+		".pt-keep.notes", ".pt-keep.f" + label + ".txt", ".pt-keep..pt-repl.syncX" + label + ".tmp", swapID + ".pt-repl.syncX" + label + ".tmp",
+		swapID + "notes (conflict unfinished", swapID + "notes (conflict mine).txt", swapID + "notes (" + swapLabel, swapID + "notes" + label + " of mine", swapID + "notes" + label + ".unfinished",
+	} {
 		g.put(g.dir+"/"+n, "a program's own")
 		want[n] = "a program's own"
 	}
@@ -216,11 +220,11 @@ func TestSwapFilesSettlesOnlyItsOwn(t *testing.T) {
 		g.cleaned()
 		g.holds(want)
 	}
-	dir := g.dir + "/" + swapID + "d (conflict mine)"
+	dir := g.dir + "/" + swapID + "d" + label
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	g.settle([]string{dir, g.dir + "/" + swapID + "gone (conflict mine)"})
+	g.settle([]string{dir, g.dir + "/" + swapID + "gone" + label})
 	if _, err := os.Stat(dir); err != nil {
 		t.Error("a folder was renamed")
 	}

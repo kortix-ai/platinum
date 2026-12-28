@@ -411,8 +411,9 @@ func (x *swap) finish(w *fileWatch) string {
 
 // keptName is the name of a file taken from its path, or of the staged copy
 // just before: an id of its own and, after keptPrefix bytes, the conflict copy
-// name it may get.
-var keptName = regexp.MustCompile(`(?s)^\.pt-keep\.[0-9a-f]{16}\..* \(conflict `)
+// name it may get (conflictName, with the host's label). Any other is a
+// program's own.
+var keptName = regexp.MustCompile(`(?s)^\.pt-keep\.[0-9a-f]{16}\..* \(conflict \d{4}-\d\d-\d\d \d{4}\)(\.[^.]{0,9})?$`)
 
 const keptPrefix = len(".pt-keep.") + 16 + len(".")
 

@@ -443,6 +443,7 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		}
 		placed = map[string]file // what the daemon has as the writer's, in place
 	)
+	const was = -9 // a file that was not moved has its ctime
 	caps := []string{volGuestMoveCap}
 	all := tree{"n/a": "old a", "c": "old d"}
 	for _, tc := range []struct {
@@ -457,8 +458,8 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 	}{
 		{"moved", caps, []string{"OK 77", "OK 0", "OK 79"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, 79}}, 0},
 		{"touched since", caps, []string{"OK 0", "OK 0", "OK 0"}, true, all, counts{"applied": 5}, placed{"n/a": {11, volSwapTouched}, "c": {13, volSwapTouched}}, 0},
-		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}}, 0},
-		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}}, 0},
+		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}, "b": {2, was}, "d": {4, was}}, 0},
+		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}, "d": {4, was}}, 0},
 		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
 		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 8 * time.Second},
 		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
@@ -513,19 +514,27 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 				{Path: d.root + "/c", Tmp: d.root + "/b", Move: true, Staged: swapStamp(t, d.root+"/b"), Expect: swapStamp(t, d.root+"/c")},
 				{Path: d.root + "/c", Tmp: d.root + "/d", Move: true, Staged: swapStamp(t, d.root+"/d"), Expect: noCtime},
 			}
-			scriptMoved := false
-			volStageGuest(t, sbx, append([]string{volGuestStageCap, volGuestSwapCap}, tc.caps...), func(files []volSwapReq) (lines []string, failed string) {
-				if tc.slow > 0 || !reflect.DeepEqual(files, want) {
-					t.Errorf("asked %+v, want %+v", files, want)
+			for p, f := range tc.placed {
+				if f.ctimeNs == was {
+					tc.placed[p] = file{f.vid, swapStamp(t, filepath.Join(d.root, p)).CtimeNs}
 				}
-				for i, l := range tc.answer {
+			}
+			asked, scriptMoved := 0, false
+			volStageGuest(t, sbx, append([]string{volGuestStageCap, volGuestSwapCap}, tc.caps...), func(files []volSwapReq) (lines []string, failed string) {
+				at := asked
+				if asked += len(files); tc.slow > 0 || at != 0 && at != 2 || !reflect.DeepEqual(files, want[at:2+at/2]) {
+					t.Fatalf("asked %+v after %d, want %+v", files, at, want) // two moves to c go in two calls
+				}
+				lines = tc.answer[min(at, len(tc.answer)):min(asked, len(tc.answer))]
+				if len(tc.answer) == 1 {
+					return nil, tc.answer[0]
+				}
+				for i, l := range lines {
 					if strings.HasPrefix(l, "OK") {
 						_ = os.Rename(files[i].Tmp, files[i].Path)
-					} else if l == errVolNoSwap.Error() {
-						return nil, l
 					}
 				}
-				return tc.answer, ""
+				return lines, ""
 			}, func(cmd []string) {
 				if cmd[2] != volNSScript {
 					return
@@ -563,7 +572,7 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 			}
 			done, _ := volSynced.Load(mount)
 			for p, f := range tc.placed {
-				if got, ok := done.(map[string]volSyncedFile)[p]; ok != (f.ctimeNs != volSwapTouched) || ok && got.vid[0] != f.vid {
+				if got, ok := done.(map[string]volSyncedFile)[p]; ok != (f.vid > 9 && f.ctimeNs != volSwapTouched) || ok && got.vid[0] != f.vid {
 					t.Errorf("%s known as the writer's: %v %v", p, ok, got.vid)
 				}
 			}
