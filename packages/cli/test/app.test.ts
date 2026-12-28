@@ -26,6 +26,10 @@ const TRACES = [
   { id: 'abc2', t: '2026-12-27T08:05:01Z', name: null, route: null, status: null, ms: null, error: false, spans: 2, vm: 'sbx_1', release: 2, partial: true },
 ];
 const step = (id: string, parent: string | null, name: string, at: number, ms: number, more = {}) => ({ id, parent, name, kind: 'internal', start_ms: 1_766_822_700_000 + at, ms, error: false, message: null, attributes: {}, events: [], ...more });
+const TEMPLATES = [
+  { id: 'reader', name: 'Reader', about: 'Reads the news', docs: 'https://example.com', access_mode: 'password', asks: [{ key: 'DATABASE_URL', ask: 'An empty database' }], note: 'Sign in as admin.' },
+  { id: 'board', name: 'Board', about: 'Draws', docs: 'https://example.com', access_mode: 'public', asks: [], note: null },
+];
 let traced: Record<string, unknown> = {};
 // As the API sends them: `value` is null unless it fires.
 const ALERTS = [
@@ -67,6 +71,9 @@ beforeAll(() => {
     if (u.pathname.endsWith('/previews/12/deploy')) return Response.json({ error: 'the pull request is closed', code: 'no_preview', reason: 'closed' }, { status: 409 });
     if (u.pathname.includes('/previews/')) return Response.json(PULLS[2], { status: 202 });
     if (u.pathname.endsWith('/previews')) return Response.json({ enabled: true, paused_by: null, total: PULLS.length, pull_requests: PULLS, ...previews });
+    if (old && u.pathname.includes('/templates')) return Response.json({ error: 'app not found' }, { status: 404 });
+    if (u.pathname === '/v1/apps/templates') return Response.json({ templates: TEMPLATES });
+    if (u.pathname.startsWith('/v1/apps/templates/')) return Response.json({ id: 'app_1', slug: body.slug, url: 'https://news.apps.test/', deployment: d, generated: { env: { ADMIN_PASSWORD: 'made-up-1' }, ...(body.access_secret ? {} : { access_secret: 'made-up-2' }) } }, { status: 201 });
     if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     if (u.pathname === '/v1/apps/app_pr/alerts') return Response.json({ alerts: [], events: [], channels });
     if (u.pathname.startsWith('/v1/apps/app_pr/alerts/')) return Response.json({ error: 'this app is a preview of a pull request. It cannot be changed by itself', code: 'app_is_preview' }, { status: 409 });
@@ -1040,5 +1047,46 @@ describe('pt app deploy <folder>', () => {
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
     expect(exposedPort('EXPOSE 1e2')).toBeUndefined();   // not port 1
     expect([exposedPort('EXPOSE 8000-8010/tcp'), exposedPort('EXPOSE 99999')]).toEqual([8000, 99999]);
+  });
+});
+
+describe('pt app template', () => {
+  const DB = 'postgres://me:hunter22@db.test/news';
+  const table = { PLATINUM_OUTPUT: 'table' };
+  test('ls says what each is, how it is opened and what it needs', async () => {
+    const r = await ptWith(table, 'template', 'ls');
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/reader\s+Reads the news\s+its password\s+DATABASE_URL/);
+    expect(r.out).toMatch(/board\s+Draws\s+its link\s+-/);
+  });
+  test('deploy sends the answers and tells what was made up once, with -q too, and never the answer', async () => {
+    const r = await ptWith(table, 'template', 'deploy', 'reader', 'news', '--secret', `DATABASE_URL=${DB}`, '-q');
+    expect([r.code, last('POST')]).toEqual([0, { method: 'POST', path: '/v1/apps/templates/reader/deploy', body: { slug: 'news', env: { DATABASE_URL: DB } } }]);
+    for (const s of ['ADMIN_PASSWORD: made-up-1', 'the password that opens it: made-up-2']) expect(r.err).toContain(s);
+    expect(r.out + r.err).not.toContain('hunter22');
+    const json = await pt('template', 'deploy', 'reader', 'news', '--secret', `DATABASE_URL=${DB}`, '--wait');
+    expect([json.code, JSON.parse(json.out).generated]).toEqual([0, { env: { ADMIN_PASSWORD: 'made-up-1' }, access_secret: 'made-up-2' }]);
+    expect(json.err).not.toContain('made-up');
+    expect(json.err).toContain('Sign in as admin.');
+  });
+  test('the password of the variable is for a template that is opened with one', async () => {
+    await ptWith({ PT_APP_ACCESS_SECRET: 'my own secret' }, 'template', 'deploy', 'reader', 'news', '--secret', `DATABASE_URL=${DB}`);
+    expect(last('POST')!.body.access_secret).toBe('my own secret');
+    await ptWith({ PT_APP_ACCESS_SECRET: 'my own secret' }, 'template', 'deploy', 'board', 'draw');
+    expect(last('POST')!.body).toEqual({ slug: 'draw', env: {} });
+  });
+  test('what cannot work is refused before anything is made', async () => {
+    for (const [args, says] of [
+      [['reader', 'news'], 'reader needs DATABASE_URL: An empty database'],
+      [['reader', 'news', '--secret', `OTHER=${DB}`], 'reader does not ask for OTHER'],
+      [['nothing', 'news'], 'there is no template nothing'],
+    ] as const) {
+      const r = await pt('template', 'deploy', ...args);
+      expect([args, r.code, r.err]).toEqual([args, 1, expect.stringContaining(says)]);
+      expect(r.err).not.toContain('hunter22');
+    }
+    old = true;
+    expect((await pt('template', 'deploy', 'board', 'draw')).err).toContain('this server has no app templates yet');
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
   });
 });

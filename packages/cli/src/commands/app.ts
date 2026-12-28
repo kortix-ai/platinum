@@ -757,6 +757,60 @@ const alert = defineCommand({
   subCommands: { ls: alertList, list: alertList, set: alertSet, reset: alertReset },
 });
 
+/* ── templates ──────────────────────────────────────────────────────────── */
+type Template = { id: string; name: string; about: string; docs: string; access_mode: string; asks: { key: string; ask: string }[]; note: string | null };
+/** The templates of the server, which may be from before there were any. */
+const templatesOf = async (ctx: Ctx): Promise<Template[]> => (await ctx.client.get('/v1/apps/templates').catch((e) => {
+  throw e?.status === 404 ? new CliError('this server has no app templates yet', 'update the server') : e;
+})).templates;
+
+const templateList = defineCommand({
+  meta: { name: 'ls', description: 'List programs that are ready to run as an app.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => render(await templatesOf(ctx), ctx.output, [
+    { key: 'id' }, { key: 'about' }, { key: 'access_mode', header: 'opened with', get: (t) => (t.access_mode === 'public' ? 'its link' : `its ${t.access_mode}`) },
+    { key: 'asks', header: 'needs', get: (t) => t.asks.map((a: Template['asks'][number]) => a.key).join(', ') || '-' },
+  ])),
+});
+const templateDeploy = defineCommand({
+  meta: { name: 'deploy', description: 'Make an app from a template and deploy it. From then on it is an app like any other.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Which one, from `pt app template ls`' },
+    slug: { type: 'positional', required: true, description: 'The new app\'s name, a DNS label (lowercase, hyphens)' },
+    secret: { type: 'string', repeatable: true, description: 'What the template needs, "K=V,K2=V2". Repeatable. Left out, it is asked for without showing it' },
+    region: { type: 'string' },
+    'access-secret': RUNTIME_ARGS['access-secret'],
+    ...WAIT_ARG,
+  },
+  run: handler(async (ctx, args) => {
+    const t = (await templatesOf(ctx)).find((x) => x.id === args.id);
+    if (!t) throw new CliError(`there is no template ${args.id}`, 'see `pt app template ls`');
+    const given = Object.fromEntries(Object.entries(parseEnv(args.secret, 'secret')).map(([k, v]) => [k, v.value]));
+    const other = Object.keys(given).filter((k) => !t.asks.some((a) => a.key === k));
+    if (other.length) throw new CliError(`--secret: ${t.id} does not ask for ${other.join(', ')}`, `set other variables once the app is there: pt app env APP_ID --set`);
+    for (const { key, ask } of t.asks) {
+      if (!given[key] && process.stdin.isTTY && !ctx.noInput) given[key] = (await promptHidden(`${termSafe(key)} (not echoed). ${termSafe(ask)}: `)).trim();
+      if (!given[key]) throw new CliError(`${t.id} needs ${key}: ${termSafe(ask)}`, `give --secret ${key}=…, or leave it out in a terminal to be asked`);
+    }
+    const secret = args['access-secret'] ?? (isProtected(t.access_mode) ? process.env.PT_APP_ACCESS_SECRET || undefined : undefined);
+    const body = { slug: args.slug, env: given, ...(args.region ? { region: args.region } : {}), ...(secret ? { access_secret: secret } : {}) };
+    const r = await ctx.client.post(`/v1/apps/templates/${resourceIdSegment(t.id, 'template')}/deploy`, body);
+    note(ctx, paint.green('✓') + ` created ${r.slug} from ${t.id} → ${r.id}${r.url ? ` at ${r.url}` : ''}`);
+    // Before anything that can fail or be interrupted, and with -q too: the server does not say these again. As JSON they are in the answer.
+    const once = { ...r.generated.env, ...(r.generated.access_secret ? { [`the ${t.access_mode} that opens it`]: r.generated.access_secret } : {}) };
+    if (ctx.output === 'table' && Object.keys(once).length) {
+      process.stderr.write(`${paint.yellow('!')} keep these, they are not shown again:\n${Object.entries(once).map(([k, v]) => `  ${termSafe(k)}: ${termSafe(String(v))}\n`).join('')}`);
+    } else if (ctx.output !== 'table') render(r, ctx.output);
+    if (t.note) note(ctx, `  ${termSafe(t.note)}`);
+    await queued(ctx, args, r.id, r.deployment, 'deploying');
+  }),
+});
+const template = defineCommand({
+  meta: { name: 'template', description: 'Programs that are ready to run as an app.' },
+  subCommands: { ls: templateList, list: templateList, deploy: templateDeploy },
+});
+
 /* ── previews of pull requests ──────────────────────────────────────────── */
 
 type PullRequest = {
@@ -838,7 +892,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, rm, delete: rm,
+    domain, traces, trace, alert, preview, template, rm, delete: rm,
   },
 });
 
