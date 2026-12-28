@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects-mcp",
   "pr": 5289,
-  "commit": "7f46980bc2c5a4bd0b77969af1773f94d5b134ee",
+  "commit": "166dd4dfb8d80876d052793ba699fe09a5279465",
   "claim": "Over MCP an agent makes, reads, deploys and deletes projects, sets their shared variables and puts an app in one. No tool shows a shared value.",
   "metrics": [
     {
@@ -30,13 +30,13 @@
       "command": "cd packages/mcp && bun test test/appProjectTools.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the code of #5285: 0 pass, 6 fail"
+      "without_change": "with the code of #5285: 0 pass, 7 fail"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "7f46980bc2c5a4bd0b77969af1773f94d5b134ee",
+      "commit": "166dd4dfb8d80876d052793ba699fe09a5279465",
       "result": "pass",
       "detail": "apps.mcp_projects passed once, 8 of 8 steps.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
