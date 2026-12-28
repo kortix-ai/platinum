@@ -34,7 +34,7 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
+  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -273,7 +273,7 @@ function appView(a: MockApp, now: number) {
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
-    url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
+    url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
   };
 }
 
@@ -656,9 +656,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   if (method === 'PATCH' && !m[2]) {
     const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
-      const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
-      if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
-      if (mode !== 'public' && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
+      const mode = body.access_mode ?? a.access ?? 'public', open = mode === 'public' || mode === 'none', secret = open ? null : body.access_secret ?? a.accessSecret ?? null;
+      if (open && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+      if (!open && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
       a.access = mode; a.accessSecret = secret;
     }
     if (body.name !== undefined) a.name = body.name;

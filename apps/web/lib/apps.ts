@@ -276,20 +276,22 @@ export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : m
 
 /* ── who can open it ───────────────────────────────────────────────────────── */
 
-export type AccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address. */
+export type AccessMode = 'public' | 'password' | 'token' | 'none';
+export const hasSecret = (mode: AccessMode) => mode === 'password' || mode === 'token';
 /** The form. `secret` is the new one as typed, or null while the stored one is kept. */
 export type AccessForm = { mode: AccessMode; secret: string | null };
 export const accessForm = (a: Pick<App, 'access_mode' | 'has_access_secret'>): AccessForm => ({ mode: a.access_mode ?? 'public', secret: a.has_access_secret ? null : '' });
 /** `stored`: the app has a secret, so a blank one keeps it. */
 export function accessProblem({ mode, secret }: AccessForm, stored: boolean): string | null {
-  if (mode === 'public') return null;
+  if (!hasSecret(mode)) return null;
   if (!secret) return stored ? null : `Enter a ${mode}.`;
   if (secret.length < 8 || secret.length > 512) return `Use 8 to 512 characters for the ${mode}.`;
   return mode === 'token' && !/^[!-~]([ -~]*[!-~])?$/.test(secret) ? 'Use plain letters, digits and symbols for the token, with no space at either end.' : null;
 }
 /** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
-  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
+  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(hasSecret(f.mode) && f.secret ? { access_secret: f.secret } : {}) });
 
 /* ── custom domains ───────────────────────────────────────────────────────── */
 

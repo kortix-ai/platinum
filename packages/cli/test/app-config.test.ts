@@ -52,7 +52,7 @@ test('what it cannot mean is refused by name and line, and no value is repeated'
     [`release_cmd = "${S}"`, 'unknown key "release_cmd"', 1],
     [`port = 80\nvolumes = "${S}:/data"`, 'volumes must be a list of texts', 2], [`volumes = ["a:/data", 5]`, 'volumes must be a list of texts', 1], [`[volumes]\nA = "${S}"`, 'volumes must be a list of texts', 1],
     [`port = 80\nvolumes = ["a:/data", "a:/b:${S}"]`, '--volume number 2: an app\'s mount takes ro and subdir', 2], [`volumes = ["a:/data", "b:/data"]`, '--volume number 2: another volume is mounted at the same place', 1],
-    [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password or token', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
+    [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password, token or none', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
     [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
     [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
     [`env = "${S}"`, 'env must be a table: [env]', 1], [`[[env]]\nA = "${S}"`, 'env must be a table: [env]', 1],

@@ -77,6 +77,8 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   access_secret_required: "access_mode 'password' or 'token' needs an access_secret",
   access_secret_unused: "an access_secret goes with access_mode 'password' or 'token'",
   access_secret_invalid: 'a token must be printable ASCII with no space at either end',
+  app_has_no_address: "the app has no address (access_mode 'none'): give it another access_mode first",
+  previews_need_address: "an app with previews needs an address: turn its previews off first, or give it another access_mode than 'none'",
   slug_taken: 'that slug is in use: pick another',
   org_app_quota_exceeded: "the organization's app quota is reached: delete an app first",
   region_unsupported: 'apps cannot run in that region yet: leave region out',
@@ -530,11 +532,13 @@ function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean):
 
 const mountNames = (a: AppInfo) => Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`);
 
+const urlLine = (a: Pick<AppInfo, 'url' | 'access_mode'>): string => a.url || (a.access_mode === 'none' ? '(none: the app has no address)' : '(no apps domain)');
+
 /** The app's settings as tool text: env as key names only, no webhook secret, no URL credential. */
 function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
     `${a.id}  ${a.slug}${a.name ? ` (${a.name})` : ''}  state=${a.state} health=${a.health}`,
-    `url: ${a.url || '(no apps domain)'}`,
+    `url: ${urlLine(a)}`,
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
     `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'}${a.region ? ` region=${a.region}` : ''}`,
   ];
@@ -843,7 +847,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       region: z.string().min(1).max(64).optional().describe('New app only.'),
       sleep_after_minutes: sleepSchema,
       access_mode: z.enum(APP_ACCESS_MODES).optional()
-        .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
+        .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it. '
+          + 'none: nobody. The app has no address, for a worker, a bot or a database.'),
       access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
       volumes: volumesSchema.nullable().optional()
         .describe('Path in the app → volume, by name or id, or { volume, read_only?, subdir? }. Without read_only it must be a shared volume (a Drive). '
@@ -873,7 +878,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
         const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
+        return answer([`created ${r.id} (${r.slug}) at ${urlLine(r)}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
           { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
@@ -915,7 +920,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       }
       const note = app.auto_deploy_paused_by
         ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
-      const at = `${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}`;
+      const at = `${app_id} (${app.slug}) at ${urlLine(app)}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],
         { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
     } catch (e) { return errResult(e, a.app_id); }

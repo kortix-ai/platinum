@@ -4,14 +4,14 @@
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
+import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, LinkBreak, Password, Rocket } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
 import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
@@ -63,7 +63,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -107,7 +107,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
-      {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
+      {hasVm && app.sleep_after_minutes !== undefined && d.access.mode !== 'none' && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       {app.access_mode !== undefined && <section><h2 className="ap-h">Access</h2>
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
@@ -150,10 +150,10 @@ export function SleepFields({ value, onChange }: { value: string | null; onChang
   );
 }
 
-const ACCESS_MODES = [['public', 'Public', GlobeSimple], ['password', 'Password', Password], ['token', 'Token', Key]] as const;
+const ACCESS_MODES = [['public', 'Public', GlobeSimple], ['password', 'Password', Password], ['token', 'Token', Key], ['none', 'No address', LinkBreak]] as const;
 /** How a client sends the token (apps/api/src/apps/access.ts). */
 const TOKEN_HEADER = 'x-pt-app-token: YOUR_TOKEN';
-/** Anyone, or whoever has the secret. A stored one shows as dots until it is replaced. */
+/** Anyone, whoever has the secret, or nobody. A stored one shows as dots until it is replaced. */
 export function AccessFields({ value, stored, onChange }: { value: AccessForm; stored: boolean; onChange: (v: AccessForm) => void }) {
   const [show, setShow] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -164,7 +164,8 @@ export function AccessFields({ value, stored, onChange }: { value: AccessForm; s
       <div className="ap-presets" role="group" aria-label="Access">
         {ACCESS_MODES.map(([mode, label, Icon]) => <button key={mode} type="button" aria-pressed={value.mode === mode} onClick={() => onChange({ ...value, mode })}><Icon size={16} aria-hidden />{label}</button>)}
       </div>
-      {value.mode !== 'public' && <div className="ap-secret" ref={box}>
+      {value.mode === 'none' && <p className="ap-sub" role="status">Nobody can open it. For workers, bots and databases.</p>}
+      {hasSecret(value.mode) && <div className="ap-secret" ref={box}>
         {kept
           ? <div className="ap-env-sealed"><span aria-label={`Stored ${value.mode}`}>••••••••••</span><Button variant="ghost" size="sm" aria-label={`Replace the ${value.mode}`} onClick={() => swap('')}>Replace</Button></div>
           : <><Input aria-label={value.mode === 'token' ? 'Token' : 'Password'} type={show ? 'text' : 'password'} value={value.secret ?? ''} placeholder="8 to 512 characters" autoComplete="new-password" spellCheck={false} onChange={(e) => onChange({ ...value, secret: e.target.value })} />

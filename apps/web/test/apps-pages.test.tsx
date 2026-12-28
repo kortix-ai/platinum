@@ -7,6 +7,7 @@ import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
+import { previewsBlocked } from '../lib/appPreviews';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -135,6 +136,28 @@ test('a password is typed once, applies without a redeploy, and only its dots co
     assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
     assert.doesNotMatch(text(), /x-pt-app-token/);
     await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
+});
+
+test('an app with no address says so: nothing to open, no sleep to set, no domain to add, and no preview', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false, sleep_after_minutes: 5 };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...body, url: '' }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ press, text }) => {
+    assert.match(text(), /Sleep when idle/);
+    await press(/^No address$/);
+    assert.match(text(), /Nobody can open it\. For workers, bots and databases\./); assert.doesNotMatch(text(), /Sleep when idle/);
+    await press(/^Save$/);
+    assert.deepEqual(sent, [{ access_mode: 'none' }]);
+    assert.doesNotMatch(text(), /Needs a|shop\.apps\.test/);
+  });
+  await mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }] } : p.includes('/metrics') ? { points: [] } : []) }, <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => {
+    assert.match(text(), /No address/); assert.match(text(), /Always on/);
+  });
+  assert.equal(previewsBlocked(now, {} as any)?.title, 'This app has no address');
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await press(/^5 min$/); await press(/^No address$/);
+    await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    assert.deepEqual([sent[1].access_mode, 'sleep_after_minutes' in sent[1]], ['none', false]);
   });
 });
 

@@ -97,7 +97,7 @@ const RUNTIME_ARGS = {
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
   ...SLEEP_ARG, ...VOLUME_ARG,
-  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  access: { type: 'string', description: 'Who may open the URL: public (default), password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 
@@ -257,9 +257,9 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
     if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
   }
-  const now = app ?? r;
+  const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
-  if (now.url) note(ctx, `  ${now.url}`);
+  if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   render(r, ctx.output);
 }
 
@@ -331,7 +331,7 @@ const SET_ARGS = {
   'clear-release-cmd': { type: 'boolean', description: 'Run no command before a release' },
   'start-cmd': RUNTIME_ARGS['start-cmd'],
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
-  access: { type: 'string', description: 'Who may open the URL: public, password or token' },
+  access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
@@ -474,6 +474,7 @@ const open = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
+    if (app.access_mode === 'none') throw new CliError('the app has no address: its access is none', `to give it one: pt app set ${args.id} --access public`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
     note(ctx, paint.dim('opening ') + shownLink(app.url));
     openUrl(app.url, { quiet: ctx.quiet });
