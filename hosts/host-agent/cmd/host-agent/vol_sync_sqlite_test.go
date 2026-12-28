@@ -903,6 +903,10 @@ func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
 		if _, at := r["mountedCommitId"]; at || r["behind"] != 4 {
 			t.Fatalf("%s: result %v, want the databases behind", answer, r)
 		}
+		// The owner is told which database waits for a program to close it.
+		if at, said := r["openDatabase"]; said != (answer == "HELD") || said && at != "gone" {
+			t.Errorf("%s: says %v is open", answer, at)
+		}
 		if slices.Sort(dbs); !reflect.DeepEqual(dbs, []string{"gone", "linked.db", "other", "state"}) {
 			t.Errorf("%s: asked for the databases %q", answer, dbs)
 		}

@@ -164,6 +164,21 @@ describe('judgeHealth', () => {
     expect(v).toMatchObject({ status: 'ok', reason: null });
     expect(v.reasons).toHaveLength(1);
     expect(v.reasons[0]).toMatchObject({ code: 'mount_stale', severity: 'notice', age_seconds: 600, ref: { mount_id: 'vm_w', mounted_commit_id: 'vc_head' } });
+    expect(v.reasons[0]!.message).toEndWith('is 3 commits behind the head on changes it did not write; pull it before it commits');
+  });
+
+  test('a stale writer whose last sync says why: the message names the open database, or the failure', () => {
+    const says = (o: Partial<MountFact>) => judgeHealth(facts({ mounts: { total: 1, rows: [mount({ behind: 3, behindSince: ago(600), ...o })] } }), NOW).reasons.map((r) => r.message);
+    const open = (path: string) => says({ lastSync: { openDatabase: path, error: null } });
+    const start = 'mount vm_1 (/home/dev on sbx_1) is 3 commits behind the head on changes it did not write: ';
+    expect(open('app/notes.db')).toEqual([`${start}a program in the sandbox has the database /home/dev/app/notes.db open, as far as can be told, and its newer version waits until the program closes it`]);
+    expect(says({ lastSync: { openDatabase: null, error: 'guest did not answer' } })).toEqual([`${start}its last sync failed: guest did not answer`]);
+    // The name is the guest's: one visible line, cut to a length.
+    expect(open('a\nb\u202e\u0007\u2028.db')[0]).toContain('/home/dev/a?b???.db open');
+    expect(open('\u{1f600}'.repeat(4000))[0]!.length).toBeLessThan(700);
+    expect(says({ lastSync: { openDatabase: null, error: `x\n${'y'.repeat(9000)}` } })[0]!.length).toBeLessThan(700);
+    // At the head there is nothing to say.
+    expect(says({ behind: 0, behindSince: null, lastSync: { openDatabase: 'app/notes.db', error: null } })).toEqual([]);
   });
 
   test('fast-acked blocks: stuck past the limit is degraded, a recent loss is a notice', () => {

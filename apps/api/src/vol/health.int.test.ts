@@ -118,10 +118,10 @@ async function volume(opts: { gateway?: string | null; commits?: number } = {}):
   return { id, head, seq: async (i: number) => `vc_${id.slice(4)}${String(i).padStart(6, '0')}` };
 }
 
-async function addMount(volumeId: string, o: { state?: string; mountedCommitId: string; updatedSecondsAgo?: number; readOnly?: boolean; sandboxId?: string }) {
+async function addMount(volumeId: string, o: { state?: string; mountedCommitId: string; updatedSecondsAgo?: number; readOnly?: boolean; sandboxId?: string; mountPath?: string }) {
   const id = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, read_only, base_commit_id, mounted_commit_id, state, updated_at, created_at)
-           VALUES (${id}, ${volumeId}, ${orgId}, ${o.sandboxId ?? `sbx_${id.slice(3)}`}, ${hostId}, '/home/dev', ${o.readOnly ?? false}, ${o.mountedCommitId}, ${o.mountedCommitId},
+           VALUES (${id}, ${volumeId}, ${orgId}, ${o.sandboxId ?? `sbx_${id.slice(3)}`}, ${hostId}, ${o.mountPath ?? '/home/dev'}, ${o.readOnly ?? false}, ${o.mountedCommitId}, ${o.mountedCommitId},
                    ${o.state ?? 'mounted'}, now() - make_interval(secs => ${o.updatedSecondsAgo ?? 5}), now() - interval '1 hour')`;
   return id;
 }
@@ -302,6 +302,40 @@ dbTest('a mount behind the head on commits it did not write is stale; its own co
   expect(byId[other]).toMatchObject({ stale: true, commits_behind: 4 });
   // Being behind is how git-mode mounts work: a notice, not a verdict.
   expect(body).toMatchObject({ status: 'ok', reason: null, reasons: [{ code: 'mount_stale', severity: 'notice', ref: { mount_id: other } }] });
+});
+
+dbTest('a mount behind says why, from its last sync since the first commit it misses', async () => {
+  await beat();
+  const v = await volume({ commits: 5 }); // made 64 to 60 seconds ago
+  gw.set(v.id, { lock: { held: false } });
+  const sbx = `sbx_${newMountId().slice(3)}`;
+  const m = await addMount(v.id, { mountedCommitId: await v.seq(2), sandboxId: sbx });
+  const twin = await addMount(v.id, { mountedCommitId: await v.seq(2), sandboxId: sbx, mountPath: '/twin' });
+  const sync = async (secondsAgo: number, status: string, result: object | null, o: { mount?: string; error?: string } = {}) => {
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result, error_message, created_at, visibility_timeout_s)
+             VALUES (${`cmd_${newMountId().slice(3)}`}, ${hostId}, ${sbx}, 'volume.sync', ${pg.json({ sandboxId: sbx, mountId: o.mount ?? m })}, ${status},
+                     ${result && pg.json(result as any)}, ${o.error ?? null}, now() - make_interval(secs => ${secondsAgo}), 300)`;
+  };
+  const why = async () => {
+    const said = (await health(v.id)).body.reasons.filter((r: any) => r.code === 'mount_stale');
+    return Object.fromEntries(said.map((r: any) => [r.ref.mount_id, r.message.split('did not write')[1]]));
+  };
+  const plain = '; pull it before it commits';
+  // One from before the commits it misses says nothing about them.
+  await sync(600, 'done', { behind: 1, openDatabase: 'old.db' });
+  expect(await why()).toEqual({ [m]: plain, [twin]: plain });
+  await sync(50, 'failed', null, { error: 'guest did not answer' });
+  expect(await why()).toEqual({ [m]: ': its last sync failed: guest did not answer', [twin]: plain });
+  await sync(40, 'done', { behind: 1, openDatabase: 'app/notes.db' });
+  // Later ones that say nothing about it: one that joined a running sync, one not run yet, the twin's.
+  await sync(30, 'done', { coalesced: true });
+  await sync(20, 'pending', null);
+  await sync(10, 'done', { behind: 1, openDatabase: 'twin.db' }, { mount: twin });
+  const open = (p: string) => `: a program in the sandbox has the database ${p} open, as far as can be told, and its newer version waits until the program closes it`;
+  expect(await why()).toEqual({ [m]: open('/home/dev/app/notes.db'), [twin]: open('/twin/twin.db') });
+  // At the head, which the host reports without a command: nothing is left.
+  await pg`UPDATE volume_mounts SET mounted_commit_id = ${v.head} WHERE id = ${m}`;
+  expect(await why()).toEqual({ [twin]: open('/twin/twin.db') });
 });
 
 dbTest('an unhealthy gateway host is reported and never reassigned by the health check', async () => {

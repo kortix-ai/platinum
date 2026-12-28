@@ -257,6 +257,9 @@ type volSQLiteSrc struct {
 	// the copies are returned for the caller to record after.
 	record  func(ctx context.Context, entries []vold.AdoptEntry) error
 	settled func(tmps []string)
+	// open, when set, hears of a database that stays behind because a
+	// program in the guest has it open, or the script could not tell.
+	open func(key string)
 }
 
 // volSQLiteSet is one database's guarded set: no member may be held open,
@@ -571,6 +574,9 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 			if !r.done {
 				if all && r.tag == "HELD" {
 					log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version until a later sync", g.sandboxID, set.key)
+					if src.open != nil {
+						src.open(set.key)
+					}
 				} else if all && r.tag != "KEPT" {
 					log.Printf("[host-agent] %s: sync: %s stays at the guest's version until a later sync: %s", g.sandboxID, set.key, r.tag)
 				}

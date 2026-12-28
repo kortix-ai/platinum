@@ -88,6 +88,8 @@ export type MountFact = {
   heldCode?: string | null;
   /** Commits on the head after the mounted one that this mount did not write; null when not known (pinned, or no mounted seq). */
   behind: number | null; behindSince: Date | null;
+  /** Of a mount behind: its last sync since the first commit it misses. openDatabase: kept at the mount's version, because a program there has it open. An old guest agent that could not look says so too. */
+  lastSync?: { openDatabase: string | null; error: string | null } | null;
   /** The live host command deciding a transitional mount (mount, pull, detach). */
   command: { id: string; op: string; status: string; createdAt: Date; pickedAt: Date | null } | null;
 };
@@ -123,6 +125,20 @@ const toDate = (v: unknown): Date | null => (v === null || v === undefined ? nul
 const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
 const ageS = (d: Date | null | undefined, now: number) => (d ? Math.max(0, Math.floor((now - d.getTime()) / 1000)) : null);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Text a guest had a hand in, a file's name: one line, cut to a length. */
+const guestText = (s: string, max: number) => {
+  const chars = [...s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?')];
+  return chars.length > max ? `${chars.slice(0, max).join('')}...` : chars.join('');
+};
+
+/** What holds a mount back from the head, for its mount_stale message; null when its last sync does not say. */
+function whyBehind(m: MountFact): string | null {
+  if (m.lastSync?.openDatabase) {
+    return `a program in the sandbox has the database ${guestText(`${m.mountPath}/${m.lastSync.openDatabase}`, 200)} open, as far as can be told, and its newer version waits until the program closes it`;
+  }
+  return m.lastSync?.error ? `its last sync failed: ${guestText(m.lastSync.error, 500)}` : null;
+}
 
 type IntentKind = 'upload' | 'write' | 'mount_commit';
 export const intentKind = (i: Pick<IntentFact, 'uploadId' | 'mountId'>): IntentKind => (i.uploadId ? 'upload' : i.mountId ? 'mount_commit' : 'write');
@@ -261,7 +277,8 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
       add(`mount_${mt.state}`, 'degraded', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) ${what}${mt.error ? `: ${mt.error}` : ''}`, mt.updatedAt, ref);
     }
     if (!mt.readOnly && mt.state === 'mounted' && (mt.behind ?? 0) > 0) {
-      add('mount_stale', 'notice', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) is ${mt.behind! >= MAX_BEHIND ? `${MAX_BEHIND}+` : mt.behind} ${mt.behind === 1 ? 'commit' : 'commits'} behind the head on changes it did not write; pull it before it commits`, mt.behindSince,
+      const why = whyBehind(mt);
+      add('mount_stale', 'notice', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) is ${mt.behind! >= MAX_BEHIND ? `${MAX_BEHIND}+` : mt.behind} ${mt.behind === 1 ? 'commit' : 'commits'} behind the head on changes it did not write${why ? `: ${why}` : '; pull it before it commits'}`, mt.behindSince,
         { ...ref, mounted_commit_id: mt.mountedCommitId });
     }
   }
@@ -369,11 +386,18 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
   // volume.share.detach; neither carries a top-level mountId), a pull (the
   // row does not name it), or for a pending mount the sandbox's boot op,
   // whose payload carries every mount of the sandbox.
+  //
+  // The last sync: of a mount behind only, and only one sent since the first
+  // commit it misses. An older one speaks of changes that are in by now. The
+  // minute reconcile (driveSync.ts) sends such a mount one a minute, so the
+  // last minutes hold it, however long the sandbox's history. One that joined
+  // a sync already running (coalesced) says nothing.
   const rows = await db.execute(sql`
     SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.state, m.read_only, m.mounted_commit_id, m.pinned_commit_id,
            m.last_commit_at, m.updated_at, m.error, m.share_effective, count(*) OVER () AS total,
            CASE WHEN m.retry_at IS NOT NULL THEN COALESCE(m.error_code, 'held') END AS held_code,
            mc.seq AS mounted_seq, b.behind, b.behind_since,
+           sy.open_database, sy.sync_error,
            cmd.id AS cmd_id, cmd.op AS cmd_op, cmd.status AS cmd_status, cmd.created_at AS cmd_created, cmd.picked_at AS cmd_picked
       FROM volume_mounts m
       ${shownJoins}
@@ -393,6 +417,15 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
                 OR (m.state = 'pending' AND hc.op IN (${sql.join([...VOL_BOOT_OPS].map((o) => sql`${o}`), sql`, `)})))
          ORDER BY hc.created_at DESC LIMIT 1
       ) cmd ON true
+      LEFT JOIN LATERAL (
+        SELECT CASE WHEN hc.status = 'done' THEN hc.result->>'openDatabase' END AS open_database,
+               CASE WHEN hc.status = 'failed' THEN hc.error_message END AS sync_error
+          FROM host_commands hc
+         WHERE b.behind > 0 AND m.state = 'mounted' AND hc.sandbox_id = m.sandbox_id AND hc.op = 'volume.sync'
+           AND hc.payload->>'mountId' = m.id AND hc.status IN ('done', 'failed') AND hc.created_at >= b.behind_since AND hc.created_at > now() - interval '10 minutes'
+           AND hc.result->>'coalesced' IS NULL
+         ORDER BY hc.created_at DESC LIMIT 1
+      ) sy ON true
      WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
      ORDER BY m.created_at LIMIT ${MAX_MOUNTS}`) as any[];
   return {
@@ -403,6 +436,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
       updatedAt: toDate(r.updated_at)!, error: r.error ?? null, shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
       behind: r.pinned_commit_id || r.mounted_seq === null || r.mounted_seq === undefined ? null : num(r.behind),
       behindSince: toDate(r.behind_since),
+      lastSync: r.open_database || r.sync_error ? { openDatabase: r.open_database ?? null, error: r.sync_error ?? null } : null,
       command: r.cmd_id ? { id: r.cmd_id, op: r.cmd_op, status: r.cmd_status, createdAt: toDate(r.cmd_created)!, pickedAt: toDate(r.cmd_picked) } : null,
     })),
   };

@@ -896,6 +896,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
+	var openDB string // the first database that waits for a program to close it
 	sqlSrc := volSQLiteSrc{
 		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
 			x, err := mountImg()
@@ -935,6 +936,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				abs[i] = g.abs(t)
 			}
 			volNoteStaged(mountID, abs, false)
+		},
+		open: func(key string) {
+			if openDB == "" {
+				openDB = key
+			}
 		},
 	}
 	var adopt []vold.AdoptEntry
@@ -1312,6 +1318,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// (volSyncFollowUp); the minute reconcile backs that up.
 		delete(out, "mountedCommitId")
 		out["behind"], out["applied"], out["conflicts"] = behind, applied, conflicts
+		if openDB != "" {
+			out["openDatabase"] = openDB // told to the owner (GET /v1/volumes/:v/health)
+		}
 		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
