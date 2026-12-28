@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"sort"
 	"sync"
 
@@ -53,6 +52,7 @@ type foldInput struct {
 	removed   []volimg.RemovedCopy
 	removedBy map[string]int
 	foreign   map[string]bool // the jobs' jobInput.foreign
+	dbs       map[string]bool // databaseOf every path above
 	b1        *volimg.Index
 	b1Img     imageAt
 	// imgOf is where an eff entry's content lives (its job's base image).
@@ -60,7 +60,7 @@ type foldInput struct {
 }
 
 func newFold(in jobInput) *foldInput {
-	return &foldInput{paths: map[string]*foldPath{}, removedBy: map[string]int{}, foreign: map[string]bool{}, imgOf: map[*volimg.Entry]imageAt{},
+	return &foldInput{paths: map[string]*foldPath{}, removedBy: map[string]int{}, foreign: map[string]bool{}, dbs: map[string]bool{}, imgOf: map[*volimg.Entry]imageAt{},
 		b1: in.b, b1Img: in.bImg}
 }
 
@@ -75,17 +75,18 @@ func (f *foldInput) own(v [16]byte) bool {
 
 // fits reports whether a job's changes compose with the chain's so far into
 // the change merging them one by one would make. A path whose type changes
-// across the chain's jobs, and a removed copy (PlanOpts.Removed) or a removal
-// that is not the mount's own on a path another of the chain's jobs changed, do
-// not.
-func (f *foldInput) fits(job MergeJob, in jobInput) bool {
+// across the chain's jobs, a removed copy (PlanOpts.Removed) or a removal that
+// is not the mount's own on a path (or of a database) another of the chain's
+// jobs changed, and a change that would part a database from its log
+// (keepsDatabases) do not.
+func (f *foldInput) fits(ctx context.Context, job MergeJob, in jobInput) bool {
 	for p := range in.foreign {
-		if f.paths[p] != nil {
+		if f.dbs[databaseOf(p)] {
 			return false
 		}
 	}
 	for _, c := range in.changes {
-		if _, ok := f.removedBy[c.Path]; ok || f.foreign[c.Path] {
+		if _, ok := f.removedBy[c.Path]; ok || f.foreignOf(c.Path) {
 			return false
 		}
 		p := f.paths[c.Path]
@@ -105,12 +106,91 @@ func (f *foldInput) fits(job MergeJob, in jobInput) bool {
 		}
 	}
 	for _, r := range removedCopies(job.Removed) {
-		if _, ok := f.removedBy[r.Path]; ok || f.paths[r.Path] != nil || f.foreign[r.Path] {
+		if f.dbs[databaseOf(r.Path)] {
 			return false
 		}
 	}
-	return true
+	ok, err := f.keepsDatabases(ctx, job, in)
+	return ok && err == nil // merged on its own, the job meets the error again and reports it
 }
+
+// keepsDatabases reports whether the job's changes to a SQLite database the
+// chain changed before still give, folded, what the chain gives one by one.
+//
+// The plan takes a database whole, from the job that wrote it, and drops a
+// job that wrote none of it (planSQLite). A job that removes x.db and leaves
+// x.db-wal is such a job: on its own it changes nothing. Folded behind a job
+// that wrote x.db-wal, the chain counts as the writer, and the log would go
+// to head alone. So when two jobs of a chain change one database, the later
+// one must have written it too, or have removed all of it. One removal of a
+// part folds as well: that of the -journal, which is how SQLite commits what
+// an earlier job of the chain wrote into the database.
+func (f *foldInput) keepsDatabases(ctx context.Context, job MergeJob, in jobInput) (ok bool, err error) {
+	defer volimg.Catch(&err)
+	side := volimg.VidOf(job.Side.CommitID)
+	type change struct{ log, wrote, copied, notJournal bool }
+	dbs := map[string]*change{}
+	for _, c := range in.changes {
+		db := databaseOf(c.Path)
+		log := db != c.Path
+		if !f.dbs[db] || volimg.IsSQLiteShm(c.Path) || log && noLog(c.B) && noLog(c.M) {
+			continue
+		}
+		d := dbs[db]
+		if d == nil {
+			d = &change{}
+			dbs[db] = d
+		}
+		d.log = d.log || log
+		d.notJournal = d.notJournal || c.Path != volimg.SQLiteMembers(db)[2]
+		if c.M != nil {
+			own := c.M.Vid == side
+			d.copied = d.copied || !own
+			d.wrote = d.wrote || own && c.M.Type == volimg.TypeFile && !(log && noLog(c.M))
+		}
+	}
+	for db, d := range dbs {
+		mem := volimg.SQLiteMembers(db)
+		var left [3]bool // the database, its -wal and its -journal after this job
+		for i := range left {
+			if _, ok := f.removedBy[mem[i]]; ok {
+				return false, nil
+			}
+			if _, left[i], err = in.m.Lookup(ctx, mem[i]); err != nil {
+				return false, err
+			}
+			d.log = d.log || i > 0 && (left[i] || f.paths[mem[i]] != nil)
+		}
+		whole := d.wrote || left == [3]bool{} || left[0] && !d.notJournal
+		if d.log && (d.copied || !whole) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// databaseOf is the database p is a file of, going by its name: p itself,
+// unless it is named like a log of one.
+func databaseOf(p string) string {
+	if db, ok := volimg.SQLiteSidecar(p); ok {
+		return db
+	}
+	return p
+}
+
+// foreignOf reports whether p, or a file of its database, is a removal in the
+// chain that is not the mount's own.
+func (f *foldInput) foreignOf(p string) bool {
+	for _, m := range volimg.SQLiteMembers(databaseOf(p)) {
+		if f.foreign[m] {
+			return true
+		}
+	}
+	return false
+}
+
+// noLog: a -wal or -journal that is not there, or is empty, holds nothing.
+func noLog(e *volimg.Entry) bool { return e == nil || e.Type == volimg.TypeFile && e.Size == 0 }
 
 func (f *foldInput) add(job MergeJob, in jobInput) {
 	pos := len(f.vids)
@@ -129,12 +209,16 @@ func (f *foldInput) add(job MergeJob, in jobInput) {
 			f.imgOf[p.eff] = p.effImg
 		}
 		p.m, p.last = c.M, pos
+		f.dbs[databaseOf(c.Path)] = true
 	}
 	for _, r := range removedCopies(job.Removed) {
 		f.removed = append(f.removed, r)
 		f.removedBy[r.Path] = pos
+		f.dbs[databaseOf(r.Path)] = true
 	}
-	maps.Copy(f.foreign, in.foreign)
+	for p := range in.foreign {
+		f.foreign[p], f.dbs[databaseOf(p)] = true, true
+	}
 }
 
 // errNotChain: the jobs' commits do not chain (a base is not the commit
@@ -214,11 +298,7 @@ func footprint(job MergeJob, sub string, in jobInput) map[string]bool {
 	}
 	out := make(map[string]bool, len(in.changes))
 	add := func(p string) {
-		p = volimg.Join(sub, p)
-		if db, ok := volimg.SQLiteSidecar(p); ok {
-			p = db
-		}
-		out[p] = true
+		out[databaseOf(volimg.Join(sub, p))] = true
 	}
 	for _, c := range in.changes {
 		if c.M != nil && !own[c.M.Vid] {
@@ -316,7 +396,7 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 				f = newFold(ins[i])
 				f.add(jobs[i], ins[i])
 			}
-			ok := f.fits(jobs[j], ins[j])
+			ok := f.fits(ctx, jobs[j], ins[j])
 			// j moves up past every job between that runs after i.
 			for x := i + 1; ok && x < j; x++ {
 				if owner[x] < 0 && overlaps(print(j), print(x)) {

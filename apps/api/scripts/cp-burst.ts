@@ -23,6 +23,17 @@
 // out of line), in metadata, or in hosts.template_presence for an arm that turns
 // flags.host_template_presence_column on, as its heartbeats would. stdout is the
 // summary only.
+//
+// CPB_COMPLETE=1: the creates wait for running (?wait_for_state=running), and a fake host per host claims each
+// sandbox's command (directly, not through the delay) and, CPB_HOST_RUN_MS later (a range 'lo-hi', uniform; default
+// 150-350), reports it running through the real hosts route (POST /internal/hosts/:id/commands/complete, through the
+// delay, on the request pool), as a host agent does. The summary then says how long each create waited after its
+// host's report (finished: host_commands.finished_at, this process's clock) until it was answered. CPB_FOREIGN_REPORT=1:
+// the report arrives without this process's boot hint (bootOrgHint.ts), as at a control-plane process other than the one
+// that served the create. CPB_AFTER=delete: each answered create is deleted at once through the API, as the board's
+// benchmark does after its exec, so the reports of the burst's late creates meet that traffic. CPB_PEER=1: the hosts
+// report to ANOTHER control-plane process (scripts/cp-burst-peer.ts, its own pool), and this one hears the
+// completions over LISTEN/NOTIFY (dbWake.ts) as a node of a region does when a host reports to the other node.
 
 import { join } from 'node:path';
 import { mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -85,6 +96,10 @@ const postgres = (await import('postgres')).default;
 //   own        the rest: its own round trip and server time.
 // A gate is a lone statement, or a transaction from its BEGIN to its last statement.
 type TraceQ = { text: string; kind: string; handle: number; written: number; done: number; conn: number; pid: number; df?: boolean; prep?: boolean };
+// Which request a statement came from (CPB_TRACE): the create route ('create'), a host's report ('complete') or a delete
+// ('delete'), set around each call below; the create's gates keep their own kinds (admit, reserve, rank, spawn).
+const { AsyncLocalStorage: ALS } = await import('node:async_hooks');
+const caller = new ALS<string>();
 const TRACE = process.env.CPB_TRACE === '1';
 const traced: TraceQ[] = [];
 /** Each database backend (pid) and when this process first wrote a statement to it: a connection opened then. */
@@ -99,7 +114,10 @@ if (TRACE) {
   Query.prototype.handle = function (this: any) {
     if (!this.executed && !this[REC]) {
       const s = Array.isArray(this.strings) ? this.strings.join('$') : String(this.strings ?? '');
-      const kind = s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
+      // A report's and a delete's statements are theirs whatever they write (a delete inserts its host command too).
+      const by = caller.getStore();
+      const kind = by === 'complete' ? 'complete' : by === 'delete' ? 'delete'
+        : s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
         : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn' : 'other';
       const r: TraceQ = { text: s.replace(/\s+/g, ' ').trim().slice(0, 120), kind, handle: performance.now(), written: NaN, done: NaN, conn: -1, pid: 0 };
       this[REC] = r;
@@ -139,7 +157,7 @@ function gateReport(from: number, to: number): string[] {
   type Gate = { kind: string; wait: number; behind: number; own: number; total: number; n: number };
   const gates: Gate[] = [];
   const kindOf = (stmts: TraceQ[]): string => {
-    const k = ['admit', 'reserve', 'rank', 'spawn', 'other'].find((x) => stmts.some((s) => s.kind === x))!;
+    const k = ['admit', 'reserve', 'rank', 'spawn', 'complete', 'delete', 'other'].find((x) => stmts.some((s) => s.kind === x))!;
     return stmts.length > 1 ? `${k}-tx` : k;
   };
   for (const list of byConn.values()) {
@@ -188,6 +206,9 @@ const batchCounts = (): string => {
 
 // server.ts's /v1 chain as far as a create from a '*' key needs it (see cp-roundtrips.ts).
 const api = new Hono();
+// Every request inside requestScope, as server.ts serves them (db/backgroundStatements.ts scopeServe).
+const { requestScope } = await import('../src/db/backgroundStatements');
+api.use('*', (_c: any, next: any) => requestScope.run(true, () => next()));
 api.use('*', async (c: any, next: any) => { c.set('reqStart', performance.now()); await next(); });
 api.use('/v1/*', async (c: any, next: any) => {
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
@@ -198,6 +219,48 @@ api.use('/v1/*', async (c: any, next: any) => {
 api.use('/v1/*', auditSafetyNet);
 api.route('/v1/sandboxes', sandboxesRoute);
 api.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e) }, 500));
+const COMPLETE = process.env.CPB_COMPLETE === '1';
+const FOREIGN = process.env.CPB_FOREIGN_REPORT === '1';
+const AFTER = process.env.CPB_AFTER ?? '';
+const [RUN_LO, RUN_HI] = (process.env.CPB_HOST_RUN_MS ?? '150-350').split('-').map(Number) as [number, number];
+const { hostsRoute } = await import('../src/api/hosts');
+const { forgetBoot } = await import('../src/bootOrgHint');
+const PEER = process.env.CPB_PEER === '1';
+let peerUrl = '';
+const heardAt = new Map<string, number>();
+if (PEER) {
+  const { cfgBool: cb, K: KK, completeCrossProcessEnabled } = await import('../src/config');
+  const { installBootHintDbWake, installSandboxEventsDbWake, startDbWake } = await import('../src/dbWake');
+  installSandboxEventsDbWake(() => cb(KK.SANDBOX_EVENTS_DB_WAKE));
+  installBootHintDbWake((org) => cb(KK.SANDBOX_EVENTS_DB_WAKE) && completeCrossProcessEnabled(org));
+  // When each sandbox's event was heard here (the split of report -> answer).
+  (await import('../src/dbWake')).onDbWake('pt_sbx_event', (keys) => {
+    if (Array.isArray(keys)) for (const k of keys) if (typeof k === 'string' && k.startsWith('sbx:') && !heardAt.has(k.slice(4))) heardAt.set(k.slice(4), Date.now());
+  });
+  startDbWake();
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, 'cp-burst-peer.ts')], {
+    env: { ...process.env, CPB_PEER_PORT: '0' }, stdout: 'pipe', stderr: 'inherit',
+  });
+  const reader = child.stdout.getReader();
+  let buf = '';
+  while (!buf.includes('READY')) {
+    const { value, done } = await reader.read();
+    if (done) { log('the peer process exited before it was ready'); process.exit(1); }
+    buf += new TextDecoder().decode(value);
+  }
+  peerUrl = `http://127.0.0.1:${buf.match(/READY (\d+)/)![1]}`;
+  process.on('exit', () => { try { child.kill(); } catch { /* gone */ } });
+  log(`peer control plane at ${peerUrl}`);
+}
+const hostApp = new Hono<any>();
+hostApp.use('*', (_c: any, next: any) => requestScope.run(true, () => next()));
+hostApp.use('*', async (c: any, next: any) => {
+  const hostId = c.req.path.split('/')[3];
+  c.set('auth', { orgId: 'org_admin', apiKeyId: `key_cpb_host`, role: 'host', hostId, scopes: ['host:*'] });
+  await next();
+});
+hostApp.route('/internal/hosts', hostsRoute);
+hostApp.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e) }, 500));
 
 // Fixtures go to the database directly, never through the delay.
 const pg = postgres(direct, { max: 4, onnotice: () => {} });
@@ -210,6 +273,7 @@ const setConfig = async (cfg: Record<string, unknown>) => {
                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`;
   }
   await loadConfig();
+  if (peerUrl) await fetch(`${peerUrl}/reload`, { method: 'POST' });
 };
 
 // The us-east control plane's create-path config (GET /internal/admin/config.json, 2026-12-15).
@@ -292,9 +356,36 @@ if (process.env.CPB_WARM_ON_OPEN !== '0') {
 log(`fixtures: org ${orgId}, hosts ${HOSTS.join(' ')}, template ${TPL}`);
 
 const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-const create = () => api.request('/v1/sandboxes', {
+const create = (wait = false) => api.request(`/v1/sandboxes${wait ? '?wait_for_state=running&wait_timeout_ms=30000' : ''}`, {
   method: 'POST', headers, body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 1024, disk_gb: 2 }),
 });
+
+/** The fake hosts (CPB_COMPLETE): claim every pending boot of the burst and report each running after its host run. */
+const reported: Promise<unknown>[] = [];
+let hostsOn = false;
+async function fakeHosts(): Promise<void> {
+  const seen = new Set<string>();
+  while (hostsOn) {
+    const cmds = await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now(), attempts = attempts + 1
+                           WHERE host_id IN ${pg(HOSTS)} AND status = 'pending' AND op IN ('sandbox.create', 'sandbox.restore_clone')
+                           RETURNING id, host_id, sandbox_id, op` as any[];
+    for (const c of cmds) {
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
+      const run = RUN_LO + Math.random() * Math.max(0, RUN_HI - RUN_LO);
+      reported.push(Bun.sleep(run).then(() => caller.run('complete', async () => {
+        if (FOREIGN) forgetBoot(c.sandbox_id);
+        const r = await (PEER ? (path: string, init: RequestInit) => fetch(`${peerUrl}${path}`, init) : hostApp.request.bind(hostApp))(`/internal/hosts/${c.host_id}/commands/complete`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ commandId: c.id, status: 'done', result: { ok: true },
+            sandboxStateUpdate: { sandboxId: c.sandbox_id, state: 'running', internalIp: '10.77.250.1' } }),
+        });
+        if (r.status !== 200) log(`fake host: report of ${c.op} ${c.id} answered ${r.status}: ${await r.text()}`);
+      })));
+    }
+    await Bun.sleep(2);
+  }
+}
 
 /** Every sandbox of the org gone, the hosts empty again: the next burst starts where this one did. */
 async function clear() {
@@ -346,14 +437,52 @@ for (const [i, arm] of ARMS.entries()) {
   let tick = performance.now();
   const lagTimer = TRACE ? setInterval(() => { const now = performance.now(); lags.push(Math.max(0, now - tick - 1)); tick = now; }, 1) : null;
   const t0 = performance.now();
+  hostsOn = COMPLETE;
+  reported.length = 0;
+  const hostLoop = COMPLETE ? fakeHosts() : Promise.resolve();
+  const after: Promise<unknown>[] = [];
+  const deleteMs: number[] = [];
   const res = await Promise.all(Array.from({ length: N }, async () => {
     const s = performance.now();
-    const r = await create();
+    const r = await caller.run('create', () => create(COMPLETE));
     const ms = performance.now() - s;
+    const answeredAt = Date.now();
     const body = await r.json().catch(() => null) as any;
-    return { status: r.status, ms, host: body?.host_id ?? body?.hostId ?? null, code: body?.code ?? body?.error ?? null };
+    if (AFTER === 'delete' && body?.id) {
+      const d0 = performance.now();
+      after.push(caller.run('delete', () => api.request(`/v1/sandboxes/${body.id}`, { method: 'DELETE', headers }).then((x) => x.text()))
+        .then(() => { deleteMs.push(performance.now() - d0); }));
+    }
+    return { status: r.status, ms, host: body?.host_id ?? body?.hostId ?? null, code: body?.code ?? body?.error ?? null,
+             id: body?.id as string | undefined, state: body?.state as string | undefined, answeredAt };
   }));
   const wall = performance.now() - t0;
+  hostsOn = false;
+  await hostLoop;
+  await Promise.allSettled(reported);
+  await Promise.allSettled(after);
+  // CPB_COMPLETE: each create's wait after its host's report (finished_at, this process's clock) until it was answered.
+  let afterReport = '';
+  if (COMPLETE) {
+    const ids = res.map((r) => r.id).filter(Boolean) as string[];
+    const fin = new Map<string, number>();
+    for (const r of await pg`SELECT sandbox_id, extract(epoch from finished_at) * 1000 AS f FROM host_commands
+                             WHERE sandbox_id IN ${pg(ids)} AND op IN ('sandbox.create', 'sandbox.restore_clone')` as any[]) fin.set(r.sandbox_id, Number(r.f));
+    const w = res.filter((r) => r.id && fin.has(r.id)).map((r) => r.answeredAt - fin.get(r.id!)!);
+    const running = res.filter((r) => r.state === 'running').length;
+    afterReport = ` | running ${running}/${N} | report -> answer p50/p95/max ${Math.round(q(w, 0.5))}/${Math.round(q(w, 0.95))}/${Math.round(Math.max(...w))} ms (n=${w.length})`
+      + (deleteMs.length ? ` | delete p50/p95 ${Math.round(q(deleteMs, 0.5))}/${Math.round(q(deleteMs, 0.95))} ms` : '');
+    if (peerUrl) {
+      const hw = res.filter((r) => r.id && fin.has(r.id) && heardAt.has(r.id!));
+      const a = hw.map((r) => heardAt.get(r.id!)! - fin.get(r.id!)!), b = hw.map((r) => r.answeredAt - heardAt.get(r.id!)!);
+      afterReport += ` | report -> heard here p50/p95 ${Math.round(q(a, 0.5))}/${Math.round(q(a, 0.95))}, heard -> answer ${Math.round(q(b, 0.5))}/${Math.round(q(b, 0.95))} (n=${hw.length})`;
+      heardAt.clear();
+      const peer = await (await fetch(`${peerUrl}/db-wake`)).json() as any;
+      const { dbWakeSnapshot } = await import('../src/dbWake');
+      const me = dbWakeSnapshot();
+      afterReport += ` | hints sent ${me.bootHints.sent} noted by the peer ${peer.bootHints.noted} | peer: events in commit ${peer.bootHints.eventsInCommit}, keys flushed ${peer.sandboxEvents.keysSent} | keys heard here ${me.sandboxEvents.keysHeard} (cumulative)`;
+    }
+  }
   if (lagTimer) clearInterval(lagTimer);
   const cpuUsed = process.cpuUsage(cpu0);
   const cpuMs = (cpuUsed.user + cpuUsed.system) / 1000;
@@ -371,6 +500,7 @@ for (const [i, arm] of ARMS.entries()) {
     + ` | answer p50/p95/p99 ${Math.round(q(ms, 0.5))}/${Math.round(q(ms, 0.95))}/${Math.round(q(ms, 0.99))}`
     + ` | cp total ${ph('total')} reserve ${ph('reserve')} admit~ ${ph('admit~')} resv~ ${ph('resv~')} slot_wait ${ph('slot_wait')} slot_begin ${ph('slot_begin')}`
     + ` w_pending ${ph('w_pending')} enq_insert ${ph('enq_insert')} commit ${ph('commit')} post ${ph('post')} | hosts ${[...hosts].map(([h, n]) => `${h}:${n}`).join(' ')}`
+    + afterReport
     + ` | batches adm/resv (sent/items/largest, cumulative) ${before} -> ${batchCounts()} | request pool at start ${held?.n ?? '?'}`
     + (TRACE ? ` | process cpu ${Math.round(cpuMs)} ms (${Math.round(100 * cpuMs / wall)}% of wall), loop lag p50/p95/max ${Math.round(q(lags, 0.5))}/${Math.round(q(lags, 0.95))}/${Math.round(Math.max(0, ...lags))} ms` : '');
   summary.push(line);

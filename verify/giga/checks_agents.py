@@ -12,11 +12,16 @@ operator credential, it asserts the off contract instead: /v1/agents and /v1/ses
 A second check forks a session: the copy has the transcript, the files and the history, goes its
 own way and outlives its source; on the way it drives per-session variables, a message sent
 twice under one client_id, and /start.
+
+A third check gives an agent a model secret bound to the platform's own host, as an agent on the
+platform's inference has: the egress proxy then writes that secret over the worker's own
+credential on every call home, and the session must start all the same.
 """
 import contextlib
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -274,3 +279,39 @@ def agents_session_fork(ctx):
                 if c != 204:
                     raise Fail(f"DELETE /v1/sessions/{sid} -> {c}: {str(b)[:200]}")
             ctx.req("POST", f"/v1/agents/{agent['id']}/archive")
+
+
+@check("agents.secret_on_own_host", "agents", kind="correctness", cost="heavy", serial=True)
+def agents_secret_on_own_host(ctx):
+    """A session starts and answers when its model secret is bound to the host its worker calls home to."""
+    if not _operator_key(ctx) and ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
+        ctx.note("agents are off here: agents.session_roundtrip asserts the off contract")
+        return
+    with agents_on(ctx):
+        mark = uuid.uuid4().hex[:12]
+        host = ctx.t.meta.get("agents_worker_host") or urllib.parse.urlparse(ctx.t.api).hostname
+        code, sec, _ = ctx.req("POST", "/v1/secrets", {
+            "name": f"giga-own-host-{mark}", "value": f"Bearer giga-{mark}", "allow": [host], "headers": ["authorization"]})
+        if code not in (200, 201):
+            raise Fail(f"POST /v1/secrets -> {code}: {str(sec)[:160]}")
+        agent = sid = None
+        try:
+            code, agent, _ = ctx.req("POST", "/v1/agents", {
+                "name": f"giga-own-host-{mark}", "model": {"provider": "platinum-test", "id": "scripted"}, "model_secret": sec["name"]})
+            if code != 201:
+                raise Fail(f"POST /v1/agents -> {code}: {str(agent)[:200]}")
+            code, ses, _ = ctx.req("POST", "/v1/sessions", {"agent": agent["id"]})
+            if code != 201:
+                raise Fail(f"POST /v1/sessions -> {code}: {str(ses)[:200]}")
+            sid = ses["id"]
+            _, said = _turn(ctx, sid, f"/bash echo {mark}")
+            if said != f"done: {mark}":
+                raise Fail(f"the turn answered {said!r}")
+        finally:
+            if sid:
+                c, b, _ = ctx.req("DELETE", f"/v1/sessions/{sid}", timeout=180)
+                if c != 204:
+                    raise Fail(f"DELETE /v1/sessions/{sid} -> {c}: {str(b)[:200]}")
+            if agent and agent.get("id"):
+                ctx.req("POST", f"/v1/agents/{agent['id']}/archive")
+            ctx.req("DELETE", f"/v1/secrets/{sec['id']}")
