@@ -29,6 +29,11 @@ import (
 // "mode set" is "1" after a transaction that only changed the journal mode, and
 // "mode written" is before its last step.
 //
+// "large 1" has x.db with row 1 and 200 pages of data, and a transaction that
+// does not fit in the cache changes all of it to "large 2". "large cut" is taken
+// where the process is killed before the commit: many pages are written. In
+// "large cut, gone" somebody has removed (or emptied) the journal by hand.
+//
 // The others have a journal that is no longer in use: "ended" one that a commit
 // ended by zeroing its header, "wal" one of zeros beside rows 2 and 3 in the
 // -wal, and "no database" one beside a file that is none.
@@ -106,6 +111,18 @@ def wal():
     c = sqlite3.connect("m/x.db"); killed_at(unlink); c.execute("PRAGMA journal_mode=WAL")
 killed(wal); shutil.copytree("m", "mode written"); os.remove("m/x.db-journal"); shutil.copytree("m", "mode set"); assert rows("m") == [1]
 
+os.mkdir("s"); c = connect("s"); c.execute("INSERT INTO t VALUES(1)"); c.execute("CREATE TABLE b(b)")
+c.executemany("INSERT INTO b VALUES(?)", [(bytes(3200),)] * 200); c.close(); shutil.copytree("s", "large 1")
+def large(stop):
+    c = connect("s"); c.execute("PRAGMA cache_size=4"); killed_at(steps); c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE t SET v=2"); c.execute("UPDATE b SET b=randomblob(3200)")
+    if stop: os.kill(os.getpid(), 9)
+    c.execute("COMMIT")
+killed(lambda: large(True)); shutil.copytree("s", "large cut"); assert rows("s") == [1]
+end("s/x.db-journal"); shutil.copytree("s", "large cut, gone"); assert open("s/x.db", "rb").read() != open("large 1/x.db", "rb").read()
+shutil.rmtree("s"); shutil.copytree("large 1", "s"); killed(lambda: large(False)); shutil.copytree("s", "large written"); assert rows("s") == [1]
+end("s/x.db-journal"); shutil.copytree("s", "large 2"); assert rows("s") == [2]
+
 os.mkdir("ended"); add("ended", 1, mode="persist")
 assert open("ended/x.db-journal", "rb").read(28) == bytes(28)
 shutil.copytree("ended", "ended, gone"); os.remove("ended, gone/x.db-journal")
@@ -180,6 +197,8 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 			{name: "two databases, a save after the commit", first: "both 1", saves: []string{"both written", "both committed", "both 2"}, want: "both 2", ways: all},
 			{name: "two databases, only a save after the commit", first: "both 1", saves: []string{"both committed", "both 2"}, want: "both 2", ways: all},
 
+			{name: "a transaction larger than the cache", first: "large 1", saves: []string{"large written", "large 2"}, want: "large 2", ways: all},
+			{name: "a journal removed by hand", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large 1", ways: all},
 			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: all},
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
@@ -301,6 +320,7 @@ func TestMergeLeavesAJournalsRemovalThatASyncBrought(t *testing.T) {
 	r.must(err)
 	t.Cleanup(g.WaitAudits)
 	committed, later := fixture("rb.db"), fixture("wal-more.db")
+	copy(committed[24:28], "next") // the commit counts itself
 	empty := foldHead(r)
 	inFlight := r.side(empty, func(fs *volimg.Volfs, img *volimg.Layered) {
 		writeBench(r, fs, img, "a/x.db", committed)

@@ -65,18 +65,26 @@ func TestSQLiteUndoes(t *testing.T) {
 		copy(b[off:], v)
 		return b
 	}
-	db, rolled, j := read("rb.db"), read("rb-rolled.db"), read("rb.db-journal")
+	// The transaction in rb.db has written pages, but it was not committed.
+	open, rolled, j := read("rb.db"), read("rb-rolled.db"), read("rb.db-journal")
+	db := with(open, 24, 9, 9, 9, 9)
+	page1 := bytes.Index(j, append([]byte{0, 0, 0, 1}, sqliteMagic...))
+	if page1 < 0 {
+		t.Fatal("the journal has no page 1")
+	}
 	for _, tc := range []struct {
 		name    string
 		db, j   []byte
 		want    bool
 		unknown bool
 	}{
-		{"a transaction in flight", db, j, true, false},
+		{"a finished transaction", db, j, true, false},
+		{"one that was cut off after it wrote pages", open, j, false, false},
 		{"the first one of a new database", db, with(j[:512], 8, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0), true, false},
 		{"a transaction that has written nothing yet", rolled, j, false, false},
 		{"another journal mode", with(with(rolled, 18, 2, 2), 24, 9, 9, 9, 9), j, false, false},
-		{"another version of the schema", with(rolled, 40, 9), j, true, false},
+		{"another version of the schema", with(with(rolled, 40, 9), 24, 9, 9, 9, 9), j, true, false},
+		{"a journal without page 1", db, with(j, page1, 0, 0, 0, 2), false, false},
 		{"a journal ended by zeroing its header", db, with(j, 0, make([]byte, 28)...), false, false},
 		{"a journal of zeros", db, make([]byte, 4096), false, false},
 		{"a journal shorter than its header", db, j[:20], false, false},

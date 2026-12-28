@@ -163,14 +163,19 @@ func SQLiteCompare(a, b SQLiteFiles) (bool, error) {
 	return true, nil
 }
 
-// SQLiteUndoes reports whether a journal undoes something in the database it
-// lies beside: it is in use, and played back, as SQLite would, it leaves other
-// content than the file has. Then the file has a transaction that only the
-// journal keeps from being committed. A journal that a commit ended by zeroing
-// its header undoes nothing, and one of a transaction that only set another
-// journal mode nothing that counts. It reads the journal and the pages the
-// journal names, however large the database is. ErrNotSQLite: the files do not
-// read as a database with its journal.
+// SQLiteUndoes reports whether a journal is all that keeps a finished
+// transaction from being committed: it is in use, the database has the commit's
+// last writes, and played back, as SQLite would, the journal leaves other
+// content than the file has. What shows those writes is the count of
+// transactions in page 1. A transaction may write other pages before its
+// commit, but SQLite keeps page 1 in memory until then. Where the count is the
+// one that the journal keeps, the answer is no: the transaction was cut off,
+// or it is one that did not count itself (a later one of a connection with
+// locking_mode=EXCLUSIVE). A journal that a commit ended by zeroing its header
+// undoes nothing, and one of a transaction that only set another journal mode
+// nothing that counts. It reads the journal and the pages the journal names,
+// however large the database is. ErrNotSQLite: the files do not read as a
+// database with its journal.
 func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
 	if db == nil || db.Size() == 0 || journal == nil {
 		return false, ErrNotSQLite
@@ -179,15 +184,26 @@ func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	file := &sqlView{pageSize: v.pageSize, db: db}
+	now, was := make([]byte, v.pageSize), make([]byte, v.pageSize)
+	read := func(pg uint32) error {
+		if err := v.page(pg, was); err != nil {
+			return err
+		}
+		return file.page(pg, now)
+	}
+	if err := read(1); err != nil {
+		return false, err
+	}
+	// The first transaction of a new database has no page 1 to compare with.
+	if v.nPages > 0 && bytes.Equal(was[24:28], now[24:28]) {
+		return false, nil
+	}
 	if v.nPages*int64(v.pageSize) != db.Size() {
 		return true, nil
 	}
-	now, was := make([]byte, v.pageSize), make([]byte, v.pageSize)
 	for pg := range v.over {
-		if err := v.page(pg, was); err != nil {
-			return false, err
-		}
-		if err := (&sqlView{pageSize: v.pageSize, db: db}).page(pg, now); err != nil {
+		if err := read(pg); err != nil {
 			return false, err
 		}
 		if pg == 1 {
