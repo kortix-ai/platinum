@@ -9,7 +9,7 @@
 // nothing needed another key than PT_SECRETS_KEY at that moment.
 export {};
 // First of all, also before anything is imported: what nobody catches is printed with all that is in it.
-let say = (_: unknown): string => 'an error before anything was read. Is DATABASE_URL there?';
+let say = (_: unknown): string => 'an error before anything was read. Is DATABASE_URL right?';
 const stop = (e: unknown): never => { console.error(`STOPPED: ${say(e)}`); process.exit(3); };
 process.on('uncaughtException', stop); process.on('unhandledRejection', stop);
 
