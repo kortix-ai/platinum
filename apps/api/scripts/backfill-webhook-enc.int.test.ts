@@ -254,8 +254,14 @@ dbTest('rotation: an error of the database is told by what it is, never by its m
     }
   } finally { await pg!.unsafe(`DROP FUNCTION ${name} CASCADE`); }
   expect(await enc(legacyHook)).toEqual(before);
-  const none = await run('./backfill-webhook-enc.ts', [], { ...rotation, PT_DATABASE_URL_GLOBAL: 'postgres://someone:a-password@127.0.0.1:1/x' });
-  expect([none.code === 0, `${none.stdout}${none.stderr}`.includes('a-password')]).toEqual([false, false]);
+}, 60_000);
+
+dbTest('an address of the database that is wrong, or where none answers, is not shown', async () => {
+  for (const at of ['127.0.0.1:not-a-port', '127.0.0.1:1']) for (const which of ['PT_DATABASE_URL_GLOBAL', 'DATABASE_URL']) {
+    const r = await run('./backfill-webhook-enc.ts', [], { ...rotation, [which]: `postgres://someone:a-password@${at}/x` });
+    expect([at, which, r.code === 0, `${r.stdout}${r.stderr}`.includes('a-password')]).toEqual([at, which, false, false]);
+    if (at.endsWith('port')) expect([r.code, r.stderr.trim()]).toEqual([3, '[backfill-webhook-enc] STOPPED: an error before anything was read. Is DATABASE_URL right?']);
+  }
 }, 60_000);
 
 dbTest('rotation: rows sealed under the previous key are re-keyed in their own format, once', async () => {
