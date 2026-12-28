@@ -1,6 +1,7 @@
 // Templates in the API (apps/templates.ts has what a file may say).
 // Run: bun test src/api/apps.templates.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { flushAudit } from '../audit';
 import { decrypt } from '../secrets';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from '../apps/testRig';
@@ -89,6 +90,28 @@ dbTest('refuses what a create refuses, and an answer that is missing or not aske
   expect(await deploy('test-shop', { slug: a.body.slug, env })).toMatchObject({ status: 409, body: { code: 'slug_taken' } });
   await setConfig(K.ORG_OVERRIDES, { [rig.org]: { tier: 'enterprise', apps: 1 } }, 'templates-test');
   expect(await deploy('test-shop', { slug: rig.slug(), env })).toMatchObject({ status: 429, body: { code: 'org_app_quota_exceeded' } });
+  await setConfig(K.ORG_OVERRIDES, { [rig.org]: { tier: 'enterprise', apps: 20 } }, 'templates-test');
   expect(await mine()).toBe(was + 1);
   await rig.call('DELETE', `/${a.body.id}`);
+}));
+
+dbTest('what was made is one row in the audit log, by a create and from a template, whether it went live or not; a refusal is none', () => withShop(async () => {
+  const env = { DATABASE_URL: 'postgres://x' };
+  const plain = (extra: object = {}) => ({ slug: rig.slug(), port: 3000, source: { kind: 'image', image: 'shop:1.2.3' }, ...extra });
+  const rows = async () => { await flushAudit(); return (await pg`SELECT resource_id FROM audit_events WHERE org_id = ${rig.org} AND action = 'app.create' ORDER BY created_at, id`).map((r) => r.resource_id); };
+  const had = await rows(), made: string[] = [];
+  for (const [path, body] of [['/', plain], ['/templates/test-shop/deploy', () => ({ slug: rig.slug(), env })]] as const) {
+    rig.builds.set('docker.io/library/shop:1.2.3', { fail: 'no such image' });
+    const failed = await rig.call('POST', `${path}?wait_for_state=live`, body());
+    expect([path, failed.status, failed.body.deployment?.status ?? failed.body]).toEqual([path, 502, 'failed']);
+    rig.builds.delete('docker.io/library/shop:1.2.3');
+    const live = await rig.call('POST', path, body());
+    expect([path, live.status]).toEqual([path, 201]);
+    expect((await rig.ended(live.body.deployment.id)).status).toBe('live');
+    made.push(failed.body.id, live.body.id);
+    expect((await rig.call('POST', path, { ...body(), slug: live.body.slug })).status).toBe(409);
+    expect((await rig.call('POST', path, { ...body(), slug: 'a--b' })).status).toBe(400);
+  }
+  expect((await rows()).slice(had.length)).toEqual(made);
+  for (const id of made) await rig.call('DELETE', `/${id}`);
 }));
