@@ -218,9 +218,14 @@ dbTest('an organization out of credits deploys none of them', async () => {
   const a = await rig.create('web:1', 'one', { project_id: p });
   await live(a.d);
   await share(p, { K: { value: '1' } });
+  const { K, resetConfig, setConfig } = await import('../config');
+  await setConfig(K.BILLING_ENFORCED, true, 'project-env');
   await pg`UPDATE credit_accounts SET balance_micros = 0 WHERE org_id = ${rig.org}`;
   try { expect(await rig.call('POST', `/projects/${p}/deploy`)).toMatchObject({ status: 402, body: { code: 'insufficient_credits' } }); }
-  finally { await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`; }
+  finally {
+    await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`;
+    await resetConfig(K.BILLING_ENFORCED, 'project-env');
+  }
   expect((await rig.call('GET', `/${a.id}/deployments`)).body.length).toBe(1);
   await done(a.id);
 });
