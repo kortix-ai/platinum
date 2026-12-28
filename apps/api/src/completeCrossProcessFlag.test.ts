@@ -97,3 +97,24 @@ test('this process\'s own entry wins over a peer\'s; a malformed or unknown-op h
   expect(__peekBoot(P)).toMatchObject({ commandId: 'cmd_01TESTPEERHINT000000000004', peer: true });
   expect(handed).toEqual([]);                      // a peer's entry is never handed on
 });
+
+test('a peer entry goes when its command completes elsewhere (its cmd event); this process\'s own entry does not', async () => {
+  const { forgetPeerBootHintByCommand, __peerByCommandCount } = await import('./bootOrgHint');
+  expect(notePeerBootHint({ sandboxId: 'sbx_01TESTPEERHINT000000000005', orgId: ORG, commandId: 'cmd_01TESTPEERHINT000000000005', op: 'sandbox.create' })).toBe(true);
+  expect(__peerByCommandCount()).toBe(1);
+  expect(forgetPeerBootHintByCommand('cmd_01TESTPEERHINT000000000005')).toBe(true);
+  expect(__peekBoot('sbx_01TESTPEERHINT000000000005')).toBeUndefined();
+  expect(__peerByCommandCount()).toBe(0);
+  expect(forgetPeerBootHintByCommand('cmd_01TESTPEERHINT000000000005')).toBe(false);
+  noteBoot(SBX, ORG);
+  noteBootCommand(SBX, 'sandbox.create', CMD);
+  expect(forgetPeerBootHintByCommand(CMD)).toBe(false);          // own entries are this process's, not a peer's
+  expect(__peekBoot(SBX)).toMatchObject({ commandId: CMD });
+  // A peer entry replaced by this process's own, or taken by its completion: the index forgets it too.
+  expect(notePeerBootHint({ sandboxId: 'sbx_01TESTPEERHINT000000000006', orgId: ORG, commandId: 'cmd_01TESTPEERHINT000000000006', op: 'sandbox.create' })).toBe(true);
+  noteBoot('sbx_01TESTPEERHINT000000000006', ORG);
+  expect(__peerByCommandCount()).toBe(0);
+  expect(notePeerBootHint({ sandboxId: 'sbx_01TESTPEERHINT000000000007', orgId: ORG, commandId: 'cmd_01TESTPEERHINT000000000007', op: 'sandbox.create' })).toBe(true);
+  expect(takeBootHint('sbx_01TESTPEERHINT000000000007', 'cmd_01TESTPEERHINT000000000007')?.peer).toBe(true);
+  expect(__peerByCommandCount()).toBe(0);
+});

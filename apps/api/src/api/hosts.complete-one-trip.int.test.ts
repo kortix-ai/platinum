@@ -337,6 +337,23 @@ dbTest('a create reported to a process that only heard of its boot from another:
   }
 }, 30_000);
 
+dbTest('a peer hint for a clone while the clone setting is off: not tried, as for this process\'s own', async () => {
+  const r = await twin('peer_clone_off', async (tag) => { const f = await boot('sandbox.clone', 'resuming')(tag); f.body.__op = 'sandbox.clone'; return f; },
+    peerNoted());
+  expect(r.path).toBe('not-tried');
+}, 30_000);
+
+dbTest('a peer hint naming another org than the row\'s: the batch refuses, the ordinary path takes it with the same outcome', async () => {
+  const r = await twin('peer_wrongorg', async (tag) => { const f = await boot('sandbox.create', 'provisioning')(tag); f.body.__op = 'sandbox.create'; return f; },
+    (f) => {
+      setFlag(true);
+      const other = 'org_c1t_someone_else';
+      __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { createGateBatch: true, completeCrossProcess: true }, [other]: { createGateBatch: true, completeCrossProcess: true } });
+      expect(notePeerBootHint({ sandboxId: f.sbxId, orgId: other, commandId: f.cmdId, op: 'sandbox.create' })).toBe(true);
+    });
+  expect(r.path).toBe('fell-back');
+}, 30_000);
+
 dbTest('a peer hint for an org without the setting, or without createGateBatch: not tried, the ordinary path', async () => {
   for (const [name, overrides] of [['peer_off', { createGateBatch: true, completeCrossProcess: false }], ['peer_nogb', { completeCrossProcess: true }]] as const) {
     const r = await twin(name, async (tag) => { const f = await boot('sandbox.create', 'provisioning')(tag); f.body.__op = 'sandbox.create'; return f; },
@@ -369,15 +386,18 @@ dbTest('the events of a one-trip completion of an org with the setting reach the
     expect(sandboxEventStats.keysSent - flushed0).toBe(0);
     expect(bootHintStats.eventsInCommit - inCommit0).toBe(1);
 
-    // 2. Not opted in (the org's setting off), one trip from its own hint: the keys go out after the commit, as before.
-    const b = await boot('sandbox.create', 'provisioning')('commit_off');
+    // 2. Opted in, but the boot noted by THIS process (its waiter is here): one trip from its own hint, and the keys go
+    // out after the commit, as before; no transaction of it carries a NOTIFY.
+    const b = await boot('sandbox.create', 'provisioning')('commit_own');
     setFlag(true);
-    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { createGateBatch: true, completeCrossProcess: false } });
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { createGateBatch: true, completeCrossProcess: true } });
     noteBoot(b.sbxId, orgId, b.cmdId);
+    const inCommitOwn = bootHintStats.eventsInCommit;
     const flushed1 = sandboxEventStats.keysSent;
     expect((await complete(b.hostId, b.body)).status).toBe(200);
     await settle();
     expect(sandboxEventStats.keysSent - flushed1).toBe(2);
+    expect(bootHintStats.eventsInCommit - inCommitOwn).toBe(0);
     expect(heard.filter((m) => m.d.some((k) => keysOf(b).includes(k))).flatMap((m) => m.d).sort()).toEqual(keysOf(b).sort());
 
     // 3. Opted in, but the one-trip batch finds a guard that does not hold (the row already deleted): it rolls back with
@@ -389,7 +409,20 @@ dbTest('the events of a one-trip completion of an org with the setting reach the
     await settle();
     expect(bootHintStats.eventsInCommit - inCommit2).toBe(0);
     expect(sandboxEventStats.keysSent - flushed2).toBeGreaterThan(0);
-    expect(heard.filter((m) => m.d.length === 2 && m.d[0] === `cmd:${c.cmdId}` && m.d[1] === `sbx:${c.sbxId}` && m.from === selfForTests).length).toBeLessThanOrEqual(1);
+    // Each key heard exactly once: the ordinary path's, after its commit; the rolled-back batch told nobody.
+    for (const k of keysOf(c)) expect([k, heard.filter((m) => m.d.includes(k)).length]).toEqual([k, 1]);
+
+    // 4. A peer's hint for a command with no row at all: the batch writes nothing, and its NOTIFY goes nowhere.
+    const d = await boot('sandbox.create', 'provisioning')('commit_norow');
+    const ghost = `cmd_c1t_${RUN}_ghost`;
+    setFlag(true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { createGateBatch: true, completeCrossProcess: true } });
+    expect(notePeerBootHint({ sandboxId: d.sbxId, orgId, commandId: ghost, op: 'sandbox.create' })).toBe(true);
+    const inCommit3 = bootHintStats.eventsInCommit;
+    await complete(d.hostId, { ...d.body, commandId: ghost });
+    await settle();
+    expect(bootHintStats.eventsInCommit - inCommit3).toBe(0);
+    expect(heard.filter((m) => m.d.includes(`cmd:${ghost}`))).toEqual([]);
   } finally {
     await ear.end({ timeout: 2 });
     await resetDbWakeForTests(null);

@@ -30,7 +30,7 @@ import postgres from 'postgres';
 import { isTransactionPooler, url as dbUrl, sql as pool } from './db/client';
 import { setCrossProcessWakeHook, wakeLocal } from './commandWake';
 import { notifyFromPeer, setCrossProcessEventHook } from './sandboxEvents';
-import { notePeerBootHint, setBootHintPeerHook, type PeerBootHint } from './bootOrgHint';
+import { forgetPeerBootHintByCommand, notePeerBootHint, setBootHintPeerHook, type PeerBootHint } from './bootOrgHint';
 
 /** This process, so it can skip what it sent itself. */
 const SELF = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -65,7 +65,7 @@ export const sandboxEventStats = { keysSent: 0, notifies: 0, keysHeard: 0, keysD
 /** The boot hints (installBootHintDbWake): handed to NOTIFYs, the NOTIFYs, heard from other processes, noted here,
  *  dropped past BOOT_HINT_PENDING_MAX; and the events told to the other processes inside a completion's own
  *  transaction (peerEventNotifyText). */
-export const bootHintStats = { sent: 0, notifies: 0, heard: 0, noted: 0, dropped: 0, eventsInCommit: 0 };
+export const bootHintStats = { sent: 0, notifies: 0, heard: 0, noted: 0, dropped: 0, forgotten: 0, eventsInCommit: 0 };
 
 /** For GET /internal/admin/db-wake: whether this process takes part, whether its own pings come back, and the counters. */
 export function dbWakeSnapshot(): { on: boolean; healthy: boolean; stats: typeof dbWakeStats; sandboxEvents: typeof sandboxEventStats; bootHints: typeof bootHintStats } {
@@ -340,6 +340,11 @@ export function installBootHintDbWake(publishing: (orgId: string) => boolean): v
   onDbWake(BOOT_HINT_CHANNEL, (hs) => {
     if (!Array.isArray(hs)) return;
     for (const h of hs) { bootHintStats.heard++; if (notePeerBootHint(h)) bootHintStats.noted++; }
+  });
+  // A command another process finalized: its peer entry here goes (a late or duplicate report is never tried here).
+  onDbWake(SANDBOX_EVENT_CHANNEL, (keys) => {
+    if (!Array.isArray(keys)) return;
+    for (const k of keys) if (typeof k === 'string' && k.startsWith('cmd:') && forgetPeerBootHintByCommand(k.slice(4))) bootHintStats.forgotten++;
   });
 }
 

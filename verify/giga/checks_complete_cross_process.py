@@ -15,9 +15,10 @@ creates change), waits 45 s for every control-plane process's config refresh, se
 smallest shape, waits for each to run and runs one exec in each, then puts the override back, pass or fail. It fails
 when a create is refused or fails, does not come up running, when two creates answer one id, or when an exec does not
 answer. It reads GET /internal/admin/db-wake before and after (one process per answer, compared only for one pid) and
-records the boot hints sent and the events told in a commit; with the region's wake on and a process read both times
-that served the burst's reports, it fails when none of its one-trip completions told its events in its commit. A lane
-with one process has no peer to hear the hints: that is said in a note, not a skip.
+records the boot hints sent, noted and forgotten and the events told in a commit. Those are recorded, not judged: a lane
+with one control-plane process has no peer to hear a hint, so no report there takes the peer path, and that is said in
+a note, never a skip (the path itself is proven by the integration tests above). The region's wake
+(flags.sandbox_events_db_wake) is read, never set: with it off the setting does nothing, and the note says so.
 
 On production it never changes a setting: it runs as-is. Without the operator key, or on an API that has no such
 setting yet, it runs AS-IS: the same burst, settings untouched, which must still run whole. Every sandbox is deleted.
@@ -77,6 +78,17 @@ def _undo_org(ctx, admin, org, old):
     return undo
 
 
+def _org_entry(ctx, admin, org):
+    """The org's limits.org_overrides entry before the check changes it, and whether the region's wake is on."""
+    code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False, headers=_as(admin))
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+    rows = {r.get("key"): r for r in b.get("config") or [] if isinstance(r, dict)}
+    wake = (rows.get("flags.sandbox_events_db_wake") or {}).get("value")
+    entry = ((rows.get("limits.org_overrides") or {}).get("value") or {}).get(org)
+    return (entry if isinstance(entry, dict) else {}), wake is True
+
+
 def _wake(ctx, admin):
     """{pid: snapshot} over READS reads of GET /internal/admin/db-wake (each answers from one process)."""
     seen = {}
@@ -91,7 +103,7 @@ def _judge(ctx, before, after):
     sent = told = 0
     for pid in sorted(set(before) & set(after)):
         b, a = before[pid].get("bootHints") or {}, after[pid].get("bootHints") or {}
-        d = {k: (a.get(k) or 0) - (b.get(k) or 0) for k in ("sent", "noted", "eventsInCommit")}
+        d = {k: (a.get(k) or 0) - (b.get(k) or 0) for k in ("sent", "noted", "forgotten", "eventsInCommit")}
         ctx.metric(f"cp_{pid}", d)
         sent += d["sent"]
         told += d["eventsInCommit"]
@@ -175,10 +187,14 @@ def create_complete_cross_process_burst(ctx):
     if not org:
         raise Fail(f"GET /v1/me -> {code}: no orgId to scope the override to")
     ctx.reserve(BURST)
-    undo = None
+    # The undo is made BEFORE the PATCH, from the entry as it is: a PATCH that commits but whose answer is lost goes back too.
+    before_entry, wake_on = _org_entry(ctx, admin, org)
+    ctx.metric("sandbox_events_db_wake", wake_on)
+    if not wake_on:
+        ctx.note("flags.sandbox_events_db_wake is off on this target: the setting hands nothing between processes here")
+    undo = _undo_org(ctx, admin, org, before_entry)
     try:
-        old = _patch_org(ctx, admin, org, {"set": {f: True for f in ORG_FIELDS}}).get("old")
-        undo = _undo_org(ctx, admin, org, old)
+        _patch_org(ctx, admin, org, {"set": {f: True for f in ORG_FIELDS}})
         ctx.metric("org_override", {f: True for f in ORG_FIELDS})
         request_pause(ctx, SETTLE_S)
         return _burst(ctx, BURST, admin, judge=True)

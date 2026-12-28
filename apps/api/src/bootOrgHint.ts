@@ -31,14 +31,23 @@ export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone',
 // which the one-trip path takes only for a boot noted as one.
 type Hint = { orgId: string; commandId: string | null; at: number; op?: string; hot?: true; peer?: true };
 const hints = new Map<string, Hint>();
+/** The peers' entries by their command (forgetPeerBootHintByCommand): command id -> sandbox id. */
+const peerByCommand = new Map<string, string>();
+
+function drop(sandboxId: string): void {
+  const h = hints.get(sandboxId);
+  if (h?.peer && h.commandId) peerByCommand.delete(h.commandId);
+  hints.delete(sandboxId);
+}
 
 function put(sandboxId: string, h: Hint): void {
-  hints.delete(sandboxId); // re-inserted last: the Map's order is the age order
+  drop(sandboxId); // re-inserted last: the Map's order is the age order
   hints.set(sandboxId, h);
+  if (h.peer && h.commandId) peerByCommand.set(h.commandId, sandboxId);
   while (hints.size > BOOT_ORG_MAX) {
     const oldest = hints.keys().next().value;
     if (oldest === undefined) break;
-    hints.delete(oldest);
+    drop(oldest);
   }
 }
 
@@ -51,7 +60,7 @@ export function noteBoot(sandboxId: string | null | undefined, orgId: string | n
 /** A noted boot that will not be sent after all (a hot resume handed to /resume's own handler): its entry goes,
  *  so the command another handler sends instead is not taken for it. */
 export function forgetBoot(sandboxId: string | null | undefined): void {
-  if (sandboxId) hints.delete(sandboxId);
+  if (sandboxId) drop(sandboxId);
 }
 
 /** Whether `commandId` is the command of a boot noted as a hot resume (noteBoot hot). The entry is left. */
@@ -104,14 +113,27 @@ export function notePeerBootHint(h: unknown, now = Date.now()): boolean {
   return true;
 }
 
+/**
+ * A command another process finalized (its `cmd:<id>` event, dbWake.ts): a peer's entry for it goes, so a late or
+ * duplicate report of that command reaching this process is never tried here (as with no entry). True when one went.
+ */
+export function forgetPeerBootHintByCommand(commandId: string): boolean {
+  const sandboxId = peerByCommand.get(commandId);
+  if (sandboxId === undefined) return false;
+  const h = hints.get(sandboxId);
+  if (!h?.peer || h.commandId !== commandId) { peerByCommand.delete(commandId); return false; }
+  drop(sandboxId);
+  return true;
+}
+
 /** The completion of `commandId`: the boot's org and its command's op when this is the noted boot's command,
  *  and the entry is removed (it is tried once). Undefined, and the entry left, for any other command. */
 export function takeBootHint(sandboxId: string, commandId: string, now = Date.now()): { orgId: string; op?: string; peer?: true } | undefined {
   const h = hints.get(sandboxId);
   if (!h) return undefined;
-  if (now - h.at > BOOT_ORG_TTL_MS) { hints.delete(sandboxId); return undefined; }
+  if (now - h.at > BOOT_ORG_TTL_MS) { drop(sandboxId); return undefined; }
   if (h.commandId !== commandId) return undefined;
-  hints.delete(sandboxId);
+  drop(sandboxId);
   return { orgId: h.orgId, op: h.op, ...(h.peer ? { peer: true as const } : {}) };
 }
 
@@ -123,4 +145,5 @@ export function takeBoot(sandboxId: string, commandId: string, now = Date.now())
 /** Test seams. */
 export function __peekBoot(sandboxId: string): Hint | undefined { return hints.get(sandboxId); }
 export function __bootHintCount(): number { return hints.size; }
-export function __resetBootOrgHints(): void { hints.clear(); }
+export function __resetBootOrgHints(): void { hints.clear(); peerByCommand.clear(); }
+export function __peerByCommandCount(): number { return peerByCommand.size; }

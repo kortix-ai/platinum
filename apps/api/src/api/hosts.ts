@@ -1188,14 +1188,14 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * only once: the entry is taken here. Anything else (another op's report, a boot sent elsewhere, a duplicate
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
-function oneTripWanted(sandboxId: string, commandId: string): { orgId: string } | null {
+function oneTripWanted(sandboxId: string, commandId: string): { orgId: string; peer: boolean } | null {
   const hint = takeBootHint(sandboxId, commandId);
   if (!hint || !completePipelinedEnabled(hint.orgId)) return null;
   // A boot another process noted (flags.complete_cross_process): only while its org still has that setting.
   if (hint.peer && !completeCrossProcessEnabled(hint.orgId)) return null;
   // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
   // stops the clones already in flight too (hosts.complete_pipelined_clone).
-  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId) ? { orgId: hint.orgId } : null;
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId) ? { orgId: hint.orgId, peer: !!hint.peer } : null;
 }
 
 /** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
@@ -1238,15 +1238,18 @@ export function oneTripCompletionEligible(body: CompleteBodyT, hotResume = false
  * The one-trip completion (see above). Answers the host's response, or null when the completion must go
  * through the ordinary path (nothing was kept).
  */
-async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT, hintOrgId?: string): Promise<Response | null> {
+async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT, peerHintOrgId?: string): Promise<Response | null> {
   const u = body.sandboxStateUpdate!;
   const sbxId = u.sandboxId;
-  // flags.complete_cross_process: the other processes of the region hear this completion's events from a NOTIFY in its
-  // own transaction, delivered at its COMMIT (and only then), instead of a NOTIFY of their own behind it. Only for an
-  // org with the setting, and only while this process sends sandbox events at all (flags.sandbox_events_db_wake).
+  // flags.complete_cross_process, a boot ANOTHER process sent (a peer's hint, bootOrgHint.ts): its waiter is there, so
+  // the other processes hear this completion's events from a NOTIFY in its own transaction, delivered at its COMMIT
+  // and only with a transition that landed, instead of a NOTIFY behind it queued on this process's request pool. Only
+  // while this process sends sandbox events at all (flags.sandbox_events_db_wake). A report of a boot this process
+  // sent wakes its waiter in process, and its peers as before: no transaction of it carries a NOTIFY (one that does
+  // holds Postgres's notify lock through its COMMIT, one at a time across the database).
   let peerText: string | null = null;
   try {
-    peerText = hintOrgId && completeCrossProcessEnabled(hintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)
+    peerText = peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)
       ? peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]) : null;
   } catch { peerText = null; }
   // One instant for the finalize, so the transition and the audit row can tell that THIS completion's
@@ -1337,6 +1340,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(sandboxes).set(upd).where(and(
           eq(sandboxes.id, sbxId),
           eq(sandboxes.hostId, hostId),
+          // A peer's hint names the org it was sent for: only that org's row (the payload is not taken on its word).
+          ...(peerHintOrgId ? [eq(sandboxes.orgId, peerHintOrgId)] : []),
           sql`${sandboxes.deletedAt} IS NULL`,
           inArray(sandboxes.state, hostReportFromStates('running') ?? []),
           landed,
@@ -1359,13 +1364,17 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
               AND current_setting('pt.complete_one_trip', true) = ${marker}`,
         sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_one_trip', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
-        // Behind the refusal: delivered only by the COMMIT of a transition that landed.
-        ...(peerText ? [sql`SELECT pg_notify(${SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told`] : []),
+        // Behind the refusal, and only when the transition landed (a command with no row reads no row for the
+        // refusal to refuse on): delivered by that COMMIT, never otherwise.
+        ...(peerText ? [sql`SELECT pg_notify(${SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
+                              WHERE current_setting('pt.complete_one_trip', true) = ${marker}`] : []),
       ], { commit: true });
     });
   } catch (e) {
     settlePrime?.(undefined);
-    if (refusalDetail(e) === null) throw e;
+    // A full notify queue refuses the COMMIT of a transaction that notifies (54000): nothing was kept, and the ordinary
+    // path, which notifies after its own commit, takes the report.
+    if (refusalDetail(e) === null && !(peerText && (e as any)?.code === '54000')) throw e;
     oneTripCompletionCounts.fellBack++;
     return null;
   }
@@ -4481,7 +4490,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && bootHintIsHot(body.sandboxStateUpdate.sandboxId, body.commandId);
     const oneTrip = oneTripCompletionEligible(body, hotResume) ? oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId) : null;
     if (oneTrip) {
-      const answered = await completeRunningInOneTrip(c, hostId, body, oneTrip.orgId);
+      const answered = await completeRunningInOneTrip(c, hostId, body, oneTrip.peer ? oneTrip.orgId : undefined);
       if (answered) return answered;
     }
     // hosts.complete_pipelined_snapshot: the done report of a user snapshot this control plane enqueued, in one
