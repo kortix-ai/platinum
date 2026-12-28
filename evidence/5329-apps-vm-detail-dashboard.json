@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-vm-detail-dashboard",
+  "pr": 5329,
+  "commit": "b8cc6a3c116aaa442c7e59f6f3591a749052aa7a",
+  "claim": "The notice on the Overview of an unhealthy app says what its health check saw: one line, and the rest when it is opened. Before, it said only that the path does not answer 2xx or 3xx.",
+  "metrics": [
+    {
+      "name": "reasons of its unhealthy VMs that the Overview of an app shows",
+      "unit": "reasons",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx: two VMs with a reason each. Before: the pages of main 699567c22"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of main 699567c22: the dashboard lacks 'ap-why'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of main 699567c22: 45 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b8cc6a3c116aaa442c7e59f6f3591a749052aa7a",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 92.6 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page against a real API",
+      "why": "the unit test covers what it shows for each answer; the live check apps.vm_health_detail covers what the API answers"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The notice says again that the path does not answer 2xx or 3xx."
+}
