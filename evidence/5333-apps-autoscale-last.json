@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-autoscale-last",
   "pr": 5333,
-  "commit": "8e6103d819faba0803019e9a342a83f3ea36eb05",
+  "commit": "abf4a189a8e698d502af0244553ed23d7b31c983",
   "claim": "The Overview of an app with an automatic number of VMs says its last change in one line: from, to, when and why. When the platform wants to change it and cannot, a notice says why.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "8e6103d819faba0803019e9a342a83f3ea36eb05",
+      "commit": "abf4a189a8e698d502af0244553ed23d7b31c983",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit, in 43.0 s.",
+      "detail": "web.apps_pages passed on a production build of this commit, in 46.5 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
     }
   ],
