@@ -189,6 +189,7 @@ test('a socket whose app changed while it was being opened stays if the rule tha
     ['and so from another process', () => refreshAppAccess(APP), true],
     ['the rule is another now', () => { row = SHUT; evictAppRoute(APP, 'test'); }, false],
     ['and so by another process', () => { row = SHUT; return refreshAppAccess(APP); }, false],
+    ['and a new release serves it as well', () => { row = SHUT; evictAppRoute(APP, 'test'); appRouteChanged(APP); }, false],
     ['and here it is only known that something changed', () => { row = SHUT; appRouteChanged(APP); }, false],
     ['the app cannot be read', () => { down = true; appRouteChanged(APP); }, false],
     ['the app changes each time it is read', () => { during = () => appRouteChanged(APP); appRouteChanged(APP); }, false],
