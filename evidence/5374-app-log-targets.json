@@ -2,16 +2,16 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "app-log-targets",
   "pr": 5374,
-  "commit": "be3f9039d44b0461cdfab5c070e090f7a7a32daf",
+  "commit": "db7aa46b0b8964a0674b3fa0cca3dda6643ccfea",
   "claim": "An owner can have the log lines of their apps sent to an HTTPS address of their own; a line arrives 2.0 s after it was printed (median of 40).",
   "metrics": [
     {
       "name": "time from a line printed in a VM to its arrival at the owner's address, median",
       "unit": "ms",
-      "after": 1993,
+      "after": 2042,
       "n": 40,
       "where": "local",
-      "source": "40 lines, 0.7 to 1.1 s apart, through the real telemetry process with the waits it has in production, a real log store and a stand-in for the VM's agent (the Vm and Box of apps/api/src/telemetry/logs.int.test.ts), to an HTTP receiver on the same machine. The slowest took 3086 ms. No before: a line could not be sent on"
+      "source": "40 lines, 0.7 to 1.1 s apart, through the real telemetry process with the waits it has in production, a real log store and a stand-in for the VM's agent (the Vm and Box of apps/api/src/telemetry/logs.int.test.ts), to an HTTP receiver on the same machine. The slowest took 3326 ms. No before: a line could not be sent on"
     },
     {
       "name": "log targets an organization can have",
@@ -25,8 +25,8 @@
     {
       "name": "CPU of the sender at the most lines one box reads (4 MiB a second) and 12 targets",
       "unit": "% of a core",
-      "before": 1.4,
-      "after": 21.1,
+      "before": 1.3,
+      "after": 22.4,
       "n": 1,
       "where": "local",
       "source": "15 s of made-up lines of 4 organizations into apps/api/src/telemetry/logExport.ts, with receivers that answer after 100 ms; before: the same with no target. 406404 lines sent, 0 dropped"
@@ -60,7 +60,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "be3f9039d44b0461cdfab5c070e090f7a7a32daf",
+      "commit": "db7aa46b0b8964a0674b3fa0cca3dda6643ccfea",
       "result": "pass",
       "detail": "apps.log_targets passed in 45.2 s, of which most is switching Apps on and off: 4 of 4 addresses that cannot receive logs were refused, a public one was kept, no answer showed the token, and the target went with its app.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.log_targets, on a control plane and a telemetry process of this commit on a build machine, with Postgres, a log store and no VM host"
