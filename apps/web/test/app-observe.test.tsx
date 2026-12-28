@@ -564,7 +564,7 @@ test('the bars say how many lines match, by level, without asking again; one of 
     await press(/^Errors$/); assert.match(text(), /11 lines/); assert.equal(counted, 1);
     await press(/^Live$/); assert.equal(counted, 2, 'following, the count is kept up');
     const bars = [...node.querySelectorAll('.ob-bars button')] as any[], bar = bars.find((b) => /15 warnings|55 lines/.test(b.getAttribute('aria-label')))!;
-    assert.match(bar.getAttribute('aria-label'), /^\d\d:\d\d:\d\d to \d\d:\d\d:\d\d: 55 lines, 5 warnings, 10 errors$/); assert.equal(bar.children.length, 3);
+    assert.match(bar.getAttribute('aria-label'), /^\d\d:\d\d:\d\d to (\w+ \d+ )?\d\d:\d\d:\d\d: 55 lines, 5 warnings, 10 errors$/); assert.equal(bar.children.length, 3);
     assert.equal(bars.filter((b) => b.tabIndex === 0).length, 1, 'one stop for the Tab key');
     await act(async () => bar.focus()); assert.match(text(), /55 lines, 5 warnings/);
     await act(async () => bar.click());
