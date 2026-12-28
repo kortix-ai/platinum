@@ -100,6 +100,8 @@ type mergeRig struct {
 	org    string
 	vol    string
 	n      int
+	// tick is how much later each commit is taken than the one before.
+	tick time.Duration
 	// stamp gives the next side commit's entries at these paths another
 	// commit's vid, as a drive sync's copy carries.
 	stamp map[string][16]byte
@@ -125,7 +127,17 @@ func (r *mergeRig) must(err error) {
 
 func (r *mergeRig) commitID() string {
 	r.n++
-	return fmt.Sprintf("vc_01M3WFYCJCNZN6Z7P83HT1F%03d", r.n)
+	id := fmt.Sprintf("vc_01M3WFYCJCNZN6Z7P83HT1F%03d", r.n)
+	if r.tick == 0 {
+		return id
+	}
+	v := volimg.VidOf(id)
+	ms := uint64(time.Duration(r.n) * r.tick / time.Millisecond)
+	for i := 5; i >= 0; i-- { // the first 6 bytes are the time
+		ms += uint64(v[i])
+		v[i], ms = byte(ms), ms>>8
+	}
+	return "vc_" + volimg.ULIDString(v)
 }
 
 // publish uploads a scratch image and its index as commit id.
