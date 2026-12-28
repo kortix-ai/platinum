@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-health-dashboard",
+  "pr": 5294,
+  "commit": "9b4bc098989eefb2156a195606d7b9abea74d6f8",
+  "claim": "The dashboard can set an app's health command, and makes an app with no address without a port. Before, it could do neither.",
+  "metrics": [
+    {
+      "name": "places in the dashboard where an app's health command can be set",
+      "unit": "places",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "the new test of apps/web/test/apps-pages.test.tsx: the form for a new app, and Settings. Before: the pages without this commit, where it fails"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the check looks for the words Health command, which the pages without this commit do not have"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages without this commit: 46 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9b4bc098989eefb2156a195606d7b9abea74d6f8",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the dashboard against a real API",
+      "why": "the unit tests cover what it sends, and the live check apps.health_cmd covers what the API does with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the health check they have, and the API still takes the fields."
+}
