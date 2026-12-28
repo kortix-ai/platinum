@@ -3,7 +3,7 @@
 // access rules of apps, with the same grant, scopes and spend gate.
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { act, appsBehind, catchUp, deploymentRef } from '../apps/deploys';
+import { act, behindIn, catchUp, deploymentRef } from '../apps/deploys';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
 import { spendRefusal } from '../apps/spend';
@@ -24,7 +24,7 @@ const view = (p: ProjectRow, apps: AppIn[]) => ({
 });
 /** One project, which also says of each app whether an edit of either waits for the app's next release. */
 async function viewOf(p: ProjectRow) {
-  const [inside, behind] = await Promise.all([appsIn(p.orgId, p.id), appsBehind(p)]), v = view(p, inside);
+  const [inside, behind] = await Promise.all([appsIn(p.orgId, p.id), behindIn(p)]), v = view(p, inside);
   return { ...v, apps: v.apps.map((a) => ({ ...a, changes_not_deployed: behind.has(a.id) })) };
 }
 
@@ -77,7 +77,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!p) throw new ProjectGone();
     const no = await spendRefusal(auth.orgId, auth.userId ?? null);
     if (no) return c.json(no.body, no.status);
-    const behind = await appsBehind(p), deployments: object[] = [], refused: object[] = [];
+    const behind = await behindIn(p), deployments: object[] = [], refused: object[] = [];
     for (const { id, slug } of (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id))) {
       const r = await refusals(c, async () => {
         const d = await act(id, (x) => catchUp(x, p.id, auth));
