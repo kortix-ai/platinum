@@ -35,3 +35,14 @@ dbTest('the state of a profile and the key of each archive open under the new ke
   await rig.run();
   expect(await rows()).toEqual(now);
 }, 30_000);
+
+dbTest('an archive with a number that would come back as another one: its profile stays as it is, state too, is named and counted', async () => {
+  const key = Buffer.alloc(32, 7), version = { version: 1, bucket: 'b', key: 'k', ...sealDataKey(key, archiveAad(rig.org, id(5), 1)), files: 1 };
+  await pg`INSERT INTO browser_profiles (id, org_id, name, state_enc, archives) VALUES (${id(5)}, ${rig.org}, 'p5', ${pg.json(encryptWithAad('five', profileAad(rig.org, id(5))) as any)},
+    jsonb_build_array(${pg.json(version as any)}::jsonb || '{"bytes": 9007199254740993}'))`;
+  const text = async () => (await pg`SELECT state_enc::text || archives::text AS t FROM browser_profiles WHERE id = ${id(5)}`)[0]!.t as string, was = await text();
+  expect(was).toContain('9007199254740993');
+  const r = await rig.run();
+  expect([r.code, r.n.previous, await text()]).toEqual([1, 1, was]);
+  expect(r.lines.filter((l) => l.startsWith(`FAILED browser-profiles ${id(5)}: something in it, like a number of more than 15 digits`)).length).toBeGreaterThan(0);
+}, 30_000);
