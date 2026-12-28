@@ -686,3 +686,110 @@ def stateful_page_cache_warm(ctx):
             drop_template(ctx, tid)
         finally:
             undo()
+
+
+# A daemon started on its first client, not at boot (infra/templates/docker-on-demand/pt-on-demand): the template's
+# entrypoint runs the daemon under pt-on-demand and its capture waits for the socket, so the capture holds only the
+# waiting activator and every fork starts the daemon itself when a client first connects. The stand-in daemon does what
+# dockerd -H fd:// does (sd_listen_fds: LISTEN_PID is its own PID, the socket is fd 3), so the check needs no Docker
+# and no egress: perl-base is in every Debian image (BASE_IMAGE).
+OD_SOCK = "/run/giga-od.sock"
+OD_STARTED = "/run/giga-od.started"
+OD_ACTIVATOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "infra", "templates",
+                            "docker-on-demand", "pt-on-demand")
+OD_DAEMON = r"""#!/usr/bin/perl
+use strict; use warnings; use Socket;
+die "LISTEN_PID=" . ($ENV{LISTEN_PID} // '') . " is not $$\n" unless ($ENV{LISTEN_PID} // '') eq "$$";
+die "LISTEN_FDS=" . ($ENV{LISTEN_FDS} // '') . "\n" unless ($ENV{LISTEN_FDS} // '') eq '1';
+open(my $m, '>', '%s') or die; print $m "$$\n"; close $m;
+open(my $l, '+<&=', 3) or die "fd 3: $!\n";
+my $n = 0;
+while (accept(my $c, $l)) { $n++; select((select($c), $| = 1)[0]); print $c "pid=$$ fds=$ENV{LISTEN_FDS} n=$n\n"; close $c }
+""" % OD_STARTED
+OD_ENTRYPOINT = f"exec /usr/local/bin/pt-on-demand --socket {OD_SOCK} -- /usr/local/bin/giga-od-daemon"
+# One exec in the fork: the socket, who waits on it, whether the daemon ever ran, then two clients timed.
+OD_PROBE = (f"[ -S {OD_SOCK} ] && echo sock=yes || echo sock=no; "
+            f"echo before=$(cat {OD_STARTED} 2>/dev/null || echo none); "
+            "for p in /proc/[0-9]*; do a=$(tr '\\0' '\\n' < $p/cmdline 2>/dev/null | sed -n 2p); "
+            "[ \"$a\" = /usr/local/bin/pt-on-demand ] && echo waiter=${p#/proc/}; done; "
+            "C='socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die; connect($s, pack_sockaddr_un($ARGV[0])) or die \"connect: $!\\n\"; "
+            "my $r = <$s>; chomp $r; print $r'; "
+            f"t0=$(date +%s%N); a1=$(perl -MSocket -e \"$C\" {OD_SOCK}); t1=$(date +%s%N); "
+            f"a2=$(perl -MSocket -e \"$C\" {OD_SOCK}); "
+            "echo \"first=[$a1] first_ms=$(( (t1 - t0) / 1000000 ))\"; echo \"second=[$a2]\"; "
+            f"echo after=$(cat {OD_STARTED} 2>/dev/null || echo none)")
+OD_FIRST = re.compile(r"first=\[pid=(\d+) fds=1 n=1\] first_ms=(\d+)")
+
+
+def _od_spec(name):
+    """The from-spec body: BASE_IMAGE with pt-on-demand (this repo's file) and the stand-in daemon, captured stateful
+    once the socket exists."""
+    import base64
+    with open(OD_ACTIVATOR, "rb") as f:
+        act = base64.b64encode(f.read()).decode()
+    return {
+        "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+        "steps": [
+            {"op": "copy", "content_b64": act, "dst": "/usr/local/bin/pt-on-demand", "mode": "0755"},
+            {"op": "copy", "content_b64": base64.b64encode(OD_DAEMON.encode()).decode(),
+             "dst": "/usr/local/bin/giga-od-daemon", "mode": "0755"},
+        ],
+        "entrypoint": OD_ENTRYPOINT,
+        "capture_condition": {"cmd": f"test -S {OD_SOCK}", "timeoutSec": 300},
+    }
+
+
+def _od_read(out):
+    """The probe's key=value lines as a dict (waiter may repeat: the last wins)."""
+    kv = {}
+    for ln in out.splitlines():
+        k, _, v = ln.partition("=")
+        if k in ("sock", "before", "waiter", "second", "after"):
+            kv[k] = v.strip()
+    return kv
+
+
+@check("template.stateful_daemon_on_demand", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def stateful_daemon_on_demand(ctx):
+    """A stateful template whose entrypoint runs its daemon under pt-on-demand (the lean node22 recipe's way of
+    starting dockerd, infra/templates/docker-on-demand) and whose capture waits for the socket: a sandbox restored
+    from the capture has the socket and the waiting activator but no daemon (the memory image never held one); its
+    first client is answered by the daemon, started then, in place, under the activator's PID with LISTEN_FDS=1 and
+    LISTEN_PID its own; a second client gets the same daemon. Times daemon_on_demand_first_answer_ms (a client's
+    connect to the freshly started daemon's first answer, inside the fork). Needs only what every lane has: a
+    from-spec stateful build of BASE_IMAGE (perl-base) and a warm create; no Docker, egress, host access or operator
+    key, so it has no Skip of its own."""
+    name = f"giga-od-{ctx.run_id.lower()}"[:64]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", _od_spec(name), timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    try:
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        sid = _warm_create(ctx, name)
+        out, _, _ = ctx.exec(sid, OD_PROBE, timeout_ms=60000, check_rc=False)
+        kv = _od_read(out)
+        if kv.get("sock") != "yes":
+            raise Fail(f"{sid}: no socket at {OD_SOCK} in the fork: {out[:300]!r}")
+        if kv.get("before") != "none":
+            raise Fail(f"{sid}: the daemon ran before any client (pid {kv.get('before')}): the capture held a started "
+                       f"daemon, which is what the on-demand recipe exists to keep out of the image")
+        waiter = kv.get("waiter")
+        if not waiter:
+            raise Fail(f"{sid}: no pt-on-demand process waits on {OD_SOCK} in the fork: {out[:300]!r}")
+        m = OD_FIRST.search(out)
+        if not m:
+            raise Fail(f"{sid}: the first client was not answered by the daemon with LISTEN_FDS=1: {out[:400]!r}")
+        if m.group(1) != waiter:
+            raise Fail(f"{sid}: the daemon answered as pid {m.group(1)}, not the activator's {waiter}: it was not "
+                       "exec'd in place (LISTEN_PID would not match)")
+        if kv.get("second") != f"[pid={waiter} fds=1 n=2]":
+            raise Fail(f"{sid}: the second client was not served by the same daemon: {kv.get('second')!r}")
+        if kv.get("after") != waiter:
+            raise Fail(f"{sid}: the daemon's start marker reads {kv.get('after')!r}, not {waiter}")
+        ctx.metric("daemon_on_demand_first_answer_ms", int(m.group(2)))
+        ctx.delete(sid)
+    finally:
+        drop_template(ctx, tid)

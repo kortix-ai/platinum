@@ -2,14 +2,15 @@
 
 A copy of the control plane (cp_copy.py) gets a GitHub App of its own and a stand-in for GitHub that knows one installation
 with two repositories, someone who administers both, and someone who only reads the second. The person signed in to Platinum
-is real: an account made here, with Apps for its own organization, and deleted at the end.
+is real: an account made here, with Apps for its own organization, and both are deleted at the end. It signs up through a copy
+too, one that takes sign-ups, so the check runs where the target takes none, and the target goes on taking none.
 """
 import contextlib
 import secrets
 
 from checks_agents import _grant, _operator_key
 from checks_apps import apps_on
-from checks_referrals import PASSWORD, _req, _sign_up
+from checks_referrals import _req
 from core import Fail, Skip, check
 from cp_copy import refuse_production, with_copy
 
@@ -41,43 +42,78 @@ def person(path, method='GET'):
     try:
         with urllib.request.urlopen(r, timeout=20) as x: return x.status, x.read().decode()
     except urllib.error.HTTPError as e: return e.code, 'null'
-connections = lambda: [x['id'] for x in json.loads(person('/v1/apps/connections')[1])['connections']]
 seen['app'], seen['came_back'] = call('GET', '/v1/apps/connections')[1]['github_app']['slug'] == token, []
 if seen['app']:
-    try:
-        for who in ('reader', 'admin', 'reader'):
-            to = json.loads(person('/v1/apps/github/install')[1])['url']
-            state = urllib.parse.parse_qs(urllib.parse.urlsplit(to).query)['state'][0]
-            code = person('/v1/apps/github/callback?' + urllib.parse.urlencode({'installation_id': 2_000_000_001, 'setup_action': 'install', 'code': who, 'state': state}))[0]
-            seen['came_back'].append([who, code, len(connections())])
-    finally:
-        for x in connections(): person('/v1/apps/connections/' + x, 'DELETE')
+    for who in ('reader', 'admin', 'reader'):
+        to = json.loads(person('/v1/apps/github/install')[1])['url']
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(to).query)['state'][0]
+        code = person('/v1/apps/github/callback?' + urllib.parse.urlencode({'installation_id': 2_000_000_001, 'setup_action': 'install', 'code': who, 'state': state}))[0]
+        seen['came_back'].append([who, code, len(json.loads(person('/v1/apps/connections')[1])['connections'])])
 """
+
+# The copy that the account is made through takes anyone, and is reached from its own box alone (cp_copy.py). It sends no mail.
+TAKES_ANYONE = {"PT_SIGNUP_MODE": "open", "PT_SIGNUP_DOMAIN_ALLOWLIST": "", "RESEND_API_KEY": "", "MAILTRAP_API_TOKEN": ""}
+SIGN_UP = r"""
+r = urllib.request.Request('http://127.0.0.1:%d/api/auth/sign-up/email' % port, data=json.dumps(A['person']).encode(), headers={'content-type': 'application/json'})
+try:
+    with urllib.request.urlopen(r, timeout=20) as x: seen['status'] = x.status
+except urllib.error.HTTPError as e: seen['status'] = e.code
+"""
+
+
+def _sign_ups(ctx):
+    """What the target itself says about signing up."""
+    status, b, _, _ = _req(ctx, "GET", "/v1/auth/config")
+    if status != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/auth/config -> {status}")
+    return b
 
 
 @contextlib.contextmanager
 def signed_in(ctx):
-    """The session of a new account whose organization has Apps."""
-    status, cfg, _, _ = _req(ctx, "GET", "/v1/auth/config")
-    if status == 200 and isinstance(cfg, dict) and cfg.get("signupsOpen") is False:
-        raise Skip(f"sign-ups are closed on {ctx.t.name}, and who connects is a person")
-    status, b, _ = _sign_up(ctx, f"giga-github-{secrets.token_hex(4)}@example.com")
-    session = b.get("token") if status == 200 and isinstance(b, dict) else None
-    if not session:
-        raise Fail(f"sign-up -> {status}, and no session")
-    try:
-        status, me, _, _ = _req(ctx, "GET", "/v1/auth/me", token=session)
-        if status != 200 or not (me or {}).get("orgId"):
-            raise Fail(f"GET /v1/auth/me as the new account -> {status} {str(me)[:160]}")
-        _grant(ctx, _operator_key(ctx), me["orgId"], {"set": {"apps": 1}})
+    """The session of a new account whose organization has Apps. However this ends, all of it is taken away again through the
+    target itself, as a copy may have died. No error holds the password or the session."""
+    before, session, org = _sign_ups(ctx), None, None
+    if before.get("signupsPaused"):
+        raise Skip(f"sign-ups are paused on {ctx.t.name} (flags.signups_paused), and a copy reads the same flag")
+    login = {"email": f"giga-github-{secrets.token_hex(4)}@example.com", "password": secrets.token_urlsafe(24)}
+
+    def ask(method, path, body=None):
+        status, b, _, _ = _req(ctx, method, path, body, token=session)
+        if status != 200 or not isinstance(b, dict):
+            raise Fail(f"{method} {path} as the account made here -> {status}")
+        return b
+
+    def as_before():
+        if (now := _sign_ups(ctx).get("signupsOpen")) is not before.get("signupsOpen"):
+            raise Fail(f"GET /v1/auth/config said signupsOpen {before.get('signupsOpen')} before this check, and says {now}")
+
+    def disconnect():
+        for x in ask("GET", "/v1/apps/connections")["connections"]:
+            ask("DELETE", f"/v1/apps/connections/{x['id']}")
+
+    with contextlib.ExitStack() as after:  # from the last to the first, each of them whatever became of the others
+        after.callback(as_before)
         try:
-            yield session
+            made = with_copy(ctx, "", SIGN_UP, env=TAKES_ANYONE, person={**login, "name": "Giga GitHub"})["status"]
         finally:
-            _grant(ctx, _operator_key(ctx), me["orgId"], {"unset": ["apps"]})
-    finally:
-        status, b, _, _ = _req(ctx, "POST", "/api/auth/delete-user", {"password": PASSWORD}, token=session)
-        if status != 200:
-            raise Fail(f"the account made here is left: POST /api/auth/delete-user -> {status} {str(b)[:160]}")
+            # The target knows whether there is an account, also when the copy died on the way.
+            status, b, _, _ = _req(ctx, "POST", "/api/auth/sign-in/email", login)
+            session = b.get("token") if status == 200 and isinstance(b, dict) else None
+            if session:
+                after.callback(ask, "POST", "/api/auth/delete-user", {"password": login["password"]})
+                org = ask("GET", "/v1/auth/me").get("orgId")
+                if org:
+                    after.callback(ask, "POST", "/api/auth/organization/delete", {"organizationId": org})
+            elif status != 401:
+                raise Fail(f"an account may be left: POST /api/auth/sign-in/email -> {status}")
+        if not org:
+            raise Fail(f"signing up to a copy that takes sign-ups -> {made}, and there is no account with an organization")
+        key = _operator_key(ctx)
+        after.callback(_grant, ctx, key, org, {"unset": ["apps"]})
+        _grant(ctx, key, org, {"set": {"apps": 1}})
+        after.callback(disconnect)
+        yield session
 
 
 @check("apps.github_connect", "lifecycle", kind="correctness", cost="light", serial=True)

@@ -106,13 +106,15 @@ DEFAULT_FILE="$(cd "$(dirname "$0")/.." && pwd)/host-tuning.tsv"
 # teardownYieldMaxDelay clamps PT_TEARDOWN_YIELD_MAX_MS to 250..60000.
 # PT_NET_NOSPAWN is read as on only at exactly "1" (net_nospawn.go).
 # PT_SCOPE_BUS_PREWARM is read as on only at exactly "1" (chscope_native_warm.go).
+# PT_CH_PREFAULT_THREADS 0..8 (prefault_threads.go reads 2..8 as on; 0, 1 or unset = one thread).
 env_key() {
-  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT|PT_NET_NOSPAWN|PT_PREFAULT_SCHED_IDLE|PT_SCOPE_BUS_PREWARM) return 0 ;; esac
+  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT|PT_NET_NOSPAWN|PT_PREFAULT_SCHED_IDLE|PT_SCOPE_BUS_PREWARM|PT_CH_PREFAULT_THREADS) return 0 ;; esac
   return 1
 }
 env_value_ok() {  # $1=key $2=value
   case "$1" in
     PT_CH_ZERO_PUNCH|PT_TEARDOWN_YIELD|PT_TEARDOWN_IDLE_WEIGHT|PT_NET_NOSPAWN|PT_PREFAULT_SCHED_IDLE|PT_SCOPE_BUS_PREWARM) [[ "$2" =~ ^[01]$ ]] ;;
+    PT_CH_PREFAULT_THREADS) [[ "$2" =~ ^[0-8]$ ]] ;;
     PT_TEARDOWN_YIELD_MAX_MS) [[ "$2" =~ ^[1-9][0-9]{2,4}$ ]] && [ "$2" -ge 250 ] && [ "$2" -le 60000 ] ;;
     PT_TEMPLATE_EVICT_AFTER_HOURS) [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$2" -le 8760 ] ;;
     PT_CPU_GOVERNOR) [[ "$2" =~ ^(performance|schedutil|ondemand|conservative|powersave)$ ]] ;;
@@ -187,7 +189,7 @@ parse_file() {
         sysctl_value_ok "$key" "$value" || why="$key does not take '$value'"
         id="$ip $key"
       else
-        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_TEARDOWN_YIELD, PT_TEARDOWN_YIELD_MAX_MS, PT_TEARDOWN_IDLE_WEIGHT, PT_NET_NOSPAWN, PT_PREFAULT_SCHED_IDLE, PT_SCOPE_BUS_PREWARM, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
+        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_TEARDOWN_YIELD, PT_TEARDOWN_YIELD_MAX_MS, PT_TEARDOWN_IDLE_WEIGHT, PT_NET_NOSPAWN, PT_PREFAULT_SCHED_IDLE, PT_SCOPE_BUS_PREWARM, PT_CH_PREFAULT_THREADS, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
       fi
     fi
     if [ -z "$why" ] && grep -qxF -- "$id" <<<"$seen"; then

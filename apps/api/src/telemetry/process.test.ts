@@ -83,6 +83,29 @@ test('a store that is down: rows wait on the disk, and each arrives once when it
   expect([files(dir, 'logs'), t.status().lanes.logs]).toMatchObject([[], { bytes: 0, failing_since: null, error: null }]);
 }, 30_000);
 
+test('a batch somebody waits for does not linger, also when the store is long away, until what is kept for that is used', async () => {
+  const store = fakeStore(), dir = newDir(), limits = { ...SPOOL, logs: { ...SPOOL.logs, files: 40 } };
+  // One second, and five while the store takes nothing: as in production.
+  const t = await start({ writeUrl: store.url, dir, limits, lingerMs: undefined });
+  await accepting(t);
+  await t.listen(join(dir, 's'));
+  store.say = () => 'down';
+  const took = async (hurry: boolean) => { const at = Date.now(), safe = Promise.all([t.ship('logs', [line(at)]), t.ship('logs', [line(at + 1)])]); await Bun.sleep(5); for (let i = 0; hurry && i < 3; i++) t.hurry('logs'); await safe; return Date.now() - at; };
+  expect(await took(true)).toBeLessThan(700);
+  await until(() => t.status().lanes.logs.failing_since !== null, 'a failure');
+  // Both rows of it in one file, up to half of the files the lane may hold.
+  while (files(dir, 'logs').length < 20) expect(await took(true)).toBeLessThan(700);
+  // Of the other half such batches have a twentieth of all: two of 40. Then they wait as long as any other.
+  expect([await took(true), await took(true)].every((ms) => ms < 700)).toBe(true);
+  expect(files(dir, 'logs')).toHaveLength(22);
+  expect(await took(true)).toBeGreaterThan(4_000);
+  // The store is back, and so is what was kept.
+  store.say = () => 'yes';
+  await until(() => !files(dir, 'logs').length && !t.status().lanes.logs.failing_since, 'an empty spool', 20_000);
+  store.say = () => 'down';
+  while (files(dir, 'logs').length < 22) expect(await took(true)).toBeLessThan(700);
+}, 40_000);
+
 test('an answer that never came: the same batch goes again under the same token', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir });
   let lost = 3;
@@ -166,6 +189,47 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   expect(told.filter(([k]: any) => k.startsWith('requests\torg_1\tapp_1\tspool_full')).reduce((n: number, [, s]: any) => n + s.rows, 0)).toBe(dropped);
 }, 40_000);
 const readBooks = async (dir: string) => JSON.parse(readFileSync(join(dir, 'state/books.json'), 'utf8'));
+
+test('accept() answers before the disk has the rows, and counts those there is no room for: nobody brings them again', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (table) => (table === 'app_spans' ? 'down' : 'yes');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 400, tellMs: 50, limits: { ...SPOOL, spans: { ...SPOOL.spans, files: 1 } } });
+  await accepting(t); await t.listen(join(dir, 's'));
+  expect(await t.accept('spans', [span()])).toBe(1);
+  expect([files(dir, 'spans').length, t.status().lost_at.spans]).toEqual([0, null]);
+  await until(() => t.status().lanes.spans.files === 1, 'a batch on the disk');
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('spool_full');
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.app_id === 'app_1' && r.reason === 'refused' && r.rows === 2), 'the count of what was left out');
+  expect([t.status().dropped_rows, t.status().lost_at.spans !== null]).toEqual([2, true]);
+});
+
+test('what accept() has no memory for is still the caller\'s, so it is not counted as lost', async () => {
+  const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  const free = t.reserve(t.status().memory.limit_bytes - MiB / 2)!;
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('memory');
+  expect([t.status().dropped_rows, t.status().lost_at.spans]).toEqual([0, null]);
+  free();
+  expect(await t.accept('spans', [span(), span()])).toBe(2);
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.reason === 'stored'), 'the count of what was stored');
+  expect(store.rows('app_usage').filter((r) => r.signal === 'spans' && r.reason !== 'stored')).toEqual([]);
+});
+
+test('of a batch that is more than is left of the day each trace is kept whole or not at all', async () => {
+  // Two boxes: another one stored all but three spans of the app's day.
+  const store = fakeStore({ used: `spans\torg_1\tapp_1\t${DAY.spans.app.rows - 3}\t0\t0` }), dir = newDir(), t = await start({ writeUrl: store.url, dir, tellMs: 50 });
+  await accepting(t); await t.listen(join(dir, 's'));
+  await until(() => t.dayLeft('spans', 'org_1', 'app_1').rows === 3, 'what is left');
+  const of = (trace_id: string, ...ids: string[]) => ids.map((span_id) => ({ ...span(), trace_id, span_id }));
+  const [root, child] = of('two', '1', '2');
+  // The second one's spans lie on both sides of the last that fits.
+  expect(await t.accept('spans', [...of('one', '1'), root!, ...of('three', '1', '2'), child!])).toBe(3);
+  await until(() => store.rows('app_spans').length > 0 && store.rows('app_usage').some((r) => r.reason === 'app_day'), 'rows');
+  expect(store.rows('app_spans').map((r) => `${r.trace_id} ${r.span_id}`).sort()).toEqual(['one 1', 'two 1', 'two 2']);
+  expect(store.rows('app_usage').filter((r) => r.reason === 'app_day')).toMatchObject([{ signal: 'spans', rows: 2 }]);
+  // A smaller one still fits where a larger did not.
+  expect(await t.accept('spans', of('four', '1'))).toBe(0);
+});
 
 test('with little disk left no lane grows past 32 MiB, and counters still find a place', async () => {
   const store = fakeStore(), dir = newDir();
@@ -768,6 +832,25 @@ test('what was left out holds back the mark of its minute until the store has it
   }
 }, 20_000);
 
+test('the lines of our own health check hold back no mark: not in the books, not in a batch or on the disk, and not after a restart', async () => {
+  const store = fakeStore(), dir = newDir(), socket = join(dir, 's'), o = { writeUrl: store.url, dir, lingerMs: 100, tellMs: 60, markMs: 5 };
+  store.say = (table) => (table === 'app_usage' ? 'down' : 'yes');
+  const at = Date.now() - 120_000, marks = () => store.rows('stored_until').filter((r) => r.signal === 'usage').map((r) => Date.parse(r.until));
+  const beats = setInterval(() => void fetch('http://t/v1/status', { unix: socket, headers: { 'x-client': 'blue' } } as RequestInit).catch(() => {}), 10);
+  stopLater.push(() => clearInterval(beats));
+  let t = await start(o); await accepting(t); await t.listen(socket);
+  t.leftOut('logs', 'org_1', 'app_1', 'health_check', 3, 90, at);
+  await until(() => files(dir, 'metrics').some((f) => f.endsWith('.seg')) && marks().length > 5, 'the batch that tells it');
+  await t.stop();
+  t = await start(o); await accepting(t); await t.listen(socket);
+  const from = marks().length;
+  await until(() => marks().length > from + 5);
+  expect(marks().filter((x) => x < at + 60_000)).toEqual([]);
+  store.say = () => 'yes';
+  await until(() => store.rows('app_usage').length > 0, 'the count');
+  expect(sums(store.rows('app_usage'))).toEqual({ 'logs org_1 app_1 health_check': 3 });
+});
+
 test('a row holds back the mark while its batch is still open', async () => {
   const store = fakeStore(), dir = newDir(), t = await start({ writeUrl: store.url, dir, lingerMs: 400, markMs: 5 });
   await accepting(t); await t.listen(join(dir, 's'));
@@ -848,7 +931,7 @@ test('a stop is over in its time, whatever hangs', async () => {
   expect(Date.now() - t0).toBeLessThan(900);
 });
 
-test('a full spool is read a file at a time when the process starts', async () => {
+test.skipIf(process.platform !== 'linux')('a full spool is read a file at a time when the process starts', async () => {
   const store = fakeStore(), dir = newDir();
   store.say = (x) => (x ? 'down' : 'yes');
   const t = await start({ writeUrl: store.url, dir, lingerMs: 0 });
@@ -861,15 +944,15 @@ test('a full spool is read a file at a time when the process starts', async () =
   for (let i = 0; i < 400; i++) linkSync(one!, join(dir, 'spool/logs', `${String(1_000 + i).padStart(14, '0')}-copy.seg`));
   const code = `import { openTelemetry } from ${JSON.stringify(join(import.meta.dir, 'process.ts'))};
 const t = await openTelemetry({ writeUrl: ${JSON.stringify(store.url)}, dir: ${JSON.stringify(dir)} });
-console.log(JSON.stringify([t.status().lanes.logs.files, process.resourceUsage().maxRSS]));
+console.log(JSON.stringify([t.status().lanes.logs.files, Number(/VmHWM:\\s+(\\d+)/.exec(require('node:fs').readFileSync('/proc/self/status', 'utf8'))[1])]));
 process.exit(0);`;
   const p = Bun.spawn([process.execPath, '-e', code], { env: { PATH: process.env.PATH! }, stdout: 'pipe', stderr: 'ignore' });
-  const [found, rss] = JSON.parse(await new Response(p.stdout).text()) as [number, number];
-  console.log(`# ${found} files, ${Math.round(rss / 1024)} MiB at most`);
+  const [found, most] = JSON.parse(await new Response(p.stdout).text()) as [number, number];
+  console.log(`# ${found} files, ${Math.round(most / 1024)} MiB at most`);
   expect(found).toBeGreaterThanOrEqual(400);
-  // All heads at once are 400 MiB, and twice that as they are read. Without a limit on the machine the runtime is in no
-  // hurry to free what is read; under the unit's 512 MiB it is (evidence).
-  expect(rss * 1024).toBeLessThan(550 * MiB);
+  // 130 to 160 MiB, and past 700 with all heads kept. Its own peak, from /proc: maxRSS begins at that of the process that
+  // starts it, which here is every test of this file.
+  expect(most * 1024).toBeLessThan(300 * MiB);
 }, 30_000);
 
 test('a route gets the bytes as they were sent, never more than its limit, and only while there is memory', async () => {

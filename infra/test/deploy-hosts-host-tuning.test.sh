@@ -274,6 +274,18 @@ reset_host
 refuse "$H PT_SCOPE_BUS_PREWARM on"
 pass "PT_SCOPE_BUS_PREWARM is a host tuning key (0|1 only)"
 
+# The restore prefault's thread count (prefault_threads.go, CH patch 0014) is a host.env key: 0..8.
+reset_host
+tsv "$H PT_CH_PREFAULT_THREADS 4"
+out=$(apply "$H")
+[ "$(count PT_CH_PREFAULT_THREADS)" = 1 ] && grep -qx 'PT_CH_PREFAULT_THREADS=4' "$ENVF" \
+  && grep -q 'PT_CH_PREFAULT_THREADS: unset -> 4' <<<"$out" || fail "PT_CH_PREFAULT_THREADS not written once: $(cat "$ENVF")"
+reset_host
+refuse "$H PT_CH_PREFAULT_THREADS 9"
+reset_host
+refuse "$H PT_CH_PREFAULT_THREADS on"
+pass "PT_CH_PREFAULT_THREADS is a host tuning key (0..8 only)"
+
 # ── host.env safety ──────────────────────────────────────────────────────────
 reset_host
 tsv "$H PT_CH_ZERO_PUNCH 1"
@@ -412,6 +424,10 @@ grep -q 'const envPrefaultSchedIdle = "PT_PREFAULT_SCHED_IDLE"' "$HA/prefault_sc
   || fail "prefault_sched_idle.go no longer reads PT_PREFAULT_SCHED_IDLE as 1 = on; re-check the allowed values"
 grep -q 'func scopeBusPrewarmEnabled() bool { return os.Getenv("PT_SCOPE_BUS_PREWARM") == "1" }' "$HA/chscope_native_warm.go" \
   || fail "chscope_native_warm.go no longer reads PT_SCOPE_BUS_PREWARM as on at exactly 1"
+grep -q 'strconv.Atoi(strings.TrimSpace(os.Getenv("PT_CH_PREFAULT_THREADS")))' "$HA/prefault_threads.go" \
+  || fail "prefault_threads.go no longer reads PT_CH_PREFAULT_THREADS as an integer; re-check the allowed values"
+grep -qE 'prefaultThreadsMax *= *8' "$HA/prefault_threads.go" \
+  || fail "prefault_threads.go's thread cap is no longer 8; re-check PT_CH_PREFAULT_THREADS's allowed range (0..8)"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────

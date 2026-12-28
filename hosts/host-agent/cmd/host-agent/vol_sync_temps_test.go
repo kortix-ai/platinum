@@ -283,7 +283,7 @@ func TestVolSweepTempsRemovesOnlySyncTemps(t *testing.T) {
 	mountID := "vm_sweep"
 	t.Cleanup(func() { volTempSwept.Delete(mountID) })
 	g := volGuestFS{sandboxID: "sbx_sweep", root: root}
-	n, err := g.sweepTemps(context.Background())
+	n, _, err := g.sweepTemps(context.Background())
 	if err != nil || n != len(gone) {
 		t.Fatalf("sweep: %d removed, err %v; want %d", n, err, len(gone))
 	}

@@ -1,9 +1,10 @@
 // Which app a charge is for: on the billing feed (billingEvents.ts, include=app) and in the usage per sandbox (billing.ts).
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import type { AppRow } from './state';
 
-/** An app, on the charges of its VMs. */
-export type ChargedApp = { id: string; slug: string };
+/** An app, on the charges of its VMs. `pull_request`: the VM is of the app's preview for that one, by its number. */
+export type ChargedApp = { id: string; slug: string; pull_request?: number };
 
 /**
  * The app a sandbox is a VM of, in its metadata: put there by the create, for a VM a release makes (platform.ts makeVm),
@@ -11,6 +12,13 @@ export type ChargedApp = { id: string; slug: string };
  * UNCARRIED_METADATA). Not `app_id`, which is there too: that one is the caller's to write.
  */
 export const APP_VM_KEY = 'platinum_app_id';
+/** Beside it on a preview's VM: the number of its pull request. */
+export const APP_PREVIEW_KEY = 'platinum_app_pull_request';
+
+/** What marks the VMs of an app. A preview's are charged to the app it is of: its owner knows that one, and it is still there when the preview is gone. */
+export const chargedTo = (a: Pick<AppRow, 'id' | 'previewOf' | 'previewNumber'>): Record<string, string | number> => ({
+  [APP_VM_KEY]: a.previewOf ?? a.id, ...(a.previewNumber === null ? {} : { [APP_PREVIEW_KEY]: a.previewNumber }),
+});
 
 /**
  * The apps these sandboxes are VMs of, by sandbox id, for a page of them: a read of two primary keys each.
@@ -22,9 +30,9 @@ export async function appsOfSandboxes(orgId: string, sandboxIds: string[], ex: {
   const ids = [...new Set(sandboxIds)];
   if (!ids.length) return new Map();
   const rows = await ex.execute(sql`
-    SELECT s.id AS sandbox_id, a.id, a.slug
+    SELECT s.id AS sandbox_id, a.id, a.slug, (s.metadata->>${APP_PREVIEW_KEY})::int AS pull_request
       FROM sandboxes s
       JOIN apps a ON a.id = s.metadata->>${APP_VM_KEY} AND a.org_id = s.org_id
-     WHERE s.org_id = ${orgId} AND s.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))`) as { sandbox_id: string; id: string; slug: string }[];
-  return new Map(Array.from(rows).map((r) => [r.sandbox_id, { id: r.id, slug: r.slug }]));
+     WHERE s.org_id = ${orgId} AND s.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))`) as { sandbox_id: string; id: string; slug: string; pull_request: number | null }[];
+  return new Map(Array.from(rows).map((r) => [r.sandbox_id, { id: r.id, slug: r.slug, ...(r.pull_request === null ? {} : { pull_request: r.pull_request }) }]));
 }

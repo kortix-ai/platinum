@@ -30,16 +30,22 @@ export const MEMORY_BYTES = 64 * MiB;
 /** A batch is written once it holds this much, or after LINGER_MS: LINGER_DOWN times that while the store takes nothing,
  *  so that a day without it is fewer files than a lane may hold. */
 export const BATCH_BYTES = 8 * MiB, LINGER_MS = 1_000, LINGER_DOWN = 5;
+/** A batch somebody waits for is written this soon: at most 20 a second. Once its lane holds half its files, only this
+ *  share of them more, 1,000 for logs, and the next ones wait like any other until it holds less than half again. A day
+ *  without the store is 17,280 files at LINGER_DOWN, so it fits beside those 1,000. */
+export const HURRY_MS = 50, HURRY_SHARE = 1 / 20;
 /** The most one ship() takes: twice a batch, so a reader's full batch of short lines fits with what is around them. */
 export const SHIP_BYTES = 16 * MiB, SHIP_ROWS = 50_000;
 /** What a caller may attach to a batch. */
 export const NOTE_BYTES = 16 * KiB;
 
 /** What one app and one org may store in a UTC day, in a region: whatever restarts, and however many control planes hand
- *  it over. A box hears what the others took within ten minutes, so two boxes can go over it by as much as that long. */
+ *  it over. A box hears what the others took within ten minutes, so two boxes can go over it by as much as that long. While
+ *  the store does not say what was used, each of two boxes goes by its own count, so together they can store twice this
+ *  in a day: of logs 4 GiB an app and 12 GiB an org. */
 export type Allowance = { rows: number; bytes: number };
 export const DAY: Record<Kind, { app: Allowance; org: Allowance }> = {
-  // Behind the log reader's own limit on text: the reader slows an app down there, this ends it.
+  // The log reader keeps inside this by itself, and thins an app's lines out as it comes near (TRICKLE_MS).
   logs: { app: { rows: 20_000_000, bytes: 2 * GiB }, org: { rows: 60_000_000, bytes: 6 * GiB } },
   spans: { app: { rows: 1_000_000, bytes: 256 * MiB }, org: { rows: 4_000_000, bytes: 1 * GiB } },
   requests: { app: { rows: 3_000_000, bytes: 1.5 * GiB }, org: { rows: 15_000_000, bytes: 6 * GiB } },
@@ -54,8 +60,33 @@ export const APPS_A_DAY = 20_000;
 /** What one control-plane process holds before the telemetry process has it: 8 MiB of JSON as it is sent. */
 export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, samples: 1 * MiB, logs: 1 * MiB, usage: 1 * MiB };
 
-/** How often the process tells the usage table what was left out, and in every fifth round what was stored: one row an
- *  app, signal and reason each time. So an app has at most 288 rows a day, box and signal for what was stored. */
+/** How often the process tells the usage table what was left out, and in every fifth round the rest (rows.ts
+ *  NOT_MISSING): one row an app, signal and reason each time. So an app has at most 288 rows a day, box and signal for
+ *  what was stored. */
 export const TELL_MS = 60_000, TELL_STORED_EVERY = 5;
 /** A stop is over after this, whatever hangs. With what comes after it, it is inside the unit's TimeoutStopSec. */
 export const STOP_MS = 8_000;
+/** How often it says how far the store is, and how long a control plane goes by one answer to that. */
+export const MARK_MS = 15_000, MARK_KEPT_MS = 5_000;
+
+// ── the log reader (logReader.ts) ──
+/** Most of one line kept, and what a line counts as beside its text: its row says where, when and whose it is. */
+export const LINE_MAX = 16 * KiB, LINE_COST = 320;
+/** The most and the least one read of a log takes. A line longer than the most is taken in parts. */
+export const READ_MAX = MiB, READ_MIN = 4 * LINE_MAX;
+/** Reads at once, and lines a second as they count: of one org, and of all of them on one box. */
+export const READS_ORG = 4, READS_ALL = 32, RATE_ORG = MiB, RATE_ALL = 4 * MiB;
+/**
+ * An app whose day's allowance (DAY) is used up but for this much of every ten minutes that are left keeps that: the
+ * last lines of each ten minutes, until midnight UTC. So it never goes over the allowance, and whoever looks later
+ * still finds new lines.
+ */
+export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
+/** Of a log nobody has read: the end that is kept. Further behind than BEHIND, reading goes on at its last BEHIND_KEEP. */
+export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
+/** The end of a log that is read before its VM goes, and how long that may take. Whoever waits for it waits no longer. */
+export const LAST = 8 * MiB, LAST_MS = 3_000;
+/** Most of the list of VMs that a control plane sends, with the secrets of the releases that are new to it. */
+export const FEED_BYTES = 8 * MiB;
+/** Most of what says that one VM is about to go, with its release's secrets. */
+export const LAST_BYTES = 4 * MiB;

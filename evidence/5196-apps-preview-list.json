@@ -1,0 +1,84 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-list",
+  "pr": 5196,
+  "commit": "2878d3427db978162fde8d9b3b55806a7fe2ccd2",
+  "claim": "An app lists the pull requests that have a preview or wait for one, right at 4 of 4 steps of one's life, and what a preview costs; main has no such answer.",
+  "metrics": [
+    {
+      "name": "steps at which the app lists the pull request as it is: opened, pushed to, closed, opened again",
+      "unit": "steps",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, on what main has of #5191 and on this commit (metric steps_listed)"
+    },
+    {
+      "name": "one answer with 20,000 pull requests, of which 1,000 of the organization that asks, 200 listed, median",
+      "unit": "ms",
+      "after": 13.3,
+      "n": 31,
+      "where": "local",
+      "source": "31 calls of GET /v1/apps/:id/previews timed in a bun test process, against Postgres 16 with 5,220 apps, 10 previews of the app and 20,000 releases: 12.4 to 18.8 ms, 158,843 bytes"
+    },
+    {
+      "name": "the same before the database has statistics of the tables, median",
+      "unit": "ms",
+      "after": 21.4,
+      "n": 31,
+      "where": "local",
+      "source": "the same on the same database before VACUUM ANALYZE: 20.3 to 70.8 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of what main has of #5191: GET /v1/apps/:id/previews answers 404 at each of the 4 steps"
+    },
+    {
+      "id": "apps/api/src/api/apps.previews.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.previews.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with one rule of the change broken at a time, 81 runs, 70 of them of this file: 1 or more tests fail in each"
+    },
+    {
+      "id": "apps/api/src/apps/previewLimits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/previewLimits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with one VM counted for each preview: the app says that it can have 16 at once, and 8 are let in"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2878d3427db978162fde8d9b3b55806a7fe2ccd2",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 54.0 s against a local control plane on Postgres with no real host, with GitHub stood in for, on a database that had seen the check before: the app listed the pull request with its newest commit and its preview once it was opened, pushed to and opened again, and nothing once it was closed; it said what the preview is given, that it lacks the variable OWN, and what it costs.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews, run 20261227T140229-23b22b"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the list for pull requests on github.com itself",
+      "why": "nobody has installed the App yet; that comes before the switch"
+    },
+    {
+      "what": "a preview that a real host runs",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it runs on the release, not on this branch"
+    }
+  ],
+  "rollback": "Revert the commit. The route only reads; there is no setting and no migration."
+}

@@ -311,10 +311,8 @@ func TestBehindFreshDaemonRecoversFromDisk(t *testing.T) {
 	}
 	pending := r.cp.reqs[0].PendingBlocks
 	m.d.cancel() // the old process is gone
-	l1, err := newL1(filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rebootHost(t, m.d.l1.dir)
+	l1 := openL1(t, filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir)...)
 	cfg := m.d.cfg
 	cfg.L2 = nil
 	d2 := &Daemon{cfg: cfg, l1: l1, mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), s3Queue: make(chan fastAckPut, 8)}

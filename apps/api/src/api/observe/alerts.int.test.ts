@@ -49,10 +49,12 @@ const stored = async (id: string) => (await pg`SELECT alerts FROM apps WHERE id 
 
 const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'no_data', since: null, value: null };
 
-dbTest('an app nobody touched: both alerts on, nothing fired, nothing stored', async () => {
+const OFF = (kind: string, threshold: number) => ({ ...DOWN, kind, on: false, threshold, unit: '%', for_minutes: 10, state: 'off' });
+
+dbTest('an app nobody touched: down and deploy failed on, CPU and disk off, nothing fired, nothing stored', async () => {
   const id = await app();
   expect(await call('GET', `/${id}/alerts`)).toEqual({ status: 200, body: {
-    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }], events: [], channels: { email: false, webhook: false },
+    alerts: [DOWN, { ...DOWN, kind: 'deploy_failed', for_minutes: null }, OFF('cpu', 90), OFF('disk', 80)], events: [], channels: { email: false, webhook: false },
   } });
   expect(await stored(id)).toEqual({});
 });
@@ -77,7 +79,7 @@ dbTest('two people changing two alerts, or two fields of one, both get theirs', 
     call('PUT', `/${id}/alerts/app_down`, { email: false }), call('PUT', `/${id}/alerts/app_down`, { for_minutes: 30 }),
     call('PUT', `/${id}/alerts/deploy_failed`, { webhook: false }),
   ]);
-  expect(await stored(id)).toEqual({ app_down: { email: false, for_minutes: 30 }, deploy_failed: { webhook: false } });
+  expect(await stored(id)).toEqual({ app_down: { email: false, for_minutes: 30, changed_at: expect.any(String) }, deploy_failed: { webhook: false } });
 });
 
 dbTest('turned back on, by a change or by a reset, it says since when; left on, it does not', async () => {
@@ -89,6 +91,22 @@ dbTest('turned back on, by a change or by a reset, it says since when; left on, 
   expect(await alert(id, 'deploy_failed')).toMatchObject({ on: true, is_default: true });
   await call('PUT', `/${id}/alerts/app_down`, { on: true });
   expect((await stored(id)).app_down).toEqual({ on: true });
+  // On already, a reset is no new start: what it was to be counted from stays.
+  await call('DELETE', `/${id}/alerts/deploy_failed`);
+  expect(Date.parse((await stored(id)).deploy_failed.on_since)).toBe(since);
+});
+
+dbTest('another length of time is stamped, the same one is not', async () => {
+  const id = await app(), at = async () => (await stored(id)).app_down.changed_at;
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 2, email: false });
+  expect(await at()).toBeUndefined();
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 10 });
+  const first = await at();
+  expect(Math.abs(Date.now() - Date.parse(first))).toBeLessThan(60_000);
+  await call('PUT', `/${id}/alerts/app_down`, { for_minutes: 10, email: true });
+  expect(await at()).toBe(first);
+  await call('DELETE', `/${id}/alerts/app_down`);
+  expect(Date.parse(await at())).toBeGreaterThan(Date.parse(first));
 });
 
 dbTest('what is firing shows since when, and the last events come newest first', async () => {
@@ -99,7 +117,7 @@ dbTest('what is firing shows since when, and the last events come newest first',
   const { alerts, events } = (await call('GET', `/${id}/alerts`)).body;
   expect(alerts[0]).toMatchObject({ kind: 'app_down', state: 'firing', since: events[0].fired_at });
   expect(events).toHaveLength(50);
-  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused' });
+  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused', notices: [] });
   expect(events[1].ref).toBe(`dpl_${id}_0`);
 });
 
