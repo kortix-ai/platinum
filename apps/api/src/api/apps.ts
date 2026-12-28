@@ -28,7 +28,7 @@ import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -1703,7 +1703,7 @@ async function startApp(c: any): Promise<Response> {
     if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);
-    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
+    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : stoppedAt && await startsEarly(d, x.app, x.tx) ? await restoreLive(x, d, auth) : null };
   });
   if (t instanceof Response) return t;
   const { app, d, vms, auth, out: { stoppedAt, next } } = t;
@@ -1746,22 +1746,27 @@ async function startApp(c: any): Promise<Response> {
  * disk. A start from the memory a stop keeps brings a crashed or wedged process
  * back exactly as it was. It runs the live release again, not edits saved since.
  * Of several VMs, one goes down at a time (apps/monitor.ts step).
+ * An image from before an app could wait for its volumes is not booted again: the release is built again, beside what serves.
  */
 async function restartApp(c: any): Promise<Response> {
   const t = await appOp(c, 'restart', async (x, d, auth) => {
-    if (x.app.stoppedAt) return;
+    if (x.app.stoppedAt) return null;
+    if (await startsEarly(d, x.app, x.tx)) return restoreLive(x, d, auth);
     await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx);
     await comingUp(x, true);
+    return null;
   });
   if (t instanceof Response) return t;
   const { app, d } = t;
+  const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(n) }, 202);
+  if (t.out) return deploying(t.out);
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
   // A static site has no process: it is serving, which is what a restart is asked for.
   if (d.siteId) return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id), sandbox: null });
   if (!t.vms[0]?.perVm && (!t.vms.length || (await platform.vmState(t.vms[0]!.sandboxId)).state === 'gone')) {
     const next = await rebuild(app.id, d, t.auth);
     if (!next) throw movedOn();
-    return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
+    return deploying(next);
   }
   if (await wanted(app.id, d) !== 'up') throw movedOn();
   const r = await carryOut(app.id);

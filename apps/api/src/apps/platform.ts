@@ -19,7 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { RpcReplyTooLarge, execInvm, pingInvm } from '../invmAgent';
+import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -136,6 +136,7 @@ export async function sourceAccess(orgId: string, source: AppRow['source'], only
 
 /** What a release's VM is created with: the POST /v1/sandboxes body. */
 export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
+  const mounts = Object.keys(cfg.volumes ?? {});
   return {
     template: d.templateId,
     // Born always on, whatever the app's sleep policy: its health check is
@@ -146,12 +147,17 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
     // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
     // and an exposed one would open the VM's preview URL past the app's access rule.
-    // Its start command last, so no variable can be another one.
-    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot), ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}) },
+    // Last, so that no variable of the app's replaces them: its start command, and what its image waits for before
+    // it starts the app (hosts/invm-agent volwait.go). The host mounts them just as the image starts.
+    envVars: {
+      PORT: String(cfg.port), ...decryptEnv(d.envSnapshot),
+      ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}),
+      ...(mounts.length ? { PT_APP_AFTER: JSON.stringify(mounts) } : {}),
+    },
     skipWarmPool: true,
     ...vmSize(cfg),
     ...(cfg.region ? { region: cfg.region } : {}),
-    ...(cfg.volumes && Object.keys(cfg.volumes).length ? { volumes: sandboxVolumes(cfg.volumes) } : {}),
+    ...(cfg.volumes && mounts.length ? { volumes: sandboxVolumes(cfg.volumes) } : {}),
   };
 }
 /**
@@ -489,6 +495,13 @@ export const platform = {
   /** A VM from before apps turned it off could be woken by a visitor. */
   async neverWakeOnVisit(d: DeploymentRow, sandboxId: string): Promise<void> {
     await db.update(sandboxes).set({ autoResume: false }).where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.orgId, d.orgId)));
+  },
+
+  /** What the agent in this VM says it and its image can do (invm-agent guestCaps); [] = one too old to say. */
+  async guestCaps(sandboxId: string): Promise<string[]> {
+    const said = await agentInfo(sandboxId);
+    if (!said.ok && !isUnknownOpError(said)) throw new Error(`VM ${sandboxId} did not say what it can do: ${said.error}`);
+    return said.caps ?? [];
   },
 
   /** One request to the app, the way a visitor's arrives. */

@@ -242,3 +242,11 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   adapter; `sharedfsEvidenceCold.test.ts` proves no cold DB import. This is
   refusal evidence, not metad/FDB root-cause or recovery proof. Successful
   HTTP responses whose JSON later fails are outside this diagnostic's scope.
+
+- **Pregrow cleanup must spare active copies** (KRTX-6218): both the stale
+  variant sweep and template eviction could unlink a `.grown-*.tmp` between
+  guestfs commands. Track active copy paths under the cleanup mutex; let the
+  builder remove its own copy, and retain the final template-identity check.
+  `TestPregrowCleanupSparesActiveCopy` reproduces both deletion paths and
+  verifies eviction does not publish an obsolete variant. The exact Dev
+  event's interleaving and post-deploy 24-hour quietness remain unverified.

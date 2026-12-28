@@ -71,7 +71,7 @@ test('names, sizes and times', () => {
   assert.deepEqual([0, 999, 1234, 250_400, 3_412_000_000].map(fmtBytes), ['0 B', '999 B', '1.2 KB', '250 KB', '3.4 GB']);
   assert.equal(vmName(VM), 'AAAAA1');
   assert.deepEqual([rangeBackTo(NOW - 5 * 86_400_000, NOW), rangeBackTo(NOW - 1000, NOW), rangeBackTo(null, NOW)], ['7d', '1h', '30d']);
-  assert.match(fmtSpan([NOW - 60_000, NOW - 1000], NOW), /^\d\d:\d\d:\d\d to \d\d:\d\d:\d\d$/);
+  assert.match(fmtSpan([NOW - 60_000, NOW - 1000], NOW), /^(\w+ \d+ )?\d\d:\d\d:\d\d to (\w+ \d+ )?\d\d:\d\d:\d\d$/);
 });
 
 test('what each failure asks for next', () => {
@@ -564,7 +564,7 @@ test('the bars say how many lines match, by level, without asking again; one of 
     await press(/^Errors$/); assert.match(text(), /11 lines/); assert.equal(counted, 1);
     await press(/^Live$/); assert.equal(counted, 2, 'following, the count is kept up');
     const bars = [...node.querySelectorAll('.ob-bars button')] as any[], bar = bars.find((b) => /15 warnings|55 lines/.test(b.getAttribute('aria-label')))!;
-    assert.match(bar.getAttribute('aria-label'), /^\d\d:\d\d:\d\d to \d\d:\d\d:\d\d: 55 lines, 5 warnings, 10 errors$/); assert.equal(bar.children.length, 3);
+    assert.match(bar.getAttribute('aria-label'), /^\d\d:\d\d:\d\d to (\w+ \d+ )?\d\d:\d\d:\d\d: 55 lines, 5 warnings, 10 errors$/); assert.equal(bar.children.length, 3);
     assert.equal(bars.filter((b) => b.tabIndex === 0).length, 1, 'one stop for the Tab key');
     await act(async () => bar.focus()); assert.match(text(), /55 lines, 5 warnings/);
     await act(async () => bar.click());
@@ -757,7 +757,7 @@ test('a static site has its visitors, and no log', async () => {
 test('no visits yet: empty charts and no error; what was not counted is said', async () => {
   await observe(() => page([]), async ({ node }) => { assert.deepEqual(captions(node).slice(0, 3), ['LatencyNo sample', 'Requests0', 'Error rateNo sample']); assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.getAttribute('aria-label')), ['Latency, last hour', 'Requests, last hour', 'Error rate, last hour', 'Traffic, last hour'], 'none has a peak'); },
     { requests: () => counted([], { total: { requests: 0, errors: 0, p95_ms: null }, releases: [] }) });
-  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to \d\d:\d\d\./); },
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to (\w+ \d+ )?\d\d:\d\d\./); }, // the day too, just after midnight
     { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 } }) });
   await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted since \d\d:\d\d\./); },
     { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW + 3_600_000), requests: 1200 } }) });
