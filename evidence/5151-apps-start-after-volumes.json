@@ -73,7 +73,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/volumesFirst.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "6 of its 7 tests fail with the code of main; the one that passes holds what stays: a VM of an app without volumes is told of none."
+      "without_change": "7 of its 8 tests fail with the code of main 1552f18f5; the one that passes holds what stays: an app that went down by itself is brought back from the image it has."
     }
   ],
   "eval": [
@@ -92,7 +92,11 @@
     },
     {
       "what": "a fleet whose hosts build images with #5147",
-      "why": "that needs every host updated first; the local stack's host was given the same agent and build script"
+      "why": "every host has #5147 since 2026-12-28, after these measurements; the local stack's host was given the same agent and build script"
+    },
+    {
+      "what": "the live check once more after main was merged in on 2026-12-28",
+      "why": "no stack with real VMs was free; the integration tests ran on that head, and the health check restarts an app whose volume never comes at the same times as measured above"
     },
     {
       "what": "pre-prod gate run on this head",
