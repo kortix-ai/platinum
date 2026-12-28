@@ -1159,7 +1159,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { d, access } = done;
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
-    if (access) accessChanged(found, APP_ACCESS_CHANGED);
+    if (access) accessChanged(found, APP_ACCESS_CHANGED, ruleOf(access));
     await audit(auth, 'app.update', found.id, c, turned && { previews: turned });
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
