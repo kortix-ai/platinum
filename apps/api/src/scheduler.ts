@@ -1362,7 +1362,7 @@ function allocationStatement(
     SELECT * FROM upd
   `;
   // The set-wise statement carries the counters as int[] and the factor as float8[]: anything else applies alone.
-  const plain = [req.cpu, req.ramMb, req.diskGb].every((x) => Number.isSafeInteger(x) && x >= 0) && Number.isFinite(ramOvercommit);
+  const plain = [req.cpu, req.ramMb, req.diskGb].every((x) => Number.isInteger(x) && x >= 0 && x <= 2_147_483_647) && Number.isFinite(ramOvercommit);
   if (!setwise || gpus > 0 || rememberHost || !plain) return { pick, apply, statements: [pick, apply] };
   // What a set-wise apply needs to judge this reservation as `apply` would (reservationSetwiseStatement): its three
   // counters, its RAM factor, and the rest of apply's WHERE, which reads nothing an earlier apply of the batch changes.
@@ -2023,7 +2023,8 @@ export function reservationSetwiseStatement(items: readonly SetwiseReservation[]
       RETURNING ${hosts.id} AS id${s0.facts ? HOST_FACTS_RETURNING_QUALIFIED : sql``}
     ), rec AS (
       INSERT INTO ${hostRecentReservations} (host_id, cpu, ram_mb, disk_gb, gpus)
-      SELECT h.id, i.cpu, i.ram, i.disk, 0 FROM w JOIN i ON i.ord = w.ord CROSS JOIN h WHERE w.ok ORDER BY i.ord
+      SELECT h.id, i.cpu, i.ram, i.disk, 0 FROM w JOIN i ON i.ord = w.ord CROSS JOIN h
+       WHERE w.ok AND EXISTS (SELECT 1 FROM upd) ORDER BY i.ord
     )
     SELECT w.ord, upd.* FROM w CROSS JOIN upd WHERE w.ok ORDER BY w.ord
   `;

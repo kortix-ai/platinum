@@ -4982,10 +4982,6 @@ export function apiKeyAuthOneReadEnabled(orgId: string | null | undefined): bool
 }
 
 /**
- * Do this org's creates batch their pre-transaction gates (flags.create_gate_batch, gateBatch.ts)? The
- * org's own `createGateBatch` override (true/false), else the flag (default off). Never throws.
- */
-/**
  * Whether an org's burst reservations may apply set-wise (flags.create_reserve_setwise, scheduler.ts
  * reservationSetwise): only an org whose creates batch at all (createGateBatchEnabled), then its own
  * `createReserveSetwise` override (true/false), else the flag (default off). Never throws.
@@ -5000,6 +4996,10 @@ export function createReserveSetwiseEnabled(orgId: string | null | undefined): b
   try { return cfgBool(K.CREATE_RESERVE_SETWISE); } catch { return false; }
 }
 
+/**
+ * Do this org's creates batch their pre-transaction gates (flags.create_gate_batch, gateBatch.ts)? The
+ * org's own `createGateBatch` override (true/false), else the flag (default off). Never throws.
+ */
 export function createGateBatchEnabled(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
   let override: unknown;

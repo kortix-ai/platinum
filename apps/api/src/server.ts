@@ -3378,11 +3378,15 @@ app.get('/metrics', async (c) => {
     `platinum_create_gate_batched_total{gate="admit"} ${gateBatches.admit.items}`,
     `platinum_create_gate_batched_total{gate="reserve"} ${gateBatches.reserve.items}`,
     `platinum_create_gate_batched_total{gate="pool_claim"} ${gateBatches.pool_claim.items}`,
-    `# HELP platinum_create_reserve_setwise_batches_total Reservation batches applied as one statement (flags.create_reserve_setwise), and the reservations they carried.`,
+    // Labelled with this process (as its per-instance health listener names it): /metrics answers from one
+    // control-plane process, and a reader comparing two reads (verify/giga/checks_create_reserve_setwise.py)
+    // compares only reads of one process.
+    `# HELP platinum_create_reserve_setwise_batches_total Reservation batches applied as one statement (flags.create_reserve_setwise), by process.`,
     `# TYPE platinum_create_reserve_setwise_batches_total counter`,
-    `platinum_create_reserve_setwise_batches_total ${reserveSetwise.batches}`,
+    `platinum_create_reserve_setwise_batches_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.batches}`,
+    `# HELP platinum_create_reserve_setwise_batched_total Reservations those set-wise batches carried, by process.`,
     `# TYPE platinum_create_reserve_setwise_batched_total counter`,
-    `platinum_create_reserve_setwise_batched_total ${reserveSetwise.items}`,
+    `platinum_create_reserve_setwise_batched_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.items}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,

@@ -16,7 +16,7 @@ import { __setConfigValueForTest, K } from './config';
 import { db } from './db/client';
 import * as pipeline from './db/pipeline';
 import { sql } from 'drizzle-orm';
-import { burstReservationFor, newBurstSpread, reservationBatchCounters, reservationBatchStatements, reservationSetwise, reservationSetwiseCounters, reserveHost, type Reservation } from './scheduler';
+import { burstReservationFor, newBurstSpread, reservationBatchCounters, reservationBatchStatements, reservationSetwise, reservationSetwiseCounters, reservationSetwiseStatement, reserveHost, type Reservation } from './scheduler';
 
 const POOL = `rsw-${process.pid}`;
 const POLICY_V = 7_000_000 + (process.pid % 100_000) * 10;
@@ -66,6 +66,12 @@ async function runSetwise(items: Reservation[]) {
   expect(sw).not.toBeNull();
   const rows = await pipeline.pipelinedTransaction(db, (t: any) => t.send(sw!.statements, { commit: true })) as any[][];
   return sw!.answers(rows[1] ?? []).map((r) => r ?? null);
+}
+
+/** One pick, then the given statements, in one transaction; the rows of each statement after the pick. */
+async function runAfterPick(pick: any, statements: any[]) {
+  const rows = await pipeline.pipelinedTransaction(db, (t: any) => t.send([pick, ...statements], { commit: true })) as any[][];
+  return rows.slice(1);
 }
 
 const norm = (r: any) => (r == null ? null : { ...r, facts_secret_policy_v: r.facts_secret_policy_v == null ? null : Number(r.facts_secret_policy_v) });
@@ -145,6 +151,64 @@ describe('a set-wise batch answers what its per-reservation applies answer', () 
     expect(mixed).toBeGreaterThan(10);
   }, 120_000);
 
+  dbTest('the statement itself on batches of mixed sizes and RAM factors: the walk goes on past a refusal, each item its own factor', async () => {
+    // A burst's batch is one shape and one factor (the pick names both, reservationSetwise). The statement does not
+    // rely on that: here each reservation has its own size and factor behind ONE pick, against the same applies.
+    const r = rng(4242);
+    let skippedPast = 0;
+    for (let t = 0; t < 120; t++) {
+      const n = 2 + Math.floor(r() * 12);
+      const cpuTotal = pickOf(r, [4, 8, 16]);
+      const ramTotal = pickOf(r, [4096, 8192, 16384]);
+      const diskTotal = pickOf(r, [20, 60, 200]);
+      const h: HostState = {
+        cpuTotal, ramTotal, diskTotal,
+        cpuAlloc: Math.floor(r() * cpuTotal * 1.2), ramAlloc: Math.floor(r() * ramTotal * 1.2), diskAlloc: Math.floor(r() * diskTotal),
+        gpuTotal: r() < 0.15 ? 1 : 0, pool: POOL, policyV: POLICY_V,
+      };
+      __setConfigValueForTest(K.CPU_ALLOC_RATIO, pickOf(r, [1, 1.5]));
+      __setConfigValueForTest(K.RAM_ALLOC_RATIO, pickOf(r, [1, 1.3]));
+      const facts = r() < 0.5;
+      const items = Array.from({ length: n }, () => burstReservationFor(burstReq(
+        { cpu: pickOf(r, [0, 1, 2, 4, 8]), ramMb: pickOf(r, [256, 1024, 4096]), diskGb: pickOf(r, [0, 1, 10, 40]) },
+        { ...(r() < 0.4 ? { ramOvercommit: pickOf(r, [1.5, 2]) } : {}), ...(facts ? { returnHostFacts: true } : {}) },
+      ) as any, HOST, POOL));
+      const pick = burstReservationFor(burstReq({ cpu: 0, ramMb: 0, diskGb: 0 }) as any, HOST, POOL).pick;
+
+      await setHost(h);
+      const perRow = (await runAfterPick(pick, items.map((x) => x.apply))).map((rows) => norm(rows?.[0] ?? null));
+      const perRowHost = await hostAfter();
+      await setHost(h);
+      const [rows] = await runAfterPick(pick, [reservationSetwiseStatement(items.map((x) => x.setwise!))]);
+      const byOrd = new Map((rows ?? []).map(({ ord, ...rest }: any) => [Number(ord), rest]));
+      const setwise = items.map((_, i) => norm(byOrd.get(i + 1) ?? null));
+      const setwiseHost = await hostAfter();
+
+      expect([t, setwise]).toEqual([t, perRow]);
+      expect([t, setwiseHost]).toEqual([t, perRowHost]);
+      // A reservation admitted after one refused: the walk did not stop at the first that did not fit.
+      const firstRefused = perRow.indexOf(null);
+      if (firstRefused >= 0 && perRow.slice(firstRefused).some((x) => x !== null)) skippedPast++;
+    }
+    expect(skippedPast).toBeGreaterThan(10);
+  }, 120_000);
+
+  dbTest('a host the pick locked whose gates the reservations fail: every apply and the set-wise statement refuse, nothing written', async () => {
+    const h: HostState = { cpuTotal: 64, cpuAlloc: 0, ramTotal: 65536, ramAlloc: 0, diskTotal: 4000, diskAlloc: 0, gpuTotal: 0, pool: POOL, policyV: POLICY_V };
+    const shape = { cpu: 1, ramMb: 512, diskGb: 1 };
+    // The pick qualifies the host; the reservations ask a newer secret policy than it has.
+    const pick = burstReservationFor(burstReq(shape) as any, HOST, POOL).pick;
+    const items = Array.from({ length: 4 }, () => burstReservationFor(burstReq(shape, { minSecretPolicyV: POLICY_V + 1 }) as any, HOST, POOL));
+    await setHost(h);
+    const perRow = await runAfterPick(pick, items.map((x) => x.apply));
+    expect(perRow.map((rows) => rows?.[0] ?? null)).toEqual([null, null, null, null]);
+    expect(await hostAfter()).toEqual({ cpu: 0, ram: 0, disk: 0, recent: [] });
+    await setHost(h);
+    const [rows] = await runAfterPick(pick, [reservationSetwiseStatement(items.map((x) => x.setwise!))]);
+    expect(rows ?? []).toEqual([]);
+    expect(await hostAfter()).toEqual({ cpu: 0, ram: 0, disk: 0, recent: [] });
+  }, 30_000);
+
   dbTest('two batches of one host at once, set-wise or per reservation: the same totals, and never past the room', async () => {
     const shape = { cpu: 2, ramMb: 1024, diskGb: 2 };
     const h: HostState = { cpuTotal: 32, cpuAlloc: 4, ramTotal: 65536, ramAlloc: 0, diskTotal: 4000, diskAlloc: 0, gpuTotal: 0, pool: POOL, policyV: POLICY_V };
@@ -195,12 +259,14 @@ describe('which batches go set-wise', () => {
     expect(gpu.setwise).toBeUndefined();                                          // a GPU create never
   });
 
-  dbTest('end to end: the create gate batcher sends one set-wise apply when the flag is on, and nothing else changes', async () => {
+  dbTest('end to end: reserveHost with reserveSetwise sends its host\'s batches set-wise, and they succeed', async () => {
     const h: HostState = { cpuTotal: 64, cpuAlloc: 0, ramTotal: 262144, ramAlloc: 0, diskTotal: 4000, diskAlloc: 0, gpuTotal: 0, pool: POOL, policyV: POLICY_V };
     await setHost(h);
     const isSetwise = (s: any) => dialect.sqlToQuery(s).sql.includes('WITH RECURSIVE h AS MATERIALIZED');
     const real = pipeline.pipelinedTransaction;
     let setwiseSent = 0;
+    const setwise0 = reservationSetwiseCounters().batches;
+    const failures0 = reservationBatchCounters().failures;
     const spy = spyOn(pipeline, 'pipelinedTransaction').mockImplementation(((d: any, run: any, opts: any) => real(d, async (tx: any) => {
       const send = tx.send;
       tx.send = async (qs: any[], o: any) => { setwiseSent += qs.filter(isSetwise).length; return send(qs, o); };
@@ -217,6 +283,9 @@ describe('which batches go set-wise', () => {
       expect(out.map((x) => (x.status === 'fulfilled' ? x.value?.id : 'error'))).toEqual(Array(12).fill(HOST));
     } finally { held.release(); spy.mockRestore(); }
     expect(setwiseSent).toBeGreaterThan(0);
+    // Sent AND answered set-wise: a statement that failed would rerun each reservation alone and still place all 12.
+    expect(reservationSetwiseCounters().batches).toBeGreaterThan(setwise0);
+    expect(reservationBatchCounters().failures).toBe(failures0);
     expect((await hostAfter()).cpu).toBe(12);
   }, 30_000);
 });
