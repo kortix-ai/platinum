@@ -453,6 +453,38 @@ test("Playwright's setContent message is told by the proxy before its call runs,
   c.close();
 });
 
+test("Playwright 1.66's setContent, its tag a string literal in the code, is told as 1.65's, its tag an argument (#5370)", async () => {
+  const c = await client();
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Runtime.enable', {}, sessionId);
+  // Both as captured from the two releases' frame.setContent over CDP (pw:protocol), html with a
+  // quoted tag-shaped string of its own: only the call's own tag is told.
+  const html = '<h1 title="--playwright--set--content--not-mine--">hello</h1>';
+  const fn = '({ html: html2, tag: tag2 }) => {\n  document.open();\n  console.debug(tag2);\n  document.write(html2);\n  document.close();\n}';
+  const TAG165 = '--playwright--set--content--97744273912614a7e86fed1210c1b245--';
+  const TAG166 = '--playwright--set--content--d0b0df4dc9f0d3e494dff27341718781--';
+  const pw165 = { functionDeclaration: '(utilityScript, ...args) => utilityScript.evaluate(...args)', objectId: '-7701.42.1',
+    arguments: [{ objectId: '-7701.42.1' }, { value: true }, { value: true }, { value: fn }, { value: 1 },
+      { value: { o: [{ k: 'html', v: html }, { k: 'tag', v: TAG165 }], id: 1 } }],
+    returnByValue: true, awaitPromise: true, userGesture: true };
+  // 1.66 writes the serialized arguments into the code: on the wire the tag reads \"<tag>\".
+  const pw166 = { functionDeclaration: `(utilityScript, ...handles) => utilityScript.evaluate(true, true, ${JSON.stringify(fn)}, [${JSON.stringify(['o', 'html', html, 'tag', TAG166])}], handles)`,
+    objectId: '-7701.43.1', arguments: [{ objectId: '-7701.43.1' }], returnByValue: true, awaitPromise: true, userGesture: true };
+  expect(JSON.stringify(pw166)).toContain(`\\"${TAG166}\\"`);
+  for (const [params, tag, ctx] of [[pw165, TAG165, 42], [pw166, TAG166, 43]] as const) {
+    const n = c.got.length;
+    const r = await c.send('Runtime.callFunctionOn', params, sessionId);
+    const after = c.got.slice(n);
+    expect(after.map((m) => m.method ?? 'answer')).toEqual(['Runtime.consoleAPICalled', 'answer']);
+    expect(after[0]).toMatchObject({ method: 'Runtime.consoleAPICalled', sessionId,
+      params: { type: 'debug', args: [{ type: 'string', value: tag }], executionContextId: ctx } });
+    expect(r.id).toBe(after[1].id);
+  }
+  // Each call reaches Chromium as the client sent it.
+  expect(sentToChromium('Runtime.callFunctionOn').map((m) => m.params)).toEqual([pw165, pw166]);
+  c.close();
+});
+
 test("a binding for every context has a stand-in from each new document's start, whose calls are made once the binding replaces it", async () => {
   const c = await client();
   const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
