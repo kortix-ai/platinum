@@ -611,6 +611,24 @@ test('history says who was told that an alert fired, or why nobody was', async (
   });
 });
 
+test('an unhealthy app says what its check saw: one line, and the rest when it is opened', async () => {
+  const vm = (health: string, detail?: string | null) => ({ id: 'sbx_1', state: 'running', health, detail });
+  const says = async (vms: App['vms'], see: (node: any, text: string) => void) => mount({ get: reads(() => ({ ...APP, health: 'unhealthy', vms })) }, page('overview'), async ({ node, settle }) => {
+    await settle();
+    const alert = [...node.querySelectorAll('.ui-alert')].find((x: any) => /The health check is failing/.test(x.textContent));
+    see(alert, alert.textContent);
+  });
+  await says([vm('unhealthy', '/ answered 503'), vm('unhealthy', '/ answered 503'), vm('healthy', 'not said')], (alert, text) => {
+    assert.equal(text, 'The health check is failing/ answered 503View logs'); assert.equal(alert.querySelector('details'), null);
+  });
+  await says([vm('unhealthy', 'the health command exited 1: \x1b[31mno connection\x1b[0m\n\n  at db:5432\n<b>bold</b>'), vm('unhealthy', '/ answered 500')], (alert) => {
+    assert.equal(alert.querySelector('summary').textContent, 'the health command exited 1: no connection');
+    assert.deepEqual([alert.querySelector('details').open, alert.querySelector('pre').textContent, alert.querySelector('b')], [false, '  at db:5432\n<b>bold</b>\n/ answered 500', null]);
+  });
+  // An API that does not say it.
+  for (const vms of [undefined, [vm('unhealthy')]]) await says(vms, (_, text) => assert.match(text, /^The health check is failing\/ on port 80 does not answer 2xx or 3xx\./));
+});
+
 test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
   const late = held(), asked: string[] = []; let org = 'org_a';
   const api = { get: async (p: string) => {

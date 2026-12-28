@@ -5,14 +5,14 @@
 // and any unsaved edits.
 
 import { useState } from 'react';
-import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Terminal } from '@phosphor-icons/react';
+import { ArrowClockwise, CaretRight, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Terminal } from '@phosphor-icons/react';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, whyUnhealthy, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -179,8 +179,9 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
   const all = app.deployments ?? [], last = all[0];
   if (app.state === 'stopped') return <Alert title="This app is stopped">Its URL does not answer until you start it.</Alert>;
   if (app.state === 'degraded' || app.health === 'unhealthy') {
+    const why = whyUnhealthy(app);
     return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
-      <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span></Alert>;
+      {why.length ? <Why lines={why} /> : <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span>}</Alert>;
   }
   if (last?.status === 'failed') {
     const e = errorOf(last), step = stepsOf(last).find((s) => s.status === 'failed');
@@ -200,6 +201,17 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
   }
   if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />}>The next request wakes it.</Alert>;
   return null;
+}
+
+/** The first line of what a check saw, and the rest when it is opened. A short one is all there is. */
+function Why({ lines: [first, ...rest] }: { lines: string[] }) {
+  if (!rest.length && first.length <= 60) return <code className="ap-why">{first}</code>;
+  return (
+    <details className="ap-why">
+      <summary><CaretRight size={12} weight="bold" aria-hidden /><code>{first}</code></summary>
+      {rest.length > 0 && <pre>{rest.join('\n')}</pre>}
+    </details>
+  );
 }
 
 /* ── deployments ──────────────────────────────────────────────────────────── */

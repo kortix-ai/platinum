@@ -31,6 +31,7 @@ MARKERS = (
     "No recent data",
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
+    "ap-why",  # what a failing health check saw
 )
 
 

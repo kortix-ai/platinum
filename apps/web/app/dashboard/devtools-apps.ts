@@ -581,7 +581,7 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
     const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'], via_github_app: a.source.connection_id === 'gc_dev1' } : undefined;
     const live = liveOf(a, now), of = store().find((x) => x.id === a.of?.app);
     return { ...base, ...(a.of ? { preview_of: { app_id: a.of.app, app_slug: of?.slug ?? null, pull_request: a.of.number } } : {}),
-      ...(a.source.kind === 'git' ? { github_access: { pushes: 'yes', commit_statuses: 'yes', pull_requests: a.pulls?.denied ? 'no' : 'yes', approve_url: null } } : {}), deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
+      ...(a.source.kind === 'git' ? { github_access: { pushes: 'yes', commit_statuses: 'yes', pull_requests: a.pulls?.denied ? 'no' : 'yes', approve_url: null } } : {}), deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health, detail: a.health === 'unhealthy' ? `${a.healthPath} answered 503` : null })) : [] };
   }
   if (m[2] === 'metrics') return metrics(a, url.searchParams, now);
   if (m[2] === 'logs') {

@@ -49,7 +49,8 @@ export type App = {
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
   /** The VMs that serve it now. An older API leaves it out. */
-  vms?: Array<{ id: string; state: string }>;
+  /** `detail`: why it is unhealthy. It can be what the app printed. An older API gives none. */
+  vms?: Array<{ id: string; state: string; health?: string; detail?: string | null }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
   github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
   /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
@@ -552,6 +553,9 @@ export function logLines(text: string): string[] {
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+/** Why an app is unhealthy, as lines: what each of its VMs that is says, and the same only once. */
+export const whyUnhealthy = (a: Pick<App, 'vms'>): string[] =>
+  [...new Set((a.vms ?? []).flatMap((v) => (v.health === 'unhealthy' && v.detail ? [v.detail] : [])))].flatMap(logLines).filter((l) => l.trim());
 export type LineTone = 'error' | 'warn' | 'step' | undefined;
 export function lineTone(line: string): LineTone {
   if (line.startsWith('[release] ')) return /^\[release\] (\$ |exited 0$)/.test(line) ? 'step' : 'error';
