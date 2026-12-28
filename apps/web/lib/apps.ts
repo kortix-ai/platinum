@@ -34,6 +34,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];

@@ -17,16 +17,18 @@ import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts'
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
-export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
+export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string;
+  /** How many VMs run it. None from an API that does not say. */
+  vms?: string };
 export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; start: string; release: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
   from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), start: cmdLine(a.start_cmd), release: cmdLine(a.release_cmd),
-  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
+  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? ''), vms: a.replicas === undefined ? undefined : String(a.replicas) },
 });
 
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
- *  The rest does not: the API applies the name, sleeping and who can open it to the running app as it is. */
+ *  The rest does not: the API applies the name, the number of VMs, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
@@ -38,6 +40,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
   const deploys = Object.keys(body).length > 0;
+  num('vms', 'replicas');
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
   if (a.access_mode !== undefined) Object.assign(body, accessPatch(d.access, a.access_mode));
@@ -113,7 +116,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
@@ -197,6 +200,8 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
   );
 }
 
+/** As many as the API runs of one app. */
+const MAX_VMS = 10;
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
@@ -207,18 +212,19 @@ export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange:
         <Field label="Port" error={portProblem(form.port) ?? undefined}><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
         <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
-      <div className="ap-three">
+      <div className={form.vms !== undefined ? 'ap-three ap-four' : 'ap-three'}>
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
           {!form.cpu && <option value="">Default</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
           {!form.ram && <option value="">Default</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
-        <DiskField value={form.disk} onChange={(disk) => onChange({ disk })} />
+        <SizeField id="ap-disk" label="Disk (GiB)" min={2} max={100} value={form.disk} onChange={(disk) => onChange({ disk })} />
+        {form.vms !== undefined && <SizeField id="ap-vms" label="VMs" min={1} max={MAX_VMS} value={form.vms} onChange={(vms) => onChange({ vms })} />}
       </div>
     </>
   );
 }
-const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+const SizeField = ({ id, label, min, max, value, onChange }: { id: string; label: string; min: number; max: number; value: string; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor={id}>{label}</label><NumberField id={id} min={min} max={max} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {

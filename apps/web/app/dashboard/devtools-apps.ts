@@ -269,7 +269,7 @@ function appView(a: MockApp, now: number) {
   const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.asleep && a.sleepAfter ? 'sleeping' : a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
-    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
+    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, replicas: a.vms ?? 1, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
@@ -617,7 +617,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(nextIndex(), now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), vms: body.replicas ?? 1, sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
@@ -664,6 +664,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.name !== undefined) a.name = body.name;
     if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
     if (body.health_allow_auth !== undefined) a.allowAuth = body.health_allow_auth;
+    if (body.replicas !== undefined) a.vms = body.replicas;
     if (body.sleep_after_minutes !== undefined) { a.sleepAfter = body.sleep_after_minutes || null; if (!a.sleepAfter) a.asleep = false; }   // applied live, no release
     if (body.source) a.source = toSource(body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];

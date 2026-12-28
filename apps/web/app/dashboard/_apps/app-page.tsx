@@ -164,7 +164,7 @@ function Facts({ app }: { app: App }) {
     ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
     ...(vm ? [
       ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
-      ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+      ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`, (app.replicas ?? 1) > 1 && `${app.replicas} VMs`].filter(Boolean).join(', ') || 'Default'],
     ] as Array<[string, React.ReactNode]> : []),
     ['Region', app.region || 'Any'],
     ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),

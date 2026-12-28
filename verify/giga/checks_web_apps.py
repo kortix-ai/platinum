@@ -16,6 +16,7 @@ MARKERS = (
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
     "Folder in the volume",
+    "ap-three ap-four",  # the number of VMs, beside the size
     "Release command",
     "Start command",
     "Search everything kept",

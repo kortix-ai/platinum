@@ -23,7 +23,7 @@ export function NewApp() {
   const { api } = useApps();
   const [source, setSource] = useState<SourceForm>(() => formOf());
   const [slug, setSlug] = useState<string | null>(null);   // null: follows the source
-  const [run, setRun] = useState<RuntimeForm>({ port: PORT.git, health: '/', cpu: '2', ram: '2048', disk: '4' });
+  const [run, setRun] = useState<RuntimeForm>({ port: PORT.git, health: '/', cpu: '2', ram: '2048', disk: '4', vms: '1' });
   const [ownPort, setOwnPort] = useState(false);
   const [env, setEnv] = useState<EnvRow[]>([]);
   const [build, setBuild] = useState<EnvRow[]>([]);
@@ -58,7 +58,7 @@ export function NewApp() {
     try {
       const r = await api.post('/v1/apps', {
         slug: name, source: sourceOf(source), port: Number(run.port), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
-        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(region ? { region } : {}), ...(sleep !== null ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
+        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(Number(run.vms) > 1 ? { replicas: Number(run.vms) } : {}), ...(region ? { region } : {}), ...(sleep !== null ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
     } catch (x: any) {
