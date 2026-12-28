@@ -1,8 +1,8 @@
 """A burst of one org's creates, each deleted as soon as it runs, all go through with flags.delete_pool_share on for that org (apps/api/src/deletePoolShare.ts).
 
-With the setting an org's DELETE /v1/sandboxes/:id transactions hold at most half of a control-plane process's request
-pool at once; the next of its deletes waits in the process, in order, so the host reports of its creates still coming
-up are not queued behind them. That at most the share hold a transaction, that the rest wait and then all finish once,
+With the setting the DELETE /v1/sandboxes/:id transactions of an org, and its hosts' reports of those deletes, hold at
+most a quarter of a control-plane process's request pool each; the next of each waits in the process, in order, so the
+host reports of its creates still coming up are not queued behind them. That at most the share hold a transaction, that the rest wait and then all finish once,
 and that another org's deletes are never held, is proven against a real database by
 apps/api/src/api/sandboxes.delete-pool-share.int.test.ts; this check is the live test: the board's pattern (create,
 use, delete at once) runs whole with the setting on.
@@ -13,7 +13,7 @@ from the org's entry before the PATCH; waits 45 s for every control-plane proces
 creates at once in the smallest shape; as each answers, runs one exec in it and deletes it. It fails when a create
 does not come up running, an exec does not answer, a delete does not answer 200, or a deleted sandbox can still be
 read as live. It records the deletes' latency and the share's counters from /metrics of the process that answers
-(platinum_delete_pool_share_*), never judged: a small lane may never fill half its pool. Then the override goes back,
+(platinum_delete_pool_share_*), never judged: a small lane may never fill its share. Then the override goes back,
 pass or fail. On production, without the operator key, or on an API without the setting, it runs AS-IS (the same
 burst, settings untouched). It never skips.
 """
