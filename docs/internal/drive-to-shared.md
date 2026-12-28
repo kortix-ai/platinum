@@ -62,7 +62,9 @@ lists the shared commits made since the flip and then the drive's block commits,
    come off are put back as block mounts and the volume answers `busy`.
 5. **Settle and final pass** from the head after the final commits (no merge or intent left), from
    the commit diff.
-6. **Flip**, one transaction: the head is still the one copied, no row holds a device;
+6. **Flip**, one transaction: the head is still the one copied, no row holds a device and no
+   sandbox with a mount of it is coming up (its row is held first, so a start goes before the flip
+   and is seen here, or waits for it and mounts the new type);
    `fs_type = 'sharedfs'`; every live row (parked by a stopped sandbox, held optional) gets the
    node-share columns, so its next boot mounts the shared volume; each detached sandbox gets a
    new shared attachment row at the same path, sub path, read-only and `required` flags, with its

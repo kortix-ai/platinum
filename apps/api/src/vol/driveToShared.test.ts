@@ -55,7 +55,7 @@ describe('planTree', () => {
 });
 
 describe('deviceless', () => {
-  const row = (state: string, sandbox_state: string | null, retry_at: string | null = null) => ({ state, sandbox_state, retry_at }) as any;
+  const row = (state: string, sandbox_state: string | null, retry_at: string | null = null, share_effective: string | null = null) => ({ state, sandbox_state, retry_at, share_effective }) as any;
   test('parked, failed and a held optional row hold no device', () => {
     expect(deviceless(row('parked', 'stopped'))).toBe(true);
     expect(deviceless(row('failed', 'archived'))).toBe(true);
@@ -69,6 +69,17 @@ describe('deviceless', () => {
   });
   test('a mounted row holds its device', () => {
     expect(deviceless(row('mounted', 'running'))).toBe(false);
+  });
+  test('a sandbox that is coming up may have been given its mount already, but not one that waits', () => {
+    for (const s of ['provisioning', 'starting', 'unarchiving', 'restoring', 'resuming']) {
+      for (const state of ['parked', 'failed', 'lost']) expect(deviceless(row(state, s))).toBe(false);
+      for (const state of ['parked', 'failed', 'pending']) expect(deviceless(row(state, s, '2026-11-22T00:00:00Z'))).toBe(true);
+    }
+    for (const s of ['stopping', 'stopped', 'migrating', 'archiving', 'archived', 'failed-start', 'deleted', null]) expect(deviceless(row('parked', s))).toBe(true);
+  });
+  test('parked in a running sandbox: a share is in the guest and not reported yet, a disk is not there', () => {
+    expect(deviceless(row('parked', 'running', null, 'node'))).toBe(false);
+    expect(deviceless(row('parked', 'running'))).toBe(true);
   });
 });
 
