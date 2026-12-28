@@ -862,8 +862,8 @@ async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> =
   return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
 }
 
-/** Make an app and queue its first release, or say why not. `beside` goes into the answer with it. */
-async function create(c: any, body: z.infer<typeof CreateBody>, beside: Record<string, unknown> = {}): Promise<Response> {
+/** Make an app and queue its first release, or say why not. The handler audits what was made, then answers with created(). */
+async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Response | { id: string; d: DeploymentRow | null }> {
   const auth = c.get('auth') as AuthCtx;
   const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
   if (bad) return c.json(bad, 400);
@@ -937,8 +937,11 @@ async function create(c: any, body: z.infer<typeof CreateBody>, beside: Record<s
     if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
     throw e;
   }
-  await audit(auth, 'app.create', id, c);
-  // ?wait_for_state=live holds the answer until it ended.
+  return { id, d };
+}
+
+/** Answer for an app just made; `beside` goes into it. ?wait_for_state=live holds the answer until its release ended. */
+async function created(c: any, { id, d }: { id: string; d: DeploymentRow | null }, beside: Record<string, unknown> = {}): Promise<Response> {
   if (!d) return c.json({ ...await currentView(id), ...beside }, 201);
   if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d), ...beside }, 201);
   const end = await waitForEnd(d.id);
@@ -947,7 +950,13 @@ async function create(c: any, body: z.infer<typeof CreateBody>, beside: Record<s
 
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
-  .post('/', (c) => refusals(c, async () => gate(c) ?? create(c, CreateBody.parse(await c.req.json()))))
+  .post('/', (c) => refusals(c, async () => {
+    const g = gate(c); if (g) return g;
+    const made = await create(c, CreateBody.parse(await c.req.json()));
+    if (made instanceof Response) return made;
+    await audit(c.get('auth'), 'app.create', made.id, c);
+    return created(c, made);
+  }))
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
@@ -971,7 +980,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (wrong) return c.json(wrong, 400);
     const { settings, generated } = fillIn(t, env, appUrl(own.slug).replace(/\/$/, ''), access_secret);
     c.header('cache-control', 'no-store');
-    return create(c, CreateBody.parse({ ...settings, ...own, name: own.name ?? t.name }), { generated });
+    const made = await create(c, CreateBody.parse({ ...settings, ...own, name: own.name ?? t.name }));
+    if (made instanceof Response) return made;
+    await audit(c.get('auth'), 'app.create', made.id, c);
+    return created(c, made, { generated });
   }))
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
