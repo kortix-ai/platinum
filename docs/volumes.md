@@ -381,7 +381,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Disk mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
 | Live read/write mounts of one Drive | 10,000 by default |
-| File names on a Disk | UTF-8. The volume keeps other names as written, but a sandbox that already has the Disk mounted gets the file with `�` in place of each byte that is not UTF-8 |
+| File names on a Disk | UTF-8. The volume keeps other names as written, but a sandbox that already has the Disk mounted gets the file with the replacement character U+FFFD in place of each byte that is not UTF-8 |
 
 A full volume behaves like a full disk inside the sandbox. The other limits are on [Volume files](volumes-files.md#limits), [S3 API](volumes-s3.md#limits), [Bring your own bucket](volumes-buckets.md#limits) and [Branches](volumes-branches.md#limits).
 
