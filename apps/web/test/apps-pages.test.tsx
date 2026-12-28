@@ -473,6 +473,28 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
   }
 });
 
+test('a deploy hook is made, shown once with its address, replaced and removed; an API without them shows none', async () => {
+  const sent: string[] = [];
+  let hook: { created_at: string } | null | undefined = null, n = 0;
+  const api = {
+    get: reads(() => ({ ...APP, deploy_hook: hook })),
+    post: async (p: string) => { sent.push(`POST ${p}`); hook = { created_at: '2026-12-28T00:00:00.000Z' }; return { path: `${p}/run?key=k${++n}`, ...hook }; },
+    del: async (p: string) => { sent.push(`DELETE ${p}`); hook = null; return { deploy_hook: null }; },
+  };
+  const shown = (node: any) => [...node.querySelectorAll('code')].map((x: any) => x.textContent).filter((x) => x.includes('deploy-hook'));
+  await mount(api, page('settings'), async ({ node, press }) => {
+    await press(/^Create deploy hook$/); assert.deepEqual(shown(node), ['https://platinum.dev/v1/apps/app_1/deploy-hook/run?key=k1']);
+    await press(/^Replace$/); assert.deepEqual(shown(node), ['https://platinum.dev/v1/apps/app_1/deploy-hook/run?key=k2']);
+  });
+  await mount(api, page('settings'), async ({ node, press, button }) => {
+    assert.deepEqual(shown(node), []); button(/^Replace$/);
+    await press(/^Remove$/); button(/^Create deploy hook$/);
+  });
+  assert.deepEqual(sent, ['POST /v1/apps/app_1/deploy-hook', 'POST /v1/apps/app_1/deploy-hook', 'DELETE /v1/apps/app_1/deploy-hook']);
+  hook = undefined;
+  await mount(api, page('settings'), async ({ text }) => { assert.doesNotMatch(text(), /deploy hook/i); });
+});
+
 // As the API sends them: `value` is null unless it fires.
 const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, unit: null, for_minutes: 2, email: true, webhook: true, state: 'ok', since: null, value: null };
 const CPU = { kind: 'cpu', on: false, is_default: true, threshold: 90, unit: '%', for_minutes: 10, email: true, webhook: true, state: 'off', since: null, value: null };

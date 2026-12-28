@@ -39,6 +39,8 @@ export type App = {
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
   /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
   git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
+  /** Whether it has a secret address that deploys it; the address is only in the answer to making it. An API without them leaves it out. */
+  deploy_hook?: { created_at: string } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;
@@ -186,7 +188,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback', hook: 'Deploy hook',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */

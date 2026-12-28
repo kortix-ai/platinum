@@ -34,7 +34,7 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
+  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; hookMade?: number;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -270,7 +270,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -636,6 +636,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   const hand = p.match(/^\/v1\/apps\/([^/]+)\/previews\/(\d+)\/deploy$/);
   if (hand) { const a = store().find((x) => x.id === hand[1]); return a ? deployByHand(a, Number(hand[2]), now) : refuse(404, 'not_found', 'app not found'); }
+  const hooked = p.match(/^\/v1\/apps\/([^/]+)\/deploy-hook$/), of = hooked && store().find((x) => x.id === hooked[1]);
+  if (of && method === 'POST') { of.hookMade = now; return new MockReply(201, { path: `/v1/apps/${of.id}/deploy-hook/run?key=mock-key-shown-once`, created_at: iso(now) }); }
+  if (of && method === 'DELETE') { of.hookMade = undefined; return { deploy_hook: null }; }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
   if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
   const a = store().find((x) => x.id === m[1]);

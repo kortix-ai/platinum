@@ -4,7 +4,7 @@
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
+import { ArrowsClockwise, CopySimple, Eye, EyeSlash, GlobeSimple, Key, LinkSimple, Password, Rocket, Trash } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
@@ -13,7 +13,7 @@ import { NumberField } from '@/components/ui/number-input';
 import {
   accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
-import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
+import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
@@ -100,6 +100,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
+      {app.deploy_hook !== undefined && <DeployHook app={app} change={send} />}
       {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
@@ -237,6 +238,30 @@ export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onC
 function KindMark({ kind }: { kind: SourceForm['kind'] }) {
   const mask = `url(https://cdn.simpleicons.org/${kind === 'git' ? 'github' : 'docker'}) center / contain no-repeat`;
   return <span aria-hidden className="inline-block size-[18px] shrink-0 bg-current" style={{ mask, WebkitMask: mask }} />;
+}
+
+/** A secret address that deploys the app when something POSTs to it. The API answers it once, so it is shown until the page is left. */
+function DeployHook({ app, change }: { app: App; change: Change<App> }) {
+  const { api, ui } = useApps();
+  const [url, setUrl] = useState(''), [busy, setBusy] = useState(false);
+  const hook = app.deploy_hook, at = `/v1/apps/${app.id}/deploy-hook`;
+  const make = async () => {
+    const r = await change(() => api.post(at, {}, { quiet: true }), (a, r: any) => a && { ...a, deploy_hook: { created_at: r.created_at } }) as any;
+    setUrl(window.location.origin + r.path);
+  };
+  const create = async () => { setBusy(true); try { await make(); } catch (e) { ui.toast.error(errText(e)); } setBusy(false); };
+  const replace = () => ui.confirm({ title: 'Replace the deploy hook?', body: 'You get a new address. The one you have now stops working at once.', confirmLabel: 'Replace', action: make });
+  const remove = () => ui.confirm({ title: 'Remove the deploy hook?', body: 'Its address stops working at once.', confirmLabel: 'Remove', danger: true,
+    action: async () => { await change(() => api.del(at, { quiet: true }), (a) => a && { ...a, deploy_hook: null }); setUrl(''); } });
+  return (
+    <section><h2 className="ap-h">Deploy hook</h2>
+      {!hook ? <div><Button loading={busy} onClick={create}><LinkSimple aria-hidden />Create deploy hook</Button></div> : <div className="ap-hooks">
+        {url && <><p className="ap-sub" role="status">Copy it now, it is not shown again. A POST to it deploys the app.</p>
+          <div className="ap-hook"><span>Address</span><code>{url}</code><Copy value={url} what="Address" /></div></>}
+        <div className="flex flex-wrap items-center gap-2"><span className="ap-sub">Created <Ago at={hook.created_at} /></span>
+          <Button variant="ghost" size="sm" onClick={replace}><ArrowsClockwise aria-hidden />Replace</Button><Button variant="ghost" size="sm" onClick={remove}><Trash aria-hidden />Remove</Button></div></div>}
+    </section>
+  );
 }
 
 /** What to paste into the repository's webhook settings. A reader without write access gets no secret. */
