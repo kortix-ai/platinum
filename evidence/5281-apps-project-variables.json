@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-project-variables",
+  "pr": 5281,
+  "commit": "3818574558a7eb6ea708ce2e91f3f012e7ddd1e6",
+  "claim": "A project shares plain and secret variables with its apps, up to 64 KiB. An edit deploys nothing, and the project says which of its apps wait for it.",
+  "metrics": [
+    {
+      "name": "steps of the live check of shared variables that pass",
+      "unit": "steps",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "apps_project_env_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env: share a secret and a plain one, merge, replace, an app keeps its own apart, too much is refused, the secret is in no answer. Before: the same check against a control plane of #5260"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.project_env",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane of #5260: the first edit is a 400, not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/projectEnv.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5260: 0 pass, 6 fail, as no variable can be shared"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3818574558a7eb6ea708ce2e91f3f012e7ddd1e6",
+      "result": "pass",
+      "detail": "apps.project_env passed once, 6 of 6 steps, in 0.1 s, with Apps switched on by the check before it.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a shared variable in a real VM",
+      "why": "the build machine has no VM host. The stand-in host is given the release's variables as a real one is, and that code is not changed"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. What was shared stays stored and in releases; clear it first if it should not be."
+}
