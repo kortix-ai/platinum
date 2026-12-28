@@ -5369,7 +5369,7 @@ export interface components {
                     value?: string;
                 };
             };
-            /** @description The variables of the app itself that its previews are not given, by name. */
+            /** @description The variables that the app has, its own and those its project shares, and that its previews are not given, by name. */
             missing: {
                 runtime_env: string[];
                 build_env: string[];

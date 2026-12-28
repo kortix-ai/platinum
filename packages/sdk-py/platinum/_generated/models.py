@@ -2467,7 +2467,7 @@ class BuildEnv(BaseModel):
 
 class Missing(BaseModel):
     """
-    The variables of the app itself that its previews are not given, by name.
+    The variables that the app has, its own and those its project shares, and that its previews are not given, by name.
     """
     runtime_env: list[str]
     build_env: list[str]
@@ -2764,7 +2764,7 @@ class AppPreviews(BaseModel):
     paused_by: PausedBy | None = Field(..., description='Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.')
     runtime_env: dict[str, RuntimeEnv] = Field(..., description="What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.")
     build_env: dict[str, BuildEnv] = Field(..., description='The same, for its build.')
-    missing: Missing = Field(..., description='The variables of the app itself that its previews are not given, by name.')
+    missing: Missing = Field(..., description='The variables that the app has, its own and those its project shares, and that its previews are not given, by name.')
     estimate: Estimate = Field(..., description="What one preview costs, at today's prices and the size that the app has.")
     limits: Limits
     total: int = Field(..., description='How many pull requests there are to list.')
