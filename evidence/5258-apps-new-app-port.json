@@ -20,7 +20,9 @@
       "id": "verify/giga/checks_web_apps.py::web.apps_pages",
       "kind": "giga",
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
-      "result": "pass"
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks 'From the Dockerfile'"
     },
     {
       "id": "apps/web/test/apps-pages.test.tsx",
