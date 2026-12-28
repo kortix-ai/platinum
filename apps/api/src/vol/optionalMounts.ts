@@ -220,7 +220,7 @@ async function retryHeld(mountId: string): Promise<boolean> {
       const [cur] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1).for('update') as MountRow[];
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
-      await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol);
+      await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol, { pinned: !!prepared.pinnedCommitId });
       // The image it was prepared with is still its version's, read as an
       // attach reads it (mounts.ts mountedImages): the held row names no
       // version, so a redaction does not see it as a blocker until this
