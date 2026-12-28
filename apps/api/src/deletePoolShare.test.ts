@@ -1,7 +1,11 @@
 // deletePoolShare.ts: at most half of the request pool, in order, a release once, the slot handed straight on.
 import { afterEach, expect, test } from 'bun:test';
 import { publishRequestPoolMax, requestPoolMax } from './db/poolSize';
-import { __resetDeletePoolShare, acquireDeleteSlot, deletePoolShareCap, deletePoolShareNow, deletePoolShareStats } from './deletePoolShare';
+import { __resetDeletePoolShare, acquireDeleteSlot as acquireAnywhere, deletePoolShareCap, deletePoolShareNow, deletePoolShareStats, DELETE_SLOT_WAIT_MS } from './deletePoolShare';
+import { requestScope } from './db/backgroundStatements';
+
+/** As a request's delete does: inside requestScope. */
+const acquireDeleteSlot = () => requestScope.run(true, () => acquireAnywhere());
 import { __setConfigValueForTest, configValidationError, deletePoolShareEnabled, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
 
 const pool0 = requestPoolMax();
@@ -47,3 +51,29 @@ test('the setting: off by default; the flag reaches only orgs that batch their c
   expect(ORG_OVERRIDE_PATCH_FIELDS.has('deletePoolShare')).toBe(true);
   expect(configValidationError(REGISTRY[K.ORG_OVERRIDES], { org_a: { deletePoolShare: 'yes' } })).toContain('deletePoolShare must be a boolean');
 });
+
+test('a delete outside a request (the TTL sweep, pool retirement) takes no slot and never waits', async () => {
+  publishRequestPoolMax(2);                  // a share of 1
+  const a = await acquireDeleteSlot();
+  const outside = await acquireAnywhere();   // not in requestScope
+  expect(deletePoolShareNow()).toEqual({ held: 1, waiting: 0, cap: 1 });
+  outside(); a();
+  expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 1 });
+});
+
+test('a delete waiting past the pool\'s connect deadline fails as a stalled pool does (53300); the line moves on', async () => {
+  publishRequestPoolMax(2);
+  const a = await acquireDeleteSlot();
+  const t0 = Date.now();
+  const late = acquireDeleteSlot();
+  const next = acquireDeleteSlot();
+  const err = await late.then(() => null, (e) => e);
+  expect(err?.code).toBe('53300');
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(DELETE_SLOT_WAIT_MS - 50);
+  expect(await next.then(() => 'got', (e) => e?.code)).toBe('53300');
+  expect(deletePoolShareStats.timedOut).toBe(2);     // both waited past the deadline
+  a();
+  expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 1 });
+  const again = await acquireDeleteSlot();       // the gate is whole again
+  again();
+}, 10_000);

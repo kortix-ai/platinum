@@ -114,10 +114,11 @@ if (TRACE) {
   Query.prototype.handle = function (this: any) {
     if (!this.executed && !this[REC]) {
       const s = Array.isArray(this.strings) ? this.strings.join('$') : String(this.strings ?? '');
+      // A report's and a delete's statements are theirs whatever they write (a delete inserts its host command too).
       const by = caller.getStore();
-      const kind = s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
-        : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn'
-        : by === 'complete' ? 'complete' : by === 'delete' ? 'delete' : 'other';
+      const kind = by === 'complete' ? 'complete' : by === 'delete' ? 'delete'
+        : s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
+        : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn' : 'other';
       const r: TraceQ = { text: s.replace(/\s+/g, ' ').trim().slice(0, 120), kind, handle: performance.now(), written: NaN, done: NaN, conn: -1, pid: 0 };
       this[REC] = r;
       traced.push(r);
@@ -205,6 +206,9 @@ const batchCounts = (): string => {
 
 // server.ts's /v1 chain as far as a create from a '*' key needs it (see cp-roundtrips.ts).
 const api = new Hono();
+// Every request inside requestScope, as server.ts serves them (db/backgroundStatements.ts scopeServe).
+const { requestScope } = await import('../src/db/backgroundStatements');
+api.use('*', (_c: any, next: any) => requestScope.run(true, () => next()));
 api.use('*', async (c: any, next: any) => { c.set('reqStart', performance.now()); await next(); });
 api.use('/v1/*', async (c: any, next: any) => {
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
@@ -249,6 +253,7 @@ if (PEER) {
   log(`peer control plane at ${peerUrl}`);
 }
 const hostApp = new Hono<any>();
+hostApp.use('*', (_c: any, next: any) => requestScope.run(true, () => next()));
 hostApp.use('*', async (c: any, next: any) => {
   const hostId = c.req.path.split('/')[3];
   c.set('auth', { orgId: 'org_admin', apiKeyId: `key_cpb_host`, role: 'host', hostId, scopes: ['host:*'] });

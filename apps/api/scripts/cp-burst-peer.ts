@@ -20,6 +20,9 @@ installSandboxEventsDbWake(() => cfgBool(K.SANDBOX_EVENTS_DB_WAKE));
 installBootHintDbWake((orgId) => cfgBool(K.SANDBOX_EVENTS_DB_WAKE) && completeCrossProcessEnabled(orgId));
 startDbWake();
 const app = new Hono<any>();
+// Every request inside requestScope, as server.ts serves them (db/backgroundStatements.ts scopeServe).
+const { requestScope } = await import('../src/db/backgroundStatements');
+app.use('*', (_c: any, next: any) => requestScope.run(true, () => next()));
 app.post('/reload', async (c) => { await loadConfig(); return c.json({ ok: true }); });
 app.get('/db-wake', (c) => c.json(dbWakeSnapshot()));
 app.use('/internal/hosts/*', async (c: any, next: any) => {

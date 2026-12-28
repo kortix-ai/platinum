@@ -167,7 +167,8 @@ function pipelinedTransactionOnce<T>(db: any, run: (tx: PipelinedTx) => Promise<
   let answer!: (v: T) => void;
   let answered = false;
   const atCommit = new Promise<T>((r) => { answer = r; });
-  const whole = pipelinedTransactionWhole(db, run, (v) => { answered = true; answer(v); });
+  let whole: Promise<T>;
+  try { whole = pipelinedTransactionWhole(db, run, (v) => { answered = true; answer(v); }); } catch (e) { onEnd?.(); throw e; }
   if (onEnd) whole.then(onEnd, onEnd);
   // Once answered at COMMIT, the drain's own outcome changes nothing for the caller (the
   // transaction ended with an acknowledged COMMIT, which the patched `begin` never rejects).
