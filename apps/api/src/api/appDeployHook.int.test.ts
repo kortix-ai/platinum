@@ -1,6 +1,6 @@
 // The deploy hook of an app over the real routes, the queue and a real Postgres (apps/testRig.ts says what stands in for
 // a host). No key of ours is sent with a deploy by hook. Run: bun test src/api/appDeployHook.int.test.ts
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
@@ -23,7 +23,7 @@ beforeAll(async () => {
   open.post('/v1/apps/:id/deploy-hook/run', hooks.runHook);
 });
 beforeEach(() => { head = A; });
-afterAll(async () => { branch?.mockRestore(); if (DB_READY) await rig.down(); await pg.end(); });
+afterAll(async () => { branch?.mockRestore(); if (DB_READY) { await pg`DELETE FROM api_keys WHERE org_id = ${rig.org}`; await rig.down(); } await pg.end(); });
 
 const app = async (extra: object = {}) => {
   const r = (await rig.call('POST', '/', { slug: rig.slug(), port: 3000, source: SOURCE, ...extra })).body;
@@ -79,8 +79,8 @@ dbTest('a wrong key, another app\'s, a GET, one that was replaced or removed, an
 
 dbTest('the key goes in a header as well, which then counts alone; a key of our own there opens nothing', async () => {
   const id = await app(), hook = await make(id), [bare, key] = hook.split('?key=') as [string, string];
-  const { authenticateRequest } = await import('../auth'), ours = `pt_live_${ulid()}`;
-  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${`key_${ulid()}`}, ${rig.org}, ${ours.slice(0, 16)}, ${createHash('sha256').update(ours).digest('hex')}, ${pg.json(['*'])}, 'deploy-hook-test')`;
+  const { authenticateRequest } = await import('../auth'), prefix = `pt_live_hook${process.pid}`, ours = `${prefix}_${randomUUID().replaceAll('-', '')}`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${`key_${ulid()}`}, ${rig.org}, ${prefix}, ${createHash('sha256').update(ours).digest('hex')}, ${pg.json(['*'])}, 'deploy-hook-test')`;
   expect((await authenticateRequest(`Bearer ${ours}`, undefined))?.orgId).toBe(rig.org);   // it is one, of the app's own organization
   const sent = async (path: string, authorization: string) => { const r = await run(path, { headers: { authorization } }); return [r.status, r.body.code ?? 'queued']; };
   for (const [path, header] of [[bare, `Bearer ${ours}`], [hook, `Bearer ${ours}`], [bare, `Bearer ${key.slice(1)}`], [hook, 'Bearer x'], [hook, `Basic ${key}`], [hook, ''], [bare, key]] as const)
