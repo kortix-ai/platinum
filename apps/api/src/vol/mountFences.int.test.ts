@@ -53,20 +53,21 @@ afterAll(async () => {
 });
 
 /** A volume at one head commit, a running sandbox on host A, and its mount at `state`, generation 3. */
-async function mountOn(state: string, o: { commandId?: string | null; prevGeneration?: number | null } = {}) {
+async function mountOn(state: string, o: { commandId?: string | null; prevGeneration?: number | null; required?: boolean; shared?: boolean } = {}) {
   const volId = newVolumeId();
   const head = newCommitId();
   vols.push(volId);
-  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 1, 'git')`;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode, fs_type)
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 1, ${o.shared ? 'drive' : 'git'}, ${o.shared ? 'sharedfs' : 'block'})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volId}`;
   const sandboxId = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'running' });
   sbxs.push(sandboxId);
   const id = newMountId();
-  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, prev_generation, base_commit_id, mounted_commit_id, state, command_id)
-           VALUES (${id}, ${volId}, ${orgId}, ${sandboxId}, ${hostA}, '/data', 3, ${o.prevGeneration ?? null}, ${head}, ${head}, ${state}, ${o.commandId ?? null})`;
+  const at = o.shared ? null : head;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, prev_generation, base_commit_id, mounted_commit_id, state, command_id, required, share_effective)
+           VALUES (${id}, ${volId}, ${orgId}, ${sandboxId}, ${hostA}, '/data', 3, ${o.prevGeneration ?? null}, ${at}, ${at}, ${state}, ${o.commandId ?? null}, ${o.required ?? true}, ${o.shared ? 'node' : null})`;
   return { id, volId, head, sandboxId };
 }
 
@@ -146,6 +147,105 @@ dbTest('a boot re-points a mount it read, once it holds the row', async () => {
   const boot = await volMountsForCommand(db, m.sandboxId, hostB, 'sandbox.start', true);
   expect((boot.volMounts ?? []).map((v: any) => v.mountId)).toContain(m.id);
   expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 4, host_id: hostB });
+});
+
+// A host's answer that an attach failed can be late: by then the sandbox was
+// stopped and started again, and the row is a newer device's. Held on that
+// row (retry_at set), or ended with it, a device that writes is one nothing
+// counts.
+const FAILED = { state: 'failed' as const, code: 'device_open_failed', error: 'vold: open: no such device', generation: 3 };
+const held = async (id: string) => (await pg`SELECT retry_at, error_code, attempts, share_effective FROM volume_mounts WHERE id = ${id}`)[0]!;
+
+dbTest('a boot that failed to attach an optional mount, reported while the next start re-points it, never holds the newer device', async () => {
+  const { reportMount, volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  for (const host of [hostA, hostB]) {
+    // The boot of generation 3 went on without the mount, then the sandbox stopped.
+    const m = await mountOn('parked', { required: false });
+    // The start's own transaction has re-pointed the row; the report still reads generation 3, and its write waits for the start.
+    let late!: Promise<boolean>;
+    const boot = await db.transaction(async (tx: any) => {
+      const b = await volMountsForCommand(tx, m.sandboxId, host, 'sandbox.start', true);
+      late = reportMount(hostA, m.id, FAILED);
+      late.catch(() => {});
+      await lockWaiter();
+      return b;
+    });
+    await late;
+    expect((boot.volMounts ?? []).map((v: any) => [v.mountId, v.generation])).toEqual([[m.id, 4]]);
+    expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 4, host_id: host, error: null, unmounted_at: null });
+    expect(await held(m.id)).toMatchObject({ retry_at: null, error_code: null, attempts: 0 });
+  }
+  // The same report of the row as its boot left it holds it, as before.
+  const m = await mountOn('pending', { required: false });
+  expect(await reportMount(hostA, m.id, FAILED)).toBe(true);
+  expect(await row(m.id)).toMatchObject({ state: 'pending', generation: 3, unmounted_at: null });
+  expect((await held(m.id)).retry_at).not.toBeNull();
+});
+
+dbTest('an attach that failed, written after the sandbox was stopped and started again, leaves the newer device alone; written in time it holds an optional mount and ends a required one', async () => {
+  const { onSandboxState, reportMount, volMountsForCommand } = await import('./mounts');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const { db } = await import('../db/client');
+  const failed = { status: 'failed' as const, errorMessage: 'vold: open: no such device', result: { code: 'device_open_failed' } };
+  for (const required of [false, true]) {
+    const attach = async () => {
+      const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.mount', status: 'failed' });
+      const m = await mountOn('pending', { required, commandId: cmd });
+      return { ...m, cmd: { id: cmd, op: 'volume.mount', hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, mount: { mountId: m.id, generation: 3 } } } };
+    };
+    for (const host of [hostA, hostB]) {
+      const m = await attach();
+      await onSandboxState(m.sandboxId, 'stopped');
+      await db.transaction((tx: any) => volMountsForCommand(tx, m.sandboxId, host, 'sandbox.start', true));
+      expect(await reportMount(host, m.id, { state: 'mounted', generation: 4 })).toBe(true);
+      await onVolCommandComplete(m.cmd, failed, null);
+      expect(await row(m.id), `required ${required}`).toMatchObject({ state: 'mounted', generation: 4, host_id: host, error: null, unmounted_at: null });
+      expect(await held(m.id), `required ${required}`).toMatchObject({ retry_at: null, error_code: null, attempts: 0 });
+    }
+    const m = await attach();
+    await onVolCommandComplete(m.cmd, failed, null);
+    const r = await row(m.id);
+    expect([r.state, r.unmounted_at === null, (await held(m.id)).retry_at !== null]).toEqual(required ? ['failed', false, false] : ['pending', true, true]);
+  }
+});
+
+dbTest('a shared volume\'s attach that failed, written after the sandbox was stopped and started again, leaves the share its guest has', async () => {
+  const { onSandboxState, reportMount, volMountsForCommand } = await import('./mounts');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const { SHARE_ATTACH_OP } = await import('./sharedfs');
+  const { db } = await import('../db/client');
+  await pg`UPDATE hosts SET metadata = coalesce(metadata, '{}'::jsonb) || '{"sharedfsV": 1}'::jsonb WHERE id IN (${hostA}, ${hostB})`;
+  const failed = { status: 'failed' as const, errorMessage: 'guest vol_share_mount: mount_failed', result: { code: 'mount_failed' } };
+  for (const required of [false, true]) {
+    const attach = async () => {
+      const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: SHARE_ATTACH_OP, status: 'failed' });
+      const m = await mountOn('pending', { required, commandId: cmd, shared: true });
+      return { ...m, cmd: { id: cmd, op: SHARE_ATTACH_OP, hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, attachmentId: m.id } } };
+    };
+    for (const [host, reported] of [[hostA, true], [hostA, false], [hostB, true]] as const) {
+      const m = await attach();
+      await onSandboxState(m.sandboxId, 'stopped');
+      const boot = await db.transaction((tx: any) => volMountsForCommand(tx, m.sandboxId, host, 'sandbox.start', true));
+      expect(boot.volMounts ?? []).toHaveLength(1);
+      if (reported) expect(await reportMount(host, m.id, { state: 'mounted' })).toBe(true);
+      await onVolCommandComplete(m.cmd, failed, null);
+      // A start leaves such a row parked until its host reports the share.
+      expect(await row(m.id), `required ${required}`).toMatchObject({ state: reported ? 'mounted' : 'parked', host_id: host, unmounted_at: null });
+      expect(await held(m.id), `required ${required}`).toMatchObject({ retry_at: null, share_effective: 'node' });
+    }
+    // Held after the next boot failed it too, and attached again by the retry loop: the row is that attach's.
+    const again = await attach();
+    const second = await makeHostCommand(pg, { hostId: hostA }, { op: SHARE_ATTACH_OP, status: 'in_progress' });
+    await pg`UPDATE volume_mounts SET command_id = ${second}, generation = 4, attempts = 2 WHERE id = ${again.id}`;
+    await onVolCommandComplete(again.cmd, failed, null);
+    expect(await row(again.id), `required ${required}`).toMatchObject({ state: 'pending', command_id: second, unmounted_at: null });
+    expect(await held(again.id), `required ${required}`).toMatchObject({ retry_at: null, attempts: 2 });
+    const m = await attach();
+    await onVolCommandComplete(m.cmd, failed, null);
+    const r = await row(m.id);
+    expect([r.state, r.unmounted_at === null, (await held(m.id)).retry_at !== null]).toEqual(required ? ['failed', false, false] : ['pending', true, true]);
+  }
 });
 
 const unmountCmd = (cmdId: string, m: { id: string; sandboxId: string }) =>

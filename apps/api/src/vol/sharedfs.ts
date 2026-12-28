@@ -34,6 +34,7 @@ import { volumeMounts } from '../db/schema';
 import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
 import { mountKey, notifyVol } from './events';
+import { fenceSql, type MountFence } from './volumeMountState';
 
 type Tx = any;
 
@@ -334,11 +335,11 @@ export async function guestCanShare(sandboxId: string, templateId: string | null
 type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
-/** End a shared-volume attachment's row: it is no longer served. */
-async function endAttachment(mountId: string, state: 'unmounted' | 'failed', error: string | null, errorCode: string | null = null): Promise<void> {
+/** End a shared-volume attachment's row: it is no longer served. `tried`: only while the row is still that attempt. */
+async function endAttachment(mountId: string, state: 'unmounted' | 'failed', error: string | null, errorCode: string | null = null, tried: MountFence = {}): Promise<void> {
   const now = new Date();
   await db.update(volumeMounts).set({ state, unmountedAt: now, updatedAt: now, error, ...(errorCode ? { errorCode } : {}) })
-    .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+    .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ...fenceSql(tried)));
   notifyVol(mountKey(mountId));
 }
 
@@ -387,9 +388,13 @@ export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promis
       // message, whatever the host said (an older host sends no code).
       const lacks = isGuestLacksShare(r.code, body.errorMessage);
       const code = lacks ? GUEST_LACKS_SHARE : r.code;
+      // Only while the row still waits for this attach. A start keeps such a
+      // row's generation and command: a stop parked it since, and the guest
+      // that start boots has the share.
+      const tried: MountFence = { hostId: cmd.hostId, commandId: cmd.id, state: 'pending' };
       // An optional attachment is held instead.
-      if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code, error: body.errorMessage }))) {
-        await endAttachment(mountId, 'failed', lacks ? GUEST_LACKS_SHARE_MSG : (body.errorMessage ?? r.code ?? 'share attach failed').slice(0, 1000), lacks ? GUEST_LACKS_SHARE : null);
+      if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code, error: body.errorMessage }, tried))) {
+        await endAttachment(mountId, 'failed', lacks ? GUEST_LACKS_SHARE_MSG : (body.errorMessage ?? r.code ?? 'share attach failed').slice(0, 1000), lacks ? GUEST_LACKS_SHARE : null, tried);
       }
     }
     return;
