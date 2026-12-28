@@ -48,6 +48,7 @@ import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
+import { forget } from '../apps/autoscale';
 import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
@@ -688,6 +689,14 @@ const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again',
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+const AUTOSCALE_ON = { error: 'the platform sets the number of VMs of this app; change the range in `autoscale`, or send `autoscale: null` with `replicas` to set it yourself', code: 'autoscale_on' } as const;
+type Several = Pick<AppRow, 'replicas' | 'autoscale'>;
+/** What an edit makes of the number of VMs and its range, or null: the number was sent, and the range decides. The same number again is no edit. */
+function severalEdit(had: Several, edit: Partial<Several>): Several | null {
+  const range = edit.autoscale === undefined ? had.autoscale : edit.autoscale, n = edit.replicas ?? had.replicas;
+  if (!range) return { replicas: n, autoscale: null };
+  return n === had.replicas ? { replicas: Math.min(range.max, Math.max(range.min, n)), autoscale: range } : null;
+}
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
@@ -760,7 +769,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -1107,7 +1116,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
-      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, { ...app, ...size });
+      const several = severalEdit(app, body);
+      if (!several) return c.json(AUTOSCALE_ON, 409);
+      const no = await moreVmsRefusal(several.replicas - app.replicas, { ...app, ...size });
       if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
@@ -1124,7 +1135,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(volumes !== undefined ? { volumes } : {}),
         ...(previews !== undefined ? { previews } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
-        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
+        ...several,
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -1135,6 +1146,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
       if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
+      if (app.autoscale && !x.app.autoscale) await forget(x.tx, app.id);
       const since = x.app.previews?.on_since ?? null;
       if (since !== (app.previews?.on_since ?? null)) turned = since ? 'on' : 'off';
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no

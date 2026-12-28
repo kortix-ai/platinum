@@ -164,9 +164,35 @@ dbTest('visitors whom access control turns away never reach a VM, however many: 
   await remove(a.id);
 });
 
-dbTest('the API does not take a range yet', async () => {
+dbTest('a number outside the range, as a control plane that does not know of ranges writes it, is brought back into it; up only with credits', async () => {
   const a = await live();
-  expect((await rig.call('PATCH', `/${a.id}`, { autoscale: RANGE })).status).toBe(400);
-  expect((await rig.call('PATCH', `/${a.id}`, { autoscale: null })).status).toBe(200);
+  await range(a.id, { min: 2, max: 3, cpu: 70 });
+  await pg`UPDATE credit_accounts SET balance_micros = -1000000 WHERE org_id = ${rig.org}`;
+  const { K, setConfig, resetConfig } = await import('../config');
+  await setConfig(K.BILLING_ENFORCED, true, 'apps-rig');
+  try {
+    await rig.until('it to say why', async () => { await monitorPass(); return !!(await note(a.id))?.waits; });
+    expect(await wants(a.id)).toBe(1);
+  } finally { await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`; await resetConfig(K.BILLING_ENFORCED, 'apps-rig'); }
+  await rig.until('it to be brought up', async () => { await monitorPass(); return await wants(a.id) === 2; });
+  expect((await note(a.id)).last).toMatchObject({ from: 1, to: 2, reason: 'the range is 2 to 3' });
+  await rig.until('two VMs', async () => await serving(a.id) === 2);
+  await pg`UPDATE apps SET replicas = 5 WHERE id = ${a.id}`;
+  await monitorPass();
+  expect(await wants(a.id)).toBe(3);
+  await remove(a.id);
+});
+
+dbTest('the API does not take a range yet, but keeps to one that a newer control plane saved, and can turn it off', async () => {
+  const a = await live(), patch = (body: Record<string, unknown>) => rig.call('PATCH', `/${a.id}`, body);
+  expect((await patch({ autoscale: RANGE })).status).toBe(400);
+  const no = await patch({ replicas: 3 });
+  expect([no.status, no.body.code, await wants(a.id)]).toEqual([409, 'autoscale_on', 1]);
+  // A client that sends back what it read.
+  expect((await patch({ replicas: 1, name: 'shop' })).status).toBe(200);
+  expect((await rig.app(a.id)).autoscale).toEqual(RANGE);
+  await pg`UPDATE app_runtime SET autoscale = '{"waits":"no room"}' WHERE app_id = ${a.id}`;
+  const off = await patch({ autoscale: null, replicas: 2 });
+  expect([off.status, off.body.replicas, off.body.redeploy_queued, (await rig.app(a.id)).autoscale, await note(a.id)]).toEqual([200, 2, false, null, null]);
   await remove(a.id);
 });

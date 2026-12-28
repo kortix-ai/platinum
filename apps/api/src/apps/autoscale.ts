@@ -9,8 +9,10 @@
 // THE RULE. Load = average CPU x VMs: the same work on more VMs is the same load, so up and down go by one number.
 //   up    the newest sample of every VM, together over the target: at once to what the load needs, at most to double
 //   down  one VM at a time, once the highest load of ten minutes would leave the others well under the target
-// A sample counts if it is not old and began after its VM served: a program's own start is not load, and a step up is
-// judged only once each VM it added has had its say. That is what keeps it from going up twice for one spike.
+// A sample counts if it is not old and began after the newest of the VMs served: a program's own start is not load, and
+// what a VM did before it had help says nothing about how it is now, however late its host reports. So a step up is
+// judged only once every VM, old and new, was seen with all of them there: it does not go up twice for one spike.
+// A number outside the range is brought into it whatever the CPU: whoever wrote it may not have known of the range.
 //
 // It moves apps.replicas and nothing else. The deploy worker makes and drains the VMs, as for a number set by hand.
 import { eq, inArray } from 'drizzle-orm';
@@ -23,7 +25,7 @@ import { isRestarting, type AppRow, type DeploymentRow } from './state';
 import { vmsNow, type VmRow } from './vms';
 
 export const SCALE = {
-  /** A sample is the average of the 30 s before it: one taken this long after its VM began to serve has no start in it. */
+  /** A sample is the average of the 30 s before it: one taken this long after a VM began to serve has no start in it. */
   warmMs: 45_000,
   /** A load has to have been low for this long, by one point a minute, of which this many are there. */
   calmMs: 10 * 60_000,
@@ -52,9 +54,12 @@ export type Step = { to: number; reason: string; late?: true };
 const vmsOf = (n: number) => `${n} VM${n === 1 ? '' : 's'}`;
 const ago = (at: string | undefined, now: number) => (at ? now - Date.parse(at) : Infinity);
 
+const outside = (r: AppAutoscale, n: number) => n < r.min || n > r.max;
+
 /** The next step, or null: it stays as it is. Everything that decides is in `x`. */
 export function decide(x: Look): Step | null {
   const { rule: { min, max, cpu: target }, replicas: n, cpu, note, now } = x;
+  if (outside(x.rule, n)) return { to: Math.min(max, Math.max(min, n)), reason: `the range is ${min} to ${max}` };
   if (note.adding && x.serving < n) {
     if (ago(note.adding, now) < SCALE.arriveMs) return null;
     const to = Math.max(min, x.serving);
@@ -75,21 +80,26 @@ export function decide(x: Look): Step | null {
   return { to: n - 1, reason: `CPU would have stayed under ${target} % on ${vmsOf(n - 1)} for ${SCALE.calmMs / 60_000} minutes` };
 }
 
-/** The average CPU of `vms`, or null while one of them has no sample that counts. */
+/** The average CPU of VMs that serve since `up`, or null while one of them has no sample (`at`, both in ms) that counts. */
+export function averageOf(vms: { up: number; at: number; cpu: number | null }[]): number | null {
+  const all = Math.max(...vms.map((v) => v.up));
+  return vms.length && vms.every((v) => v.cpu !== null && v.at - all >= SCALE.warmMs) ? vms.reduce((sum, v) => sum + v.cpu!, 0) / vms.length : null;
+}
+
 async function cpuOf(vms: VmRow[], now: number): Promise<number | null> {
   const { liveUtil } = await import('../api/sandboxes');
   const rows = await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, startedAt: sandboxes.startedAt }).from(sandboxes)
     .where(inArray(sandboxes.id, vms.map((v) => v.sandboxId!)));
-  const cpus = vms.flatMap((v) => {
-    const s = rows.find((r) => r.id === v.sandboxId), u = s && liveUtil(s);
-    if (!u || u.cpu_pct === null) return [];
-    const up = Math.max(v.stateAt.getTime(), s.startedAt?.getTime() ?? 0), at = Date.parse(u.at);
-    return at - up >= SCALE.warmMs && at <= now + 5_000 ? [u.cpu_pct] : [];
-  });
-  return cpus.length && cpus.length === vms.length ? cpus.reduce((a, b) => a + b, 0) / cpus.length : null;
+  return averageOf(vms.map((v) => {
+    const s = rows.find((r) => r.id === v.sandboxId), u = s && liveUtil(s), at = u ? Date.parse(u.at) : 0;
+    return { up: Math.max(v.stateAt.getTime(), s?.startedAt?.getTime() ?? 0), at, cpu: u && at <= now + 5_000 ? u.cpu_pct : null };
+  }));
 }
 
 const noted = (appId: string, autoscale: AppAutoscaleNote, ex: Tx | typeof db = db) => ex.update(appRuntime).set({ autoscale }).where(eq(appRuntime.appId, appId));
+
+/** Its owner took the range away: what became of it says nothing about the next one. */
+export const forget = (tx: Tx, appId: string) => tx.update(appRuntime).set({ autoscale: null }).where(eq(appRuntime.appId, appId));
 
 /**
  * One look at an app that scales by itself, with its live release `d`: called for each in every health pass (monitor.ts).
@@ -99,9 +109,10 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   const rule = app.autoscale;
   if (!rule || app.stoppedAt || d.source.kind === 'static') return;
   const vms = (await vmsNow(app.id)).filter((v) => v.deploymentId === d.id && v.state === 'serving' && v.sandboxId);
-  // Asleep, on its way down or up, or being brought back: what it uses says nothing. One that fails its check for the
-  // first time may do so because it has too much to do, and that is when another is needed.
-  if (!vms.length || vms.some((v) => v.health === 'sleeping' || isRestarting(v.restart) || (v.health !== 'healthy' && v.restarts > 0))) return;
+  if (!vms.length || vms.some((v) => v.health === 'sleeping')) return;
+  // On its way down or up, or being brought back: what it uses says nothing. One that fails its check for the first
+  // time may do so because it has too much to do, and that is when another is needed.
+  if (!outside(rule, app.replicas) && vms.some((v) => isRestarting(v.restart) || (v.health !== 'healthy' && v.restarts > 0))) return;
   if (await pendingRelease(app.id, db)) return;
   const [rt] = await db.select({ points: appRuntime.metrics, note: appRuntime.autoscale }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   if (!rt) return;
