@@ -139,9 +139,13 @@ export function withAnswer(app: App | undefined, answer: any): App | undefined {
   return { ...app, ...now };
 }
 
+/** Its VM is on its way up, and has not been asked for its health yet: just started, woken, or replaced. */
+export const isStarting = (a: Pick<App, 'state' | 'health'>) => a.state === 'degraded' && a.health === 'unknown';
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
+  if (isStarting(a)) return { label: 'Starting', tone: 'info' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },

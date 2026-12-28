@@ -12,7 +12,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, isStarting, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -178,7 +178,7 @@ function Notice({ app, change, actions }: { app: App; change: Change<App>; actio
   const [busy, setBusy] = useState(false);
   const all = app.deployments ?? [], last = all[0];
   if (app.state === 'stopped') return <Alert title="This app is stopped">Its URL does not answer until you start it.</Alert>;
-  if (app.state === 'degraded' || app.health === 'unhealthy') {
+  if ((app.state === 'degraded' && !isStarting(app)) || app.health === 'unhealthy') {
     return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
       <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span></Alert>;
   }

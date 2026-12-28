@@ -125,9 +125,9 @@ test('an app that is asleep has a button that wakes it, on its overview and in i
     await mount({ get: reads(() => now, (p) => (p.endsWith('/logs?lines=2000') ? { logs: 'hello' } : undefined)), post: (p: string) => { sent.push(p); return started.promise; } }, page(tab), async ({ press, button, text }) => {
       await press(/^Wake$/); await press(/^Wake$/);
       assert.deepEqual(sent, ['/v1/apps/app_1/start'], 'once, while it is on its way');
-      now = { ...now, state: 'running', health: 'healthy' };
-      await started.answer({ id: 'app_1', op: 'start', state: 'running' });
-      assert.doesNotMatch(text(), /asleep/); assert.throws(() => button(/^Wake$/));
+      now = { ...now, state: 'degraded', health: 'unknown' };   // up, and not asked for its health yet
+      await started.answer({ id: 'app_1', op: 'start', state: 'degraded' });
+      assert.match(text(), /Starting/); assert.doesNotMatch(text(), /asleep|health check is failing/); assert.throws(() => button(/^Wake$/));
     });
     const preview = { ...now, state: 'sleeping', health: 'sleeping', preview_of: { app_id: 'app_0', app_slug: 'shop', pull_request: 7 } };
     if (tab === 'overview') await mount({ get: reads(() => preview) }, page(tab), async ({ text, button }) => { assert.match(text(), /asleep/); assert.throws(() => button(/^Wake$/)); });

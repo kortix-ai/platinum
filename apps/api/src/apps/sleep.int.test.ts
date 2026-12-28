@@ -102,8 +102,8 @@ describe('sleep when idle, wake on a request', () => {
     await idle(a.vm);
     expect((await rig.call('GET', `/${a.id}`)).body.state).toBe('sleeping');
     expect((await rig.call('POST', `/${a.id}/start`)).status).toBe(200);
-    await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
-    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', currentSandboxId: a.vm });
+    await healthy(a.id);
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy', currentSandboxId: a.vm });
     expect(await releases(a.id)).toBe(1);
     await enforceIdleStop();
     expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 5 });
