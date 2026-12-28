@@ -6,10 +6,10 @@ import { agentSessions } from '../../agents/schema';
 import type { EncryptedSecret } from '../../secrets';
 import { kind } from '../rekey';
 
-type Row = { env: EncryptedSecret | null; token: EncryptedSecret; preview: EncryptedSecret | null };
+type Row = { env?: EncryptedSecret; token: EncryptedSecret; preview?: EncryptedSecret };
 export default kind<Row>({
   name: 'agent-sessions', places: ['agent_sessions.env_enc', 'agent_sessions.worker_token_enc', 'agent_sessions.worker_preview_token_enc'],
   scope: 'global', table: agentSessions, id: agentSessions.id,
   columns: { env: agentSessions.envEnc, token: agentSessions.workerTokenEnc, preview: agentSessions.workerPreviewTokenEnc }, sealed: ['env', 'token', 'preview'],
-  again: (row, again) => ({ env: row.env && again(row.env), token: again(row.token), preview: row.preview && again(row.preview) }),
+  again: (row, again) => ({ env: again(row.env), token: again(row.token), preview: again(row.preview) }),
 });

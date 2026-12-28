@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { encrypt } from '../secrets';
 import { DB_READY, dbTest } from '../test/integration';
-import { KEYS, RekeyRig, opens } from './testRig';
+import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('agent-sessions'), { pg } = rig, id = (n: number) => `ses_rk${n}_${process.pid}`, agent = `agt_rk_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
@@ -23,4 +23,12 @@ dbTest('the variables and both tokens of a session open under the new key alone 
   expect(now.map(rest)).toEqual(was.map(rest));
   await rig.run();
   expect(await rows()).toEqual(now);
+}, 30_000);
+
+dbTest('beside something that is no sealed value the others are sealed again, and the row counts as unreadable', async () => {
+  for (const [i, odd] of NOT_SEALED.entries()) await pg`INSERT INTO agent_sessions (id, org_id, agent_id, agent_version, worker_token_hash, env_enc, worker_token_enc, worker_preview_token_enc)
+    VALUES (${id(10 + i)}, ${rig.org}, ${agent}, 1, ${`hash-${id(10 + i)}`}, ${JSON.stringify(odd)}::text::jsonb, ${pg.json(encrypt(`token-${i}`) as any)}, null)`;
+  const r = await rig.run(), odd = await pg`SELECT worker_token_enc, env_enc::text AS env FROM agent_sessions WHERE id = ANY(${NOT_SEALED.map((_, i) => id(10 + i))}) ORDER BY id`;
+  expect([r.code, r.n.previous, r.lines.filter((l) => l.startsWith('UNREADABLE') && l.includes(`_${process.pid}`)).length]).toEqual([1, 0, NOT_SEALED.length]);
+  expect(odd.map((o) => [opens(o.worker_token_enc), JSON.parse(o.env)])).toEqual(NOT_SEALED.map((e, i) => [`token-${i}`, e]));
 }, 30_000);
