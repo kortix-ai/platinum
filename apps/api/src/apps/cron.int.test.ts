@@ -5,7 +5,7 @@ process.env.PT_S3_BUCKET ||= 'apps-cron-test';
 process.env.PT_S3_ENDPOINT ||= 'http://127.0.0.1:9';
 process.env.PT_S3_ACCESS_KEY ||= 'test';
 process.env.PT_S3_SECRET_KEY ||= 'test';
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, setSystemTime } from 'bun:test';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -18,7 +18,7 @@ type End = { lost: string } | { exitCode: number; timedOut: boolean; output: str
 let plan: () => End | null = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
 let sent: { sandboxId: string; cmd: string[]; timeoutMs: number }[] = [];
 let startCmd: (id: string) => Promise<string> = async () => 'p1';
-const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50 };
+const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50, perProcess: 50, perProcessEnding: 25, batch: 50, perPass: 500, putOffMs: 30_000 };
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -35,7 +35,7 @@ beforeAll(async () => {
 afterEach(() => {
   plan = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
   startCmd = async () => 'p1';
-  sent = []; rig.holdBoots = false; rig.holdDeletes = false;
+  setSystemTime(); sent = []; rig.holdBoots = false; rig.holdDeletes = false;
   if (DB_READY) Object.assign(cron.CRON, TUNED);
 });
 afterAll(async () => {
@@ -292,5 +292,106 @@ describe('a cron job', () => {
     await cron.sweepRuns();
     expect((await runs(id)).map((r) => r.status)).toEqual(['succeeded']);
     await remove(a.id);
+  });
+
+  dbTest('a leader whose clock is behind the database does not start the same time twice', async () => {
+    const a = await live();
+    const id = await job(a.id, { schedule: '* * * * *' });
+    // Due at a full minute by the database, which is half a second away by this process.
+    const [{ at }] = await pg`UPDATE app_crons SET next_run_at = date_trunc('minute', now()) WHERE id = ${id} RETURNING next_run_at AS at` as any;
+    setSystemTime(new Date(at.getTime() - 500));
+    await cron.startDue();
+    setSystemTime();
+    expect((await next(id))!.getTime()).toBe(at.getTime() + 60_000);
+    await cron.driveRuns();
+    expect((await runs(id)).map((r) => [r.status, r.scheduled_at.getTime()])).toEqual([['succeeded', at.getTime()]]);
+    await remove(a.id);
+  });
+
+  dbTest('a run that is over does not wait for the place of one that still runs', async () => {
+    const a = await live();
+    const id = await job(a.id), long = await job(a.id);
+    // Over, let go of, and its VM not ended yet.
+    await pg`UPDATE app_crons SET next_run_at = NULL WHERE id = ${long}`;
+    await letGo(id);
+    await pg`UPDATE app_cron_runs SET status = 'succeeded', look_at = now() + interval '1 hour' WHERE cron_id = ${id}`;
+    cron.CRON.perProcess = 1;
+    let over = false;
+    plan = () => (over ? { exitCode: 0, timedOut: false, output: '' } : null);
+    await dueAgain(long);
+    await cron.startDue();
+    const holds = cron.driveRuns();
+    await rig.until('the long one to have the only place', async () => (await runs(long))[0]?.process === 'p1');
+    await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
+    await cron.driveRuns();
+    expect((await runs(id))[0].look_at).toBeNull();
+    expect((await runs(long))[0].status).toBe('running');
+    over = true;
+    await holds;
+    await remove(a.id);
+  });
+
+  dbTest('long runs share the places: one that has ended is found in the same beat', async () => {
+    const a = await live();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) { ids.push(await job(a.id)); await letGo(ids[i]!); }
+    const [, , last] = ids;
+    const vm = (await runs(last!))[0].sandbox_id;
+    cron.__setCronPlatformForTests({ startCmd: async () => 'p1', cmdEnd: async (id) => (id === vm ? { exitCode: 0, timedOut: false, output: '' } : null) });
+    try {
+      // They run since an hour. The one that has ended is looked at last.
+      for (const [i, id] of ids.entries()) await pg`UPDATE app_cron_runs SET created_at = now() - interval '1 hour', timeout_s = 7200, look_at = now() - ${`${10 - i} seconds`}::interval WHERE cron_id = ${id}`;
+      cron.CRON.perProcess = 1;
+      const from = Date.now();
+      await cron.driveRuns();
+      expect(Date.now() - from).toBeLessThan(TUNED.closeMs / 2);
+      expect((await runs(last!))[0]).toMatchObject({ status: 'succeeded', look_at: null });
+      for (const id of ids.slice(0, 2)) expect((await runs(id))[0].status).toBe('running');
+    } finally {
+      cron.__setCronPlatformForTests({
+        startCmd: async (sandboxId, cmd, timeoutMs) => { sent.push({ sandboxId, cmd, timeoutMs }); return startCmd(sandboxId); },
+        cmdEnd: async () => plan(),
+      });
+    }
+    plan = () => ({ exitCode: 0, timedOut: false, output: '' });
+    await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ANY(${ids}) AND look_at IS NOT NULL`;
+    await cron.driveRuns();
+    await remove(a.id);
+  });
+
+  dbTest('jobs that cannot be started do not keep the others from it, and are asked again later', async () => {
+    const a = await live();
+    const bad = [await job(a.id, { ago: 9_000 }), await job(a.id, { ago: 8_000 }), await job(a.id, { ago: 7_000 })], good = await job(a.id, { ago: 1_000 });
+    await pg.unsafe(`CREATE OR REPLACE FUNCTION cron_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+      CREATE TRIGGER cron_test_refuse BEFORE INSERT ON app_cron_runs FOR EACH ROW WHEN (NEW.cron_id IN (${bad.map((b) => `'${b}'`).join(',')})) EXECUTE FUNCTION cron_test_refuse()`);
+    try {
+      Object.assign(cron.CRON, { batch: 2, putOffMs: 1_500 });
+      await cron.startDue();
+      expect((await runs(good)).length).toBe(1);
+      for (const b of bad) expect((await runs(b)).length).toBe(0);
+    } finally { await pg.unsafe('DROP TRIGGER cron_test_refuse ON app_cron_runs; DROP FUNCTION cron_test_refuse()'); }
+    // Not asked again at once, and not forgotten.
+    await cron.startDue();
+    expect((await runs(bad[0]!)).length).toBe(0);
+    await Bun.sleep(1_600);
+    await beat();
+    for (const b of [...bad, good]) expect((await runs(b)).map((r) => r.status)).toEqual(['succeeded']);
+    // One pass starts so many and no more.
+    Object.assign(cron.CRON, { perPass: 3 });
+    for (const b of [...bad, good]) await dueAgain(b);
+    await cron.startDue();
+    expect((await Promise.all([...bad, good].map(runs))).filter((r) => r.length === 2).length).toBe(3);
+    await beat();
+    await remove(a.id);
+  });
+
+  dbTest('the sweep takes the jobs of a deleted app that are off, and no others', async () => {
+    const a = await live(), b = await live();
+    await remove(a.id);
+    const left = await job(a.id), kept = await job(b.id);
+    await pg`UPDATE app_crons SET next_run_at = NULL WHERE id IN (${left}, ${kept})`;
+    await cron.sweepRuns();
+    expect((await pg`SELECT id FROM app_crons WHERE id IN (${left}, ${kept})`).map((r) => r.id)).toEqual([kept]);
+    await remove(b.id);
   });
 });

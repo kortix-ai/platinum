@@ -31,6 +31,7 @@ import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
+import { procEnd } from './procEnd';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
@@ -433,12 +434,7 @@ export const platform = {
   },
   /** How a command started so is doing: null while it runs. `lost`: the VM knows nothing of it. */
   async cmdEnd(sandboxId: string, handle: string): Promise<null | { lost: string } | { exitCode: number; timedOut: boolean; output: string }> {
-    const now = await procLogs(sandboxId, handle, { limit: 1 });
-    if (!now.ok) return { lost: now.error ?? 'its VM knows nothing of it' };
-    if (now.running) return null;
-    // All that the VM still has: the end of it, at most 256 KiB.
-    const all = await procLogs(sandboxId, handle, { limit: 1024 * 1024 });
-    return { exitCode: now.exit_code, timedOut: !!now.timed_out, output: (all.ok ? all : now).stdout.toString('utf8') };
+    return procEnd((limit) => procLogs(sandboxId, handle, { limit }));
   },
 
   /**
@@ -483,7 +479,11 @@ export const platform = {
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
   },
 
-  /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
+  /**
+   * Whether a deleted VM is taken to have ended: its host said so, or it has none, or no command to its host is left
+   * open. The last is no proof: a delete that failed or ran out of time ends so too (reconciler.ts
+   * reconcileDriftedTombstones, which then sends another), and until that one works the VM can still run.
+   */
   async vmEnded(sandboxId: string): Promise<boolean> {
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !s || s.state === 'deleted';

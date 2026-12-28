@@ -14,9 +14,9 @@
 // ONE AT A TIME. A run is over when its VM has ended, for until then it can write. Until then look_at is set, and an
 // index allows one such row a job. What is due meanwhile is skipped, not queued.
 //
-// NO STORM. The next time is always counted from now. What came due while nothing here ran is one row that says missed,
+// NO STORM. The next time is always counted from now, or from this one if our clock is behind the database's. What came due while nothing here ran is one row that says missed,
 // or, if that is only minutes ago, one run.
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, notInArray, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
@@ -43,8 +43,12 @@ export const CRON = {
   /** A run is watched this closely for so long, then looked at every everyMs. */
   closeMs: 30_000,
   leaseMs: 60_000,
-  /** Runs in hand at once; the others wait for their turn. */
-  perProcess: 50,
+  /** Runs in hand at once; the others wait for their turn. Those that are over have places of their own: their VMs only cost money. */
+  perProcess: 50, perProcessEnding: 25,
+  /** Jobs started at once, and in one pass. */
+  batch: 50, perPass: 500,
+  /** A job that could not be started is left out for so long, so that it does not keep the others from their turn. */
+  putOffMs: 30_000,
   keepRuns: 50, keepDays: 30, outputMax: 16 * 1024, errorMax: 500,
 };
 
@@ -115,7 +119,7 @@ async function fire(id: string): Promise<void> {
     if (app?.deletedAt) { await tx.delete(appCrons).where(eq(appCrons.id, id)); return; }
     const at = cron.nextRunAt!, now = new Date();
     let next: Date | null = null, broken: string | null = null;
-    try { next = nextCronTime(cron.schedule, cron.timezone, now); }
+    try { next = nextCronTime(cron.schedule, cron.timezone, at > now ? at : now); }
     catch (e: any) { broken = `the schedule can no longer be read, and is turned off: ${e?.message ?? e}`; }
     await tx.update(appCrons).set({ nextRunAt: next }).where(eq(appCrons.id, id));
     if (broken) return note(tx, cron, at, 'skipped', broken);
@@ -126,13 +130,20 @@ async function fire(id: string): Promise<void> {
   });
 }
 
+/** Jobs that could not be started, and until when they are left out. Only the leader starts any, so its memory is enough. */
+const putOff = new Map<string, number>();
 export async function startDue(): Promise<void> {
-  for (;;) {
-    const due = await db.select({ id: appCrons.id }).from(appCrons).where(sql`${appCrons.nextRunAt} <= now()`).orderBy(appCrons.nextRunAt).limit(50);
+  for (const [id, until] of putOff) if (until <= Date.now()) putOff.delete(id);
+  for (let left = CRON.perPass; left > 0;) {
+    const want = Math.min(CRON.batch, left);
+    const due = await db.select({ id: appCrons.id }).from(appCrons)
+      .where(and(sql`${appCrons.nextRunAt} <= now()`, notInArray(appCrons.id, [...putOff.keys()]))).orderBy(appCrons.nextRunAt).limit(want);
     const done = await Promise.allSettled(due.map((c) => fire(c.id)));
-    const failed = done.filter((d) => d.status === 'rejected');
-    if (failed.length) console.warn(`[apps] ${failed.length} cron jobs could not be started: ${(failed[0] as PromiseRejectedResult).reason?.message}`);
-    if (due.length < 50 || failed.length) return;
+    const failed = done.flatMap((d, i) => (d.status === 'rejected' ? [{ id: due[i]!.id, why: d.reason?.message ?? d.reason }] : []));
+    for (const f of failed) putOff.set(f.id, Date.now() + CRON.putOffMs);
+    if (failed.length) console.warn(`[apps] ${failed.length} cron jobs could not be started, the first ${failed[0]!.id}: ${failed[0]!.why}`);
+    if (due.length < want) return;
+    left -= due.length;
   }
 }
 
@@ -223,24 +234,29 @@ async function endVm(run: CronRunRow): Promise<number | null> {
   return null;
 }
 
-const inHand = new Set<string>();
-/** Take the runs that are due a look: pushing look_at ahead is the lease. */
-async function claim(): Promise<CronRunRow[]> {
-  const room = CRON.perProcess - inHand.size;
-  if (room <= 0) return [];
-  return db.update(appCronRuns).set({ lookAt: inMs(CRON.leaseMs) }).where(sql`${appCronRuns.id} IN (
-    SELECT id FROM app_cron_runs WHERE look_at <= now() ORDER BY look_at LIMIT ${room} FOR UPDATE SKIP LOCKED)`).returning();
+const inHand = { running: new Set<string>(), over: new Set<string>() };
+type Kind = keyof typeof inHand;
+/** Take the runs that are due a look: pushing look_at ahead is the lease. `more`: there can be others that found no place. */
+async function claim(kind: Kind): Promise<{ runs: CronRunRow[]; more: boolean }> {
+  const room = (kind === 'over' ? CRON.perProcessEnding : CRON.perProcess) - inHand[kind].size;
+  if (room <= 0) return { runs: [], more: false };
+  const runs = await db.update(appCronRuns).set({ lookAt: inMs(CRON.leaseMs) }).where(sql`${appCronRuns.id} IN (
+    SELECT id FROM app_cron_runs WHERE look_at <= now() AND ${kind === 'over' ? sql`status <> 'running'` : sql`status = 'running'`}
+     ORDER BY look_at LIMIT ${room} FOR UPDATE SKIP LOCKED)`).returning();
+  return { runs, more: runs.length === room };
 }
 
 async function drive(run: CronRunRow): Promise<void> {
-  const since = Date.now();
-  let leased = since;
+  let leased = Date.now();
+  // Watched closely as it starts and as it ends. In between it is one short look at a time, and leaves its place to another.
+  let close = run.status === 'running' ? run.createdAt.getTime() : leased;
   for (;;) {
     let next: number | null;
     try { next = await look(run); }
     catch (e: any) { console.warn(`[apps] cron run ${run.id}: ${e?.message ?? e}`); next = CRON.everyMs; }
     if (next === null) return;
-    const now = Date.now(), leave = next >= CRON.everyMs || now - since > CRON.closeMs;
+    // 0: something was done, and the next step can be taken at once.
+    const now = Date.now(), leave = next >= CRON.everyMs || (next > 0 && now - close > CRON.closeMs);
     if (leave || now - leased > CRON.leaseMs / 3) {
       leased = now;
       await db.update(appCronRuns).set({ lookAt: inMs(leave ? Math.max(next, CRON.everyMs) : CRON.leaseMs) }).where(eq(appCronRuns.id, run.id));
@@ -249,22 +265,29 @@ async function drive(run: CronRunRow): Promise<void> {
     await Bun.sleep(next);
     const [again] = await db.select().from(appCronRuns).where(eq(appCronRuns.id, run.id)).limit(1);
     if (!again?.lookAt) return;
+    if (run.status === 'running' && again.status !== 'running') close = Date.now();
     run = again;
   }
 }
 
-/** Every run that is due a look, each on its own. Resolves once they are all let go. */
-export async function driveRuns(): Promise<void> {
-  await Promise.all((await claim()).map(async (run) => {
-    inHand.add(run.id);
+async function driveKind(kind: Kind): Promise<void> {
+  const { runs, more } = await claim(kind);
+  await Promise.all(runs.map(async (run) => {
+    inHand[kind].add(run.id);
     try { await drive(run); }
     catch (e: any) { console.warn(`[apps] cron run ${run.id}: ${e?.message ?? e}`); }
-    finally { inHand.delete(run.id); }
+    finally { inHand[kind].delete(run.id); }
+    // Its place is free: the next one need not wait for the slowest of these.
+    if (more) await driveKind(kind);
   }));
 }
+/** Every run that is due a look, each on its own. Resolves once they are all let go. */
+export async function driveRuns(): Promise<void> { await Promise.all([driveKind('over'), driveKind('running')]); }
 
-/** Runs too old to keep, and those of jobs that are gone. */
+/** Jobs of deleted apps, runs too old to keep, and those of jobs that are gone. */
 export async function sweepRuns(): Promise<void> {
+  // The delete of an app takes its jobs along (deploys.ts releaseDeletedApp). This is for one that died half way: a job that is off never comes due.
+  await db.execute(sql`DELETE FROM app_crons c USING apps a WHERE a.id = c.app_id AND a.deleted_at IS NOT NULL`);
   await db.execute(sql`
     DELETE FROM app_cron_runs r WHERE r.look_at IS NULL
        AND (r.created_at < now() - ${`${CRON.keepDays} days`}::interval OR NOT EXISTS (SELECT 1 FROM app_crons c WHERE c.id = r.cron_id))`);
