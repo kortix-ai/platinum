@@ -4,7 +4,7 @@
 // (its logs, variables, settings) stays in that app's tabs.
 
 import { useState } from 'react';
-import { GitCommit } from '@phosphor-icons/react';
+import { GitCommit, Trash } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import { Button } from '@/components/ui/button';
 import { appsHref, deploymentState, durationOf, errText, fmtDuration, isActive, releaseTitle, type AppDeployment, type AppsRoute } from '@/lib/apps';
@@ -95,7 +95,7 @@ export function GithubAccounts() {
             <li key={c.id} className="ap-row ap-row-conn">
               <GithubMark size={18} />
               <span className="ap-row-main"><span className="ap-row-name">{name}</span><span className="ap-meta">{c.kind === 'pat' ? 'Access token' : 'GitHub App'}</span></span>
-              <Button size="sm" variant="ghost" disabled={busy === c.id} aria-label={`Remove ${name}`} onClick={() => remove(c.id, name)}>Remove</Button>
+              <Button size="sm" variant="ghost" icon disabled={busy === c.id} aria-label={`Remove ${name}`} title="Remove" onClick={() => remove(c.id, name)}><Trash aria-hidden /></Button>
             </li>
           );
         })}
