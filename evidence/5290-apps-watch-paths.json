@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-watch-paths",
+  "pr": 5290,
+  "commit": "5919d8234fd00d88e5f0eb214c5d613f4eecf17a",
+  "claim": "An app can name up to 20 folders and files of its repository. A push that changes none of them does not deploy it, and the app says which push that was.",
+  "metrics": [
+    {
+      "name": "releases that one push of files outside an app's folder makes",
+      "unit": "releases",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the live check apps.watch_paths: an app that watches apps/web, and a push of docs/a.md and apps/website/b.ts. Before: a control plane of main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_watch_paths.py::apps.watch_paths",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.watch_paths",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: the app has no watch_paths, and the push outside of them deployed: 2 releases, want 1"
+    },
+    {
+      "id": "apps/api/src/apps/watchPaths.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/watchPaths.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a database that has the columns, with the code of main 9b7b341c0: 0 pass, 3 fail"
+    },
+    {
+      "id": "apps/api/src/apps/watchPaths.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/watchPaths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5919d8234fd00d88e5f0eb214c5d613f4eecf17a",
+      "result": "pass",
+      "detail": "apps.watch_paths passed, in 47.7 s: the push outside the paths made no release and is shown, the one inside made one.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.watch_paths, on a copy of a control plane of this commit with a stand-in for the code host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a push that a real code host sends",
+      "why": "the build machine has no account with an App installed. The deliveries of the tests have the fields and the signature of the documented ones"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Every push deploys again. The two columns of migration 0301 can stay."
+}
