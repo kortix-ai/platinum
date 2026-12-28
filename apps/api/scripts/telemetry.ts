@@ -24,8 +24,9 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
   if (ending) return;
   ending = true;
   await logs.stop();
-  await exported.stop();
+  // What the disk did not take of it is for us to know: the lines go twice, or a count is behind.
+  const failed = await exported.stop().then(() => null, (e) => { console.error(`[telemetry] ${e?.message ?? e}`); return e; });
   await t.stop();
   await flushSentry(2_000);
-  process.exit(0);
+  process.exit(failed ? 1 : 0);
 });
