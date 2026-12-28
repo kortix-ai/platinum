@@ -288,6 +288,10 @@ type PlanOpts struct {
 	// with Side, this job's. A version equal to the one kept at the path, or
 	// to a copy already kept, gets no conflict copy of its own. nil: never.
 	SameBytes func(ctx context.Context, a, b FileRef) (bool, error)
+	// IsLog reports whether a file with the name of a database's -wal or
+	// -journal is one (IsSQLiteLog), and not another file of that name. nil:
+	// always.
+	IsLog func(ctx context.Context, f FileRef) (bool, error)
 	// Removed (drive mode) are copies the job's mount placed (another
 	// commit's version, Vid) and removed before any of its commits indexed
 	// them, so the job's diff cannot show the removal. Each is removed from
@@ -303,7 +307,7 @@ type RemovedCopy struct {
 	Vid  [16]byte
 }
 
-// FileRef is a file version for PlanOpts.SameBytes: head's, or with Side,
+// FileRef is a file version for SameBytes and IsLog: head's, or with Side,
 // the job's own.
 type FileRef struct {
 	E    *Entry
@@ -409,6 +413,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	// SQLite databases are decided whole (sqlitefam.go), not file by file.
 	fams, err := sqliteFamilies(ctx, h, b, m, valid, pre)
 	if err != nil {
+		return nil, err
+	}
+	if err := o.dropLogs(ctx, h, m, pre, fams); err != nil {
 		return nil, err
 	}
 	var dels, writes []Change
@@ -531,7 +538,6 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		for _, r := range o.Removed {
 			removed[r.Path] = r.Vid
 		}
-		var gone []string // after all are decided: a database is no longer one without its -wal
 		for _, r := range o.Removed {
 			plan.key = r.Path
 			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
@@ -551,14 +557,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			if !ok || cur.Type == TypeDir || cur.Vid != r.Vid {
 				continue // gone already, or head moved on: that change stays
 			}
-			if saw, err := sawDatabase(ctx, h, m, r.Path, pre, removed); err != nil {
+			if saw, err := o.sawDatabase(ctx, h, m, r.Path, cur, pre, removed); err != nil {
 				return nil, err
 			} else if !saw {
 				continue // head's database moved on in another of its files
 			}
-			gone = append(gone, p)
-		}
-		for _, p := range gone {
 			h.remove(p) // R7
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		}
@@ -888,36 +891,45 @@ func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry)
 }
 
 // sawDatabase reports whether a job's mount saw all of the SQLite database that
-// head has the removed copy rel of: each part is among the copies it removed
-// (removed, by path), or m has it. The newest rows can be in a -wal it never
-// saw, and are lost without the database file.
-func sawDatabase(ctx context.Context, h *HeadView, m Tree, rel string, pre func(string) string, removed map[string][16]byte) (bool, error) {
+// head has the removed copy cur of (rel in the job): each part is among the
+// copies it removed (removed, by path), or m has it. The newest rows can be in
+// a -wal it never saw, and are lost without the database file.
+func (o *PlanOpts) sawDatabase(ctx context.Context, h *HeadView, m Tree, rel string, cur *Entry, pre func(string) string, removed map[string][16]byte) (bool, error) {
+	dbs := []string{rel}
 	if db, ok := SQLiteSidecar(rel); ok {
-		if part, err := sqlitePart(ctx, h, pre(rel)); err != nil {
-			return false, err
-		} else if part != nil {
-			rel = db
-		}
+		dbs = append(dbs, db)
 	}
-	names := SQLiteMembers(rel)
-	db, ok, err := h.Lookup(ctx, pre(rel))
-	if err != nil || !ok || db.Type != TypeFile {
-		return true, err // no database: a file as any other
-	}
-	parts := []*Entry{db}
-	for _, name := range names[1:3] {
-		part, err := sqlitePart(ctx, h, pre(name))
-		if err != nil {
+	for _, db := range dbs {
+		if e, ok, err := h.Lookup(ctx, pre(db)); err != nil {
 			return false, err
+		} else if !ok || e.Type != TypeFile {
+			continue // no database: rel is a file as any other
 		}
-		parts = append(parts, part)
-	}
-	for i, e := range parts {
-		if e == nil || e.Vid == removed[names[i]] {
-			continue
-		}
-		if mine, ok, err := m.Lookup(ctx, names[i]); err != nil || !ok || mine.Vid != e.Vid {
-			return false, err
+		names := SQLiteMembers(db)
+		for i, name := range names[:3] {
+			e, ok, err := h.Lookup(ctx, pre(name))
+			if err != nil {
+				return false, err
+			}
+			if !ok || e.Vid == removed[name] {
+				continue
+			}
+			if mine, ok, err := m.Lookup(ctx, name); err != nil {
+				return false, err
+			} else if ok && mine.Vid == e.Vid {
+				continue
+			}
+			// It did not see this one. Is it of one database with rel?
+			one := true
+			if i > 0 {
+				one, err = o.isLog(ctx, FileRef{E: e})
+			}
+			if one && err == nil && db != rel {
+				one, err = o.isLog(ctx, FileRef{E: cur})
+			}
+			if err != nil || one {
+				return false, err
+			}
 		}
 	}
 	return true, nil
@@ -1105,22 +1117,6 @@ func lookupSide(ctx context.Context, t Tree, paths [4]string) (s sqliteSide, err
 		}
 	}
 	return s, nil
-}
-
-// sqlitePart is what t has at p, the name of a database's -wal or -journal, if
-// that is part of the database: no folder or link, and no file with a -wal or
-// -journal of its own, which is a database itself.
-func sqlitePart(ctx context.Context, t Tree, p string) (*Entry, error) {
-	s, err := lookupSide(ctx, t, SQLiteMembers(p))
-	if err != nil || s[0] == nil || s[0].Type != TypeFile {
-		return nil, err
-	}
-	for _, own := range s[1:3] {
-		if own != nil && own.Type == TypeFile {
-			return nil, nil
-		}
-	}
-	return s[0], nil
 }
 
 func sameVersion(a, b *Entry) bool {
