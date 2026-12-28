@@ -10,7 +10,7 @@
 // stored secret it does not name as it is, removes a plain value it does not
 // name, and `null` removes either.
 
-import type { components } from './generated/schema.js';
+import type { components, operations } from './generated/schema.js';
 import type { Platinum, RequestOptions } from './index.js';
 import { PlatinumError, ValidationError } from './errors.js';
 import { resourceIdSegment } from './resource-id.js';
@@ -412,6 +412,17 @@ export type AppPullRequest = Omit<PullRequest, 'preview'> & {
 /** An app's previews: whether it has any, for which pull requests, and what one is given, costs and is held to. */
 export type AppPreviews = Omit<components['schemas']['AppPreviews'], 'pull_requests'> & { pull_requests: AppPullRequest[] };
 
+/** What an app's owner can be alerted about. */
+export type AppAlertKind = components['schemas']['AppAlert']['kind'];
+/** One alert of an app: what sets it off, who is told, and how it stands. */
+export type AppAlert = components['schemas']['AppAlert'];
+/** One time an alert went off: when, why it is over, and who was told. */
+export type AppAlertEvent = components['schemas']['AppAlertEvent'];
+/** An app's alerts, the latest 50 times one went off, and which ways of telling are set up. */
+export interface AppAlerts { alerts: AppAlert[]; events: AppAlertEvent[]; channels: { email: boolean; webhook: boolean } }
+/** What to change of an alert; what is left out stays as it is. */
+export type AppAlertOptions = NonNullable<operations['putV1AppsIdAlertsKind']['requestBody']>['content']['application/json'];
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -670,6 +681,25 @@ export class AppsClient {
       if (!Number.isSafeInteger(number) || number < 1) throw refuse('number', 'previews.deploy needs the number of a pull request');
       return this.change('POST', `${path}/${number}/deploy`, {});
     },
+  };
+
+  private alert(id: string, kind: string): string { return `${this.base(id)}/alerts/${resourceIdSegment(kind, 'alert kind')}`; }
+
+  /** What the app's owner is alerted about, and what set an alert off. */
+  readonly alerts = {
+    /** GET /v1/apps/:id/alerts — a preview has none, and a static site only `deploy_failed`. */
+    list: async (id: string): Promise<AppAlerts> => this.read(`${this.base(id)}/alerts`),
+    /** PUT /v1/apps/:id/alerts/:kind — change one alert; answers it as it is now. An edit naming nothing is refused
+     *  before any request. */
+    set: async (id: string, kind: AppAlertKind, opts: AppAlertOptions): Promise<AppAlert> => {
+      const path = this.alert(id, kind);
+      if (!isPlainObject(opts) || Object.values(opts).every((v) => v === undefined)) {
+        throw refuse('options', 'alerts.set needs at least one of on, threshold, for_minutes, email and webhook');
+      }
+      return this.change('PUT', path, opts);
+    },
+    /** DELETE /v1/apps/:id/alerts/:kind — put one alert back to its default; answers it as it is now. */
+    reset: async (id: string, kind: AppAlertKind): Promise<AppAlert> => this.change('DELETE', this.alert(id, kind)),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */
