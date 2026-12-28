@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-watch-paths-dashboard",
+  "pr": 5291,
+  "commit": "69093aee4b4b5ac28b0f6f389a3f27d094f696b8",
+  "claim": "An app's settings have a field for its watched paths, and its list of deployments shows the last push that was skipped, with the reason.",
+  "metrics": [
+    {
+      "name": "places of the dashboard that show or change the watched paths",
+      "unit": "places",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the two new tests in apps/web/test/apps-pages.test.tsx, for the field and for the row of the list. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0 the dashboard lacks the texts of the field and of the row"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: 87 pass, 2 fail. There is no such field and no such row"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "69093aee4b4b5ac28b0f6f389a3f27d094f696b8",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 64.5 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a push from a real code host, seen in the browser",
+      "why": "the build machine has no account with an App installed. The page was looked at with sample data"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep their paths, and the API still takes them."
+}
