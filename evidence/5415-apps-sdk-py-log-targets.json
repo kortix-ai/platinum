@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-py-log-targets",
+  "pr": 5415,
+  "commit": "594f0987895ea948d6b0641842648385eab6c4e0",
+  "claim": "The Python SDK sets, changes, lists and deletes a place that app logs are sent to: 14 of 14 live steps, sync and async, and 0 without this.",
+  "metrics": [
+    {
+      "name": "live steps with the Python SDK: a log target made, changed, listed, deleted and refused, sync and async together",
+      "unit": "steps",
+      "before": 0,
+      "after": 14,
+      "n": 14,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_log_targets, run 20261228T202652-698a1e: apps_sdk_py_log_targets_sync_steps and apps_sdk_py_log_targets_async_steps; before: the parent commit has no log_targets, run 20261228T202744-64eeb8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_sdk_py.py::apps.sdk_py_log_targets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_log_targets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-py/platinum of the parent at 992cdb1d9 it stops after the app is made: 0 of 7 steps, run 20261228T202744-64eeb8"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_apps.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_apps.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-py/platinum of the parent at 992cdb1d9: 41 fail and 247 pass; with this 288 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "594f0987895ea948d6b0641842648385eab6c4e0",
+      "result": "pass",
+      "detail": "apps.sdk_py_log_targets passed on both clients in 45.5 s, of which most is switching Apps on and off: an app's own address and a new address without the headers are refused, and neither the token nor the path of the address was in any answer.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_log_targets, on a local merge of this commit and of #5374, which has the API: a control plane and a telemetry process on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "log_targets.test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/sdk-py/tests/test_apps.py has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the published Python package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Targets that are set stay in the API."
+}
