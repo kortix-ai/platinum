@@ -2493,6 +2493,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
     clock.mark('hostcheck');
     const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
+    const { leaveMove, pathsInMove } = await import('../vol/driveToShared');
     let hostId = '';
     // Retrying the whole transaction on a dropped connection is safe because
     // of the replay check inside it: a first try whose COMMIT landed before
@@ -2504,13 +2505,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // transaction rolls back whatever that batch wrote.
     const out = await withRetry(() => pipelinedTransaction(db, async (tx: any) => {
       // The live rows are read once the sandbox row is locked: the server
-      // runs the second statement after the first.
-      const [[locked], liveFirst] = await tx.send([
+      // runs the second statement after the first, and the third after it.
+      const [[locked], liveFirst, moving] = await tx.send([
         tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update'),
         tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt))),
+        pathsInMove(sbx.id),
       ]);
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
       let liveRows = liveFirst;
+      // A mount that a change of its volume's type has off for a moment keeps
+      // its path: with another one there it could not be put back.
+      const off = moving.find((m: any) => volumeMountPathsOverlap(m.path, mountPath) && !liveRows.some((r: any) => r.mountPath === m.path));
+      if (off) throw new VolConflict(503, 'volume_converting', `the volume at ${off.path} is changing storage type and its mount is off for a moment; retry the attach`, { retryable: true, retry_after: 5 });
       // A held optional mount at this path is a request, not a device: this
       // attach takes the path over (a required attach, or a different one).
       const heldHere = liveRows.find((m: any) => isHeld(m) && volumeMountPathsOverlap(m.mountPath, mountPath));
@@ -2519,6 +2525,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const sameHeld = !!heldHere && !!held && !required && heldHere.mountPath === mountPath && heldHere.volumeId === held.vol!.id
         && (heldHere.subPath ?? '') === subdir && heldHere.readOnly === readOnly && requestedShare(heldHere.shareRequested) === requestedShare(share);
       if (heldHere && !sameHeld) {
+        await leaveMove(tx, heldHere);
         await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), retryAt: null, updatedAt: new Date() })
           .where(and(eq(volumeMounts.id, heldHere.id), isNull(volumeMounts.unmountedAt)));
         liveRows = liveRows.filter((m: any) => m.id !== heldHere.id);
