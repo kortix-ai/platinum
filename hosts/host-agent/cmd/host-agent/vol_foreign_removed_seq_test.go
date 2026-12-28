@@ -25,7 +25,7 @@ import (
 // goneSeq is one way in which head's removal of a file comes to a mount, and
 // what happens until its next save is merged.
 type goneSeq struct {
-	op     string // another mount moved d to c ("move"), over a c ("move over"), or removed it ("removal")
+	op     string // another mount moved d to c ("move"), over a c ("move over"), removed it ("removal"), or removed it and its log ("database")
 	via    string // brought by the "log" or a "sync"
 	answer string // the guest "answered", was "lost", "lost, asked again", or "refused"
 	disk   string // the mount is "warm", reopened "cold", or that and the guest's disk is as before: "cold, undone"
@@ -109,6 +109,9 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 	if s.op == "move over" {
 		write("c", 3)
 	}
+	if s.op == "database" {
+		write("d-wal", 6)
+	}
 	before := guest()
 	for _, e := range before {
 		e.Vid = version(0)
@@ -116,8 +119,9 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 	dr.base = dr.commit("vc_base", list(before)...)
 	after := maps.Clone(before)
 	delete(after, "d")
+	delete(after, "d-wal")
 	entry := volLogEntry{Seq: 1, Path: "d", Op: "del", BaseVid: volimg.VidString(version(0))}
-	if s.op != "removal" {
+	if strings.HasPrefix(s.op, "move") {
 		moved := *before["d"]
 		moved.Path, moved.Vid, after["c"] = "c", version(1), &moved
 		entry = volLogEntry{Seq: 1, Path: "c", Op: "mv", Vid: volimg.VidString(moved.Vid), SrcPath: "d", SrcBaseVid: entry.BaseVid, Commit: dr.commit("vc_mv", &moved)}
@@ -292,6 +296,7 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 	switch s.own {
 	case "deletes":
 		rm(about.it)
+		rm("d-wal")
 	case "writes":
 		write(about.it, 8)
 	case "makes, saves, deletes":
@@ -348,6 +353,27 @@ func TestVolSaveNeverRemovesARestoredFile(t *testing.T) {
 							}
 						}
 					}
+				}
+			}
+		}
+	}
+}
+
+// A database goes as one set, with its -wal: both are kept for it, or neither.
+func TestVolSaveNeverRemovesARestoredDatabase(t *testing.T) {
+	i := 30_000
+	for _, answer := range []string{"answered", "lost", "lost, asked again", "refused"} {
+		for _, disk := range []string{"warm", "cold", "cold, undone"} {
+			for _, own := range []string{"nothing", "deletes"} {
+				s := goneSeq{op: "database", via: "sync", answer: answer, disk: disk, volume: "before", own: own, file: true}
+				i++
+				got, had, about := s.run(t, i)
+				want := "map[d:4 d-wal:6 own:7]"
+				if own == "deletes" && answer == "refused" {
+					want = "map[own:7]"
+				}
+				if fmt.Sprint(got) != want {
+					t.Errorf("%+v: the volume had %v, and has %v, want %s (%s)", s, had, got, want, about.saves)
 				}
 			}
 		}
@@ -506,10 +532,16 @@ func goneGuest(t *testing.T, sbx string, how func() string) {
 			var cmd []string
 			_ = json.Unmarshal(req["cmd"], &cmd)
 			a := "answered"
-			if len(cmd) > 2 && cmd[2] == volNSScript {
+			if len(cmd) > 2 && (cmd[2] == volNSScript || cmd[2] == volSQLiteScript) {
 				a = how()
 			}
-			if a == "refused" {
+			if a == "refused" && cmd[2] == volSQLiteScript {
+				for _, p := range cmd {
+					if f, err := os.Open(p); err == nil {
+						defer f.Close() // a program has the database open
+					}
+				}
+			} else if a == "refused" {
 				_ = writeJSON(c, volGuestFileResp{OK: true, Stdout: "KEPT\n"})
 				return
 			}
