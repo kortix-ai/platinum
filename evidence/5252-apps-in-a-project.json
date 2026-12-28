@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-in-a-project",
   "pr": 5252,
-  "commit": "cfc1e89be5a048e1be0698e473a6a8b6649d7e2f",
+  "commit": "cf70e470487affe0fe5dbc4333616a1201c104ee",
   "claim": "An app is put in a project of its organization, moved and taken out, without a release. A project is not deleted while an app is in it, also when both are asked for at once.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "cfc1e89be5a048e1be0698e473a6a8b6649d7e2f",
+      "commit": "cf70e470487affe0fe5dbc4333616a1201c104ee",
       "result": "pass",
-      "detail": "apps.projects passed once, 8 of 8 steps, in 45.4 s, of which most is switching Apps on and off.",
+      "detail": "apps.projects passed once, 8 of 8 steps, in 45.3 s, of which most is switching Apps on and off.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
     }
   ],
