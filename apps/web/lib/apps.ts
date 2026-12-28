@@ -18,6 +18,7 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
+export type SkippedPush = { sha: string; message?: string | null; author?: string | null; files: number; at: string };
 export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
 
 export type Deployment = {
@@ -39,6 +40,10 @@ export type App = {
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
+  /** The folders and files a push has to touch to be deployed; none: every push is. An older API leaves it out. */
+  watch_paths?: string[];
+  /** The last push since the newest release that touched none of them. */
+  skipped_push?: SkippedPush | null;
   /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
   git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
@@ -440,6 +445,8 @@ export function commitUrl(s: AppSource | null | undefined, sha?: string | null):
   if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
   return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
 }
+/** Paths as they are typed, one on a line. */
+export const pathLines = (v: string): string[] => v.split('\n').map((l) => l.trim()).filter(Boolean);
 export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
 
 /** What a release is, in one line: its commit message, else the image it runs, else the repo. */

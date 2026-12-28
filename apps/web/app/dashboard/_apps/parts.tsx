@@ -12,7 +12,7 @@ import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
   afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
-  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
+  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type SkippedPush, type StepStatus, type Tone,
 } from '@/lib/apps';
 
 /* ── context, address, polling ────────────────────────────────────────────── */
@@ -334,6 +334,7 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
   const serving = app.state !== 'stopped';
   return (
     <ul className="ap-rows">
+      {app.skipped_push && <LeftOut push={app.skipped_push} source={app.source} />}
       {rows.map((d) => (
         <li key={d.id} className="ap-row ap-row-dpl">
           <StatusIcon d={d} serving={serving} />
@@ -356,6 +357,25 @@ export function DeployRows({ app, rows, actions }: { app: App; rows: Deployment[
         </li>
       ))}
     </ul>
+  );
+}
+
+/** The last push, when it touched none of the app's watch paths: why nothing was deployed. */
+function LeftOut({ push, source }: { push: SkippedPush; source?: AppSource | null }) {
+  const href = commitUrl(source, push.sha), title = push.message || shortSha(push.sha);
+  return (
+    <li className="ap-row ap-row-dpl">
+      <StepIcon status="skipped" />
+      <span className="ap-row-main">
+        {href ? <a className="ap-row-link" href={href} target="_blank" rel="noopener noreferrer">{title}<NewTab /></a> : <span className="ap-row-link">{title}</span>}
+        <span className="ap-meta"><span>No watched file changed</span><span className="ap-author font-mono">{shortSha(push.sha)}</span></span>
+      </span>
+      <span className="ap-row-state">Skipped</span>
+      <span className="ap-row-trigger ap-meta"><Trigger name="push" /></span>
+      <span className="ap-row-time" />
+      <span className="ap-row-age"><Ago at={push.at} /></span>
+      <span className="ap-row-act" />
+    </li>
   );
 }
 
