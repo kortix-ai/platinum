@@ -459,9 +459,10 @@ func TestDriveMergeRules(t *testing.T) {
 			overwrote: []string{"/rb (conflict).db conflict_copy"},
 		},
 		{
+			// What is shown is not asked a second time (Same).
 			name: "sqlite: a commit that only removed the journal is a write",
 			H:    spec{"rb.db": "f:P@10"},
-			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", Commit: true, HeadSame: true}},
+			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", Commit: true, Same: true, HeadSame: true}},
 			want: spec{"rb.db": "f:T"},
 		},
 		{

@@ -184,9 +184,6 @@ func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
 	}
 	now, was := make([]byte, v.pageSize), make([]byte, v.pageSize)
 	for pg := range v.over {
-		if int64(pg) > v.nPages {
-			continue
-		}
 		if err := v.page(pg, was); err != nil {
 			return false, err
 		}
