@@ -198,15 +198,15 @@ dbTest('a change shows at once, and changes in a loop cost one write for each ro
   const a = await target(), b = box(), t0 = Date.now(), change = () => pg`UPDATE app_log_targets SET rev = rev + 1 WHERE id = ${a.id}`;
   await b.feed(); await b.print();
   expect(await x.keepStates((await b.feed()).answer, t0)).toBe(1);
-  let written = 0;
+  const written: number[] = [];
   for (let round = 1; round <= 5; round++) {
     for (let i = 0; i < 20; i++) await change();
     await b.feed(); await b.print();
     const { answer } = await b.feed();
     // A second control plane says the same of the same process.
-    for (const other of [false, true]) { if (other) x.__forgetWrittenForTests(); written += await x.keepStates(answer, t0 + round * 5_000); }
+    for (const other of [false, true]) { if (other) x.__forgetWrittenForTests(); written.push(await x.keepStates(answer, t0 + round * 5_000)); }
   }
-  expect([written, (await kept()).map((r) => [r.rev, r.sent_lines])]).toEqual([5, [[101, 6]]]);
+  expect([written, (await kept()).map((r) => [r.rev, r.sent_lines])]).toEqual([[1, 0, 1, 0, 1, 0, 1, 0, 1, 0], [[101, 6]]]);
 });
 
 dbTest('a database that was put back: how a target does is said again, though its rev is a lower one', async () => {
