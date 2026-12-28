@@ -112,6 +112,8 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   organization_suspended: 'the organization is suspended',
   organization_deleted: 'the organization has been deleted',
   quota_exceeded: 'a quota is reached',
+  several_vms_unsupported: 'this platform cannot run an app on several VMs',
+  update_in_progress: 'the platform is being updated: try again in a few minutes',
   unavailable: 'the platform is briefly unavailable: check app_status before trying again',
   overloaded: 'the platform is busy: wait, and check app_status before trying again',
   auth_unavailable: 'the sign-in could not be checked just now: try again shortly',
@@ -475,11 +477,11 @@ const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
-  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
+  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes',
   'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -536,7 +538,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
     `${a.id}  ${a.slug}${a.name ? ` (${a.name})` : ''}  state=${a.state} health=${a.health}`,
     `url: ${a.url || '(no apps domain)'}`,
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
-    `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'}${a.region ? ` region=${a.region}` : ''}`,
+    `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'} replicas=${a.replicas ?? 1}${a.region ? ` region=${a.region}` : ''}`,
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
@@ -598,7 +600,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const n = Object.keys(shown.volumes).length, cut = n < mounts.length || namesLine(mounts) !== (mounts.join(', ') || 'none');
         return cut ? [`[NOT all volumes are shown: the app has ${mounts.length} mounts. app_deploy replaces every mount, so do not send this list back]`, ...lines] : lines;
       }, {
-        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
+        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, replicas: a.replicas ?? 1,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
         volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
@@ -818,7 +820,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Create or deploy app',
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
-      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, "
+      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
       + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
@@ -840,6 +842,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       cpu: z.number().int().min(1).max(16).optional(),
       ram_mb: z.number().int().min(384).max(32768).optional(),
       disk_gb: z.number().int().min(2).max(100).optional(),
+      replicas: z.number().int().min(1).max(10).optional().describe('How many VMs run the app, each of its whole size and billed as one. A new app has 1.'),
       region: z.string().min(1).max(64).optional().describe('New app only.'),
       sleep_after_minutes: sleepSchema,
       access_mode: z.enum(APP_ACCESS_MODES).optional()

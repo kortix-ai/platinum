@@ -141,6 +141,8 @@ export interface AppInfo {
   ramMb: number | null;
   diskGb: number | null;
   region: string | null;
+  /** How many VMs it is to run on, each of its whole size. */
+  replicas: number;
   currentDeploymentId: string | null;
   currentSandboxId: string | null;
   state: AppState;
@@ -211,6 +213,8 @@ export interface AppCreateOptions {
   cpu?: number;
   ram_mb?: number;
   disk_gb?: number;
+  /** How many VMs run it (1-10), each of its whole size. Default 1. */
+  replicas?: number;
   region?: string;
   /** Minutes without traffic (at most 1440) before the app sleeps; 0 or null: always on. */
   sleep_after_minutes?: number | null;
@@ -240,6 +244,8 @@ export interface AppUpdateOptions {
   cpu?: number | null;
   ram_mb?: number | null;
   disk_gb?: number | null;
+  /** How many VMs run it (1-10), each of its whole size. Changed without a release. */
+  replicas?: number;
   /** Minutes without traffic (at most 1440) before the app sleeps; 0 or null: always on. */
   sleep_after_minutes?: number | null;
   /** Who may open the app's URL. `password` and `token` need an
@@ -495,7 +501,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 /** The fields an edit can change; `env_mode` only says how the env maps apply. */
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
-  'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
+  'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
   'volumes', 'release_cmd', 'start_cmd',
 ]);
 
