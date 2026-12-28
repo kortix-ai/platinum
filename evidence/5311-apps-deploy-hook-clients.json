@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-hook-clients",
+  "pr": 5311,
+  "commit": "8edaf5b8d2b714302ccb3c8fc4f9e68c4fe8f2c4",
+  "claim": "pt app hook create, the TypeScript SDK's apps.deployHook and the agent tool app_deploy_hook make, replace and remove an app's deploy hook. Its key is shown once, and each says that it is a secret.",
+  "metrics": [
+    {
+      "name": "clients that can make an app's deploy hook",
+      "unit": "clients",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the new tests in packages/cli, packages/sdk-ts and packages/mcp. Before: the clients of #5297, 6bc705d0a"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_deploy_hook.py::apps.clients_deploy_hook",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_deploy_hook",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 6bc705d0a: 'pt app hook create exited 1', unknown command hook"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 6bc705d0a: the new test fails, there is no such command"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-deploy-hook.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-deploy-hook.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of 6bc705d0a: 0 pass, 1 fail"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the tools of 6bc705d0a: 2 fail, there is no such tool"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8edaf5b8d2b714302ccb3c8fc4f9e68c4fe8f2c4",
+      "result": "pass",
+      "detail": "apps.clients_deploy_hook passed, in 45.9 s: made by the CLI, replaced by an agent, removed by the CLI. The API takes each key until its hook ends. The app has no source, so the hook answers that there is nothing to deploy.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_deploy_hook, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a deploy by the hook up to a running VM",
+      "why": "the build machine has no VM host. What the hook does is the API's own, tested in #5297"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Hooks that were made go on working, and the API still removes them."
+}
