@@ -15,7 +15,8 @@ import { makeHost } from './test/factories';
 import { __setConfigValueForTest, K } from './config';
 import { db } from './db/client';
 import * as pipeline from './db/pipeline';
-import { burstReservationFor, newBurstSpread, reservationBatchStatements, reservationSetwise, reserveHost, type Reservation } from './scheduler';
+import { sql } from 'drizzle-orm';
+import { burstReservationFor, newBurstSpread, reservationBatchCounters, reservationBatchStatements, reservationSetwise, reservationSetwiseCounters, reserveHost, type Reservation } from './scheduler';
 
 const POOL = `rsw-${process.pid}`;
 const POLICY_V = 7_000_000 + (process.pid % 100_000) * 10;
@@ -217,5 +218,40 @@ describe('which batches go set-wise', () => {
     } finally { held.release(); spy.mockRestore(); }
     expect(setwiseSent).toBeGreaterThan(0);
     expect((await hostAfter()).cpu).toBe(12);
+  }, 30_000);
+});
+
+describe('a set-wise batch that fails', () => {
+  const shape = { cpu: 1, ramMb: 512, diskGb: 1 };
+  dbTest('the server refuses the statement: the batch rolls back, each reservation runs alone, each is placed once', async () => {
+    const h: HostState = { cpuTotal: 64, cpuAlloc: 0, ramTotal: 262144, ramAlloc: 0, diskTotal: 4000, diskAlloc: 0, gpuTotal: 0, pool: POOL, policyV: POLICY_V };
+    await setHost(h);
+    const isSetwise = (s: any) => dialect.sqlToQuery(s).sql.includes('WITH RECURSIVE h AS MATERIALIZED');
+    const real = pipeline.pipelinedTransaction;
+    let broken = 0;
+    // Every set-wise statement is swapped for one the server refuses (22012), as a statement error mid-batch would be.
+    const spy = spyOn(pipeline, 'pipelinedTransaction').mockImplementation(((d: any, run: any, opts: any) => real(d, async (tx: any) => {
+      const send = tx.send;
+      tx.send = async (qs: any[], o: any) => send(qs.map((q) => (isSetwise(q) ? (broken++, sql`SELECT 1/0`) : q)), o);
+      return run(tx);
+    }, opts)) as any);
+    const failures0 = reservationBatchCounters().failures;
+    const setwise0 = reservationSetwiseCounters().batches;
+    const held = await pg!.reserve();
+    try {
+      await held`BEGIN`;
+      await held`SELECT id FROM hosts WHERE id = ${HOST} FOR NO KEY UPDATE`;
+      const sent = Promise.allSettled(Array.from({ length: 12 }, () => reserveHost(burstReq(shape) as any)));
+      await Bun.sleep(800);
+      await held`COMMIT`;
+      const out = await sent;
+      expect(out.map((x) => (x.status === 'fulfilled' ? x.value?.id : 'error'))).toEqual(Array(12).fill(HOST));
+    } finally { held.release(); spy.mockRestore(); }
+    expect(broken).toBeGreaterThan(0);
+    expect(reservationBatchCounters().failures).toBeGreaterThan(failures0);
+    expect(reservationSetwiseCounters().batches).toBe(setwise0);   // a failed batch is not counted as set-wise
+    const after = await hostAfter();
+    expect(after.cpu).toBe(12);                                    // nothing counted twice
+    expect(after.recent.length).toBe(12);
   }, 30_000);
 });
