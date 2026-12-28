@@ -12,7 +12,7 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import { GithubMark } from '@/components/github-mark';
 import { pullUrl } from '@/lib/appPreviews';
 import {
-  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sizeText, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -164,7 +164,7 @@ function Facts({ app }: { app: App }) {
     ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
     ...(vm ? [
       ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
-      ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+      ['Size', sizeText(app)],
     ] as Array<[string, React.ReactNode]> : []),
     ['Region', app.region || 'Any'],
     ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),

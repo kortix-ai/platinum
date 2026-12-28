@@ -34,6 +34,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
@@ -573,6 +575,18 @@ export function metricPoints(raw: any): Point[] {
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
+
+/** What it gets where its owner set no size, in words; nothing for what they did set, or that the API does not say. */
+export const usualSize = ({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>) => size ? {
+  ...(cpu == null ? { cpu: `${size.cpu} vCPU (default)` } : {}), ...(ramMb == null ? { ram: `${fmtMem(size.ram_mb)} (default)` } : {}), ...(diskGb == null ? { disk: `${size.disk_gb} (default)` } : {}),
+} : {};
+/** The size on one line: "2 vCPU, 2 GiB, 5 GiB disk". */
+export function sizeText({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>): string {
+  const none = cpu == null && ramMb == null && diskGb == null, mark = (set: unknown) => (set == null && !none ? ' (default)' : '');
+  const has = { cpu: cpu ?? size?.cpu, ram: ramMb ?? size?.ram_mb, disk: diskGb ?? size?.disk_gb };
+  const parts = [has.cpu && `${has.cpu} vCPU${mark(cpu)}`, has.ram && `${fmtMem(has.ram)}${mark(ramMb)}`, has.disk && `${has.disk} GiB disk${mark(diskGb)}`].filter(Boolean).join(', ');
+  return parts ? `${parts}${none ? ' (default)' : ''}` : 'Default';
+}
 
 /* ── alerts ───────────────────────────────────────────────────────────────── */
 

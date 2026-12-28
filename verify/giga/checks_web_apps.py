@@ -17,6 +17,7 @@ MARKERS = (
     "The app stops answering on it.",
     "Folder in the volume",
     "From the Dockerfile",
+    " vCPU (default)",
     "Release command",
     "Start command",
     "Search everything kept",

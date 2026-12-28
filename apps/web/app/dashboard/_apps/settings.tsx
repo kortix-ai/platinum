@@ -11,7 +11,7 @@ import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
 import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
@@ -100,7 +100,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
-      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} usual={usualSize(app)} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
@@ -200,9 +200,8 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-/** `anyPort`: it may be left to the Dockerfile. */
-/** `disk`: what an empty disk field stands for, shown in it. */
-export function RuntimeFields({ form, onChange, anyPort = false, disk }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; disk?: number }) {
+/** `anyPort`: it may be left to the Dockerfile. `usual`: what a field that is not set stands for, shown in it. */
+export function RuntimeFields({ form, onChange, anyPort = false, usual = {} }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; usual?: { cpu?: string; ram?: string; disk?: string } }) {
   return (
     <>
       <div className="ap-two ap-two-even">
@@ -211,16 +210,16 @@ export function RuntimeFields({ form, onChange, anyPort = false, disk }: { form:
       </div>
       <div className="ap-three">
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
-          {!form.cpu && <option value="">Default</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
+          {!form.cpu && <option value="">{usual.cpu ?? 'Default'}</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
-          {!form.ram && <option value="">Default</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
-        <DiskField value={form.disk} usual={disk} onChange={(disk) => onChange({ disk })} />
+          {!form.ram && <option value="">{usual.ram ?? 'Default'}</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
+        <DiskField value={form.disk} usual={usual.disk} onChange={(disk) => onChange({ disk })} />
       </div>
     </>
   );
 }
-const DiskField = ({ value, usual, onChange }: { value: string; usual?: number; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} placeholder={usual === undefined ? undefined : String(usual)} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+const DiskField = ({ value, usual, onChange }: { value: string; usual?: string; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} placeholder={usual} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {

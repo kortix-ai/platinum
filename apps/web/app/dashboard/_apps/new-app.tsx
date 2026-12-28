@@ -85,7 +85,7 @@ export function NewApp() {
       </section>
       <More label="Variables" count={env.filter((r) => r.key).length}><EnvEditor label="App variables" rows={env} onChange={setEnv} runtime /></More>
       <More label="Port, health check and size" hint={[portFree ? 'Automatic' : `:${run.port}${healthPath(run.health)}`, `${run.cpu} vCPU`, fmtMem(Number(run.ram)), `${diskGb} GiB disk`].map((x) => x.replaceAll(' ', '\u00a0')).join(', ')}>
-        <RuntimeFields form={run} disk={DISK} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
+        <RuntimeFields form={run} usual={{ disk: String(DISK) }} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
       <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>

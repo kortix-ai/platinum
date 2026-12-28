@@ -458,6 +458,29 @@ for (const [label, field] of [['Release command', 'release_cmd'], ['Start comman
   assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
 });
 
+test('an app without a size shows the one it gets, marked as the default, and only what its owner set without the mark', async () => {
+  const seen = async (more: Partial<App>) => {
+    let app: App = { ...APP, cpu: null, ramMb: null, diskGb: null, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live', source: APP.source!, steps: [] } as any], ...more }; const sent: any[] = [];
+    let fields: unknown[] = [], line = '';
+    const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+    await mount({ get: reads(() => app), patch }, page('settings'), async ({ field, type, press, show, node }) => {
+      const [cpu, ram] = [...node.querySelectorAll('.ap-three .pt-select-trigger')].map((x: any) => x.textContent);
+      fields = [cpu, ram, field('Disk').value || field('Disk').placeholder || ''];
+      await type('Display name', 'Shop'); await press(/^Save/);
+      await show(page('overview'));
+      line = [...node.querySelectorAll('.ap-facts div')].find((x: any) => x.textContent.startsWith('Size')).querySelector('dd').textContent;
+    });
+    assert.deepEqual(sent, [{ name: 'Shop' }], 'a default is shown, not sent');
+    return [...fields, line];
+  };
+  const size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
+  assert.deepEqual(await seen({ size }), ['1 vCPU (default)', '512 MiB (default)', '2 (default)', '1 vCPU, 512 MiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ ramMb: 1024, size: { ...size, ram_mb: 1024 } }), ['1 vCPU (default)', '1 GiB', '2 (default)', '1 vCPU (default), 1 GiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ cpu: 2, ramMb: 2048, diskGb: 5, size: { cpu: 2, ram_mb: 2048, disk_gb: 5 } }), ['2 vCPU', '2 GiB', '5', '2 vCPU, 2 GiB, 5 GiB disk']);
+  // An API that does not say it.
+  assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
   let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
