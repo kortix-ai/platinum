@@ -709,7 +709,7 @@ function fencedRelease(f: { restartFenced: boolean; hostState: string | null; ho
 
 async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$inferSelect | null, what: string, opts: SettleOpts): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   const now = opts.now ?? Date.now();
-  if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
+  if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed', 'pending'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
   // before it re-points the root mount): never a sandbox that runs.
@@ -730,7 +730,9 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
       console.warn(`[${what}] ${sandboxId}: ask ${m.hostId} about ${m.id}: ${e?.message ?? e}`);
     }
   }
-  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt));
+  const same = and(eq(volumeMounts.id, m.id), eq(volumeMounts.generation, m.generation), eq(volumeMounts.state, m.state), isNull(volumeMounts.unmountedAt),
+    // Pending: a start pointed it at its next opening and was taken back before it queued its command. An open one may yet open it.
+    m.state === 'pending' ? sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = ${sandboxId} AND c.status IN ('pending', 'in_progress'))` : undefined);
   if (force) {
     // A fenced host that answers with the mount closed and its writes still
     // uploading is saving them: those are kept (a start waits for them, as
@@ -828,12 +830,17 @@ export async function endDeletedSoleMounts(opts: SettleOpts & { full?: boolean }
   return ended;
 }
 
-/** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. */
+/** Parks a mount at its last commit with a `lost:` error, and records the loss on the sandbox's restart. One that was never opened lost nothing. */
 async function releaseLost(sandboxId: string, m: typeof volumeMounts.$inferSelect, what: string, same: SQL | undefined, lost: string): Promise<'released' | 'skipped'> {
-  const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: lost, updatedAt: new Date() })
+  const opened = m.state !== 'pending';
+  const done = await db.update(volumeMounts).set({ state: 'parked', dirtyBytes: 0, error: opened ? lost : m.error, updatedAt: new Date() })
     .where(same).returning({ id: volumeMounts.id });
   if (done.length === 0) return 'skipped'; // it moved meanwhile: the caller looks again
   notifyVol(mountKey(m.id));
+  if (!opened) {
+    console.warn(`[${what}] ${sandboxId}: mount ${m.id} released: the start that was to open it never queued its command`);
+    return 'released';
+  }
   // The start's repoint clears the mount's error a moment later; the restart
   // record keeps what was lost, for its data statement (boxRestart.ts).
   const loss = { mount_path: m.mountPath, saved_at: m.lastCommitAt ? new Date(m.lastCommitAt).toISOString() : null };

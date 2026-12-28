@@ -473,6 +473,15 @@ dbTest('a stopped sandbox\'s exclusive mount that reads busy long after the stop
   expect(await settleStrandedExclusiveMounts(sbx, { ask: async () => ({ known: false, onDisk: [] }) })).toBe('released');
   [m] = await pg`SELECT state FROM volume_mounts WHERE id = ${mount}`;
   expect(m!.state).toBe('parked');
+  // Pointed at its next opening by a start: that start's command may yet open it. With none open it was taken back, and lost nothing.
+  await pg`UPDATE volume_mounts SET state = 'pending', error = NULL, updated_at = now() - interval '10 minutes' WHERE id = ${mount}`;
+  const [cmd] = await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) VALUES (gen_random_uuid()::text, ${hostA}, ${sbx}, 'sandbox.start', '{}', 'pending') RETURNING id`;
+  for (const [status, want, state] of [['pending', 'skipped', 'pending'], ['in_progress', 'skipped', 'pending'], ['failed', 'released', 'parked']] as const) {
+    await pg`UPDATE host_commands SET status = ${status} WHERE id = ${cmd!.id}`;
+    expect(await settleStrandedExclusiveMounts(sbx, { ask: async () => ({ known: false, onDisk: [] }) }), status).toBe(want);
+    [m] = await pg`SELECT state, error FROM volume_mounts WHERE id = ${mount}`;
+    expect([m!.state, m!.error], status).toEqual([state, null]);
+  }
 });
 
 /** A root disk for `sbx`, so that it boots from a volume. */
