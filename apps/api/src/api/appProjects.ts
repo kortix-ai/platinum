@@ -3,7 +3,7 @@
 // access rules of apps, with the same grant, scopes and spend gate.
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { appsBehind } from '../apps/deploys';
+import { behindIn } from '../apps/deploys';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
 import { audit } from '../audit';
@@ -23,7 +23,7 @@ const view = (p: ProjectRow, apps: AppIn[]) => ({
 });
 /** One project, which also says of each app whether an edit of either waits for the app's next release. */
 async function viewOf(p: ProjectRow) {
-  const [inside, behind] = await Promise.all([appsIn(p.orgId, p.id), appsBehind(p)]), v = view(p, inside);
+  const [inside, behind] = await Promise.all([appsIn(p.orgId, p.id), behindIn(p)]), v = view(p, inside);
   return { ...v, apps: v.apps.map((a) => ({ ...a, changes_not_deployed: behind.has(a.id) })) };
 }
 
