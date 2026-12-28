@@ -230,6 +230,16 @@ describe('pt app', () => {
     expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   }, 30_000);
 
+  test('set --replicas needs no redeploy, and is only from 1 to 10', async () => {
+    const r = await pt('set', 'app_1', '--replicas', '3');
+    expect([r.code, last('PATCH').body, r.err.includes('no redeploy needed')]).toEqual([0, { replicas: 3 }, true]);
+    calls = [];
+    for (const n of ['0', '11', 'two']) expect((await pt('set', 'app_1', '--replicas', n)).err).toContain('--replicas must be a whole number from 1 to 10');
+    expect(calls).toEqual([]);
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--replicas', '2');
+    expect(last('POST').body).toMatchObject({ slug: 'shop', replicas: 2 });
+  }, 30_000);
+
   test('a stopped app is not told its sleep setting is at work', async () => {
     stopped = true;
     expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
@@ -917,7 +927,7 @@ describe('pt app deploy <folder>', () => {
     calls = []; uploaded = null;
     expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
     expect(uploaded).toBeNull();
-    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x'], ['--start-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    for (const [flag, value] of [['--port', '80'], ['--replicas', '2'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x'], ['--start-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 

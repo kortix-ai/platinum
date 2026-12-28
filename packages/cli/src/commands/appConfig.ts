@@ -6,6 +6,7 @@
 //   health_path = "/healthz"
 //   cpu = 2
 //   ram = 1024                 MB
+//   replicas = 2               how many VMs run it, each of that size
 //   region = "eu"
 //   dockerfile = "Dockerfile"
 //   volumes = ["uploads:/data", "assets:/srv/assets:ro"]    all of the app's; [] for none
@@ -26,7 +27,7 @@ export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
 const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }> = {
   name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, health_path: { flag: 'health-path', type: 'string' },
-  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
+  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
 const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes', list: 'must be a list of texts, like ["uploads:/data"]' };

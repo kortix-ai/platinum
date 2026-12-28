@@ -19,6 +19,7 @@ port = 3000
 health_path = "healthz"
 cpu = 2
 ram = 1024
+replicas = 2
 region = "eu"
 dockerfile = "docker/web.Dockerfile"
 volumes = ["uploads:/data", "assets:/srv/assets:ro:subdir=/img"]
@@ -34,7 +35,7 @@ EMPTY = ""
 test('the file reads as the flags it stands for, and its variables whole', () => {
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
-    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile',
+    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', replicas: '2', region: 'eu', dockerfile: 'docker/web.Dockerfile',
       volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
@@ -133,7 +134,7 @@ test('the first deploy creates the app the file describes; a flag wins over it',
   toml(FULL.replace('access = "password"', 'access = "public"'));
   const r = await deploy();
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
-    slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
+    slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, replicas: 2, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
     sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
     runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } }]]);
   calls = [];
@@ -183,6 +184,8 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
     [guarded, env, ['--access', 'token'], PATCH({ access_secret: 'open-sesame' }), 'changes access secret\n'],
     [guarded, env, ['--access', 'public'], PATCH({ access_mode: 'public' }), 'changes access\n'],
     [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '0'], PATCH({ sleep_after_minutes: null }), 'changes sleep_after_minutes\n'],
+    [{ ...LIVE, replicas: 1 }, {}, ['--replicas', '3'], PATCH({ replicas: 3 }), 'changes replicas\n'],
+    [{ ...LIVE, replicas: 3 }, {}, ['--replicas', '3'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
     [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '15'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
     [{ ...LIVE, access_mode: 'public', has_access_secret: false }, {}, ['--access', 'public'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
   ] as const) {
@@ -193,6 +196,7 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
   // Nothing is uploaded for what cannot be: no secret for the rule, or an API from before rules, or from before apps slept.
   for (const [on, vars, flags, says] of [
     [guarded, {}, ['--access', 'password'], '--access password needs the password'], [LIVE, env, ['--access', 'password'], 'does not support --access'], [LIVE, {}, ['--sleep-after', '5'], 'does not support apps that sleep'],
+    [LIVE, {}, ['--replicas', '2'], 'does not support apps on several VMs'],
   ] as const) {
     app = on; calls = [];
     expect((await deployWith(vars, '--app', 'shop', ...flags)).err).toContain(says);
