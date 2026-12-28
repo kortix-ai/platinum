@@ -6,10 +6,10 @@ import { type EncryptedSecret, type SecretKeys, openSealed, parseSecretKeys } fr
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { intPg } from '../test/integration';
 
-const OLD = randomBytes(32).toString('hex'), NEW = randomBytes(32).toString('hex'), api = `${import.meta.dir}/../..`;
+// This process seals the rows, and reads its key only once: with another suite in it, that one's stays.
+const OLD = process.env.PT_SECRETS_KEY ||= randomBytes(32).toString('hex'), NEW = randomBytes(32).toString('hex'), api = `${import.meta.dir}/../..`;
 /** The key everything was sealed under, and the new one with and without it. */
 export const KEYS = { old: { PT_SECRETS_KEY: OLD }, rotating: { PT_SECRETS_KEY: NEW, PT_SECRETS_PREVIOUS_KEY: OLD }, settled: { PT_SECRETS_KEY: NEW }, wrong: { PT_SECRETS_KEY: NEW, PT_SECRETS_PREVIOUS_KEY: randomBytes(32).toString('hex') } };
-process.env.PT_SECRETS_KEY = OLD;   // this process seals the rows
 
 /** What is there where a sealed value belongs, and is none. A JSON null is not the same as nothing. */
 export const NOT_SEALED = [null, false, 0, '', {}, { n: 'AAAA' }, 'x'];

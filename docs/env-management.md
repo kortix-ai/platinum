@@ -354,7 +354,11 @@ runs is not in the list, it was not checked, whatever the exit code is.
    of machines that are no node, too, if scripts are run on them for this lane.
    If the two keys were swapped the wrong way, or not at all, only the
    fingerprint says so: everything else looks right.
-3. **Encrypt the rows again**, on a control-plane box **in every region**:
+3. **Encrypt the rows again**, on a control-plane box **in every region**.
+   Before the first run, every control plane has to have the release that
+   compares the secrets of an app by their value (#5393). One from before
+   compares the encrypted text: once that is made anew it takes the app for
+   edited, and builds or deploys it at its next edit or push for nothing.
 
    ```bash
    bun scripts/rekey-secrets.ts --dry-run   # only looks and counts
