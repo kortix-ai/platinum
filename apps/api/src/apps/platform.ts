@@ -19,6 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
+import type { KeepApart } from '../scheduler';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
@@ -35,9 +36,9 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
-import type { AppRow, DeploymentRow } from './state';
+import { replicasOf, type AppRow, type DeploymentRow } from './state';
 import { traceVars } from './traceVars';
-import { firstVmId, type VmRow } from './vms';
+import { firstVmId, keptApart, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
 
@@ -206,7 +207,7 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
 async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
+  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
@@ -220,6 +221,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
+      keepApart: vm.keepApart,
       recordOwner: (async (tx, sandboxId) => {
         const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
         return !!held && vm.record(tx, sandboxId);
@@ -378,7 +380,9 @@ export const platform = {
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
   createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+    // The rows decide for a live app that was given its second VM since `app` was read.
+    const keepApart = v.perVm || replicasOf(app, d) > 1 ? keptApart(d.id) : undefined;
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;

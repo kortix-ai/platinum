@@ -41,6 +41,7 @@ import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { lockApp, pendingRelease, type Tx } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { Refused } from './platform';
+import type { KeepApart } from '../scheduler';
 import { appDeployments, appRuntime, appVms, apps } from './schema';
 import { COLD_RESTART, PENDING, RESTARTING, isRestarting, replicasOf, type AppRow, type DeploymentRow } from './state';
 
@@ -286,6 +287,14 @@ export const orphansOf = (d: string) => sql`${appVms.deploymentId} <> ${d}
   AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.vm_retired_at IS NULL)`;
 /** The draining rows the live release `d` deletes: its own and orphans. Any other release deletes its own. */
 export const drainsOf = (d: string) => sql`${appVms.state} = 'draining' AND (${appVms.deploymentId} = ${d} OR (${orphansOf(d)}))`;
+
+/**
+ * The VMs of release `d`, for the next one that is made: it goes to the host with the fewest of them, one with none if
+ * that has room (scheduler.ts KEPT APART). Only this release's: another's are deleted once this one serves, and until
+ * then would take the free hosts away from it, so that two of its own share one. Those that drain do not count either.
+ */
+export const keptApart = (d: string): KeepApart => ({ group: d,
+  hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d} AND v.state <> 'draining'` });
 
 /** Whether the live release has VMs to add, to finish or to delete: work for the deploy worker. */
 export async function unsettled(app: AppRow, live: DeploymentRow, rows: VmRow[], maxTries: number): Promise<boolean> {
