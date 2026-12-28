@@ -11,9 +11,9 @@ import (
 // One commit gives everything it writes one vid, and a commit that only adds
 // to a database's -wal leaves the database's own vid as it was. So a file with
 // the vid of a version is not that version: a conflict copy that took it for
-// one was not written, or wrote over another. Here each version has a size of
-// its own, and each is at head once after the merge, and still once when the
-// job is merged again.
+// one was not written, or wrote over another. Here files of one size and mtime
+// have the same bytes. Each version is at head once after the merge, and still
+// once when the job is merged again.
 func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 	const (
 		tag             = " (conflict 1970-02-19 1702)" // the minute of every vid here
@@ -29,6 +29,7 @@ func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 		name    string
 		sub     string
 		H, B, M spec
+		removed string // the copy of other's that the mount removed before a commit had it
 		want    []string
 	}{
 		{
@@ -138,6 +139,86 @@ func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 			M:    spec{"x.db": f(side, 7, 70), dbc + ".db-wal": f(base, 1, 12)},
 			want: []string{"x.db=60", dbc + ".db-wal=12", dbc2 + ".db=70"},
 		},
+		{
+			name: "a -wal alone is not put beside a database that is not its own",
+			H:    spec{"x.db-wal": f(other, 6, 60), dbc + ".db": f(base, 1, 12)},
+			B:    spec{dbc + ".db": f(base, 1, 12)},
+			M:    spec{"x.db-wal": f(side, 7, 70), dbc + ".db": f(base, 1, 12)},
+			want: []string{"x.db-wal=70", dbc + ".db=12", dbc2 + ".db-wal=60"},
+		},
+		{
+			name: "a database alone has the bytes of a copy that has a -wal",
+			H:    spec{"x.db": f(other, 6, 60), dbc + ".db": f(other, 6, 60), dbc + ".db-wal": f(base, 1, 12)},
+			B:    spec{"x.db": f(base, 1, 10)},
+			M:    spec{"x.db": f(side, 7, 70)},
+			want: []string{"x.db=70", dbc + ".db=60", dbc + ".db-wal=12", dbc2 + ".db=60"},
+		},
+		{
+			name: "a commit writes a database and removes the copy that has head's version",
+			H:    spec{"X": f(base, 1, 10), "X-wal": f(other, 6, 60), cp: f(base, 1, 10), cp + "-wal": f(other, 6, 60)},
+			B:    spec{"X": f(base, 1, 10), "X-wal": f(base, 1, 11), cp: f(base, 1, 10), cp + "-wal": f(other, 6, 60)},
+			M:    spec{"X": f(base, 1, 10), "X-wal": f(side, 7, 70)},
+			want: []string{"X=10", "X-wal=70", cp2 + "=10", cp2 + "-wal=60"},
+		},
+		{
+			name:    "the same for a file, and no commit has had the copy",
+			H:       spec{"X": f(other, 6, 60), cp: f(other, 6, 60)},
+			B:       spec{"X": f(base, 1, 10)},
+			M:       spec{"X": f(side, 7, 70)},
+			removed: cp,
+			want:    []string{"X=70", cp2 + "=60"},
+		},
+		{
+			name: "two databases whose names are one when cut to the length of a copy's",
+			H:    spec{long + "1.db": f(other, newer, 60), long + "2.db": f(other, newer, 61)},
+			B:    spec{long + "1.db": f(base, 1, 10), long + "2.db": f(base, 1, 11)},
+			M:    spec{long + "1.db": f(side, 7, 70), long + "1.db-wal": f(side, 7, 80), long + "2.db": f(side, 7, 71), long + "2.db-wal": f(side, 7, 81)},
+			want: []string{long + "1.db=60", long + "2.db=61",
+				long[:244-len(tag)] + tag + ".db=70", long[:244-len(tag)] + tag + ".db-wal=80",
+				long[:244-len(tag2)] + tag2 + ".db=71", long[:244-len(tag2)] + tag2 + ".db-wal=81"},
+		},
+		{
+			name: "a commit writes into a folder that is a file at head, with the name of a copy",
+			H:    spec{cp: f(other, 6, 60)},
+			B:    spec{cp: "d:" + base},
+			M:    spec{cp: "d:" + base, cp + "/f": f(side, 7, 71)},
+			want: []string{cp + "/f=71", cp2 + "=60"},
+		},
+		{
+			name: "the mount has the copy of its version too",
+			H:    spec{"X": f(other, newer, 60), cp: f(side, 7, 70)},
+			B:    spec{"X": f(base, 1, 10)},
+			M:    spec{"X": f(side, 7, 70), cp: f(side, 7, 70)},
+			want: []string{"X=60", cp + "=70"},
+		},
+		{
+			name: "the mount has an older version of the copy that has head's",
+			H:    spec{"X": f(other, 6, 60), cp: f(other, 6, 60)},
+			B:    spec{"X": f(base, 1, 10), cp: f(base, 1, 12)},
+			M:    spec{"X": f(side, 7, 70), cp: f(base, 1, 12)},
+			want: []string{"X=70", cp + "=60"},
+		},
+		{
+			name: "the copy of another file has the same bytes",
+			H:    spec{"X": f(other, 6, 60), cp + ".log": f(other, 6, 60)},
+			B:    spec{"X": f(base, 1, 10)},
+			M:    spec{"X": f(side, 7, 70)},
+			want: []string{"X=70", cp + ".log=60", cp + "=60"},
+		},
+		{
+			name: "the first copy is gone, and the second is of this version",
+			H:    spec{"X": f(other, newer, 60), cp2: f(side, 7, 70)},
+			B:    spec{"X": f(base, 1, 10)},
+			M:    spec{"X": f(side, 7, 70)},
+			want: []string{"X=60", cp2 + "=70"},
+		},
+		{
+			name: "the same for a database",
+			H:    spec{"x.db": f(base, 1, 10), "x.db-wal": f(other, newer, 60), dbc2 + ".db": f(base, 1, 10), dbc2 + ".db-wal": f(side, 7, 70)},
+			B:    spec{"x.db": f(base, 1, 10), "x.db-wal": f(base, 1, 11)},
+			M:    spec{"x.db": f(base, 1, 10), "x.db-wal": f(side, 7, 70)},
+			want: []string{"x.db=10", "x.db-wal=60", dbc2 + ".db=10", dbc2 + ".db-wal=70"},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, st, head := context.Background(), NewMemStore(), copySpec(c.H)
@@ -147,7 +228,12 @@ func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := PlanJobOpts(ctx, h, b, m, changes, c.sub, PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base)}); err != nil {
+				o := PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base),
+					SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.MtimeNs == b.E.MtimeNs, nil }}
+				if c.removed != "" {
+					o.Removed = []RemovedCopy{{Path: c.removed, Vid: vidOf(other)}}
+				}
+				if _, err := PlanJobOpts(ctx, h, b, m, changes, c.sub, o); err != nil {
 					t.Fatal(err)
 				}
 				var got []string
@@ -199,9 +285,13 @@ func TestMergeKeepsAVersionWhoseCopyGoesWithTheSameCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base),
-				SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.Size == b.E.Size, nil }}); err != nil {
+			plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base),
+				SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.Size == b.E.Size, nil }})
+			if err != nil {
 				t.Fatal(err)
+			}
+			if made := len(plan.Overwritten) > 0; made != (name != "stays") {
+				t.Errorf("reported %q", reports(plan.Overwritten))
 			}
 			kids, err := h.Children(ctx, "", "", 0)
 			if err != nil {

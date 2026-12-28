@@ -446,13 +446,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return writes[i].Path < writes[j].Path
 	})
 
-	// mine reports whether the job writes a version of its own at p (head's
-	// path), now or later: head may not have it yet.
-	famPut := map[string]bool{}
-	mine := func(p string) (bool, error) {
-		e, ok, err := m.Lookup(ctx, strings.TrimPrefix(strings.TrimPrefix(p, subPath), "/"))
-		return famPut[p] || ok && err == nil && o.own(e.Vid), err
-	}
+	copies := &conflictCopies{h: h, plan: plan, b: b, m: m, sub: subPath, o: &o, used: map[string]bool{}}
 
 	// SQLite databases first: what they remove or move aside goes before the
 	// deletes (an rm -rf of their directory then finds it empty), what they
@@ -465,14 +459,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	sort.Strings(keys)
 	for _, k := range keys {
 		plan.key = k
-		puts, err := planSQLite(ctx, h, b, m, plan, k, pre, mine, o)
+		puts, err := planSQLite(ctx, h, b, m, plan, k, pre, copies, o)
 		if err != nil {
 			return nil, err
 		}
 		famPuts = append(famPuts, puts...)
-		for _, e := range puts {
-			famPut[e.Path] = true
-		}
 	}
 
 	for _, d := range dels {
@@ -570,22 +561,6 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return &Entry{Type: TypeDir, Mode: 0o40755, Nlink: 2}, nil
 	}
 
-	// keepAside (drive mode) moves the head's non-dir at p to a conflict
-	// copy instead of dropping it for this job's version.
-	keepAside := func(p string, cur *Entry) error {
-		cp, err := conflictCopyPath(ctx, h, p, mine, cur)
-		if err != nil {
-			return err
-		}
-		moved := *cur
-		moved.Path = cp
-		if err := moveAside(ctx, h, plan, p, &moved); err != nil {
-			return err
-		}
-		plan.over(cp, ReasonConflictCopy)
-		return nil
-	}
-
 	ensureDir := func(a string) error {
 		cur, ok, err := h.Lookup(ctx, a)
 		if err != nil {
@@ -629,7 +604,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 		} else if o.KeepBoth {
 			// R5, drive mode: the non-dir is kept beside the new dir.
-			if err := keepAside(a, cur); err != nil {
+			if err := copies.aside(ctx, a, cur); err != nil {
 				return err
 			}
 		} else {
@@ -729,14 +704,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		case me.Type != TypeDir && cur.Type == TypeDir && o.KeepBoth:
 			// R6, drive mode: the directory stays; this job's non-dir is
 			// written beside it as a conflict copy.
-			cp, err := conflictCopyPath(ctx, h, p, mine, &me)
-			if err != nil {
+			if err := copies.beside(ctx, p, &me); err != nil {
 				return nil, err
 			}
-			me.Path = cp
-			plan.over(cp, ReasonConflictCopy)
-			h.put(&me)
-			plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
 			continue
 		case me.Type != TypeDir && cur.Type == TypeDir:
 			// R6: the later commit wins; the dropped subtree stays in history.
@@ -751,7 +721,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		case me.Type == TypeDir && cur.Type != TypeDir && o.KeepBoth:
-			if err := keepAside(p, cur); err != nil {
+			if err := copies.aside(ctx, p, cur); err != nil {
 				return nil, err
 			}
 		case me.Type == TypeDir && cur.Type != TypeDir:
@@ -782,32 +752,14 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 						continue
 					}
 					if newer {
-						if kept, err := keptAsCopy(ctx, h, o, p, mine, FileRef{E: cur}); err != nil {
-							return nil, err
-						} else if kept {
-							// Head's version is a copy already: no second one.
-							h.remove(p)
-							plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
-							break
-						}
-						if err := keepAside(p, cur); err != nil {
+						if err := copies.aside(ctx, p, cur); err != nil {
 							return nil, err
 						}
 						break
 					}
-					if kept, err := keptAsCopy(ctx, h, o, p, mine, FileRef{E: &me, Side: true}); err != nil {
-						return nil, err
-					} else if kept {
-						continue // this version is a copy already
-					}
-					cp, err := conflictCopyPath(ctx, h, p, mine, &me)
-					if err != nil {
+					if err := copies.beside(ctx, p, &me); err != nil {
 						return nil, err
 					}
-					me.Path = cp
-					plan.over(cp, ReasonConflictCopy)
-					h.put(&me)
-					plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
 					continue
 				}
 				plan.over(p, ReasonNewerRemoteReplaced)
@@ -922,19 +874,83 @@ func conflictBase(name string) (stem, ext string) {
 	}
 }
 
-// conflictCopyPath names the copy of a conflicting version: "notes (conflict
-// 2026-09-27 1412).md" next to the original, dated by the version's commit
-// (so a rerun picks the same name), numbered when that name is taken, and
-// never nested. The version is a file, or a SQLite database with its -wal and
-// -journal (nil: it has none).
+// conflictCopies places the conflict copies of one job (drive mode).
+type conflictCopies struct {
+	h    *HeadView
+	plan *Plan
+	b, m Tree // the job's, and sub its place in the volume
+	sub  string
+	o    *PlanOpts
+	used map[string]bool // the paths this job puts a copy at
+}
+
+// place says where the conflict copy of a version of p is: "notes (conflict
+// 2026-09-27 1412).md" next to the original, dated by the version's commit,
+// numbered when that name is taken, and never nested. The version is head's or
+// (side) the job's: a file, or a SQLite database with its -wal and -journal
+// (nil: it has none).
 //
-// A name is this version's when head has all of it there and nothing else (a
-// rerun), or nothing at all: a -wal or -journal of another version counts,
-// since SQLite would read it into the copy. A name the job writes a version of
-// its own to (mine) is never the copy's.
-func conflictCopyPath(ctx context.Context, h *HeadView, p string, mine func(string) (bool, error), version ...*Entry) (cp string, err error) {
+// One rule decides whether a copy that is there already is this version's
+// (kept). All that SQLite would read as one with it has the version's bytes,
+// and the job leaves it as it is. A vid does not say so: a commit gives all it
+// writes one vid, and one that only adds to a database's -wal leaves the
+// database's own as it was. Any other name with something there, or that the
+// job writes to, is another version's.
+func (c *conflictCopies) place(ctx context.Context, p string, side bool, version ...*Entry) (cp string, kept bool, err error) {
+	want := [4]*Entry{}
+	copy(want[:3], version)
+	// look reports whether cp has the version, and whether nothing is there.
+	look := func(cp string) (kept, free bool, err error) {
+		if cp == p {
+			return false, false, nil // p is itself a copy: its copy needs another name
+		}
+		names, there := SQLiteMembers(cp), [4]*Entry{}
+		names[3], _ = SQLiteSidecar(cp) // cp is another database's -wal by its name
+		kept, free = true, true
+		for i, name := range names {
+			if name == "" {
+				continue
+			}
+			if e, ok, err := c.h.Lookup(ctx, name); err != nil {
+				return false, false, err
+			} else if ok {
+				there[i], free = e, false
+			}
+			if ok, err := c.leaves(ctx, name, there[i]); err != nil || !ok {
+				return false, false, err
+			}
+			a, b := there[i], want[i]
+			kept = kept && (a == nil) == (b == nil) && (a == nil || a.Type == b.Type && a.Target == b.Target)
+		}
+		kept = kept && !free
+		for i := 2; i >= 0 && kept; i-- { // the database last: it is the largest
+			if want[i] != nil && want[i].Type != TypeSymlink {
+				if kept, err = sameBytes(ctx, *c.o, FileRef{E: there[i]}, FileRef{E: want[i], Side: side}); err != nil {
+					return false, false, err
+				}
+			}
+		}
+		return kept, free, nil
+	}
 	dir := ParentOf(p)
 	stem, ext := conflictBase(BaseOf(p))
+	prefix := Join(dir, stem+" (conflict ")
+	kids, err := c.h.base.Children(ctx, dir, prefix, 64)
+	if err != nil {
+		return "", false, err
+	}
+	for i := range kids {
+		cp := kids[i].Path
+		if !strings.HasPrefix(cp, prefix) {
+			break
+		}
+		if !strings.HasSuffix(cp, ")"+ext) || want[0] == nil || kids[i].Size != want[0].Size {
+			continue
+		}
+		if kept, _, err := look(cp); err != nil || kept {
+			return cp, kept, err
+		}
+	}
 	var vid [16]byte
 	for _, e := range version {
 		if e != nil {
@@ -964,43 +980,81 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, mine func(stri
 		if over := len(st) + len(suffix) + maxLen(sqliteSidecars[:len(version)-1]) - 255; over > 0 {
 			st = st[:max(len(st)-over, 0)]
 		}
-		cp = Join(dir, st+suffix)
-		if cp == p {
-			// p is itself a copy carrying this name: its copy needs another.
-			continue
+		cp := Join(dir, st+suffix)
+		kept, free, err := look(cp)
+		if free {
+			for _, name := range SQLiteMembers(cp) {
+				c.used[name] = true
+			}
 		}
-		kept, free := true, true
-		for i, part := range [3]string{"", sqliteSidecars[0], sqliteSidecars[1]} {
-			var want *Entry
-			if i < len(version) {
-				want = version[i]
-			}
-			there, found, err := h.Lookup(ctx, cp+part)
-			if err != nil {
-				return "", err
-			}
-			if !found {
-				there = nil
-			}
-			own, err := mine(cp + part)
-			if err != nil {
-				return "", err
-			}
-			kept = kept && !own && sameWrite(there, want)
-			free = free && !own && there == nil
-		}
-		if kept || free {
-			return cp, nil
+		if err != nil || kept || free {
+			return cp, kept, err
 		}
 	}
 }
 
-// sameWrite reports whether a and b (nil: absent) are one version of one
-// file. Equal vids alone do not say so: a commit gives everything it writes
-// one vid, and one that only adds to a database's -wal leaves the database's
-// own as it was.
-func sameWrite(a, b *Entry) bool {
-	return sameVersion(a, b) && (a == nil || a.Size == b.Size && a.MtimeNs == b.MtimeNs && a.Target == b.Target)
+// leaves reports whether the job leaves head's version at p (nil: none) as it
+// is: it neither removes it nor puts one of its own there, now or later.
+func (c *conflictCopies) leaves(ctx context.Context, p string, head *Entry) (bool, error) {
+	if c.used[p] {
+		return false, nil
+	}
+	rel := strings.TrimPrefix(strings.TrimPrefix(p, c.sub), "/")
+	for _, r := range c.o.Removed {
+		if r.Path == rel {
+			return false, nil
+		}
+	}
+	now, has, err := c.m.Lookup(ctx, rel)
+	if err != nil {
+		return false, err
+	}
+	if !has {
+		_, had, err := c.b.Lookup(ctx, rel)
+		return !had, err
+	}
+	return !c.o.own(now.Vid) || sameVersion(head, now), nil
+}
+
+// aside moves head's version of p to its conflict copy, or only removes it
+// when it is one already.
+func (c *conflictCopies) aside(ctx context.Context, p string, version ...*Entry) error {
+	cp, kept, err := c.place(ctx, p, false, version...)
+	if err != nil {
+		return err
+	}
+	if !kept {
+		c.plan.over(cp, ReasonConflictCopy)
+	}
+	for i, e := range version {
+		if e == nil {
+			continue
+		}
+		src, moved := SQLiteMembers(p)[i], *e
+		c.h.remove(src)
+		if kept {
+			c.plan.Actions = append(c.plan.Actions, Action{Kind: ActRemove, Path: src})
+			continue
+		}
+		moved.Path = SQLiteMembers(cp)[i]
+		c.h.put(&moved)
+		c.plan.Actions = append(c.plan.Actions, Action{Kind: ActMove, Path: src, Dst: moved.Path, Entry: &moved})
+	}
+	return nil
+}
+
+// beside puts the job's version of p to its conflict copy, unless it is one
+// already.
+func (c *conflictCopies) beside(ctx context.Context, p string, me *Entry) error {
+	cp, kept, err := c.place(ctx, p, true, me)
+	if err != nil || kept {
+		return err
+	}
+	me.Path = cp
+	c.plan.over(cp, ReasonConflictCopy)
+	c.h.put(me)
+	c.plan.Actions = append(c.plan.Actions, Action{Kind: ActPut, Path: cp, Entry: me})
+	return nil
 }
 
 // sameBytes reports whether two file versions hold the same bytes, when
@@ -1012,70 +1066,11 @@ func sameBytes(ctx context.Context, o PlanOpts, a, b FileRef) (bool, error) {
 	return o.SameBytes(ctx, a, b)
 }
 
-// keptAsCopy reports whether one of p's conflict copies holds v's bytes, and
-// goes on doing so: the job neither removed it nor writes to it (mine).
-func keptAsCopy(ctx context.Context, h *HeadView, o PlanOpts, p string, mine func(string) (bool, error), v FileRef) (bool, error) {
-	if o.SameBytes == nil || v.E.Type != TypeFile {
-		return false, nil
-	}
-	dir := ParentOf(p)
-	stem, ext := conflictBase(BaseOf(p))
-	if h.baseHidden(dir) {
-		return false, nil
-	}
-	prefix := stem + " (conflict "
-	kids, err := h.base.Children(ctx, dir, Join(dir, prefix), 64)
-	if err != nil {
-		return false, err
-	}
-	for i := range kids {
-		k := &kids[i]
-		name := BaseOf(k.Path)
-		if !strings.HasPrefix(name, prefix) {
-			break
-		}
-		if k.Path == p || k.Type != TypeFile || !strings.HasSuffix(name, ")"+ext) {
-			continue
-		}
-		if now, ok, err := h.Lookup(ctx, k.Path); err != nil {
-			return false, err
-		} else if !ok || !sameWrite(now, k) {
-			continue
-		}
-		if own, err := mine(k.Path); err != nil {
-			return false, err
-		} else if own {
-			continue
-		}
-		if same, err := sameBytes(ctx, o, FileRef{E: k}, v); err != nil || same {
-			return same, err
-		}
-	}
-	return false, nil
-}
-
 // conflictTag is the time a version's copy is dated by: its commit's, from
 // the vid, so a rerun names the copy the same.
 func conflictTag(vid [16]byte) string {
 	ms := int64(vid[0])<<40 | int64(vid[1])<<32 | int64(vid[2])<<24 | int64(vid[3])<<16 | int64(vid[4])<<8 | int64(vid[5])
 	return time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
-}
-
-// moveAside moves head's non-dir at src to moved.Path. When that path
-// already holds this version (conflictCopyPath found it kept there), src is
-// only removed: a rename onto an existing name fails, and the batch with it.
-func moveAside(ctx context.Context, h *HeadView, plan *Plan, src string, moved *Entry) error {
-	if _, exists, err := h.Lookup(ctx, moved.Path); err != nil {
-		return err
-	} else if exists {
-		h.remove(src)
-		plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: src})
-		return nil
-	}
-	h.remove(src)
-	h.put(moved)
-	plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: src, Dst: moved.Path, Entry: moved})
-	return nil
 }
 
 func maxLen(ss []string) (n int) {
@@ -1220,7 +1215,7 @@ next:
 //     commit wins in git mode, and the newer write wins in drive mode, the
 //     older version kept beside it whole as one conflict copy
 //     ("x (conflict …).db" with its "-wal" and "-journal"; never "-shm").
-func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k string, pre func(string) string, mine func(string) (bool, error), o PlanOpts) ([]*Entry, error) {
+func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k string, pre func(string) string, copies *conflictCopies, o PlanOpts) ([]*Entry, error) {
 	rel := SQLiteMembers(k)
 	var abs [4]string
 	for i := range rel {
@@ -1292,8 +1287,8 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	}
 	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(&o, true) < hs.writeTime(&o, false) {
 		// Head's is the newer write: the job's version is the conflict copy.
-		cp, err := conflictCopyPath(ctx, h, abs[0], mine, ms[:3]...)
-		if err != nil {
+		cp, kept, err := copies.place(ctx, abs[0], true, ms[:3]...)
+		if err != nil || kept {
 			return nil, err
 		}
 		plan.over(cp, ReasonConflictCopy)
@@ -1312,22 +1307,10 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		plan.over(abs[0], ReasonResurrected) // R1
 	case remote && o.KeepBoth:
 		// The job's is the newer write: head's version moves aside whole.
-		cp, err := conflictCopyPath(ctx, h, abs[0], mine, hs[:3]...)
-		if err != nil {
+		if err := copies.aside(ctx, abs[0], hs[:3]...); err != nil {
 			return nil, err
 		}
-		for i := 0; i < 3; i++ {
-			if hs[i] == nil {
-				continue
-			}
-			moved := *hs[i]
-			moved.Path = cp + strings.TrimPrefix(rel[i], k)
-			if err := moveAside(ctx, h, plan, abs[i], &moved); err != nil {
-				return nil, err
-			}
-			hs[i] = nil
-		}
-		plan.over(cp, ReasonConflictCopy)
+		hs[0], hs[1], hs[2] = nil, nil, nil
 	case remote:
 		plan.over(abs[0], ReasonNewerRemoteReplaced) // git mode: the later commit wins
 	}
