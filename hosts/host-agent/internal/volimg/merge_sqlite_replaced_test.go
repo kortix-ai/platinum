@@ -67,17 +67,29 @@ func TestDriveDatabaseWhoseNameIsAFolderNowIsKeptWhole(t *testing.T) {
 			[]string{"x.db/f=1", cp + "=0", "x.db-wal/f=60"}},
 		{"the job makes a folder, head's database has a -journal and a link named like a -wal", spec{"x.db": f(other, 6, 61), "x.db-wal": link(other, 6)["x.db"], "x.db-journal": f(other, 6, 62)}, spec{}, folder(side),
 			[]string{"x.db/f=1", cp + "=61", cp + "-journal=62", "x.db-wal->there"}},
-		{"the job makes a folder, head's file has a database named like a -wal", spec{"x.db": f(other, 6, 61), "x.db-wal": f(other, 6, 62), "x.db-wal-wal": f(other, 6, 63)}, spec{}, folder(side),
-			[]string{"x.db/f=1", cp + "=61", "x.db-wal=62", "x.db-wal-wal=63"}},
-		{"the job makes a folder, and a database named like a -wal of head's file", spec{"x.db": f(other, 6, 61), "x.db-wal": f(base, 1, 11)}, spec{"x.db-wal": f(base, 1, 11)},
-			spec{"x.db": "d:" + side, "x.db/f": f(side, 7, 1), "x.db-wal": f(base, 1, 11), "x.db-wal-wal": f(side, 7, 70)},
-			[]string{"x.db/f=1", cp + "=61", "x.db-wal=11", "x.db-wal-wal=70"}},
+		{"the job makes a folder, head's file has a database named like a -wal", spec{"x.db": f(other, 6, 61), "x.db-wal": f(other, 6, 52), "x.db-wal-wal": f(other, 6, 63)}, spec{}, folder(side),
+			[]string{"x.db/f=1", cp + "=61", "x.db-wal=52", "x.db-wal-wal=63"}},
+		{"the job makes a folder, and a database named like a -wal of head's file", spec{"x.db": f(other, 6, 61), "x.db-wal": f(base, 1, 51)}, spec{"x.db-wal": f(base, 1, 51)},
+			spec{"x.db": "d:" + side, "x.db/f": f(side, 7, 1), "x.db-wal": f(base, 1, 51), "x.db-wal-wal": f(side, 7, 70)},
+			[]string{"x.db/f=1", cp + "=61", "x.db-wal=51", "x.db-wal-wal=70"}},
 		{"the job makes a folder and a file named like a -wal, head has a newer file", spec{"x.db": f(other, newer, 51)}, spec{}, spec{"x.db": "d:" + side, "x.db/f": f(side, 7, 1), "x.db-wal": f(side, 7, 70)},
 			[]string{"x.db/f=1", cp + "=51", "x.db-wal=70"}},
 		{"head has a folder, the job has a file named like a -wal", folder(other), spec{}, spec{"x.db-wal": f(side, 7, 70)},
 			[]string{"x.db/f=1", "x.db-wal=70"}},
-		{"head has a folder, the job a file and a database named like a -wal", folder(other), db(base, 1, 10), spec{"x.db": f(base, 1, 10), "x.db-wal": f(side, 7, 70), "x.db-wal-wal": f(side, 7, 71)},
-			[]string{"x.db/f=1", "x.db-wal=70", "x.db-wal-wal=71"}},
+		{"head has a folder, the job a file and a database named like a -wal", folder(other), db(base, 1, 10), spec{"x.db": f(base, 1, 10), "x.db-wal": f(side, 7, 50), "x.db-wal-wal": f(side, 7, 71)},
+			[]string{"x.db/f=1", "x.db-wal=50", "x.db-wal-wal=71"}},
+		{"the job makes a folder, head's file has another file named like a -wal", spec{"x.db": f(other, 6, 61), "x.db-wal": f(other, 6, 52)}, spec{}, folder(side),
+			[]string{"x.db/f=1", cp + "=61", "x.db-wal=52"}},
+		{"the job makes a folder, head's -wal has files named like a log of its own", spec{"x.db": f(other, 6, 61), "x.db-wal": f(other, 6, 60), "x.db-wal-wal": f(other, 6, 52), "x.db-wal-journal": f(other, 6, 53)}, wal(base, 1, 11), folder(side),
+			[]string{"x.db/f=1", cp + "=61", cp + "-wal=60", "x.db-wal-wal=52", "x.db-wal-journal=53"}},
+		{"head has a folder, the job's -wal has files named like a log of its own", folder(other), wal(base, 1, 11), spec{"x.db": f(side, 7, 71), "x.db-wal": f(side, 7, 70), "x.db-wal-wal": f(side, 7, 52), "x.db-wal-journal": f(side, 7, 53)},
+			[]string{"x.db/f=1", cp + "=71", cp + "-wal=70", "x.db-wal-wal=52", "x.db-wal-journal=53"}},
+		{"head has a folder and the older -wal, the job a database of that name", spec{"x.db": "d:" + other, "x.db/f": f(other, 1, 1), "x.db-wal": f(base, 1, 11)}, wal(base, 1, 11), spec{"x.db": f(side, 7, 71), "x.db-wal": f(side, 7, 50), "x.db-wal-wal": f(side, 7, 72)},
+			[]string{"x.db/f=1", cp + "=71", "x.db-wal=50", "x.db-wal-wal=72"}},
+		{"head has an older link and a database named like a -wal, the job's database is new", spec{"x.db": link(other, 6)["x.db"], "x.db-wal": f(other, 6, 52), "x.db-wal-wal": f(other, 6, 63)}, spec{}, db(side, 7, 71),
+			[]string{cp + "->there", "x.db=71", "x.db-wal=52", "x.db-wal-wal=63"}},
+		{"head has a folder, the job's database has a -wal and a file named like a -journal", folder(other), wal(base, 1, 11), spec{"x.db": f(side, 7, 71), "x.db-wal": f(side, 7, 70), "x.db-journal": f(side, 7, 52)},
+			[]string{"x.db/f=1", cp + "=71", cp + "-wal=70", cp + "-journal=52"}},
 		{"head has a folder and the older -wal, the job's database has none now", spec{"x.db": "d:" + other, "x.db/f": f(other, 1, 1), "x.db-wal": f(base, 1, 11)}, wal(base, 1, 11), db(side, 7, 71),
 			[]string{"x.db/f=1", cp + "=71"}},
 		{"head has a folder and the older -wal, the job removed that alone", spec{"x.db": "d:" + other, "x.db/f": f(other, 1, 1), "x.db-wal": f(base, 1, 11)}, wal(base, 1, 11), db(base, 1, 10),
@@ -100,7 +112,8 @@ func TestDriveDatabaseWhoseNameIsAFolderNowIsKeptWhole(t *testing.T) {
 			}
 			git := strings.HasPrefix(c.name, "git:")
 			plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: !git, SideVid: vidOf(side), BaseVid: vidOf(base),
-				SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.MtimeNs == b.E.MtimeNs, nil }})
+				SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.MtimeNs == b.E.MtimeNs, nil },
+				IsLog:     func(_ context.Context, f FileRef) (bool, error) { return f.E.Size/10 != 5, nil }}) // a file of 50 to 59 bytes is none
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -210,7 +223,8 @@ func TestDriveNamesLikePartsOfADatabaseLoseNothing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base)})
+		plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf(side), BaseVid: vidOf(base),
+			IsLog: func(_ context.Context, f FileRef) (bool, error) { return f.E.Size%3 > 0, nil }})
 		if err != nil {
 			t.Fatal(err)
 		}

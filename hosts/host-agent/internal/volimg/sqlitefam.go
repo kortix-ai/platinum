@@ -250,7 +250,11 @@ func readAt(f SQLiteFile, n int, off int64) ([]byte, error) {
 	return b, nil
 }
 
-const sqliteMagic = "SQLite format 3\x00"
+const (
+	sqliteMagic        = "SQLite format 3\x00"
+	sqliteWALMagic     = 0x377f0682 // or with the lowest bit set: the byte order of its checksums
+	sqliteJournalMagic = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+)
 
 // validPageSize reports a SQLite page size (a power of two, 512..65536).
 func validPageSize(n int) bool { return n >= 512 && n <= 65536 && n&(n-1) == 0 }
@@ -331,7 +335,7 @@ func (v *sqlView) applyWAL(w SQLiteFile) error {
 		return nil // shorter than a header: no frames
 	}
 	magic := binary.BigEndian.Uint32(h[0:4])
-	if magic != 0x377f0682 && magic != 0x377f0683 {
+	if magic&^1 != sqliteWALMagic {
 		return nil // no valid header: SQLite ignores the file
 	}
 	var order binary.ByteOrder = binary.LittleEndian
@@ -403,14 +407,13 @@ func walChecksum(order binary.ByteOrder, b []byte, s1, s2 uint32) (uint32, uint3
 // the database had before the transaction. A journal with no valid header
 // (zeroed by journal_mode=PERSIST, or empty) is not hot and changes nothing.
 func (v *sqlView) rollback(j SQLiteFile) error {
-	const magic = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 	first := true
 	for hdr := int64(0); hdr+28 <= j.Size(); {
 		h, err := readAt(j, 28, hdr)
 		if err != nil {
 			return err
 		}
-		if string(h[:8]) != magic {
+		if string(h[:8]) != sqliteJournalMagic {
 			if first {
 				return nil
 			}
