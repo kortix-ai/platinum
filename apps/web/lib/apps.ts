@@ -36,6 +36,8 @@ export type App = {
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
   /** How many VMs it is to run on, each of that size. */
   replicas?: number;
+  /** The range in which the platform moves that number by itself, to keep the CPU under `cpu` percent. null: it does not. An API that cannot leaves it out. */
+  autoscale?: { min: number; max: number; cpu: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];

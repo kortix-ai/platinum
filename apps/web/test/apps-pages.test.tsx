@@ -34,6 +34,30 @@ test('the number of VMs is saved without a deploy, sent for a new app only when 
   assert.deepEqual(sent.slice(1).map((b) => b.replicas), [undefined, 4]);
 });
 
+test('the platform sets the number of VMs of an app in a range, or its owner does: never both in one save', async () => {
+  const sent: any[] = []; let now: App = { ...APP, cpu: 2, ramMb: 2048, diskGb: 4, replicas: 2, autoscale: null };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); now = { ...now, ...body }; return { ...now, redeploy_queued: false }; } };
+  const flip = (node: any) => act(async () => { node.querySelector('.ap-auto input').click(); });
+  await mount(api, page('settings'), async ({ node, press, type, text, field }) => {
+    assert.equal(field('Number').value, '2');
+    await type('Number', '5'); await flip(node);
+    assert.deepEqual([field('From').value, field('To').value, field('CPU under').value], ['2', '4', '70']);
+    await type('From', '6'); await press(/^Save$/);
+    assert.match(text(), /cannot run from more VMs than to/); assert.deepEqual(sent, []);
+    await type('To', '8'); assert.match(text(), /applies at once, without a redeploy/); await press(/^Save$/);
+    assert.deepEqual(sent.splice(0), [{ autoscale: { min: 6, max: 8, cpu: 70 } }], 'and not the number that was typed before');
+  });
+  now = { ...now, replicas: 7 };   // the platform's
+  await mount(api, page('settings'), async ({ node, press, type, field }) => {
+    await type('CPU under', '50'); await press(/^Save$/);
+    assert.deepEqual(sent.splice(0), [{ autoscale: { min: 6, max: 8, cpu: 50 } }]);
+    await flip(node); assert.equal(field('Number').value, '7'); await press(/^Save$/);
+    assert.deepEqual(sent, [{ autoscale: null, replicas: 7 }]);
+  });
+  // An API that cannot: as before.
+  await mount({ get: reads(() => ({ ...now, autoscale: undefined })) }, page('settings'), async ({ text, field }) => { assert.equal(field('VMs').value, '7'); assert.doesNotMatch(text(), /Automatic/); });
+});
+
 test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
   const create = held(), sent: any[] = [];
   await mount({ get: async () => [], post: (_: string, body: any) => { sent.push(body); return create.promise; } }, <NewApp />, async ({ node, press, type }) => {
