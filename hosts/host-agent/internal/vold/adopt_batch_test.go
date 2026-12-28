@@ -50,3 +50,33 @@ func TestAdoptSendsABigTreeInBatches(t *testing.T) {
 		t.Fatalf("daemon got %d of %d records, biggest request %d bytes", got, len(entries), biggest)
 	}
 }
+
+// The target of a link recorded ahead gets to the daemon, and outlasts it. One
+// that is no text is there as the guest gets it.
+func TestAdoptKeepsTheTargetOfALink(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.d.mounts[m.key()] = m
+	sock := filepath.Join(t.TempDir(), "v.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: NewServer(m.d, ServerHooks{})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	for target, want := range map[string]string{"a/b": "a/b", "\xff": "\ufffd"} {
+		if err := NewClient(sock).Adopt(context.Background(), m.st.MountID, m.st.Generation, []AdoptEntry{{Path: "l", Vid: "01J0000000000000000000000A", Target: target, Pending: true}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, when := range []string{"sent", "after a restart"} {
+			if all := m.adoptSnapshot(); len(all) != 1 || all[0].Target != want {
+				t.Errorf("%s: %+v, want %q", when, all, want)
+			}
+			m.adoptMu.Lock()
+			m.adopt = nil
+			m.adoptMu.Unlock()
+			adoptStash.Delete(m.adoptStashKey())
+			m.takeAdoptStash()
+		}
+	}
+}

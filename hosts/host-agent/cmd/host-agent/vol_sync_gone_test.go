@@ -138,14 +138,21 @@ func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
 func TestVolSyncEndsBeforeItsLink(t *testing.T) {
 	const sbx, mount, commit = "sbx_ahead", "vm_ahead", "vc_01J00000000000000000000009"
 	ctx := context.Background()
-	for to, own := range map[string]bool{"ab": false, "cd": true, "abc": true} {
-		t.Run(to, func(t *testing.T) {
+	for _, tc := range []struct {
+		head, to string // where the link of head points, and the one that is there then
+		own      bool
+	}{
+		{"ab", "ab", false}, {"ab", "cd", true}, {"ab", "abc", true},
+		{"\xff", "\ufffd", false}, {"\xff", "\ufffda", true}, // the sync makes the first
+	} {
+		t.Run(fmt.Sprintf("%q %q", tc.head, tc.to), func(t *testing.T) {
+			to, own := tc.to, tc.own
 			d := newSwapDrive(t, sbx, mount)
 			root := &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755}
 			link := func(to string, vid [16]byte) *volimg.Entry {
 				return &volimg.Entry{Path: "x", Type: volimg.TypeSymlink, Mode: 0o120777, Size: uint64(len(to)), Target: to, Vid: vid}
 			}
-			head := link("ab", [16]byte{2})
+			head := link(tc.head, [16]byte{2})
 			d.base, d.head = d.commit("vc_base"), d.commit("vc_head", head)
 			var ended atomic.Bool
 			var records []vold.AdoptEntry
@@ -183,8 +190,12 @@ func TestVolSyncEndsBeforeItsLink(t *testing.T) {
 				volimg.PlanOpts{KeepBoth: true, SideVid: volimg.VidOf(commit)}); err != nil {
 				t.Fatal(err)
 			}
-			if x, _, _ := at.Lookup(ctx, "x"); x == nil || x.Target != to {
-				t.Errorf("head has %+v, want a link to %s", x, to)
+			want := tc.head
+			if own {
+				want = to
+			}
+			if x, _, _ := at.Lookup(ctx, "x"); x == nil || x.Target != want {
+				t.Errorf("head has %+v, want a link to %q", x, want)
 			}
 		})
 	}

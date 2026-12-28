@@ -886,6 +886,8 @@ type AdoptEntry struct {
 	Pending bool `json:"pending,omitempty"`
 	// Target, with Pending, is where the link points. The size alone also fits
 	// a link that a program makes there once the sync has ended without it.
+	// One that is no text changes on its way here just as on its way to the
+	// guest (JSON), so it still names the link that the sync makes.
 	Target string `json:"target,omitempty"`
 	// Gone: a sync removed the path (another mount's delete of version Vid).
 	// The commit's delete of it is that mount's change, not this one's: it
