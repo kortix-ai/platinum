@@ -1,0 +1,87 @@
+package volgw
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// One mount adds a row to a SQLite database, which is in its -wal alone, and
+// another makes a folder of the database's name. Whoever is merged first, the
+// folder is there, and beside it a conflict copy that SQLite opens and that has
+// the row.
+func TestDriveDatabaseAndAFolderOfItsNameAreBothKept(t *testing.T) {
+	if err := exec.Command("python3", "-c", "import sqlite3").Run(); err != nil {
+		t.Skip("needs python3 with sqlite3")
+	}
+	dir := t.TempDir()
+	if out, err := exec.Command("python3", "-c", makeSQLite, dir, "wal", "1").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, folderFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("folder_first=%v", folderFirst), func(t *testing.T) {
+			r := newMergeRig(t, 0)
+			r.tick = time.Second
+			write := func(fs *volimg.Volfs, img *volimg.Layered, version, s string) {
+				data, err := os.ReadFile(filepath.Join(dir, version, "x.db"+s))
+				r.must(err)
+				_, err = volimg.WriteFile(fs, img, "a/x.db"+s, volimg.Attrs{Mode: 0o644, MtimeNs: 1_700_000_000e9}, &volimg.BytesFile{Data: data}, nil)
+				r.must(err)
+			}
+			base := r.genesis(64<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
+				_, err := fs.Mkdir("a", volimg.Attrs{Mode: 0o755})
+				r.must(err)
+				write(fs, img, "base", "")
+				write(fs, img, "base", "-wal")
+			})
+			row := r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
+				r.must(fs.Remove("a/x.db-wal", false))
+				write(fs, img, "1", "-wal")
+			})
+			folder := r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
+				r.must(fs.Remove("a/x.db", false))
+				r.must(fs.Remove("a/x.db-wal", false))
+				_, err := fs.Mkdir("a/x.db", volimg.Attrs{Mode: 0o755})
+				r.must(err)
+				writeBench(r, fs, img, "a/x.db/f", benchBytes(1, 100))
+			})
+			jobs := []MergeJob{driveJob("row", "m1", row, base, false), driveJob("folder", "m2", folder, base, false)}
+			if folderFirst {
+				jobs[0], jobs[1] = jobs[1], jobs[0]
+			}
+			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
+			r.must(err)
+			out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: base, NewCommitID: r.commitID(), Jobs: jobs})
+			r.must(err)
+
+			head := volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}
+			idx, err := volimg.LoadIndex(r.ctx, r.st, r.org, r.vol, head)
+			r.must(err)
+			m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, head)
+			r.must(err)
+			img, to := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30), t.TempDir()
+			r.must(idx.Walk(r.ctx, "a", func(e *volimg.Entry) bool {
+				if e.Type == volimg.TypeFile && e.Path != "a/x.db/f" {
+					data := make([]byte, e.Size)
+					_, err := (&volimg.ImageFile{Img: img, Entry: e}).ReadAt(data, 0)
+					r.must(err)
+					r.must(os.WriteFile(filepath.Join(to, path.Base(e.Path)), data, 0o644))
+				}
+				return true
+			}))
+			got, err := exec.Command("python3", "-c", readSQLite, to).CombinedOutput()
+			r.must(err)
+			tree := headTree(r, out)
+			if lineOf(tree, "a/x.db/f") == "" || strings.Count(string(got), "\n") != 1 || !strings.HasSuffix(string(got), "\tok\t1\n") {
+				t.Errorf("want the folder, and one whole database with the row, have:\n%s%s", got, tree)
+			}
+		})
+	}
+}

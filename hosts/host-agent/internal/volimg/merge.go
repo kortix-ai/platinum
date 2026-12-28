@@ -407,7 +407,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		valid = append(valid, c)
 	}
 	// SQLite databases are decided whole (sqlitefam.go), not file by file.
-	fams, err := sqliteFamilies(ctx, h, b, m, valid, pre)
+	fams, err := sqliteFamilies(ctx, h, b, m, valid, pre, o.KeepBoth)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +604,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 		} else if o.KeepBoth {
 			// R5, drive mode: the non-dir is kept beside the new dir.
-			if err := copies.aside(ctx, a, cur); err != nil {
+			if version, err := copies.whole(ctx, a, cur); err != nil {
+				return err
+			} else if err := copies.aside(ctx, a, version...); err != nil {
 				return err
 			}
 		} else {
@@ -721,7 +723,16 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		case me.Type == TypeDir && cur.Type != TypeDir && o.KeepBoth:
-			if err := copies.aside(ctx, p, cur); err != nil {
+			version, err := copies.whole(ctx, p, cur)
+			if err != nil {
+				return nil, err
+			}
+			if w.B != nil && sameVersion(cur, w.B) && len(version) == 1 {
+				// The job replaced this very version: no conflict. A copy of a
+				// database would lack the -wal that the job has removed.
+				h.remove(p)
+				plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
+			} else if err := copies.aside(ctx, p, version...); err != nil {
 				return nil, err
 			}
 		case me.Type == TypeDir && cur.Type != TypeDir:
@@ -730,7 +741,15 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		default:
 			// Both non-dirs: R2 when someone changed (or created) it after my base.
-			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type {
+			// So does a link put over a database at head that still has its
+			// -wal or -journal: the job did not remove that version of it.
+			version := []*Entry{cur}
+			if o.KeepBoth && me.Type != TypeFile {
+				if version, err = copies.whole(ctx, p, cur); err != nil {
+					return nil, err
+				}
+			}
+			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type || len(version) > 1 {
 				if sameLink(&me, cur) {
 					// The same link. A symlink has no content vid, so a copy
 					// of head's link reads as this job's own; kept as a
@@ -752,7 +771,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 						continue
 					}
 					if newer {
-						if err := copies.aside(ctx, p, cur); err != nil {
+						if err := copies.aside(ctx, p, version...); err != nil {
 							return nil, err
 						}
 						break
@@ -1021,6 +1040,15 @@ func (c *conflictCopies) leaves(ctx context.Context, p string, head *Entry) (boo
 	return !c.o.own(now.Vid) || sameVersion(head, now), nil
 }
 
+// whole is head's version cur of p, with the -wal and -journal when it is a
+// database that has one.
+func (c *conflictCopies) whole(ctx context.Context, p string, cur *Entry) ([]*Entry, error) {
+	if hs, err := lookupSide(ctx, c.h, SQLiteMembers(p)); err != nil || cur.Type == TypeFile && (hs[1] != nil || hs[2] != nil) {
+		return hs[:3], err
+	}
+	return []*Entry{cur}, nil
+}
+
 // aside moves head's version of p to its conflict copy, or only removes it
 // when it is one already.
 func (c *conflictCopies) aside(ctx context.Context, p string, version ...*Entry) error {
@@ -1140,8 +1168,10 @@ func (s sqliteSide) writeTime(o *PlanOpts, bounded bool) (t int64) {
 // (relative): one with a changed sidecar, or a changed file with a -wal or
 // -journal beside it in M or in head. A family needs the database file on
 // some side, and every member present on any side a regular file; anything
-// else stays per file (a lone "notes-journal" is just a file).
-func sqliteFamilies(ctx context.Context, h *HeadView, b, m Tree, cs []Change, pre func(string) string) (map[string]bool, error) {
+// else stays per file (a lone "notes-journal" is just a file). In drive mode
+// head may have a folder or a link at the database's name: the job's database
+// is then kept beside it, and whole.
+func sqliteFamilies(ctx context.Context, h *HeadView, b, m Tree, cs []Change, pre func(string) string, keepBoth bool) (map[string]bool, error) {
 	cand := map[string]bool{}
 	for _, c := range cs {
 		if db, ok := SQLiteSidecar(c.Path); ok {
@@ -1182,7 +1212,7 @@ next:
 			abs[i] = pre(abs[i])
 		}
 		hasDB := false
-		for _, side := range []struct {
+		for n, side := range []struct {
 			t     Tree
 			paths [4]string
 		}{{b, rel}, {m, rel}, {h, abs}} {
@@ -1190,8 +1220,8 @@ next:
 			if err != nil {
 				return nil, err
 			}
-			for _, e := range s {
-				if e != nil && e.Type != TypeFile {
+			for i, e := range s {
+				if e != nil && e.Type != TypeFile && !(keepBoth && n == 2 && i == 0) {
 					continue next
 				}
 			}
@@ -1290,8 +1320,9 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		}
 		return nil, nil
 	}
-	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(&o, true) < hs.writeTime(&o, false) {
-		// Head's is the newer write: the job's version is the conflict copy.
+	if remote && !hs.empty() && o.KeepBoth && (hs[0] != nil && hs[0].Type == TypeDir || ms.writeTime(&o, true) < hs.writeTime(&o, false)) {
+		// Head's is the newer write, or a folder: the job's version is the
+		// conflict copy.
 		cp, kept, err := copies.place(ctx, abs[0], true, ms[:3]...)
 		if err != nil || kept {
 			return nil, err
