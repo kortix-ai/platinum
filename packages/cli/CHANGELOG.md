@@ -15,12 +15,17 @@
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a
+  service of yours. `ls` shows how that goes, `test ID` sends one line now, `set ID` changes the address or the headers, `--resume`
+  turns one on again that was switched off, and `rm ID` ends it. The values of headers are asked for or read from a pipe, never taken
+  from the command line, and so is the address with `--url -`.
 - `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
   of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
   told apart, and nothing is deployed there.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
+- `--debug` shows no value of `headers` in a request and only the host of a `url`, as either can be a secret.
 - `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
 
 ## 0.12.0

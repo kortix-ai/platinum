@@ -10,6 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
+import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -838,7 +839,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, rm, delete: rm,
+    domain, traces, trace, alert, preview, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 
