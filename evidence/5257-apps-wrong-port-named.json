@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-wrong-port-named",
+  "pr": 5257,
+  "commit": "bb8e88d12d3944211f3be569762189cc94de7400",
+  "claim": "A deploy that fails because the app listens on another port says which one: it listens on port 80, but is set to 3000. Main says that nothing answered.",
+  "metrics": [
+    {
+      "name": "failed deploys of an app set to a wrong port whose message names the port it listens on",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "the live check apps.wrong_port_named on a running control plane with a stand-in for the VM host. Before: the same check with a control plane of main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_listening.py::apps.wrong_port_named",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.wrong_port_named",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: failed with health_failed and the hint 'Nothing answered on port 3000.'"
+    },
+    {
+      "id": "apps/api/src/apps/listening.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/listening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 1 pass, 1 fail. The message does not name the port"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "bb8e88d12d3944211f3be569762189cc94de7400",
+      "result": "pass",
+      "detail": "apps.wrong_port_named passed once, in 231.8 s, of which most is the health check waiting: the failed deploy names port 80, and with that port set the app is live.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.wrong_port_named, on a control plane of this commit with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM",
+      "why": "the build machine has no VM host. The table of open ports was read from real Linux machines, with programs open to everyone and to the machine only"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Messages of failed deploys are the ones from before."
+}
