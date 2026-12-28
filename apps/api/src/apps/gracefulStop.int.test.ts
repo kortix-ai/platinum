@@ -11,12 +11,16 @@ const pg = intPg(4);
 const rig = new Rig(pg);
 let worker: typeof import('./worker');
 let monitor: typeof import('./monitor');
+let platform: typeof import('./platform').platform;
+let ASK: typeof import('./askToEnd').ASK;
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   worker = await import('./worker');
   Object.assign(worker.TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000, orphanMs: 0 });
-  Object.assign((await import('./askToEnd')).ASK, { againMs: 100 });
+  ASK = (await import('./askToEnd')).ASK;
+  ASK.againMs = 100;
+  platform = (await import('./platform')).platform;
   monitor = await import('./monitor');
 });
 afterEach(() => { rig.answers.clear(); rig.ends = () => true; rig.asked.length = 0; });
@@ -132,22 +136,100 @@ dbTest('a restart, and a recovery, wait for it as well', async () => {
   await remove(a.id);
 });
 
-dbTest('a VM nobody has a release for any more is asked by one sweep and deleted by a later one', async () => {
+/** As a control plane that asks and is then gone, or whose signal comes late: nothing here remembers it. */
+const askedByAnother = async (vm: string) => { rig.ends = () => false; expect(await platform.askToEnd(vm)).toBe(false); };
+const booted = (id: string, vm: string, n = 1) => rig.until('it to boot, and be healthy', async () => {
+  await monitor.monitorPass();
+  return await starts(vm) === n && await state(vm) === 'running' && (await rig.call('GET', `/${id}`)).body.health === 'healthy';
+});
+
+dbTest('an app that is up, whose program a stop that came too late asked to end, is booted again though its health check passes', async () => {
   const a = await live();
+  await monitor.monitorPass();
+  expect((await rig.call('GET', `/${a.id}`)).body.health).toBe('healthy');
+  await askedByAnother(a.vm);
+  rig.ends = () => true;
+  await booted(a.id, a.vm);
+  // Once: from here on it is an app like any other.
+  for (let i = 0; i < 3; i++) await monitor.monitorPass();
+  expect(await starts(a.vm)).toBe(1);
+  await remove(a.id);
+});
+
+dbTest('of several VMs, started again, those are booted that were asked, and none waits for another that is not well', async () => {
+  const a = await live({ replicas: 2 });
+  await rig.until('two VMs', async () => (await rig.call('GET', `/${a.id}`)).body.vms.filter((v: any) => v.state === 'running').length === 2);
+  const [x, y] = (await rig.vms()).map((v) => v.id as string);
+  await pg`UPDATE app_vms SET restart = CASE WHEN sandbox_id = ${x!} THEN 'start' ELSE 'check' END WHERE app_id = ${a.id}`;
+  rig.answers.set('v1', { status: 500 });
+  await askedByAnother(x!);
+  rig.ends = () => true;
+  await rig.until('it to boot', async () => { await monitor.monitorPass(); return await starts(x!) === 1; });
+  expect(await starts(y!)).toBe(0);
+  rig.answers.clear();
+  await remove(a.id);
+});
+
+dbTest('a VM resumed with its memory still lacks its program, one booted from its disk has it', async () => {
+  const a = await live();
+  await askedByAnother(a.vm);
+  const again = async (payload: object) => {
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) SELECT ${`cmd_${crypto.randomUUID()}`}, host_id, id, 'sandbox.stop', ${pg.json(payload as any)}, 'done' FROM sandboxes WHERE id = ${a.vm}`;
+    await pg`UPDATE sandboxes SET started_at = now() WHERE id = ${a.vm}`;
+    return (await platform.vmState(a.vm)).askedMs;
+  };
+  expect(await again({})).toBeGreaterThanOrEqual(0);
+  expect(await again({ discardMemory: true })).toBeUndefined();
+  expect((await pg`SELECT metadata FROM sandboxes WHERE id = ${a.vm}`)[0]!.metadata).not.toHaveProperty('app_asked');
+  await remove(a.id);
+});
+
+dbTest('going back to a release does not take over its VM once the program there was asked to end', async () => {
+  const a = await live();
+  worker.TUNING.drainMs = 60_000;
+  try {
+    await askedByAnother(a.vm);
+    await rig.ended(await edit(a.id, 'v2'));
+    const r = await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 });
+    const back = await rig.ended(r.body.deployment.id);
+    expect([back.status, back.sandbox_id === a.vm]).toEqual(['live', false]);
+  } finally { worker.TUNING.drainMs = 0; }
+  await remove(a.id);
+});
+
+dbTest('the ten seconds are counted from when it was first asked, by whichever control plane, and the VM is not asked after them', async () => {
+  const a = await live();
+  await askedByAnother(a.vm);
+  await askedByAnother(a.vm);
+  await pg`UPDATE sandboxes SET metadata = metadata || jsonb_build_object('app_asked', (metadata->>'app_asked')::bigint - 10000) WHERE id = ${a.vm}`;
+  rig.asked.length = 0;
+  expect(await platform.askToEnd(a.vm)).toBe(true);
+  expect(rig.asked).toEqual([]);
+  await remove(a.id);
+});
+
+dbTest('VMs nobody has a release for any more go in one sweep, also where the program never ends, and those keep no other waiting', async () => {
+  const a = await live(), others = await Promise.all([live(), live(), live()]);
   const b = await rig.ended(await edit(a.id, 'v2'));
   await rig.settled(a.id);
+  for (const o of others) { await rig.ended(await edit(o.id, 'v2')); await rig.settled(o.id); }
   // As a control plane from before app_vms leaves it: the release gave its VM back, and the row and the VM are there.
   worker.TUNING.perProcess = 0;
+  ASK.maxMs = 2_000;
   try {
+    const hostile = [];
+    for (const o of others) hostile.push(await live0(o.id));
     const c = await live0(a.id);
-    rig.ends = () => false;
-    expect(await worker.sweepVms()).toBe(0);
-    expect(await state(c)).toBe('running');
-    rig.ends = () => true;
-    expect(await worker.sweepVms()).toBe(1);
-    expect([await state(c), await state(b.sandbox_id)]).toEqual(['deleted', 'running']);
-  } finally { worker.TUNING.perProcess = 4; }
-  await remove(a.id);
+    let gone = 0;
+    // Each answers late, and never that it has ended.
+    rig.ends = (vm) => vm === c || Bun.sleep(300).then(async () => { if (await state(c) === 'deleted') gone++; return false; });
+    const at = Date.now();
+    expect(await worker.sweepVms()).toBe(4);
+    expect(Date.now() - at).toBeLessThan(5_000);
+    expect(gone).toBeGreaterThan(0);
+    expect(await Promise.all([...hostile, c, b.sandbox_id].map(state))).toEqual(['deleted', 'deleted', 'deleted', 'deleted', 'running']);
+  } finally { worker.TUNING.perProcess = 4; ASK.maxMs = 10_000; }
+  for (const x of [a, ...others]) { rig.ends = () => true; await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
 });
 /** A VM of a retired release of the app: the first release's, there again. */
 async function live0(app: string): Promise<string> {

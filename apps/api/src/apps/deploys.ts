@@ -405,9 +405,10 @@ async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
     .from(appVms).where(eq(appVms.deploymentId, deploymentId)).for('update');
   if (rows.length > 1 || (rows[0] && (rows[0].sandboxId !== d.sandboxId || !rows[0].drains))) return null;
   // Always on until it is live again, as a VM a deploy boots is (platform.ts
-  // createVm): asleep before its health check, it would fail the rollback.
+  // createVm): asleep before its health check, it would fail the rollback. Not one
+  // whose program was asked to end (platform.ts askToEnd): the app is over there.
   const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
-    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), sql`${sandboxes.metadata}->>'app_asked' IS NULL`)).returning({ id: sandboxes.id });
   if (!vm) return null;
   await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
   return vm.id;

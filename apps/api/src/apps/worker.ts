@@ -928,15 +928,23 @@ async function discard(c: Claim, v: VmRow): Promise<boolean | 'asked'> {
  * Rows whose release gave its VM back, or is gone, with nobody left to look at them: a control plane from before app_vms
  * ended a release this one had booted, or deleted an app. Their VMs are deleted, if they are still there, and the rows
  * then. A live app's own worker does this for what drains there (tend). One that cannot be deleted now is as if it were
- * new, and comes after all the others: it never keeps them waiting. Returns the rows deleted.
+ * new, and comes after all the others: it never keeps them waiting. Nor does one whose program does not end: those are
+ * asked side by side, and each has its ten seconds and no more (platform.ts askToEnd). Returns the rows deleted.
  */
 export async function sweepVms(limit = 50): Promise<number> {
   const left = await db.select({ v: appVms, d: appDeployments, orgId: apps.orgId }).from(appVms).innerJoin(apps, eq(apps.id, appVms.appId)).leftJoin(appDeployments, eq(appDeployments.id, appVms.deploymentId))
     .where(and(or(isNull(appDeployments.id), isNotNull(appDeployments.vmRetiredAt)), sql`${appVms.stateAt} < ${later(-TUNING.orphanMs)}`)).orderBy(asc(appVms.stateAt)).limit(limit);
   let gone = 0;
-  const putOff = (v: VmRow['id'], failed?: string) => db.update(appVms)
-    .set({ stateAt: sql`now()`, ...(failed === undefined ? {} : { deleteFailures: sql`${appVms.deleteFailures} + 1`, error: failed }) }).where(eq(appVms.id, v));
-  for (const { v, d, orgId } of left) {
+  const putOff = (v: VmRow['id'], error?: string) => db.update(appVms)
+    .set({ stateAt: sql`now()`, ...(error === undefined ? {} : { deleteFailures: sql`${appVms.deleteFailures} + 1`, error }) }).where(eq(appVms.id, v));
+  const failed = async ({ v, d }: (typeof left)[number], e: any) => {
+    const why = String(e?.message ?? e).slice(0, 500);
+    console.warn(`[apps] ${v.appId}: a VM no release has could not be deleted: ${why}`);
+    await putOff(v.id, d ? storable(why, d) : why).catch(() => {});
+  };
+  let going: typeof left = [];
+  for (const o of left) {
+    const { v } = o;
     try {
       const go = await db.transaction(async (tx) => {
         await lockApp(tx, v.appId);
@@ -952,16 +960,23 @@ export async function sweepVms(limit = 50): Promise<number> {
         return true;
       });
       if (go === false) await putOff(v.id);
-      if (!go) continue;
-      // Still ending: the next sweep finds that it had its time.
-      if (v.sandboxId && !await on.askToEnd(v.sandboxId)) continue;
-      if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
-      gone += (await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id })).length;
-    } catch (e: any) {
-      const why = String(e?.message ?? e).slice(0, 500);
-      console.warn(`[apps] ${v.appId}: a VM no release has could not be deleted: ${why}`);
-      await putOff(v.id, d ? storable(why, d) : why).catch(() => {});
-    }
+      if (go) going.push(o);
+    } catch (e) { await failed(o, e); }
+  }
+  while (going.length) {
+    const next = going.values(), ending: typeof left = [];
+    await Promise.all(Array.from({ length: 10 }, async () => {
+      for (const o of next) {
+        const { v, d, orgId } = o;
+        try {
+          if (v.sandboxId && !await on.askToEnd(v.sandboxId)) { ending.push(o); continue; }
+          if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
+          gone += (await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id })).length;
+        } catch (e) { await failed(o, e); }
+      }
+    }));
+    going = ending;
+    if (going.length) await Bun.sleep(ASK.againMs);
   }
   return gone;
 }

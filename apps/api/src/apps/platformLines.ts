@@ -25,8 +25,8 @@ const because = (why: Why): string => (Object.hasOwn(WHY, why) ? WHY[why] : WHY.
 
 /** What was wrong with a VM that serves: what its health check was answered with, or why there was no answer. `silent`: its
  *  VM does not answer either, which may as well be the network, so it is not said to be the app's. */
-export type Wrong = number | 'no_answer' | 'silent' | 'gone' | 'down' | 'host_lost';
-const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', gone: 'the VM no longer exists', down: 'the VM was down', host_lost: 'the host of the VM was lost' };
+export type Wrong = number | 'no_answer' | 'silent' | 'ended' | 'gone' | 'down' | 'host_lost';
+const WRONG = { no_answer: 'the app did not answer its health check', silent: 'neither the app nor its VM answered the health check', ended: 'its program was told to end', gone: 'the VM no longer exists', down: 'the VM was down', host_lost: 'the host of the VM was lost' };
 const ASKED = { restart: 'a restart of its VM was requested', start: 'a start was requested', boot: 'a new one was requested' };
 const REFUSED = { restart: 'its VM could not be restarted now', start: 'it could not be started now', boot: 'a new one could not be made now' };
 

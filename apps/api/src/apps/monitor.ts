@@ -209,7 +209,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // It runs, so what was asked is done but for the answer. One still waiting for its turn is an app like any other meanwhile.
     const restart = rt.restart === 'start' ? 'check' : rt.restart;
     const answer = await meanwhile(() => on.probe(id, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) }));
-    const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
+    const passed = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth), ok = passed && !lostProgram(vm);
     const silent = answer.kind === 'no_answer' && (answer.asked === false || !await meanwhile(() => on.vmAnswers(id))), now = clock();
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!ok && (await on.vmState(id)).state !== 'running') return;
@@ -223,9 +223,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (said && rt.restarts > 0 && rt.health !== 'healthy' && rt.healthySince === null) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
       return;
     }
-    const detail = silent ? NOTHING_ANSWERS : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
+    const detail = silent ? NOTHING_ANSWERS : passed ? 'its program was told to end' : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
+    const sick = lostProgram(vm) || now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
     if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
     if (sick) await recover(seen, d, now, async () => {
@@ -234,7 +234,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       if (r === NOT_OURS) return r;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress' ? NOT_OURS : r;
-    }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
+    }, 'restart', passed ? 'ended' : answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
     return;
   }
   const now = clock(), away = leftBehind(app, d, vm);
@@ -321,6 +321,13 @@ async function stopCold(app: AppRow, d: DeploymentRow, vm: string, want: 'up' | 
   return await wanted(app.id, d) === want ? on.stopVm(d, vm) : NOT_OURS;
 }
 
+/**
+ * It runs, and its program was asked to end (platform.ts askToEnd): for a stop that the app was started again before,
+ * or by a control plane that is gone. What runs there is no longer the app, whatever it answers: if that is to be up,
+ * the VM is restarted, for what its owner asked (step) or as a recovery (checkVm).
+ */
+const lostProgram = (vm: VmState): boolean => vm.state === 'running' && !vm.hostLost && vm.askedMs !== undefined;
+
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult | null | typeof NOT_OURS> {
   if (await wanted(app.id, d) !== 'up') return NOT_OURS;
@@ -343,13 +350,14 @@ async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<Loopback
  */
 async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmRow[]): Promise<{ took: boolean; waits?: boolean; refused?: LoopbackResult }> {
   if (vm.state === 'running') {
-    if (v.restart === 'start' && await on.wasAskedToEnd(v.sandboxId)) {
-      // Started again before the stop it was asked to end for: what runs there is no longer the app.
+    const lost = lostProgram(vm);
+    if (v.restart === 'start' && lost) {
       await write(v, { restart: 'cold' });
       return { took: true };
     }
     if (v.restart !== 'cold') return { took: false };
-    if (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId))) return { took: false, waits: true };
+    // One without its program serves nobody: it waits for no other's turn.
+    if (!lost && (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId)))) return { took: false, waits: true };
     const r = await stopCold(app, d, v.sandboxId, 'up');
     if (r === 'asked' || r === NOT_OURS) return { took: true };
     // Or it is going down by itself, with its memory: then it is woken to be stopped without.

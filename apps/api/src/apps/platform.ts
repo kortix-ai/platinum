@@ -21,7 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
-import { askToEnd, wasAskedToEnd } from './askToEnd';
+import { ASK, programEnded } from './askToEnd';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -234,7 +234,12 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 /** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean };
+/** `upS`: for how many seconds it has run. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; upS?: number; askedMs?: number };
+
+/** On the row of an app's VM, in its metadata: when its program was asked to end, in ms. */
+export const ASKED_KEY = 'app_asked';
+const nowMs = sql<string>`floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`;
 
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
@@ -427,10 +432,17 @@ export const platform = {
     const [s] = await db.select({
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
       autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
-      hostLost: onLostHostSql(sql`${sandboxId}`),
+      hostLost: onLostHostSql(sql`${sandboxId}`), startedAt: sandboxes.startedAt, asked: sql<string | null>`${sandboxes.metadata}->>${ASKED_KEY}`, now: nowMs,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost };
+    const now = Number(s.now), started = s.startedAt?.getTime() ?? now;
+    let askedMs = s.asked === null ? undefined : now - Number(s.asked);
+    // Booted since: it runs the app again. Resumed with its memory it does not. Looked up once: the mark goes.
+    if (s.asked !== null && started > Number(s.asked) && await platform.stoppedCold(sandboxId)) {
+      await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - ${ASKED_KEY}::text` }).where(and(eq(sandboxes.id, sandboxId), sql`${sandboxes.metadata}->>${ASKED_KEY} = ${s.asked}`));
+      askedMs = undefined;
+    }
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
   },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
@@ -457,12 +469,24 @@ export const platform = {
     return k?.id ?? null;
   },
 
-  /** Before a VM that served is deleted, or stopped without its memory: ask its program to end (askToEnd.ts). True: the VM can go now, also one that does not run. */
+  /**
+   * Before a VM that served is deleted, or stopped without its memory: ask its program to end (askToEnd.ts). True: the
+   * VM can go now, also one that does not run. False: call again in `againMs`. Never false for longer than `maxMs`
+   * after it was first asked, by whichever control plane. That is written before the signal is sent, so whoever dies
+   * in between, or is late, leaves no VM behind that runs without its program and does not say so.
+   */
   async askToEnd(sandboxId: string): Promise<boolean> {
     const vm = await platform.vmState(sandboxId);
-    return vm.state !== 'running' || !!vm.hostLost || askToEnd(sandboxId);
+    if (vm.state !== 'running' || vm.hostLost) return true;
+    if (vm.askedMs === undefined) {
+      // The older word stands, if another control plane asked just now.
+      const [marked] = await db.update(sandboxes).set({ metadata: sql`jsonb_build_object(${ASKED_KEY}::text, ${nowMs}) || COALESCE(${sandboxes.metadata}, '{}'::jsonb)` })
+        .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+      if (!marked) return true;
+    } else if (!(vm.askedMs >= 0 && vm.askedMs < ASK.maxMs)) return true;
+    return platform.programEnded(sandboxId, vm.upS ?? 0);
   },
-  wasAskedToEnd,
+  programEnded: (sandboxId: string, upS: number): Promise<boolean> => programEnded(sandboxId, upS),
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
   async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
