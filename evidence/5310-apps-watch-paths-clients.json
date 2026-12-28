@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-watch-paths-clients",
+  "pr": 5310,
+  "commit": "75be9f83750dd3faff2d8c70b77e9b528f3777ab",
+  "claim": "pt app create and set take --watch-path, the TypeScript SDK takes watch_paths, and an agent sets them with app_deploy: the folders and files a push must change to deploy the app.",
+  "metrics": [
+    {
+      "name": "clients that can set an app's watch paths",
+      "unit": "clients",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the new tests in packages/cli, packages/sdk-ts and packages/mcp. Before: the clients of #5290, 92f91960e"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_watch_paths_clients.py::apps.clients_watch_paths",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_watch_paths",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 92f91960e: 'pt app set --watch-path apps/web/ --watch-path go.mod exited 1', and the app has none"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 92f91960e: the new test fails, the flag is unknown"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-watch-paths.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-watch-paths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of 92f91960e: 0 pass, 1 fail"
+    },
+    {
+      "id": "packages/mcp/test/appWatchPaths.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appWatchPaths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the tools of 92f91960e: 0 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "75be9f83750dd3faff2d8c70b77e9b528f3777ab",
+      "result": "pass",
+      "detail": "apps.clients_watch_paths passed, in 46.1 s: set and cleared from the CLI, set by an agent, and shown by app_get.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_watch_paths, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a push that is left out by paths a client set",
+      "why": "the client only saves the list. What a push does with it is tested in #5290"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the watch paths they have, and the API still changes them."
+}
