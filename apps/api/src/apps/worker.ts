@@ -688,8 +688,9 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
   if (spent() < TUNING.healthMaxMs) return { v };
-  const printed = await on.appLog(v.sandboxId!);
-  const elsewhere = seen.kind === 'no_answer' ? listensInstead(await on.listening(v.sandboxId!), cfg.port) : null;
+  // At once: a VM that does not answer costs either of them seconds.
+  const [printed, listening] = await Promise.all([on.appLog(v.sandboxId!), seen.kind === 'no_answer' ? on.listening(v.sandboxId!) : null]);
+  const elsewhere = listensInstead(listening, cfg.port);
   if (elsewhere) {
     return { v, failed: { code: 'health_failed', message: `the app listens on port ${elsewhere}, but it is set to ${cfg.port}`,
       hint: `Set the app's port to ${elsewhere}, or have the app listen on the port that PORT names.`, printed, listensOn: elsewhere } };
