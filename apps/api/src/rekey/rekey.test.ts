@@ -18,6 +18,36 @@ test('every column with something sealed is known, so that none is forgotten whe
   expect([...sealed].filter((c) => !(c in SEALED) && !KEYRING.includes(c))).toEqual([]);
 });
 
+/** Every call that seals something, by file, and where what it makes is stored. One more, or one elsewhere, has to be named here. */
+const CALLS: Record<string, [calls: number, ...places: string[]]> = {
+  'agents/service.ts': [4, 'agent_sessions.env_enc', 'agent_sessions.worker_token_enc', 'agent_sessions.worker_preview_token_enc'],
+  'api/apps.ts': [5, 'apps.source', 'app_deployments.source', 'apps.access_secret_enc', 'git_connections.token_enc', 'apps.runtime_env', 'apps.build_env', 'app_deployments.env_snapshot', 'app_deployments.build_env'],
+  'api/providers.ts': [1, 'cloud_providers.secrets_enc'],
+  'api/webhooks.ts': [1, 'webhooks.secret_enc'],
+  'apps/env.ts': [1, 'apps.previews'],
+  'browsers/captcha.ts': [1, 'browser_captcha_solves.solution_enc'],
+  'browsers/credentials.ts': [1, 'browser_credentials.secret_enc'],
+  'browsers/profileArchive.ts': [1, 'browser_profiles.archives'],
+  'browsers/profiles.ts': [2, 'browser_profiles.state_enc', 'browser_profiles.archives'],
+  'browsers/proxy.ts': [1, 'browsers.proxy_enc'],
+  'browsers/recordingSeal.ts': [1, 'browser_recordings.key_enc'],
+  'browsers/recordingCollect.ts': [1, 'browser_recordings.key_enc'],
+  'browsers/service.ts': [1, 'browsers.proxy_enc'],
+  'browsers/signingKeys.ts': [2, 'browser_signing_keys.private_key_enc'],
+  'webhookSecret.ts': [2, 'webhooks.secret_enc'],
+};
+test('so is every call that seals something, as what it makes can be inside of any JSON', async () => {
+  const src = `${import.meta.dir}/..`, found: Record<string, number> = {};
+  for (const f of new Bun.Glob('**/*.ts').scanSync(src)) {
+    if (/\.test\.ts$|testRig|fixture|\.bench\.ts$/.test(f) || f === 'secrets.ts' || f.startsWith('rekey/')) continue;
+    const code = (await Bun.file(`${src}/${f}`).text()).replace(/^\s*(\/\/|\*|\/\*).*$/gm, '');
+    const calls = code.match(/(?<!function )\b(encrypt|encryptJson|encryptWithAad|sealEnv|sealDataKey|sealUpstream|sealWebhookSecret)\(/g)?.length;
+    if (calls) found[f] = calls;
+  }
+  expect(found).toEqual(Object.fromEntries(Object.entries(CALLS).map(([f, [n]]) => [f, n])));
+  expect(new Set(Object.values(CALLS).flatMap(([, ...places]) => places))).toEqual(new Set(Object.keys(SEALED)));
+});
+
 test('each kind names places that are there and nobody else does, and writes where its table is owned', async () => {
   const all = await kinds(), places = all.flatMap((k) => k.places);
   expect(all.map((k) => k.name)).toContain('app-access');

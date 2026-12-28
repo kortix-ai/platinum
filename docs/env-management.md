@@ -313,47 +313,102 @@ genuinely exposed, rotate the **values** too.
 ## Replace PT_SECRETS_KEY
 
 `PT_SECRETS_KEY` encrypts secrets that are stored in the database. A row stays
-under the key it was written with, so a new key needs two deploys and then a
+under the key it was written with, so a new key needs two deploys, and then a
 command that encrypts the rows again. This is not the keyring of organization
 secrets (`PT_SECRETS_KEY_<KID>`), which has [its own steps](../OPS.md).
 
-Each lane has a key of its own. For one lane:
+Each lane has a key of its own. Both scripts below need the environment of a
+control plane. On its box, as root:
+
+```bash
+cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; [ -f /etc/platinum/node.env ] && . /etc/platinum/node.env; set +a
+bun scripts/secrets-keys.ts    # which key each process on this box writes with
+```
+
+Neither shows a key. They show its fingerprint, 16 digits of a hash, which can
+be written down and compared. Before you begin, write down the fingerprint of the
+key that is there: it is the **old** one.
 
 1. **Let every control plane read the new key.** In the lane's profile add
    `PT_SECRETS_PREVIOUS_KEY` with the *new* key (`openssl rand -hex 32`), and
    leave `PT_SECRETS_KEY` as it is. Deploy to every node of every region. A
    control plane writes with the first and reads with both. Without this step,
-   one that has not restarted yet cannot read what one that has writes.
+   one that has not restarted yet cannot read what one that has writes. Staging
+   alone with a line that Production has not fails `env:check`: name it in
+   `infra/env-profile-exceptions` meanwhile.
+   *Check on every node:* `secrets-keys.ts` says of every process `writes with`
+   the old fingerprint and `reads` the new one too, and exits with 0.
 2. **Write with the new key.** Swap the two values: `PT_SECRETS_KEY` is the new
    key, `PT_SECRETS_PREVIOUS_KEY` the old one. Deploy to every node of every
    region again.
-3. **Encrypt the rows again**, once no control plane from before step 2 runs
-   any more, the old color of each node included: until then new rows still come
-   in under the old key. On a control-plane box **in every region**:
+   *Check on every node:* every process `writes with` the **new** fingerprint, and
+   the exit code is 0. A process keeps the key it was started with, so one line
+   `OTHER` means that something still writes with the old key: the old color, a
+   job, or a script somebody left running. Do not go on before it is gone. Think
+   of machines that are no node, too, if scripts are run on them for this lane.
+   If the two keys were swapped the wrong way, or not at all, only the
+   fingerprint says so: everything else looks right.
+3. **Encrypt the rows again**, on a control-plane box **in every region**:
 
    ```bash
-   cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; [ -f /etc/platinum/node.env ] && . /etc/platinum/node.env; set +a
    bun scripts/rekey-secrets.ts --dry-run   # only looks and counts
    bun scripts/rekey-secrets.ts             # encrypts again
    ```
 
-   It prints how many rows are under the new key, how many still under the old
-   one, and how many neither opens, and then what it did **not** look at: other
-   regions, and what another script does. Run those scripts too. All of them can
-   be stopped, and run again.
-4. **Count once more**, with `--dry-run` in every region, at least an hour later.
-   If a row is under the old key again, something still writes with it: find it,
-   and go back to step 3.
-5. **Remove `PT_SECRETS_PREVIOUS_KEY`** only when "under the previous key" and
-   "neither opens" are 0 for everything in every region, and nothing on the list
-   of step 3 is left. The render refuses to drop a key by itself, see
-   `PT_ENV_ALLOW_REMOVE` above. Keep the old key somewhere safe for as long as
-   there are database backups from before step 4: a backup that is put back needs
-   it again.
+   Its first line has the two fingerprints: the first has to be the new one. It
+   ends with how many rows are under the new key, how many still under the old
+   one, and how many neither opens, and then with what it did **not** look at:
+   other regions, and what another script does. Run those scripts too. All of
+   them can be stopped, and run again.
+
+   `backfill-webhook-enc.ts` exits with 0 also when a row was changed while it
+   ran. It is done when its last line says `still sealed under
+   PT_SECRETS_PREVIOUS_KEY: 0 (webhooks no longer need it)`.
+4. **Count once more**, an hour later or more: `--dry-run` in every region, and
+   the other scripts again. This is for values that were copied while step 3 ran:
+   a release takes the encrypted variables of its app along, and a request that
+   had read them before can write them after. Such a copy is under the old key
+   though every process has the new one. If there is one, go back to step 3.
+5. **Take the old key away.** A count says only what was there when it was made.
+   The old key may go when all of these are true, in this order:
+
+   - `secrets-keys.ts` found no process with another key on any node (step 2),
+     and nothing was started with the old key since;
+   - after that, step 3 ran in every region;
+   - an hour after that or more, step 4 found 0 "still under the previous key"
+     and 0 "that neither opens" for every kind in every region;
+   - nothing is left on the list of what was not looked at: every script on it
+     was run and says 0, and there is no line `this command cannot do it yet`.
+
+   Then set the line to nothing, and do not remove it. A deploy refuses to drop
+   a key that is on the box, and it has no way to be told otherwise
+   (`PT_ENV_ALLOW_REMOVE` works only for a render by hand):
+
+   ```bash
+   cd apps/api && node_modules/.bin/dotenvx set PT_SECRETS_PREVIOUS_KEY "" -f .env.<lane>
+   ```
+
+   Commit, and deploy to every node of every region.
+   *Check on every node:* every process `writes with` the new fingerprint and
+   `reads no other`, exit code 0. Until then a process can still read the old
+   key's rows, and would hide one that was missed.
+
+   Keep the old key somewhere safe for as long as there are database backups from
+   before step 4: a backup that is put back needs it again, as
+   `PT_SECRETS_PREVIOUS_KEY`, and then steps 3 to 5.
+
+**Going back.** After step 1, set `PT_SECRETS_PREVIOUS_KEY` to nothing and
+deploy: nothing is under the new key yet. After step 2 or 3 there are rows under
+both keys, so **both keys stay**, whatever happens: swap the two values again
+(`PT_SECRETS_KEY` the old one, `PT_SECRETS_PREVIOUS_KEY` the new one) and deploy
+to every node. Everything can be read, and new rows are under the old key. To be
+rid of the new key, do steps 3 to 5 with the two keys in each other's place. Do
+not put back an `/etc/platinum.env.bak.*` from before step 1: it has only the old
+key. After step 5, first give the old key back as `PT_SECRETS_PREVIOUS_KEY`.
 
 If a row opens with neither key, first ask whether the previous key is the one
-that was there before. If it is, the row was unreadable already, and only its
-owner can set that secret again.
+that was there before: compare its fingerprint. If it is, the row was unreadable
+already, and only its owner can set that secret again.
 
 **The certificate account key.** Unless `PT_ACME_ACCOUNT_KEY` is set, the account
 that orders certificates for direct host names is made from `PT_SECRETS_KEY`. So
