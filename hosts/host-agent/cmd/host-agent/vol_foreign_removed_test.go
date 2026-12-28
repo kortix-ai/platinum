@@ -270,4 +270,8 @@ func TestVolForeignRemovedNames(t *testing.T) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
+	// The save settles such a record too, so it says nothing of a later one.
+	if got := volAdoptOps(del("bad\xff"), gone("bad\uFFFD"), nil); !slices.Equal(got, []string{"bad\uFFFD"}) {
+		t.Errorf("settled %q", got)
+	}
 }

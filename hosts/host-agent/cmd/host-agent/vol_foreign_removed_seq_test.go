@@ -416,6 +416,8 @@ func TestVolFolderTheGuestKeptLeavesNoRecord(t *testing.T) {
 				n := 10*i + j
 				sbx, mount := fmt.Sprintf("sbx_dir%d", n), fmt.Sprintf("vm_dir%d", n)
 				dr := newSwapDrive(t, sbx, mount)
+				info := dr.rig.info
+				dr.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
 				p := filepath.Join(dr.root, "d")
 				if err := os.Mkdir(p, 0o755); err != nil {
 					t.Fatal(err)
