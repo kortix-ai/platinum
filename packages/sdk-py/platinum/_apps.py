@@ -80,6 +80,26 @@ def _deployment(app_id: str, deployment_id: str, *rest: str) -> str:
     return _app(app_id, "deployments", _resource_id_segment(deployment_id, "deployment id"), *rest)
 
 
+def _domain(app_id: str, domain_id: str, *rest: str) -> str:
+    return _app(app_id, "domains", _resource_id_segment(domain_id, "domain id"), *rest)
+
+
+def _hostname(hostname: Any) -> Dict[str, Any]:
+    if not isinstance(hostname, str) or not hostname.strip():
+        raise _refused("hostname", "domains.add needs a hostname")
+    return {"hostname": hostname.strip()}
+
+
+def _connection(connection_id: str, *rest: str) -> str:
+    return "/".join(("/v1/apps/connections", _resource_id_segment(connection_id, "connection id"), *rest))
+
+
+def _token(token: Any, name: Optional[str]) -> Dict[str, Any]:
+    if not isinstance(token, str) or not token:
+        raise _refused("token", "connections.create needs a token")
+    return _compact({"token": token, "name": name})
+
+
 def _send(c: Any, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
           query: Optional[Dict[str, Any]] = None, read_s: Optional[float] = None) -> Any:
     """One Apps request, of the sync client or (awaited) of the async one.
@@ -171,6 +191,55 @@ def _rollback_body(to_release: Optional[int], to_deployment_id: Optional[str]) -
     return _compact({"to_release": to_release, "to_deployment_id": to_deployment_id})
 
 
+class _AppDomains:
+    """``client.apps.domains``: hostnames of your own that serve the app.
+
+    A domain's ``status`` is ``pending`` (add its DNS records, then ``verify``), ``verified``, ``active`` or ``suspended`` (its
+    DNS was wrong for days, or another app proved the name). ``dns_instructions`` holds the records: ``txt`` proves the name is
+    yours, ``cname`` sends its traffic to the app, and ``apex_note`` says what an apex domain uses instead."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self, app_id: str) -> List[Dict[str, Any]]:
+        return cast("List[Dict[str, Any]]", _send(self._c, "GET", _app(app_id, "domains")))
+
+    def add(self, app_id: str, hostname: str) -> Dict[str, Any]:
+        """Add a hostname. It serves the app once its records are there and ``verify`` has found them."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _app(app_id, "domains"), _hostname(hostname)))
+
+    def verify(self, app_id: str, domain_id: str) -> Dict[str, Any]:
+        """Check the hostname's DNS now. Records that are not there yet are a 422 ``txt_missing`` or ``dns_not_pointed``, with
+        what was found in the error's body."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _domain(app_id, domain_id, "verify"), {}))
+
+    def remove(self, app_id: str, domain_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", _send(self._c, "DELETE", _domain(app_id, domain_id)))
+
+
+class _AppConnections:
+    """``client.apps.connections``: saved git credentials, which a git source names by ``connection_id``."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self) -> Dict[str, Any]:
+        """The organization's ``connections``, and whether a GitHub App can be installed (``github_app``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", "/v1/apps/connections"))
+
+    def create(self, token: str, *, name: Optional[str] = None) -> Dict[str, Any]:
+        """Save a GitHub access token, checked with GitHub first. It is never shown again."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", "/v1/apps/connections", _token(token, name)))
+
+    def delete(self, connection_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", _send(self._c, "DELETE", _connection(connection_id)))
+
+    def repos(self, connection_id: str, *, q: Optional[str] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        """The ``repos`` the connection can reach, a page at a time: pass ``next_cursor`` back as ``cursor`` until it is None.
+        ``q`` keeps the names that hold it."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _connection(connection_id, "repos"), query={"q": q, "cursor": cursor}))
+
+
 class _Apps:
     """``client.apps``. Each create, edit, deploy or rollback queues a release: the API builds it, boots it, checks its
     health path and switches the URL to it. With ``wait_for_live=True`` the call answers once that release has ended, and
@@ -181,6 +250,8 @@ class _Apps:
 
     def __init__(self, c: "Platinum") -> None:
         self._c = c
+        self.domains = _AppDomains(c)
+        self.connections = _AppConnections(c)
 
     def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -291,6 +362,11 @@ class _Apps:
         """The organization's latest 100 releases across its apps, newest first, each with its ``app``."""
         return cast("List[Dict[str, Any]]", _send(self._c, "GET", "/v1/apps/deployments"))
 
+    def github_install(self) -> Dict[str, Any]:
+        """The link (``url``) that installs the GitHub App for this organization, for a signed-in user. A 400
+        ``github_app_unconfigured`` where none is set up."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", "/v1/apps/github/install"))
+
     def deployments(self, app_id: str) -> List[Dict[str, Any]]:
         """The app's releases, newest first."""
         return cast("List[Dict[str, Any]]", _send(self._c, "GET", _app(app_id, "deployments")))
@@ -331,11 +407,51 @@ class _Apps:
         return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))
 
 
+class _AsyncAppDomains:
+    """``client.apps.domains``: the async mirror of :class:`_AppDomains`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self, app_id: str) -> List[Dict[str, Any]]:
+        return cast("List[Dict[str, Any]]", await _send(self._c, "GET", _app(app_id, "domains")))
+
+    async def add(self, app_id: str, hostname: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _app(app_id, "domains"), _hostname(hostname)))
+
+    async def verify(self, app_id: str, domain_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _domain(app_id, domain_id, "verify"), {}))
+
+    async def remove(self, app_id: str, domain_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "DELETE", _domain(app_id, domain_id)))
+
+
+class _AsyncAppConnections:
+    """``client.apps.connections``: the async mirror of :class:`_AppConnections`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", "/v1/apps/connections"))
+
+    async def create(self, token: str, *, name: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", "/v1/apps/connections", _token(token, name)))
+
+    async def delete(self, connection_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "DELETE", _connection(connection_id)))
+
+    async def repos(self, connection_id: str, *, q: Optional[str] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _connection(connection_id, "repos"), query={"q": q, "cursor": cursor}))
+
+
 class _AsyncApps:
     """``client.apps``: the async mirror of :class:`_Apps`."""
 
     def __init__(self, c: "AsyncPlatinum") -> None:
         self._c = c
+        self.domains = _AsyncAppDomains(c)
+        self.connections = _AsyncAppConnections(c)
 
     async def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -405,6 +521,9 @@ class _AsyncApps:
 
     async def list_deployments(self) -> List[Dict[str, Any]]:
         return cast("List[Dict[str, Any]]", await _send(self._c, "GET", "/v1/apps/deployments"))
+
+    async def github_install(self) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", "/v1/apps/github/install"))
 
     async def deployments(self, app_id: str) -> List[Dict[str, Any]]:
         return cast("List[Dict[str, Any]]", await _send(self._c, "GET", _app(app_id, "deployments")))

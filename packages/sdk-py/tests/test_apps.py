@@ -90,6 +90,17 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.logs("app_1", lines=50), "GET", "/v1/apps/app_1/logs", {"lines": "50"}, None),
     (lambda a: a.metrics("app_1"), "GET", "/v1/apps/app_1/metrics", {}, None),
     (lambda a: a.metrics("app_1", range="7d", vm="sbx_1"), "GET", "/v1/apps/app_1/metrics", {"range": "7d", "vm": "sbx_1"}, None),
+    (lambda a: a.github_install(), "GET", "/v1/apps/github/install", {}, None),
+    (lambda a: a.domains.list("app_1"), "GET", "/v1/apps/app_1/domains", {}, None),
+    (lambda a: a.domains.add("app_1", " api.example.com "), "POST", "/v1/apps/app_1/domains", {}, {"hostname": "api.example.com"}),
+    (lambda a: a.domains.verify("app_1", "dom_3"), "POST", "/v1/apps/app_1/domains/dom_3/verify", {}, {}),
+    (lambda a: a.domains.remove("app_1", "dom_3"), "DELETE", "/v1/apps/app_1/domains/dom_3", {}, None),
+    (lambda a: a.connections.list(), "GET", "/v1/apps/connections", {}, None),
+    (lambda a: a.connections.create("dummy_credential"), "POST", "/v1/apps/connections", {}, {"token": "dummy_credential"}),
+    (lambda a: a.connections.create("dummy_credential", name="ci"), "POST", "/v1/apps/connections", {}, {"token": "dummy_credential", "name": "ci"}),
+    (lambda a: a.connections.delete("gc_4"), "DELETE", "/v1/apps/connections/gc_4", {}, None),
+    (lambda a: a.connections.repos("gc_4"), "GET", "/v1/apps/connections/gc_4/repos", {}, None),
+    (lambda a: a.connections.repos("gc_4", q="api", cursor="2"), "GET", "/v1/apps/connections/gc_4/repos", {"q": "api", "cursor": "2"}, None),
 ]
 
 
@@ -124,7 +135,8 @@ def test_a_read_is_sent_again() -> None:
     assert len(seen) == 4
 
 
-@pytest.mark.parametrize("call", [lambda a: a.get("app_1"), lambda a: a.deploy("app_1", source=GIT), lambda a: a.create(slug="web", port=80, source=GIT)])
+@pytest.mark.parametrize("call", [lambda a: a.get("app_1"), lambda a: a.deploy("app_1", source=GIT), lambda a: a.create(slug="web", port=80, source=GIT),
+                                  lambda a: a.connections.create("dummy_credential")])
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 @pytest.mark.parametrize("location", ["http://elsewhere/v1/apps", "/v1/apps/other"])
 def test_a_redirect_is_refused_and_nothing_is_sent_on(call: Call, status: int, location: str) -> None:
@@ -155,6 +167,11 @@ REFUSED: List[Call] = [
     lambda a: a.update("app_1", volumes=["/data"]),
     lambda a: a.exec("app_1", "ls -la"),
     lambda a: a.exec("app_1", ["env"], env={"N": 1}),
+    lambda a: a.domains.add("app_1", " "),
+    lambda a: a.domains.verify("app_1", "dom?x"),
+    lambda a: a.domains.remove("app_1", ""),
+    lambda a: a.connections.create(""),
+    lambda a: a.connections.repos("gc 4"),
 ]
 
 

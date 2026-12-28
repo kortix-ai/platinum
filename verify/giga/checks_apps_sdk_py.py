@@ -105,3 +105,39 @@ def sdk_py_exec(ctx):
     """This revision's Python SDK, sync and async, runs a command in an app with its words, variables, output and exit code
     kept, reads the app's output and its metrics, and is told that a stopped app runs none."""
     _both(ctx, "apps_sdk_py_exec", _run_in, {"exec": (7, "a 'b' $(id)", "no\n", False), "logs": True, "metrics": (True, True), "stopped": ("not_running", "stopped")})
+
+
+async def _names(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM."""
+    from platinum import NotFoundError, ValidationError
+
+    a = await do(pt.apps.create(slug=slug, port=80))
+    # As in apps.domain_added: nobody taking this check controls the DNS of example.com, so it can never verify.
+    d = await do(pt.apps.domains.add(a["id"], f" {slug}.example.com "))
+    saw["add"] = (d["hostname"] == f"{slug}.example.com", d["status"], d["dns_instructions"]["txt"]["host"] == f"_platinum-verify.{slug}.example.com")
+    try:
+        await do(pt.apps.domains.verify(a["id"], d["id"]))
+    except ValidationError as e:
+        saw["verify"] = (e.status, e.code)
+    listed = [x["id"] for x in await do(pt.apps.domains.list(a["id"]))] == [d["id"]]
+    await do(pt.apps.domains.remove(a["id"], d["id"]))
+    saw["list and remove"] = (listed, await do(pt.apps.domains.list(a["id"])))
+    saw["connections"] = isinstance((await do(pt.apps.connections.list()))["connections"], list)
+    for name, call in (("repos", pt.apps.connections.repos), ("delete", pt.apps.connections.delete)):
+        try:
+            await do(call("gc_none"))
+        except NotFoundError as e:
+            saw[f"{name} of no connection"] = e.status
+    try:
+        saw["install link"] = "installations/new" in (await do(pt.apps.github_install()))["url"]
+    except ValidationError as e:  # no GitHub App on this target, or a key that is of no person
+        saw["install link"] = e.code in ("github_app_unconfigured", "user_required")
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_domains", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_domains(ctx):
+    """This revision's Python SDK, sync and async, adds a hostname, is told which record is missing, lists and removes it, and
+    reads the organization's git connections."""
+    _both(ctx, "apps_sdk_py_domains", _names, {"add": (True, "pending", True), "verify": (422, "txt_missing"), "list and remove": (True, []), "connections": True,
+                                               "repos of no connection": 404, "delete of no connection": 404, "install link": True})
