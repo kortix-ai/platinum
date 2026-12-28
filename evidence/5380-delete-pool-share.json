@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "delete-pool-share",
  "pr": 5380,
- "commit": "5209e7fd6303d97a6917f3d6524297072cdf37ee",
- "claim": "With flags.delete_pool_share an opted-in org's deletes and their host reports hold at most half of the request pool: report-to-answer 39.5 -> 29 ms in a local create/delete burst.",
+ "commit": "5ac379453be2b89678d898ea62fca31454783ae5",
+ "claim": "With flags.delete_pool_share an opted-in org's deletes and their host reports hold a quarter of the request pool each: a create report's pool wait p50 19 -> 5.5 ms in a local burst.",
  "metrics": [
   {
    "name": "Prod NYC CP, board c100 through NYC: busy request connections spent on delete reports waiting for the host row",
@@ -24,44 +24,45 @@
    "source": "client log against host_commands.finished_at with the LISTEN probe's clock calibration: p50 141 and 162 (mean 151.5), p95 286 and 385"
   },
   {
-   "name": "Local burst, one CP process, pool 16, 7 ms RTT: pool wait of a host report's transaction (median of per-burst p50s)",
+   "name": "Local burst, one CP process, pool 16, 7 ms RTT: pool wait of a create report's transaction (median of per-burst p50s)",
    "unit": "ms p50",
-   "before": 27,
-   "after": 18,
+   "before": 19,
+   "after": 5.5,
    "n": 4,
    "where": "local",
-   "source": "cd apps/api && CPB_TRACE=1 CPB_COMPLETE=1 CPB_AFTER=delete CPB_N=100 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 CPB_HOST_RUN_MS=150-350 bash scripts/cp-burst.sh, arms w,off,on x4 (flags.delete_pool_share false/true), warm burst dropped: complete-tx pool wait p50 off 25 29 30 16, on 19 17 18 18; p90 off 48 48 52 38, on 54 31 29 41"
-  },
-  {
-   "name": "The same bursts, off arms: pool wait by caller, p50 (delete transactions)",
-   "unit": "ms p50",
-   "before": 37.5,
-   "n": 4,
-   "where": "local",
-   "source": "the same runs' gate report: delete-tx pool wait p50 35 44 40 28 (p90 77 62 55 39); admission 0, reservation 0, rank 0, spawn 0 (p90 0-9), completion 16-30"
+   "source": "cd apps/api && CPB_TRACE=1 CPB_COMPLETE=1 CPB_AFTER=delete CPB_N=100 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 CPB_HOST_RUN_MS=150-350 bash scripts/cp-burst.sh, on commit 5ac379453be2, arms w,off,on x4 (flags.delete_pool_share false/true), warm burst dropped: complete-tx pool wait p50 off 17 24 10 21, on 7 4 6 5; p90 off 47 85 49 48, on 14 15 9 11; delete-tx pool wait p50 off 39 34 26 38 (admission, reservation, rank, spawn 0)"
   },
   {
    "name": "The same bursts: host report to the create's answer (median of per-burst p50s)",
    "unit": "ms p50",
-   "before": 39.5,
-   "after": 29,
+   "before": 32,
+   "after": 17,
    "n": 4,
    "where": "local",
-   "source": "the same runs: off 39 44 40 27, on 31 27 29 29; p95 off 63 65 65 49, on 71 44 46 55"
+   "source": "the same runs: off 33 36 25 31, on 20 14 17 17; p95 off 59 103 67 61, on 32 31 26 23"
   },
   {
    "name": "The same bursts: whole create answer (median of per-burst p50s)",
    "unit": "ms p50",
-   "before": 485.5,
-   "after": 422.5,
+   "before": 466,
+   "after": 431.5,
    "n": 4,
    "where": "local",
-   "source": "the same runs: off 475 513 496 416, on 439 417 428 417; deletes answered p50 off 113 121 114 79, on 129 101 111 93"
+   "source": "the same runs: off 447 449 495 483, on 434 429 447 410; p95 off 579 604 619 615, on 515 522 541 516"
+  },
+  {
+   "name": "The same bursts: a delete's answer (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 103.5,
+   "after": 120.5,
+   "n": 4,
+   "where": "local",
+   "source": "the same runs: off 104 113 89 103, on 131 112 116 125; p95 off 121 171 128 126, on 162 132 137 137 (the deletes wait their turn: the price of the share)"
   }
  ],
  "tests": [
   {
-   "id": "apps/api/src/api/sandboxes.delete-pool-share.int.test.ts: a share of 2: of 5 deletes at once 2 hold a transaction, 3 wait in order, all finish once; two opted-in orgs share it; settle-after-answer keeps the slot until its settlement drains; flag off or no createGateBatch: all at once",
+   "id": "apps/api/src/api/sandboxes.delete-pool-share.int.test.ts: a share of 2 (pool 8): of 5 deletes at once 2 hold a transaction, 3 wait, all finish once; two opted-in orgs share it; settle-after-answer keeps the slot until its settlement drains; flag off or no createGateBatch: all at once",
    "kind": "integration",
    "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/api/sandboxes.delete-pool-share.int.test.ts (bun 1.4.2)",
    "result": "pass",
@@ -77,7 +78,7 @@
    "without_change": "with the report path not taking a slot, the case fails: the gate shows held 0, waiting 0 while 5 reports wait on the host row"
   },
   {
-   "id": "apps/api/src/deletePoolShare.test.ts: half the pool, in order, a slot handed straight on, a release counted once, no slot outside a request, a 53300 after the 5 s bound; the setting's gating",
+   "id": "apps/api/src/deletePoolShare.test.ts: a quarter of the pool per kind, in order, a slot handed straight on, deletes not behind reports, no slot outside a request, 53300 after the 5 s bound; the setting's gating",
    "kind": "unit",
    "command": "cd apps/api && bun test ./src/deletePoolShare.test.ts",
    "result": "pass",
@@ -102,9 +103,9 @@
   },
   {
    "kind": "load",
-   "commit": "e0f843374edf2b96ae45b7f9a9a553f7f16749af",
+   "commit": "5ac379453be2b89678d898ea62fca31454783ae5",
    "result": "pass",
-   "detail": "cp-burst as in metrics: 900 waited creates and 900 deletes over 9 bursts, every create running and every delete answered in both arms",
+   "detail": "cp-burst as in metrics: 900 waited creates and 900 deletes over 9 bursts on 5ac379453be2, every create running and every delete answered in both arms",
    "source": "apps/api/scripts/cp-burst.sh CPB_COMPLETE=1 CPB_AFTER=delete CPB_TRACE=1, Postgres 16 behind netem 7 ms"
   }
  ],
