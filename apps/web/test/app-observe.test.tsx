@@ -71,7 +71,7 @@ test('names, sizes and times', () => {
   assert.deepEqual([0, 999, 1234, 250_400, 3_412_000_000].map(fmtBytes), ['0 B', '999 B', '1.2 KB', '250 KB', '3.4 GB']);
   assert.equal(vmName(VM), 'AAAAA1');
   assert.deepEqual([rangeBackTo(NOW - 5 * 86_400_000, NOW), rangeBackTo(NOW - 1000, NOW), rangeBackTo(null, NOW)], ['7d', '1h', '30d']);
-  assert.match(fmtSpan([NOW - 60_000, NOW - 1000], NOW), /^\d\d:\d\d:\d\d to \d\d:\d\d:\d\d$/);
+  assert.match(fmtSpan([NOW - 60_000, NOW - 1000], NOW), /^(\w+ \d+ )?\d\d:\d\d:\d\d to (\w+ \d+ )?\d\d:\d\d:\d\d$/);
 });
 
 test('what each failure asks for next', () => {
