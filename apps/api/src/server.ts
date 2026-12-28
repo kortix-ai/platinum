@@ -109,6 +109,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { APP_WEBHOOK_PATH } from './apps/github';
 import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
 import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -2550,6 +2551,8 @@ app.route('/v1/deploy', deployRoute);
 // lines + the import + the apps/ module + api/apps.ts + the migration to remove.
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
 app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for

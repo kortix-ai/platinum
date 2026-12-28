@@ -13,7 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -181,6 +181,8 @@ export type Acting = {
   unmake(): Promise<void>;
   /** Take the app's custom domains from it, and return them: they are written where its row is. */
   dropDomains(): Promise<string[]>;
+  /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
+  dropLogTargets(): Promise<void>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -234,6 +236,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);

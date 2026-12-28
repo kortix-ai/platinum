@@ -57,6 +57,8 @@ const ImageSpec: JSON = {
 // An app's variables as they are shown (apps/env.ts maskEnv).
 const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
 
+const LOG_TARGET_HEADERS: JSON = { type: 'object', maxProperties: 5, additionalProperties: { type: 'string', maxLength: 2048 }, description: 'Sent with every request, such as {"authorization": "Bearer …"}. Kept encrypted and never shown again.' };
+
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
   AppAlert: {
@@ -98,6 +100,30 @@ export const COMPONENTS: Record<string, JSON> = {
       }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },
     required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail', 'notices'],
+  },
+  AppLogTarget: {
+    type: 'object',
+    description: 'A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.',
+    properties: {
+      id: { type: 'string' },
+      format: { type: 'string', enum: ['otlp', 'jsonl'] },
+      host: { type: 'string' },
+      header_names: { type: 'array', items: { type: 'string' } },
+      app_id: { type: ['string', 'null'], description: 'Null: all apps of the organization, also those to come.' },
+      status: { type: 'string', enum: ['ok', 'failing', 'off', 'no_data'], description: '`failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.' },
+      since: { type: ['string', 'null'], format: 'date-time' },
+      http_status: { type: ['integer', 'null'], description: 'What the target last answered; null when it gave no answer.' },
+      error: { type: ['string', 'null'], enum: ['address', 'name', 'timeout', 'certificate', 'unreachable', 'key', null], description: 'Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.' },
+      last_sent_at: { type: ['string', 'null'], format: 'date-time' },
+      sent_lines: { type: 'integer' },
+      sent_bytes: { type: 'integer', description: 'Before they were compressed.' },
+      dropped_lines: { type: 'integer', description: 'Lines that were never sent: 24 hours or 64 MiB waited already, or the target refused them. A line in the target says so too, where it was our doing.' },
+      waiting_bytes: { type: 'integer' },
+      oldest_waiting_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+      updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'format', 'host', 'header_names', 'app_id', 'status', 'since', 'http_status', 'error', 'last_sent_at', 'sent_lines', 'sent_bytes', 'dropped_lines', 'waiting_bytes', 'oldest_waiting_at', 'created_at', 'updated_at'],
   },
   // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
   RunnerSpec: {
@@ -2921,6 +2947,27 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'POST /v1/apps/log-targets': {
+    type: 'object',
+    properties: {
+      format: { type: 'string', enum: ['otlp', 'jsonl'], description: '`otlp`: OTLP over HTTP, as protobuf. `jsonl`: one JSON object a line. Both are gzipped POST requests.' },
+      url: { type: 'string', maxLength: 2048, description: 'https, on port 443, and a service outside this platform. For `otlp` without a path, /v1/logs is added.' },
+      headers: LOG_TARGET_HEADERS,
+      app_id: { type: ['string', 'null'], description: 'Send only the logs of this app. Without it: of all apps of the organization, also those to come.' },
+    },
+    required: ['format', 'url'],
+    additionalProperties: false,
+  },
+  'PATCH /v1/apps/log-targets/{id}': {
+    type: 'object',
+    description: 'What waits goes to the target as it is after the change.',
+    properties: {
+      url: { type: 'string', maxLength: 2048, description: 'If the target has headers, `headers` must be sent with it.' },
+      headers: { ...LOG_TARGET_HEADERS, description: 'All of them: the ones before are gone.' },
+      resume: { type: 'boolean', enum: [true], description: 'Try again now, also one that was switched off.' },
+    },
+    additionalProperties: false,
+  },
   'PUT /v1/apps/{id}/alerts/{kind}': {
     type: 'object',
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
@@ -3451,6 +3498,7 @@ export const RESPONSE_ALSO: Record<string, Record<string, { content?: Record<str
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
+const LOG_TARGETS_OFF = { ...ref('ApiError'), description: '`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app.' } as JSON;
 /** How the routes that read an app's saved logs and metrics refuse. */
 const OBSERVE_REFUSALS: Record<string, JSON> = {
   '400': { ...ref('ApiError'), description: 'A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time.' } as JSON,
@@ -3796,6 +3844,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'GET /v1/apps/log-targets': { '200': { type: 'object', properties: {
+    log_targets: { type: 'array', items: ref('AppLogTarget') }, limit: { type: 'integer', description: 'How many an organization can have.' },
+  }, required: ['log_targets', 'limit'] }, '404': LOG_TARGETS_OFF },
+  'POST /v1/apps/log-targets': { '201': ref('AppLogTarget'), '400': { ...ref('ApiError'), description: '`bad_url` says what the address must be.' } as JSON, '404': LOG_TARGETS_OFF, '409': { ...ref('ApiError'), description: '`log_target_limit`: the organization has as many as it can have.' } as JSON },
+  'PATCH /v1/apps/log-targets/{id}': { '200': ref('AppLogTarget'), '400': { ...ref('ApiError'), description: '`bad_url`, or `headers_required`: a new `url` needs the headers again.' } as JSON, '404': LOG_TARGETS_OFF },
+  'DELETE /v1/apps/log-targets/{id}': { '200': { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, '404': LOG_TARGETS_OFF },
+  'POST /v1/apps/log-targets/{id}/test': { '200': { type: 'object', properties: {
+    ok: { type: 'boolean', description: 'The target answered 2xx.' }, http_status: { type: ['integer', 'null'] },
+    error: { type: ['string', 'null'], description: 'Why there was no answer, in the words of `error` of a log target.' },
+  }, required: ['ok', 'http_status', 'error'] }, '404': LOG_TARGETS_OFF, '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says.' } as JSON, '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: ask again.' } as JSON },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
     alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
     events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
