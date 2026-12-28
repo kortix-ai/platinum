@@ -14,6 +14,18 @@
 	on_demand_tls {
 		ask http://server:3000/internal/tls-ask
 	}
+	# Caddy logs a request that it could not pass on (a 502 while the API restarts), with its whole address. The one of an
+	# app's deploy hook ends in its key, ?key=, which stays out of the log.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					delete key
+				}
+			}
+		}
+	}
 }
 
 (security_headers) {

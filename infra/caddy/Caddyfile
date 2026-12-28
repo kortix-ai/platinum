@@ -28,6 +28,18 @@
 	# Operator contact for LE renewal notices.
 	# email ops@platinum.dev
 	auto_https disable_redirects
+	# Caddy logs a request that it could not pass on (a 502 while the API restarts), with its whole address. The one of an
+	# app's deploy hook ends in its key, ?key=, which stays out of the log.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					delete key
+				}
+			}
+		}
+	}
 }
 
 # ── snippets ─────────────────────────────────────────────────────────
