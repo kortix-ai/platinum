@@ -200,11 +200,12 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
 const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
-export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void }) {
+/** `anyPort`: it may be left to the Dockerfile. */
+export function RuntimeFields({ form, onChange, anyPort = false }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean }) {
   return (
     <>
       <div className="ap-two ap-two-even">
-        <Field label="Port" error={portProblem(form.port) ?? undefined}><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Port" error={(anyPort && !form.port ? null : portProblem(form.port)) ?? undefined}><Input value={form.port} placeholder={anyPort ? 'From the Dockerfile, or 3000' : undefined} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
         <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
       <div className="ap-three">

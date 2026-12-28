@@ -29,6 +29,21 @@ test('a new app takes no edits while it is being created, and takes them again w
   });
 });
 
+test('a new app from a repository is created without a port unless one is typed; one from an image has 8080', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await type('Repository', 'https://github.com/acme/site');
+    assert.match(text(), /sizeAutomatic/);
+    await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\//); await deploy();
+    await type('Port', '0'); await deploy();
+    await type('Port', ''); await deploy();
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
+    assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
 test('a new app is given a password or a token with its create; one that will not do is said beside the closed section, and nothing is sent', async () => {
   const sent: any[] = [];
   await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {

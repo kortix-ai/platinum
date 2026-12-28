@@ -16,8 +16,8 @@ import { EnvEditor } from './env-editor';
 import { AccessFields, BuildFields, Fields, healthPath, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
-/** Where each kind usually listens: web frameworks on 3000, images on 8080. */
-const PORT = { git: '3000', image: '8080' } as const;
+/** The port to begin with. A repository needs none: its Dockerfile says it, or else it is 3000. */
+const PORT = { git: '', image: '8080' } as const;
 
 export function NewApp() {
   const { api } = useApps();
@@ -45,19 +45,20 @@ export function NewApp() {
 
   const name = slug ?? slugFrom(source.kind === 'git' ? source.repo : source.image);
   const nameErr = name && name === taken ? 'That name is taken. Pick another one.' : tried || slug ? slugProblem(name) : null;
+  const portFree = source.kind === 'git' && !run.port;
   const changeSource = (p: Partial<SourceForm>) => { setErr(''); setSource((s) => ({ ...s, ...p })); if (p.kind && !ownPort) setRun((r) => ({ ...r, port: PORT[p.kind!] })); };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setTried(true); setErr('');
-    if (sourceProblem(source) || slugProblem(name) || portProblem(run.port)) return;
+    if (sourceProblem(source) || slugProblem(name) || (portProblem(run.port) && !portFree)) return;
     const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || sleepProblem(sleep);
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {
       const r = await api.post('/v1/apps', {
-        slug: name, source: sourceOf(source), port: Number(run.port), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
+        slug: name, source: sourceOf(source), ...(portFree ? {} : { port: Number(run.port) }), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
         cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(region ? { region } : {}), ...(sleep !== null ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
@@ -80,8 +81,8 @@ export function NewApp() {
         </Field>
       </section>
       <More label="Variables" count={env.filter((r) => r.key).length}><EnvEditor label="App variables" rows={env} onChange={setEnv} runtime /></More>
-      <More label="Port, health check and size" hint={`:${run.port}${healthPath(run.health)}`}>
-        <RuntimeFields form={run} onChange={(p) => { if (p.port !== undefined) setOwnPort(true); setRun((r) => ({ ...r, ...p })); }} />
+      <More label="Port, health check and size" hint={portFree ? 'Automatic' : `:${run.port}${healthPath(run.health)}`}>
+        <RuntimeFields form={run} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
       <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
