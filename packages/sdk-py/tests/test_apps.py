@@ -201,6 +201,7 @@ REFUSED: List[Call] = [
     lambda a: a.logs_summary("app_1", trace=""),
     lambda a: a.requests("app_1", vm=""),
     lambda a: a.traces("app_1", route=""),
+    lambda a: a.metrics("app_1", vm=""),
     lambda a: a.trace("app_1", "a" * 32, span=""),
     lambda a: a.trace("app_1", "../x"),
     lambda a: a.telemetry("../a"),

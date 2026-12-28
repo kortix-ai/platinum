@@ -539,7 +539,7 @@ class _Apps:
 
     def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
         """CPU, memory and disk (``points``) over the last hour or over ``range``, of all the app's VMs or of one (``vm``)."""
-        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "metrics"), query=_asked("metrics", range=range, vm=vm)))
 
 
 class _AsyncAppDomains:
@@ -746,4 +746,4 @@ class _AsyncApps:
         return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "telemetry")))
 
     async def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
-        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "metrics"), query=_asked("metrics", range=range, vm=vm)))
