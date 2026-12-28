@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-no-address-clients",
+  "pr": 5287,
+  "commit": "9febd14650e5a929ac4cd901a0d4a6a2043e4a76",
+  "claim": "The command line, the dashboard, the TypeScript SDK and MCP can set an app to have no address, and say that it has none where they show its URL. Before, none of them had the choice.",
+  "metrics": [
+    {
+      "name": "steps of taking an app's address away and giving it back that pt app does",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps_cli_no_address_steps of the live check apps.cli_no_address: set none, open, set public. Before: the command line of #5255, which refuses the first"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_no_address_cli.py::apps.cli_no_address",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_no_address",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the command line of #5255: pt app set --access none exited 1 and the app kept its URL"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx ./test/apps.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of #5255: 84 pass, 4 fail. There is no button No address"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5255: 64 pass, 3 fail"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5255: 46 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9febd14650e5a929ac4cd901a0d4a6a2043e4a76",
+      "result": "pass",
+      "detail": "apps.cli_no_address passed in 45.8 s, on a control plane of #5255 with Postgres.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_no_address"
+    },
+    {
+      "kind": "giga",
+      "commit": "9febd14650e5a929ac4cd901a0d4a6a2043e4a76",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 42.4 s on a production build of this commit; it now also looks for the line on an app with no address.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the dashboard against a real API",
+      "why": "the unit tests cover what it sends, the live checks apps.no_address and apps.cli_no_address cover what the API does with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the access they have, and the API still takes the value."
+}
