@@ -51,7 +51,7 @@ export type App = {
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
   /** The VMs that serve it now. An older API leaves it out. */
-  vms?: Array<{ id: string; state: string }>;
+  vms?: Array<{ id: string; state: string; health?: string }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
   github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
   /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
@@ -141,6 +141,12 @@ export function withAnswer(app: App | undefined, answer: any): App | undefined {
   return { ...app, ...now };
 }
 
+/** On how many VMs an app runs, for one that is to run on several, and how many of them are well when not all are. While
+ *  nothing is known of any, as when it is asleep, the number alone. */
+export function vmsText(a: Pick<App, 'replicas' | 'vms'>): string | null {
+  const n = a.replicas ?? 1, vms = a.vms ?? [], well = vms.filter((v) => v.state === 'running' && v.health === 'healthy').length;
+  return n < 2 ? null : well < n && vms.some((v) => v.health === 'healthy' || v.health === 'unhealthy') ? `${well} of ${n} healthy` : String(n);
+}
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
