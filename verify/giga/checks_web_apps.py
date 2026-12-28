@@ -13,6 +13,7 @@ MARKERS = (
     "No GitHub account connected",
     "Sleep when idle",
     "Who can open it",
+    'label:"Who can open it"',  # the section of the new-app form; the one above is there for the settings alone
     "The app stops answering on it.",
     "Folder in the volume",
     "Release command",

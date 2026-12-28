@@ -22,10 +22,36 @@ test('a new app takes no edits while it is being created, and takes them again w
     await act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
     assert.equal(sent[0].sleep_after_minutes, 5);
     await press(/^15 min$/);
-    assert.deepEqual(picked(node), ['5 min']);
+    assert.deepEqual(picked(node), ['Public', '5 min']);
     await create.fail({ body: { error: 'no' } });
     await press(/^15 min$/);
-    assert.deepEqual(picked(node), ['15 min']);
+    assert.deepEqual(picked(node), ['Public', '15 min']);
+  });
+});
+
+test('a new app is given a password or a token with its create; one that will not do is said beside the closed section, and nothing is sent', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    const refused = async (why: RegExp) => {
+      await deploy();
+      const said = node.querySelector('[role="alert"]'), section = [...node.querySelectorAll('details')].find((d: any) => /^Who can open it/.test(d.textContent));
+      assert.match(said.textContent, why); assert.deepEqual([section.open, said.closest('details'), sent], [false, null, []]);
+    };
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    await press(/^Password$/); await refused(/Enter a password/);
+    await type('Password', 'short'); await refused(/8 to 512 characters/);
+    await type('Password', 'open sesame'); await deploy();
+    await press(/^Token$/); await type('Token', 'let-me-in'); await deploy();
+    // Public again: what was typed before does not go along.
+    await press(/^Public$/); await deploy();
+    assert.deepEqual(sent.map(({ access_mode, access_secret }) => [access_mode, access_secret]), [['password', 'open sesame'], ['token', 'let-me-in'], [undefined, undefined]]);
+    assert.ok(!('access_mode' in sent[2] || 'access_secret' in sent[2]));
+  });
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    assert.deepEqual([sent.length, Object.keys(sent[3]).filter((k) => /access/.test(k))], [4, []], 'left alone');
   });
 });
 
