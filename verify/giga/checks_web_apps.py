@@ -33,6 +33,7 @@ MARKERS = (
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
     "Automatic number of VMs",
+    "The number of VMs stays as it is",
 )
 
 

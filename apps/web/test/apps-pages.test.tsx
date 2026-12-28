@@ -58,6 +58,20 @@ test('the platform sets the number of VMs of an app in a range, or its owner doe
   await mount({ get: reads(() => ({ ...now, autoscale: undefined })) }, page('settings'), async ({ text, field }) => { assert.equal(field('VMs').value, '7'); assert.doesNotMatch(text(), /Automatic/); });
 });
 
+test('an app whose number of VMs the platform sets says its last change and why, and why it makes none', async () => {
+  const at = '2026-12-28T08:00:00Z', base: App = { ...APP, replicas: 4, autoscale: { min: 2, max: 6, cpu: 70 }, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  const shows = (app: Partial<App>, see: (line: string | undefined, alert: string) => void) => mount({ get: reads(() => ({ ...base, ...app })) }, page('overview'), async ({ node, settle }) => {
+    await settle(); see(node.querySelector('.ap-foot')?.textContent, [...node.querySelectorAll('.ui-alert')].map((x: any) => x.textContent).join('|'));
+  });
+  await shows({ autoscale_last: { at, from: 2, to: 4, reason: 'CPU was at 88 % on 2 VMs' }, autoscale_waits: null }, (line, alert) => {
+    assert.equal(line, `From 2 to 4 VMs ${at}: CPU was at 88 % on 2 VMs`); assert.equal(alert, '');
+  });
+  await shows({ autoscale_last: null, autoscale_waits: 'the spend limit is reached' }, (line, alert) => { assert.equal(line, undefined); assert.equal(alert, 'The number of VMs stays as it isThe spend limit is reached.'); });
+  // What is wrong comes first; and an app without a range, or an API without one, says nothing.
+  await shows({ health: 'unhealthy', autoscale_waits: 'the spend limit is reached' }, (_, alert) => assert.match(alert, /^The health check is failing/));
+  for (const autoscale of [null, undefined]) await shows({ autoscale, autoscale_last: { at, from: 2, to: 4, reason: 'x' }, autoscale_waits: 'x' }, (line, alert) => assert.deepEqual([line, alert], [undefined, '']));
+});
+
 test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
   const create = held(), sent: any[] = [];
   await mount({ get: async () => [], post: (_: string, body: any) => { sent.push(body); return create.promise; } }, <NewApp />, async ({ node, press, type }) => {
