@@ -462,6 +462,63 @@ export const appPullRequests = pgTable('app_pull_requests', {
   dueIdx: index('app_pull_requests_due_idx').on(t.nextAt).where(sql`${t.nextAt} is not null`),
 }));
 
+/** How a target takes lines: OTLP over HTTP as protobuf, or an object of JSON a line. */
+export type AppLogTargetFormat = 'otlp' | 'jsonl';
+export type AppLogTargetStatus = 'ok' | 'failing' | 'off';
+
+// Where an organization wants the log lines of its apps sent: a place of its own, for all its apps or for one.
+//
+// The address and the headers are one ciphertext, bound to this row: either can hold a token. `host` and `header_names`
+// are what is shown of them. An organization has as many as there are slots, whatever the code does.
+//
+// Global, and read and written through dbGlobal only: its apps can run in any region. A row here is deleted for good. An
+// app that is deleted stays as a row, so who deletes it has to delete these.
+export const appLogTargets = pgTable('app_log_targets', {
+  id: text('id').primaryKey(),                    // alt_<ulid>
+  orgId: text('org_id').notNull(),
+  slot: integer('slot').notNull(),
+  // Null = all apps of the organization, also those to come.
+  appId: text('app_id').references(() => apps.id, { onDelete: 'cascade' }),
+  format: text('format').$type<AppLogTargetFormat>().notNull(),
+  host: text('host').notNull(),
+  headerNames: jsonb('header_names').$type<string[]>().notNull().default([]),
+  secretEnc: jsonb('secret_enc').$type<{ v: 2; n: string; c: string }>().notNull(),
+  // Adds 1 with every change. What a box says of a target is about one of these, so a change starts one anew that was off.
+  rev: integer('rev').notNull().default(1),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  slotUniq: uniqueIndex('app_log_targets_slot_uniq').on(t.orgId, t.slot),
+  slotCheck: check('app_log_targets_slot_check', sql`${t.slot} between 1 and 3`),
+  formatCheck: check('app_log_targets_format_check', sql`${t.format} in ('otlp', 'jsonl')`),
+}));
+
+// How a target does, as each box that sends to it last said: written over, never added to, once a minute at most. So one
+// row for a target and box, and one that was not written for two days is of a target or box that is gone, and goes. The
+// region that sends has it, so there is no foreign key.
+export const appLogTargetState = pgTable('app_log_target_state', {
+  targetId: text('target_id').notNull(),
+  box: text('box').notNull(),
+  orgId: text('org_id').notNull(),
+  rev: integer('rev').notNull(),
+  status: text('status').$type<AppLogTargetStatus>().notNull(),
+  since: timestamp('since', { withTimezone: true }).notNull(),
+  // Why the last request failed: the HTTP status, or a word of ours. Never what the receiver wrote.
+  httpStatus: integer('http_status'),
+  error: text('error'),
+  sentAt: timestamp('sent_at', { withTimezone: true }),
+  // Since this box first had the target.
+  sentLines: bigint('sent_lines', { mode: 'number' }).notNull().default(0),
+  sentBytes: bigint('sent_bytes', { mode: 'number' }).notNull().default(0),
+  droppedLines: bigint('dropped_lines', { mode: 'number' }).notNull().default(0),
+  waitingBytes: bigint('waiting_bytes', { mode: 'number' }).notNull().default(0),
+  oldestAt: timestamp('oldest_at', { withTimezone: true }),
+  seenAt: timestamp('seen_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.targetId, t.box] }),
+}));
+
 // A reusable git provider connection, per org. Two kinds:
 //   'pat'                      — token_enc = encrypted {pat}
 //   'github_app_installation'  — token_enc = {} (minted just-in-time from
