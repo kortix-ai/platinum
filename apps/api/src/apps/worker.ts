@@ -963,7 +963,7 @@ const ERROR_MAX = 500;
 async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
-  const said = e && { message: headBytes(storable(e.message.replaceAll('\0', ''), c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
+  const said = e && { message: headBytes(storable(e.message, c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
   const patch: Patch = {
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
     error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
