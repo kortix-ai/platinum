@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-vms-healthy",
+  "pr": 5334,
+  "commit": "5ecfab0a3893ff4b2d2b272fe210b31c37ed9ce6",
+  "claim": "The Overview of an app on two or more VMs says how many of them are healthy when not all are, such as '3 of 5 healthy'. Before, it said only how many there are to be.",
+  "metrics": [
+    {
+      "name": "Overview of an app with 5 VMs, 3 of them healthy: numbers it says",
+      "unit": "numbers",
+      "before": 1,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx: '3 of 5 healthy'. Before: the pages of #5261, 1dfd885e3, say '5 VMs'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 1dfd885e3: the dashboard lacks ' healthy`'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 1dfd885e3: 46 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5ecfab0a3893ff4b2d2b272fe210b31c37ed9ce6",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 74.5 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page against a real API",
+      "why": "the unit test covers what is shown for each state of the VMs; the API has said state and health of each VM since before this"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Overview says the number of VMs beside the size again."
+}
