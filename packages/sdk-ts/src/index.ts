@@ -1928,6 +1928,7 @@ export type {
   AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
   GitConnection, GitConnectionList, GitRepository,
   AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
+  AppProject, AppProjectSummary, AppInProject, AppProjectCreateOptions, AppProjectUpdateOptions, AppProjectDeployed,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';

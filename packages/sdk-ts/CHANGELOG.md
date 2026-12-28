@@ -10,6 +10,8 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `apps.projects`: `list`, `create`, `get`, `update`, `delete` and `deploy` for apps that belong together and the variables that each of
+  them is given. `project_id` on `apps.create` and `apps.update` puts an app in a project, and `null` takes it out.
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at

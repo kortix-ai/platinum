@@ -105,6 +105,8 @@ export interface AppDeployment {
   createdAt: string;
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
+  /** The names of the variables it has from the app's project, as they were when it was made; null: none. */
+  project_env?: { runtime_env: string[]; build_env: string[] } | null;
   /** What queued it: a create, a deploy by hand, a push, an edit, or a rollback. */
   trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback';
   commit: DeployCommit | null;
@@ -135,6 +137,8 @@ export interface AppInfo {
   release_cmd: string[] | null;
   /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
   start_cmd?: string[] | null;
+  /** The project it is in; null: none. Absent: this API has no projects yet. */
+  project_id?: string | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -226,6 +230,8 @@ export interface AppCreateOptions {
   /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
    *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** The project to make it in, whose shared variables its releases get. */
+  project_id?: string | null;
 }
 
 export interface AppUpdateOptions {
@@ -256,6 +262,8 @@ export interface AppUpdateOptions {
    *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
    *  yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** The project to put it in; null takes it out. Neither deploys anything: the next release has the variables of the project it is in then. */
+  project_id?: string | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -412,6 +420,50 @@ export type AppPullRequest = Omit<PullRequest, 'preview'> & {
 /** An app's previews: whether it has any, for which pull requests, and what one is given, costs and is held to. */
 export type AppPreviews = Omit<components['schemas']['AppPreviews'], 'pull_requests'> & { pull_requests: AppPullRequest[] };
 
+/** An app of a project. `changes_not_deployed`: what runs is without an edit of the project or of the app, which `projects.deploy`
+ *  puts in use; false for one that is stopped or was never deployed. */
+export interface AppInProject { id: string; slug: string; name: string | null; changes_not_deployed: boolean }
+
+/** Apps that belong together, and the variables that each of them is given. */
+export interface AppProject {
+  id: string;
+  name: string;
+  /** Shared by its apps; an app's own value wins. A secret's value never comes back. */
+  runtime_env: Record<string, AppEnvView>;
+  build_env: Record<string, AppEnvView>;
+  created_at: string;
+  created_by: string | null;
+  updated_at: string;
+  apps: AppInProject[];
+}
+
+/** One entry of `apps.projects.list()`: it does not say which of the apps wait for an edit. */
+export type AppProjectSummary = Omit<AppProject, 'apps'> & { apps: Array<Omit<AppInProject, 'changes_not_deployed'>> };
+
+export interface AppProjectCreateOptions {
+  /** A name no other project of the organization has, in capitals or not. */
+  name: string;
+  /** Together with `build_env` at most 64 KiB. */
+  runtime_env?: Record<string, AppEnvValue>;
+  build_env?: Record<string, AppEnvValue>;
+}
+
+export interface AppProjectUpdateOptions {
+  /** A name no other project of the organization has, in capitals or not. */
+  name?: string;
+  /** Together with `build_env` at most 64 KiB. */
+  runtime_env?: Record<string, AppEnvEdit>;
+  build_env?: Record<string, AppEnvEdit>;
+  /** As `env_mode` of `apps.update`: `'replace'` is the API's default, `'merge'` changes only the keys named. */
+  env_mode?: 'replace' | 'merge';
+}
+
+/** What `apps.projects.deploy()` did: a release for each app that an edit waited for, and those refused one, with why. */
+export interface AppProjectDeployed {
+  deployments: Array<{ app_id: string; slug: string; deployment: AppDeploymentRef }>;
+  refused: Array<{ app_id: string; slug: string; error: string; code: string }>;
+}
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -467,7 +519,7 @@ export function appEnvBody(env: Record<string, AppEnvEdit>, field: string): Reco
  * a plain object or null (a Map would arrive as {} and remove every mount),
  * everything else as given.
  */
-export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string): Record<string, unknown> {
+export function appBody(opts: AppCreateOptions | AppUpdateOptions | AppProjectCreateOptions | AppProjectUpdateOptions, what: string): Record<string, unknown> {
   if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(opts)) {
@@ -496,8 +548,20 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'project_id',
 ]);
+const PROJECT_FIELDS = new Set(['name', 'runtime_env', 'build_env']);
+
+/** The body of an edit that names something to change. */
+function editBody(opts: AppUpdateOptions | AppProjectUpdateOptions, what: string, fields: ReadonlySet<string>): Record<string, unknown> {
+  const body = appBody(opts, what);
+  if (body.env_mode !== undefined && body.env_mode !== 'replace' && body.env_mode !== 'merge') {
+    throw refuse('env_mode', "env_mode must be 'replace' or 'merge'");
+  }
+  // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
+  if (!Object.keys(body).some((k) => fields.has(k))) throw refuse('options', `${what} needs at least one field to change`);
+  return body;
+}
 
 export class AppsClient {
   constructor(private readonly client: Platinum) {}
@@ -542,19 +606,13 @@ export class AppsClient {
     return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts);
   }
 
-  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
+  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, project, sleep,
    *  access and deploy-on-push settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
-    const body = appBody(opts, 'apps.update');
-    if (body.env_mode !== undefined && body.env_mode !== 'replace' && body.env_mode !== 'merge') {
-      throw refuse('env_mode', "env_mode must be 'replace' or 'merge'");
-    }
-    // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
-    if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
-    return this.change('PATCH', path, body, reqOpts);
+    return this.change('PATCH', path, editBody(opts, 'apps.update', UPDATE_FIELDS), reqOpts);
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
@@ -670,6 +728,36 @@ export class AppsClient {
       if (!Number.isSafeInteger(number) || number < 1) throw refuse('number', 'previews.deploy needs the number of a pull request');
       return this.change('POST', `${path}/${number}/deploy`, {});
     },
+  };
+
+  private project(id: string): string { return `/v1/apps/projects/${resourceIdSegment(id, 'project id')}`; }
+
+  /** Projects: apps that belong together, and the variables each of them is given. An app is put in one by its `project_id`. */
+  readonly projects = {
+    /** GET /v1/apps/projects */
+    list: async (): Promise<AppProjectSummary[]> => this.read('/v1/apps/projects'),
+    /** POST /v1/apps/projects — a name in use is a 409 `project_name_taken`. */
+    create: async (opts: AppProjectCreateOptions): Promise<AppProject> => {
+      if (!isPlainObject(opts) || typeof opts.name !== 'string' || !opts.name.trim()) throw refuse('name', 'projects.create needs { name }');
+      return this.change('POST', '/v1/apps/projects', appBody(opts, 'projects.create'));
+    },
+    /** GET /v1/apps/projects/:id — with which of its apps wait for an edit. */
+    get: async (id: string): Promise<AppProject> => this.read(this.project(id)),
+    /** PATCH /v1/apps/projects/:id — its name and shared variables. It deploys nothing: a release has what was shared when it
+     *  was made, and `deploy` makes one for each app that runs without the edit. */
+    update: async (id: string, opts: AppProjectUpdateOptions): Promise<AppProject> => {
+      const path = this.project(id);
+      return this.change('PATCH', path, editBody(opts, 'projects.update', PROJECT_FIELDS));
+    },
+    /** DELETE /v1/apps/projects/:id — one that still has apps is a 409 `project_has_apps`, with their slugs in the error's body. */
+    delete: async (id: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.project(id)),
+    /** POST /v1/apps/projects/:id/deploy — deploy the running apps that an edit waits for, each with the code it has. An app that is
+     *  refused does not keep the others back, so look at `refused`: this throws only when it did nothing for the project as a whole. */
+    deploy: async (id: string): Promise<AppProjectDeployed> => this.change('POST', `${this.project(id)}/deploy`, {}).catch((e) => {
+      // Every app refused is a 409 with the same answer.
+      if (e instanceof PlatinumError && e.status === 409 && Array.isArray((e.body as Partial<AppProjectDeployed> | null)?.refused)) return e.body as AppProjectDeployed;
+      throw e;
+    }),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */
