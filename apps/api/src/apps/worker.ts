@@ -44,7 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
-import { exposedPort } from './expose';
+import { exposedPort, takesPort } from './expose';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -358,7 +358,7 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [row] = await tx.update(appDeployments).set({
       status, steps, startedAt: new Date(), templateId: ready,
       // Queued while the build of another found the port.
-      ...(app.portAuto && !c.d.restoreOf ? { config: { ...releaseConfig(c.d, app), port: app.port } } : {}),
+      ...(takesPort(app) && !c.d.restoreOf ? { config: { ...releaseConfig(c.d, app), port: app.port } } : {}),
     })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
     if (!row) throw new NotOurs();
@@ -454,14 +454,14 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
  * set while this built stays, and is the next release's.
  */
 async function portFound(d: DeploymentRow, app: AppRow, logs: string): Promise<ReturnType<typeof exposedPort>> {
-  if (!app.portAuto) return null;
+  if (!takesPort(app)) return null;
   // The stream is a window: an EXPOSE before a long step has left it, and is in what was kept.
   const found = exposedPort(`${(await readLog(d.id)).build}\n${logs}`);
   if (!found) return null;
   try {
     return await act(app.id, async (x) => {
-      if (!x.app.portAuto) return null;
-      if (x.app.port !== found.port) await x.save({ port: found.port });
+      if (!takesPort(x.app)) return null;
+      if (x.app.port !== found.port) await x.save({ port: found.port, portTaken: found.port });
       return found;
     }, { preview: true });
   } catch (e) { if (e instanceof AppGone) return null; throw e; }

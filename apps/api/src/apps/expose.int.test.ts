@@ -31,7 +31,7 @@ const ports = async (app: string, d: any) => [d.config.port, (await rig.app(app)
 dbTest('is the one its Dockerfile exposes, is said in the log, and follows the Dockerfile until the owner sets one', async () => {
   rig.builds.set(REPO, { log: step('80') });
   const a = await create();
-  expect([a.port, 'portAuto' in a]).toEqual([3000, false]);
+  expect([a.port, 'portTaken' in a]).toEqual([3000, false]);
   const one = await rig.ended(a.deployment.id);
   expect([one.status, await ports(a.id, one)]).toEqual(['live', [80, 80, 80]]);
   expect(await log(one.id)).toContain("[platinum] The app's port is 80, from EXPOSE in its Dockerfile.");
@@ -58,6 +58,15 @@ dbTest('one that was given stays, also 3000 itself, and an app from an image sti
   expect([d.status, await ports(a.id, d)]).toEqual(['live', [3000, 3000, 3000]]);
   const none = await rig.call('POST', '/', { slug: rig.slug(), source: { kind: 'image', image: 'web:1' } });
   expect([none.status, JSON.stringify(none.body).includes('port')]).toEqual([400, true]);
+});
+
+dbTest('one that a control plane from before this set is the owner\'s: it wrote the port, and nothing of how the app had got the last one', async () => {
+  rig.builds.set(REPO, { log: step('80') });
+  const a = await create();
+  expect(await ports(a.id, await rig.ended(a.deployment.id))).toEqual([80, 80, 80]);
+  await pg`UPDATE apps SET port = 5000 WHERE id = ${a.id}`;
+  const d = await rig.ended(await deploy(a.id));
+  expect([d.status, await ports(a.id, d), (await log(d.id)).includes('[platinum]')]).toEqual(['live', [5000, 5000, 5000], false]);
 });
 
 dbTest('without EXPOSE it is 3000, as before', async () => {

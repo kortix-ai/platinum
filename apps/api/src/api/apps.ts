@@ -245,7 +245,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, portAuto: _portAuto,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts, portTaken: _portTaken,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -918,7 +918,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         source: source ?? { kind: 'image', image: '' },
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
-        port: body.port ?? (source?.kind === 'git' ? GIT_PORT : STATIC_PORT), portAuto: body.port === undefined && source?.kind === 'git', healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+        port: body.port ?? (source?.kind === 'git' ? GIT_PORT : STATIC_PORT), portTaken: body.port === undefined && source?.kind === 'git' ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
         releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
@@ -1124,7 +1124,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
-        ...(body.port !== undefined ? { port: body.port, portAuto: false } : {}),
+        ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),

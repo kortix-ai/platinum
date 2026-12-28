@@ -1,5 +1,5 @@
 {
-  "id": "4532e927-f7b3-4321-a72b-96929d89a2ca",
+  "id": "e1b23c36-2d3f-4c3c-b8cd-213e63e35da1",
   "prevId": "623c46b6-5820-4513-ba8f-2aa0cc827227",
   "version": "7",
   "dialect": "postgresql",
@@ -2842,12 +2842,11 @@
           "primaryKey": false,
           "notNull": true
         },
-        "port_auto": {
-          "name": "port_auto",
-          "type": "boolean",
+        "port_taken": {
+          "name": "port_taken",
+          "type": "integer",
           "primaryKey": false,
-          "notNull": true,
-          "default": false
+          "notNull": false
         },
         "health_path": {
           "name": "health_path",
