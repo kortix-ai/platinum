@@ -8,7 +8,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 
 const NAMES = ['browser-proxies', 'browser-recordings'], rig = new RekeyRig(NAMES[0]!), { pg } = rig, b = (n: number) => `brw_rk${n}_${process.pid}`, rec = (n: number) => `brec_rk${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { for (const t of ['browser_recordings', 'browsers']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { for (const t of ['browser_recordings', 'browsers']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const tables = () => Promise.all([pg`SELECT * FROM browsers WHERE org_id = ${rig.org} ORDER BY id`, pg`SELECT * FROM browser_recordings WHERE org_id = ${rig.org} ORDER BY id`]);
 const read = ([browsers, recordings]: Awaited<ReturnType<typeof tables>>, keys = KEYS.settled) =>
   [browsers.map((r) => r.proxy_enc && opens(r.proxy_enc, proxyAad(r.org_id, r.id), keys)), recordings.map((r) => r.key_enc && opens(r.key_enc, recordingAad(r.org_id, r.browser_id, r.id), keys))];
