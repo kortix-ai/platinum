@@ -110,13 +110,18 @@ const madeOfApp = (a: AppRow, shared: Shared): Made => {
   };
 };
 /**
- * The app's own variables again, for a rollback to `d`: all that `d` ran with but those its project gave it. One of
- * these that the project does not share any more becomes the app's own, or the next release would be without it.
+ * For a rollback to `d`. `own`: all that `d` ran with but those a project gave it, which are never the app's own: the
+ * project may have dropped or rotated one since. `gone`: the names of those that no project gives the app now. `d` still
+ * runs with them, and the release after it does not.
  */
-export const ownEnvOf = (d: DeploymentRow, a: AppRow, shared: Shared): Pick<AppRow, 'runtimeEnv' | 'buildEnv'> => {
-  const from = d.config?.project_env;
-  const own = <V>(env: Record<string, V>, given: string[] = [], now: object) => Object.fromEntries(Object.entries(env).filter(([k]) => !given.includes(k) || !Object.hasOwn(now, k)));
-  return { runtimeEnv: own(d.envSnapshot ?? a.runtimeEnv, from?.runtime_env, shared.runtimeEnv), buildEnv: own(d.buildEnv ?? a.buildEnv, from?.build_env, shared.buildEnv) };
+export const envBackTo = (d: DeploymentRow, a: AppRow, shared: Shared) => {
+  const from = d.config?.project_env ?? { runtime_env: [], build_env: [] };
+  const own = <V>(env: Record<string, V>, given: string[]) => Object.fromEntries(Object.entries(env).filter(([k]) => !given.includes(k)));
+  const gone = (given: string[], now: object) => given.filter((k) => !Object.hasOwn(now, k));
+  return {
+    own: { runtimeEnv: own(d.envSnapshot ?? a.runtimeEnv, from.runtime_env), buildEnv: own(d.buildEnv ?? a.buildEnv, from.build_env) },
+    gone: { runtime_env: gone(from.runtime_env, shared.runtimeEnv), build_env: gone(from.build_env, shared.buildEnv) },
+  };
 };
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
@@ -351,18 +356,20 @@ export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boo
 }
 
 /**
- * The apps of project `p` that say something else than what they run, or are about to: an edit of the project, or of
- * the app while it was stopped, waits for their next release. Not one that was never deployed: its first has it all.
+ * Which of these apps, all of one project or of none, say something else than what they run, or are about to: that waits
+ * for their next release. Not one that was never deployed: its first has it all.
  */
-export async function appsBehind(p: ProjectRow): Promise<Set<string>> {
-  const rows = await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt)));
-  if (!rows.length) return new Set();
-  const live = rows.flatMap((a) => a.currentDeploymentId ?? []);
+export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<string>> {
+  if (!of.length) return new Set();
+  const live = of.flatMap((a) => a.currentDeploymentId ?? []);
   const newest = await db.selectDistinctOn([appDeployments.appId]).from(appDeployments)
-    .where(and(inArray(appDeployments.appId, rows.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
+    .where(and(inArray(appDeployments.appId, of.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
     .orderBy(appDeployments.appId, desc(appDeployments.seq));
-  return new Set(newest.flatMap((d) => (editedSince(d, rows.find((a) => a.id === d.appId)!, p) ? [d.appId] : [])));
+  return new Set(newest.flatMap((d) => (editedSince(d, of.find((a) => a.id === d.appId)!, shared) ? [d.appId] : [])));
 }
+/** Those of project `p`. */
+export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>
+  appsBehind(await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt))), p);
 
 /**
  * A release of an app of project `id` as it and the project are now, of the code it has; null when what it runs, or is
@@ -373,6 +380,8 @@ export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<Deplo
   const base = await pendingRelease(x.app.id, x.tx) ?? await liveRelease(x.app, x.tx);
   return base && editedSince(base, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null) : null;
 }
+
+export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {

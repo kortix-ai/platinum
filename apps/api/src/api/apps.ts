@@ -27,7 +27,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, ownEnvOf,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
@@ -42,7 +42,7 @@ import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
-import { ProjectGone } from '../apps/projects';
+import { ProjectGone, sharedBy } from '../apps/projects';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -1090,9 +1090,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
-    const [view] = await viewsOf([app], deployments);
+    const [[view], behind] = await Promise.all([viewsOf([app], deployments), sharedBy(dbGlobal, app.projectId).then((shared) => appsBehind([app], shared))]);
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
+    return c.json({ ...view!, changes_not_deployed: behind.has(app.id), vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -1285,18 +1285,19 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
-      const cfg = releaseConfig(target, app);
+      const cfg = releaseConfig(target, app), env = envBackTo(target, app, x.shared);
       await x.save({
-        source: target.source, ...ownEnvOf(target, app, x.shared),
+        source: target.source, ...env.own,
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
-      return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
+      return { target, pending, gone: env.gone, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
     });
     if (back instanceof Response) return back;
-    const { target, pending, d } = back;
+    const { target, pending, gone, d } = back;
     await audit(auth, 'app.rollback', found.id, c);
-    const sent = await mayHaveRun(pending);
+    // Variables this release has from a project that shares them no more: the next one is without them.
+    const sent = { ...await mayHaveRun(pending), ...(gone.runtime_env.length || gone.build_env.length ? { no_longer_shared: gone } : {}) };
     return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq, ...sent } : { rolling_back_to: target.seq, ...sent });
   }))
 
