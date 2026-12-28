@@ -30,6 +30,8 @@ export type Kind<R extends Record<string, unknown> = any> = {
   columns: { [K in keyof R]: PgColumn };
   /** Those that secrets are in. A row where all of them are null is not read. */
   sealed: (keyof R & string)[];
+  /** How many rows are read at once, where one can be large. */
+  page?: number;
   /** What is to be written, with each secret given to `again`. */
   again(row: R, again: Again): Partial<R>;
 };
@@ -118,13 +120,13 @@ type How = { say?: (line: string) => void; page?: number };
  * Seals all rows of a kind again. It goes over them until nobody changed one meanwhile, RUNS times at most: a row can be
  * made from another one that was not done yet.
  */
-export async function rekey(k: Kind, { say = () => {}, page = PAGE }: How = {}): Promise<Pick<Did, 'sealed' | 'raced' | 'failed'>> {
+export async function rekey(k: Kind, { say = () => {}, page = k.page ?? PAGE }: How = {}): Promise<Pick<Did, 'sealed' | 'raced' | 'failed'>> {
   let sealed = 0, last: Did | null = null;
   for (let i = 0; i < RUNS && (!last || last.sealed || last.raced); i++) { last = await walk(k, true, say, page); sealed += last.sealed; }
   return { sealed, raced: last!.raced, failed: last!.failed };
 }
 /** What is there now. A row it could not look at counts as unreadable. */
-export async function count(k: Kind, { say = () => {}, page = PAGE }: How = {}): Promise<Count> {
+export async function count(k: Kind, { say = () => {}, page = k.page ?? PAGE }: How = {}): Promise<Count> {
   const { current, previous, unreadable, failed } = await walk(k, false, say, page);
   return { current, previous, unreadable: unreadable + failed };
 }
