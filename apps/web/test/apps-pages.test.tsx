@@ -161,6 +161,28 @@ test('an app with no address says so: nothing to open, no sleep to set, no domai
   });
 });
 
+test('an app that nobody opens shows a port, and what HTTP answers will do, only while it is asked over HTTP', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const line = 'Leave it empty if the app answers no HTTP.';
+  const shown = (node: any) => [/Port/.test([...node.querySelectorAll('label')].map((l: any) => l.textContent).join()), /Healthy on 401/.test(node.textContent), node.textContent.includes(line)];
+  await mount(api, page('settings'), async ({ node, type, press }) => {
+    assert.deepEqual(shown(node), [true, true, true]);
+    await type('Port', ''); await type('Health path', '');
+    assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Save/);   // the port that is not shown neither stops it nor is sent
+    assert.deepEqual(sent, [{ health_path: null }]);
+  });
+  now = { ...now, healthPath: null };
+  await mount(api, page('settings'), async ({ node, press, type }) => {
+    assert.deepEqual(shown(node), [false, false, false]);
+    await type('Health path', '/up'); assert.deepEqual(shown(node), [true, true, true]);
+    await type('Health command', 'pg_isready'); assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Public$/); assert.deepEqual(shown(node), [true, false, false], 'its address needs a port');
+    await type('Health command', ''); assert.deepEqual(shown(node), [true, true, false]);
+  });
+});
+
 test('how an app is asked whether it is well: a command, or whether its program runs, for one that nobody opens', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...(body.health_cmd !== undefined ? { health_cmd: body.health_cmd } : {}), ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}) }; return { ...now, redeploy_queued: false }; };
