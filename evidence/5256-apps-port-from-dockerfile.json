@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-port-from-dockerfile",
   "pr": 5256,
-  "commit": "ea19f2c6c72858a4d34d4a15e001d59491b28441",
+  "commit": "b2b6b00a1a9bc051825ba1b1dd5a422714022705",
   "claim": "An app from a repository can be made without a port and takes the one its Dockerfile exposes: one that listens on 80 only is live at its first deploy, where main refuses it.",
   "metrics": [
     {
@@ -30,7 +30,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/expose.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with main's code: 1 pass, 3 fail. An app without a port cannot be made, and a release keeps port 3000"
+      "without_change": "with main's code, run with the first 4 of its 5 tests: 1 pass, 3 fail. An app without a port cannot be made, and a release keeps port 3000"
     },
     {
       "id": "apps/api/src/apps/expose.test.ts",
@@ -44,9 +44,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ea19f2c6c72858a4d34d4a15e001d59491b28441",
+      "commit": "b2b6b00a1a9bc051825ba1b1dd5a422714022705",
       "result": "pass",
-      "detail": "apps.port_from_dockerfile passed once, in 59.6 s: made without a port, live, on port 80, and the build log names the port.",
+      "detail": "apps.port_from_dockerfile passed once, in 59.5 s: made without a port, live, on port 80, and the build log names the port.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_from_dockerfile, on a control plane of this commit with Postgres and a stand-in for the VM host"
     }
   ],
