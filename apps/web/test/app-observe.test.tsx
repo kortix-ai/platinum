@@ -757,7 +757,7 @@ test('a static site has its visitors, and no log', async () => {
 test('no visits yet: empty charts and no error; what was not counted is said', async () => {
   await observe(() => page([]), async ({ node }) => { assert.deepEqual(captions(node).slice(0, 3), ['LatencyNo sample', 'Requests0', 'Error rateNo sample']); assert.deepEqual([...node.querySelectorAll('.ob-requests .ap-plot')].map((p: any) => p.getAttribute('aria-label')), ['Latency, last hour', 'Requests, last hour', 'Error rate, last hour', 'Traffic, last hour'], 'none has a peak'); },
     { requests: () => counted([], { total: { requests: 0, errors: 0, p95_ms: null }, releases: [] }) });
-  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to \d\d:\d\d\./); },
+  await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted from \d\d:\d\d to (\w+ \d+ )?\d\d:\d\d\./); }, // the day too, just after midnight
     { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW - 60_000), requests: 1200 } }) });
   await observe(() => page([]), async ({ text }) => { assert.match(text(), /1,200 requests were not counted since \d\d:\d\d\./); },
     { requests: () => counted([step(1)], { capped: { since: iso(NOW - 9 * 60_000), until: iso(NOW + 3_600_000), requests: 1200 } }) });
