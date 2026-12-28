@@ -2,24 +2,24 @@
 // says what stands in for a host and a guest). What a builder prints: expose.test.ts. Run: bun test src/apps/expose.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import * as git from './git';
 import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 const REPO = 'https://github.com/acme/site';
-const commit = spyOn(git, 'resolveCommit').mockImplementation(async () => ({ sha: 'a'.repeat(40), branch: 'main', message: null, author: null }));
+let commit: { mockRestore(): void } | undefined;
 let worker: typeof import('./worker');
 
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
+  commit = spyOn(await import('./git'), 'resolveCommit').mockImplementation(async () => ({ sha: 'a'.repeat(40), branch: 'main', message: null, author: null }));
   worker = await import('./worker');
   Object.assign(worker.TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000 });
 });
 afterEach(() => { rig.builds.clear(); worker?.__setAppsPauseForTests(null); });
-afterAll(async () => { commit.mockRestore(); if (DB_READY) await rig.down(); await pg.end(); });
+afterAll(async () => { commit?.mockRestore(); if (DB_READY) await rig.down(); await pg.end(); });
 
 const step = (...ports: string[]) => `STEP 1/2: FROM docker.io/library/nginx:alpine\n${ports.map((p) => `STEP 2/2: EXPOSE ${p}\n`).join('')}`;
 const create = async (extra: Record<string, unknown> = {}) => (await rig.call('POST', '/', { slug: rig.slug(), source: { kind: 'git', repo: REPO }, ...extra })).body as { id: string; port: number; deployment: { id: string } };
