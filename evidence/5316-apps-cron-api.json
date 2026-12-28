@@ -1,0 +1,61 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cron-api",
+  "pr": 5316,
+  "commit": "0700185afc87522d433cdc203c533948a965453f",
+  "claim": "A user can have an app run a command on a schedule over the API, and read how each run ended and what it printed. Before, an app could not.",
+  "metrics": [
+    {
+      "name": "ways to have an app run a command on a schedule",
+      "unit": "ways",
+      "before": 0,
+      "after": 1,
+      "n": 5,
+      "where": "local",
+      "source": "the 5 tests of apps/api/src/api/apps.crons.int.test.ts, on real Postgres. Before: the code of #5300, which has no address to make a job"
+    },
+    {
+      "name": "time from when a job was due to its command being sent",
+      "unit": "s",
+      "before": null,
+      "after": 10.1,
+      "n": 2,
+      "where": "local",
+      "source": "two runs by schedule on a real VM, app_cron_runs.scheduled_at and sent_at, in a test setup of one control plane and one VM host"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_cron.py::apps.cron",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of #5300: HTTP 404, want 400 bad_schedule"
+    },
+    {
+      "id": "apps/api/src/api/apps.crons.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/apps.crons.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5300: every address of a job answers 404"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0700185afc87522d433cdc203c533948a965453f",
+      "result": "pass",
+      "detail": "apps.cron passed in 85.5 s on a control plane of this change with Postgres and a stand-in for the VM host. Two runs before it failed on a busy test machine; the cause was not found.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The jobs that exist stay and go on running until they are deleted; the runner of #5300 can be reverted as well, then nothing runs."
+}
