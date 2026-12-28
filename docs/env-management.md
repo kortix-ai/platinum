@@ -329,6 +329,12 @@ Neither shows a key. They show its fingerprint, 16 digits of a hash, which can
 be written down and compared. Before you begin, write down the fingerprint of the
 key that is there: it is the **old** one.
 
+`secrets-keys.ts` names the service of each process. The control plane has to be
+in the list: `platinum-control-plane@blue.service` or
+`platinum-control-plane@green.service`, and both where
+`systemctl list-units 'platinum-control-plane*'` shows both running. If one that
+runs is not in the list, it was not checked, whatever the exit code is.
+
 1. **Let every control plane read the new key.** In the lane's profile add
    `PT_SECRETS_PREVIOUS_KEY` with the *new* key (`openssl rand -hex 32`), and
    leave `PT_SECRETS_KEY` as it is. Deploy to every node of every region. A
@@ -361,9 +367,9 @@ key that is there: it is the **old** one.
    other regions, and what another script does. Run those scripts too. All of
    them can be stopped, and run again.
 
-   `backfill-webhook-enc.ts` exits with 0 also when a row was changed while it
-   ran. It is done when its last line says `still sealed under
-   PT_SECRETS_PREVIOUS_KEY: 0 (webhooks no longer need it)`.
+   A script is done when it exits with 0. `backfill-webhook-enc.ts` does so only
+   when no webhook is under the old key, none `FAILED`, and none was changed
+   while it ran.
 4. **Count once more**, an hour later or more: `--dry-run` in every region, and
    the other scripts again. This is for values that were copied while step 3 ran:
    a release takes the encrypted variables of its app along, and a request that
@@ -378,7 +384,7 @@ key that is there: it is the **old** one.
    - an hour after that or more, step 4 found 0 "still under the previous key"
      and 0 "that neither opens" for every kind in every region;
    - nothing is left on the list of what was not looked at: every script on it
-     was run and says 0, and there is no line `this command cannot do it yet`.
+     was run and exited with 0, and there is no line `this command cannot do it yet`.
 
    Then set the line to nothing, and do not remove it. A deploy refuses to drop
    a key that is on the box, and it has no way to be told otherwise
