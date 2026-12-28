@@ -27,7 +27,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, ownEnvOf,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
@@ -1287,7 +1287,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
       const cfg = releaseConfig(target, app);
       await x.save({
-        source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        source: target.source, ...ownEnvOf(target, app, x.shared),
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
@@ -1708,7 +1708,7 @@ async function startApp(c: any): Promise<Response> {
   const t = await appOp(c, 'start', async (x, d, auth) => {
     const { stoppedAt } = x.app;
     // Edited while it was stopped: what starts is the app as it is now.
-    const edited = editedSince(d, x.app);
+    const edited = editedSince(d, x.app, x.shared);
     if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);

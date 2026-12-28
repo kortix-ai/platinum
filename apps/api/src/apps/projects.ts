@@ -58,6 +58,14 @@ export async function holdProject(g: Tx, orgId: string, id: string): Promise<voi
   if (!p) throw new ProjectGone();
 }
 
+/** The variables a project gives each of its apps. An app's own value of the same name wins. */
+export type Shared = Pick<ProjectRow, 'runtimeEnv' | 'buildEnv'>;
+/** Those of project `id`; none for an app in no project. */
+export async function sharedBy(g: Pick<Tx, 'select'>, id: string | null): Promise<Shared> {
+  const [p] = id ? await g.select({ runtimeEnv: appProjects.runtimeEnv, buildEnv: appProjects.buildEnv }).from(appProjects).where(eq(appProjects.id, id)).limit(1) : [];
+  return p ?? { runtimeEnv: {}, buildEnv: {} };
+}
+
 /** A project with no app in it: deleting one deletes no app, and changes none. */
 export const deleteProject = (orgId: string, id: string): Promise<void> => onProject(orgId, id, async (p, tx) => {
   const left = await appsIn(orgId, p.id, tx);
