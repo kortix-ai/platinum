@@ -166,7 +166,9 @@ export async function checkApp(app: AppRow, clock = () => new Date()): Promise<v
     let { rows, sampledAt } = await vmsAndSample(app.id);
     // What a control plane from before app_vms did to it.
     if (!agree(rows, app)) rows = await withVms(app.id, vmsOf) ?? [];
-    if (await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
+    // Not one the deploy worker looks at again by itself within two passes: it does so less and less often while it only waits.
+    const next = (d.runAt?.getTime() ?? 0) - Date.now();
+    if (!(next > 0 && next < 2 * HEALTH.everyMs) && await unsettled(app, d, rows, HEALTH.maxRecoveries)) await makeDue(d.id);
     return { d, rows, sampledAt };
   });
   if (!read) return;

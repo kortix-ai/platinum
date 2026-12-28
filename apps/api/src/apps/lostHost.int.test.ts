@@ -3,7 +3,7 @@
 // (apps/testRig.ts). The hosts are stood in for. And what no host can do now,
 // which an app waits for, and how long it waits for a host to end a VM.
 // Run: bun test src/apps/lostHost.int.test.ts
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, setSystemTime } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -266,10 +266,23 @@ describe('a VM given up, whose host has not said that it deleted it', () => {
     return { ...a, late };
   }
   const made = (d: string) => pg`SELECT s.id, s.deleted_at FROM sandboxes s JOIN app_deployments d ON d.template_id = s.template_id WHERE d.id = ${d}` as Promise<any[]>;
+  /** Have it looked at now, and not when it would be next. */
+  const again = async (a: { d: string }) => { await (await import('./deploys')).makeDue(a.d); await Bun.sleep(120); };
   /** Many looks, and still no more than `n` VMs were ever made for the release. */
-  const still = async (a: { d: string }, n: number) => { for (let i = 0; i < 4; i++) { await monitorPass(); await Bun.sleep(120); } expect(await made(a.d)).toHaveLength(n); };
+  const still = async (a: { d: string }, n: number) => { for (let i = 0; i < 4; i++) { await monitorPass(); await again(a); } expect(await made(a.d)).toHaveLength(n); };
   const serve = (a: { id: string }, n: number) => rig.until(`${n} VMs to serve`, async () => { const s = await serving(a.id); return s.length === n && s.map((v) => v.vm as string); });
   const since = (vm: string, ago: string) => pg`UPDATE app_vms SET drain_until = now() - ${ago}::interval WHERE sandbox_id = ${vm}`;
+  /** As its owner says it: how many VMs it is to have. */
+  const scale = async (a: { id: string }, n: number) => { expect((await rig.call('PATCH', `/${a.id}`, { replicas: n })).status).toBe(200); };
+  const lose = async (...vms: string[]) => { for (const vm of vms) expect((await rig.sandbox('DELETE', `/${vm}`)).status).toBe(200); await monitorPass(); };
+  /** An app with `n` VMs, whose surplus gets the real minute to finish what it has. */
+  async function several(n: number): Promise<{ id: string; slug: string; d: string; vm: string; all: string[] }> {
+    const a = await live('x');
+    await open();
+    TUNING.drainMs = MIN;
+    await scale(a, n);
+    return { ...a, all: await serve(a, n) };
+  }
 
   dbTest('no other is made in its place, until it says so; a delete that failed is no such word, and the other VM serves on', async () => {
     const [{ __setAppsPlatformForTests }, { platform }] = await Promise.all([import('./worker'), import('./platform')]);
@@ -321,7 +334,6 @@ describe('a VM given up, whose host has not said that it deleted it', () => {
     const a = await live('x');
     await open();
     rig.holdDeletes = true;
-    const lose = async (...vms: string[]) => { for (const vm of vms) expect((await rig.sandbox('DELETE', `/${vm}`)).status).toBe(200); await monitorPass(); };
     await lose(a.vm);
     const [one] = await serve(a, 1);
     expect([one === a.vm, await releases(a.id), (await vmRow(a.vm)).state]).toEqual([false, 2, 'stopping']);
@@ -333,6 +345,126 @@ describe('a VM given up, whose host has not said that it deleted it', () => {
     rig.holdDeletes = false;
     await serve(a, 2);
     expect([await releases(a.id), (await made(d)).length]).toEqual([2, before + 3]);
+  });
+
+  dbTest('none serves while another is on its way: one more is made, and no second beside it', async () => {
+    const a = await live('x');
+    await open();
+    rig.holdBoots = rig.holdDeletes = true;
+    await scale(a, 2);
+    const slow = await rig.until('the second to be on its way', async () => (await made(a.d)).find((v) => v.id !== a.vm)?.id);
+    await lose(a.vm);
+    const more = await rig.until('one more', async () => (await made(a.d)).find((v) => v.id !== a.vm && v.id !== slow)?.id);
+    await still(a, 3);
+    // It fails, on a host that says as little: the one on its way is waited for.
+    await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${more}`;
+    await rig.until('it to be given up', async () => (await vmRow(more)).deleted_at);
+    await pg`UPDATE app_vms SET next_restart_at = now() WHERE app_id = ${a.id} AND sandbox_id IS NULL`;
+    await still(a, 3);
+    rig.holdBoots = false;
+    expect(await serve(a, 1)).toEqual([slow]);
+    await still(a, 3);
+    rig.holdDeletes = false;
+    await serve(a, 2);
+    expect(await made(a.d)).toHaveLength(4);
+
+    // One that fails its check serves nobody either.
+    const b = await short();
+    await still(b, 2);
+    rig.answers.set('x', { status: 500 });
+    await monitorPass(); await again(b);
+    await rig.until('one more', async () => (await made(b.d)).length === 3);
+  });
+
+  dbTest('one too many counts from the start of its last minute: more are wanted again, and it serves again, however often', async () => {
+    const a = await several(2);
+    for (let i = 0; i < 3; i++) {
+      await scale(a, 1);
+      expect(await serve(a, 1)).toEqual([a.vm]);
+      await scale(a, 2);
+      expect(await serve(a, 2)).toEqual(a.all);
+    }
+    expect(await pg`SELECT state, drain_until, restarts FROM app_vms WHERE app_id = ${a.id}`).toEqual([1, 2].map(() => ({ state: 'serving', drain_until: null, restarts: 0 })) as any);
+    await still(a, 2);
+    // Its minute is over by the time more are wanted: its delete may have been sent.
+    await scale(a, 1);
+    await serve(a, 1);
+    await pg`WITH d AS (UPDATE app_vms SET drain_until = now() WHERE app_id = ${a.id} AND state = 'draining') UPDATE apps SET replicas = 2 WHERE id = ${a.id}`;
+    await again(a);
+    expect((await serve(a, 2))[0]).toBe(a.vm);
+    expect(await made(a.d)).toHaveLength(3);
+  });
+
+  dbTest('one that fails meanwhile waits for nothing: the one too many takes its place', async () => {
+    const a = await several(3);
+    rig.holdDeletes = true;
+    await scale(a, 2);
+    const [well, fails] = await serve(a, 2);
+    await lose(fails!);
+    expect((await serve(a, 2)).sort()).toEqual(a.all.filter((v) => v !== fails).sort());
+    expect(await serving(a.id)).toContainEqual(expect.objectContaining({ vm: well }));
+    await still(a, 3);
+  });
+
+  dbTest('one that sleeps, or was not well, is not taken back: another is made once it has ended, its minute and all', async () => {
+    const a = await several(3), [first, second, third] = a.all;
+    rig.holdDeletes = true;
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${second!}`;
+    await pg`UPDATE app_vms SET healthy_since = NULL, unhealthy_since = now() WHERE sandbox_id = ${third!}`;
+    await scale(a, 1);
+    expect(await serve(a, 1)).toEqual([first!]);
+    await scale(a, 3);
+    await still(a, 3);
+    await since(second!, '0'); await since(third!, '0');
+    await still(a, 3);
+    expect((await Promise.all([second!, third!].map(vmRow))).map((v) => v.state)).toEqual(['stopping', 'stopping']);
+    rig.holdDeletes = false;
+    await serve(a, 3);
+    expect(await made(a.d)).toHaveLength(5);
+  });
+
+  dbTest('more and fewer again and again, while no host says anything: no more VMs than it wanted at most, and few rows', async () => {
+    const a = await several(3);
+    rig.holdDeletes = true;
+    let most = 0;
+    const rows = async (which = pg``) => (await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id} ${which}`).length;
+    const to = async (n: number) => { await scale(a, n); await rig.until(`${n} places`, async () => await rows(pg`AND state <> 'draining'`) === n); most = Math.max(most, await rows()); };
+    for (let i = 0; i < 12; i++) {
+      await to(1);
+      // Every other time the minute is over, and they are deleted.
+      if (i % 2) { await pg`UPDATE app_vms SET drain_until = least(drain_until, now()) WHERE app_id = ${a.id}`; await again(a); }
+      await to(3);
+    }
+    await still(a, 3);
+    // Its three, and a place for each of the two that may still run.
+    expect(most).toBeLessThanOrEqual(5);
+  });
+
+  dbTest('deleted, but no host was told: waited for, as it will be; one that was written off is not', async () => {
+    const a = await short();
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${a.late} AND op = 'sandbox.delete'`;
+    await still(a, 2);
+    await reconciler.reconcileDriftedTombstones();
+    expect(await told(a.late, 'sandbox.delete')).toHaveLength(1);
+    await still(a, 2);
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${a.late} AND op = 'sandbox.delete'`;
+    await serve(a, 2);
+  });
+
+  dbTest('it is looked at less and less often, by the health checks too, and nobody is told that the route changed; the time is the database\'s', async () => {
+    const [{ __setAppsPlatformForTests }, { platform }, { onAppRouteChanged }] = await Promise.all([import('./worker'), import('./platform'), import('../previewRouteCache')]);
+    const a = await short(), looks: number[] = [];
+    let changes = 0;
+    await since(a.late, '5 minutes');
+    __setAppsPlatformForTests({ endOf: (...args) => { looks.push(Date.now()); return platform.endOf(...args); } });
+    await again(a);
+    onAppRouteChanged((app) => { if (app.id === a.id) changes++; });
+    try { for (const from = Date.now(); Date.now() - from < 3000;) { await monitorPass(); await Bun.sleep(50); } } finally { onAppRouteChanged(() => {}); }
+    // 60 ms at first, and ten times that from then on: about one in 0.6 s.
+    expect([looks.length >= 3, looks.length <= 8, changes]).toEqual([true, true, 0]);
+    const [{ now }] = await pg`SELECT now()` as any;
+    setSystemTime(at(60 * MIN));
+    try { expect(await platform.endOf(a.late, now)).toEqual({ left: expect.any(Number), holds: true }); } finally { setSystemTime(); }
   });
 });
 

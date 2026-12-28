@@ -814,9 +814,9 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
  * (apps/monitor.ts) and no more; the others serve on. While another release is
  * on its way nothing is added: that one brings its own.
  *
- * A VM given up holds its place until it has ended, for as long as that is
- * waited for (platform.ts endAwaited): no more of them run than the app wants.
- * But an app that has none left is given one at once.
+ * One that is given up, or one too many, holds its place from then until it has
+ * ended, for as long as that is waited for (platform.ts endOf): no more of them
+ * run than the app wants. Only while none serves is one more let on its way.
  */
 async function tend(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
@@ -843,21 +843,22 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const now = Date.now();
   const wait: number[] = told ? [5 * 60_000] : [];
   const going = rows.filter((v) => v.state === 'draining');
-  let held = 0;
+  let held = 0, idle = 0;
   await Promise.all(going.map(async (v) => {
-    const since = v.drainUntil ?? new Date(0), left = since.getTime() - now;
-    if (left > 0) return void wait.push(left);
-    const holds = !!v.sandboxId && await on.endAwaited(v.sandboxId, since);
+    // One left of another release holds none: a deploy brings its VMs beside those that serve.
+    const { left, holds } = v.sandboxId && v.drainUntil && v.deploymentId === c.d.id ? await on.endOf(v.sandboxId, v.drainUntil) : { left: (v.drainUntil?.getTime() ?? 0) - now, holds: false };
     if (holds) held++;
+    if (left > 0) return void wait.push(left);
     if (!await discard(c, v, holds)) wait.push(backoffMs(v.deleteFailures) / 4);
-    else if (holds) wait.push(TUNING.pollMs);
+    // Its host answers at once, or not for long: looked at less and less often.
+    else if (holds) { idle++; wait.push(Math.min(Math.max(TUNING.pollMs, -left / 4), 10 * TUNING.pollMs)); }
     // It may have been the last the rows had to decide about (vms.ts layOut).
     else if (v.perVm) wait.push(0);
   }));
   let came = false;
-  const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), missing = own.filter((v) => !v.sandboxId).length;
-  // How many of the missing can be made now.
-  let free = Math.max(missing - held, missing === own.length ? 1 : 0);
+  const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), none = !own.some((v) => v.state === 'serving' && !v.unhealthySince);
+  // How many can be made now: one for each free place. While none serves, one more than that is let on its way.
+  let free = Math.max(0, own.length - held) + (none ? 1 : 0) - own.filter((v) => v.sandboxId).length;
   const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
@@ -876,7 +877,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   }));
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;
-  if (came || going.length) await refreshAppState(app.id);
+  if (came || going.length > idle) await refreshAppState(app.id);
   return wait.length ? Math.max(0, Math.min(...wait)) : null;
 }
 
