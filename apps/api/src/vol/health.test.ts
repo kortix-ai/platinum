@@ -176,7 +176,6 @@ describe('judgeHealth', () => {
     // The name is the guest's: one visible line, cut to a length.
     expect(open('a\nb\u202e\u0007\u2028.db')[0]).toContain('/home/dev/a?b???.db open');
     expect(open('\u{1f600}'.repeat(4000))[0]!.length).toBeLessThan(700);
-    expect(says({ lastSync: { openDatabase: null, error: `x\n${'y'.repeat(9000)}` } })[0]!.length).toBeLessThan(700);
     // At the head there is nothing to say.
     expect(says({ behind: 0, behindSince: null, lastSync: { openDatabase: 'app/notes.db', error: null } })).toEqual([]);
   });

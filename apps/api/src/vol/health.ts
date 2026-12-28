@@ -138,7 +138,7 @@ function whyBehind(m: MountFact): string | null {
   if (m.lastSync?.openDatabase) {
     return `a program in the sandbox has the database ${guestText(`${m.mountPath}/${m.lastSync.openDatabase}`, 200)} open, as far as can be told, and its newer version waits until the program closes it`;
   }
-  return m.lastSync?.error ? `its last sync failed: ${guestText(m.lastSync.error, 500)}` : null;
+  return m.lastSync?.error ? `its last sync failed: ${m.lastSync.error}` : null;
 }
 
 type IntentKind = 'upload' | 'write' | 'mount_commit';
@@ -437,7 +437,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
       updatedAt: toDate(r.updated_at)!, error: mountOwnerError({ error: r.error ?? null, errorCode: r.held_code ?? null }), shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
       behind: r.pinned_commit_id || r.mounted_seq === null || r.mounted_seq === undefined ? null : num(r.behind),
       behindSince: toDate(r.behind_since),
-      lastSync: r.open_database || r.sync_error ? { openDatabase: r.open_database ?? null, error: r.sync_error ?? null } : null,
+      lastSync: r.open_database || r.sync_error ? { openDatabase: r.open_database ?? null, error: ownerError(r.sync_error, 'it did not complete on its host') } : null,
       command: r.cmd_id ? { id: r.cmd_id, op: r.cmd_op, status: r.cmd_status, createdAt: toDate(r.cmd_created)!, pickedAt: toDate(r.cmd_picked) } : null,
     })),
   };

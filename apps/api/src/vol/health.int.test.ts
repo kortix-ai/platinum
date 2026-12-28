@@ -328,7 +328,9 @@ dbTest('a mount behind says why, from its last sync since the first commit it mi
   await sync(600, 'done', { behind: 1, openDatabase: 'old.db' });
   expect(await why()).toEqual({ [m]: plain, [twin]: plain });
   await sync(50, 'failed', null, { error: 'guest did not answer' });
-  expect(await why()).toEqual({ [m]: ': its last sync failed: guest did not answer', [twin]: plain });
+  expect(await why()).toEqual({ [m]: ': its last sync failed: it did not complete on its host', [twin]: plain });
+  await sync(45, 'failed', null, { error: 'read /srv/x: guest_stat_too_old: stat: unrecognized option' });
+  expect((await why())[m]).toMatch(/^: its last sync failed: guest_stat_too_old: .*install coreutils/);
   await sync(40, 'done', { behind: 1, openDatabase: 'app/notes.db' });
   // Later ones that say nothing about it: one that joined a running sync, one not run yet, the twin's.
   await sync(30, 'done', { coalesced: true });
