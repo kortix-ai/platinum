@@ -157,6 +157,37 @@ dbTest('with a release command it is refused instead, and nothing changes', asyn
   await remove(app.id);
 });
 
+dbTest('without room for the VM of an image built again, the deploy ends and says why, and the VM there is goes on', async () => {
+  const { monitorPass } = await import('./monitor');
+  const was = { bootMaxMs: worker.TUNING.bootMaxMs, roomMs: worker.TUNING.roomMs };
+  const app = await rig.create('web:after-full', 'full', await onVolume());
+  const one = await rig.ended(app.d);
+  await rig.settled(app.id);
+  await makeOld(one);
+  try {
+    Object.assign(worker.TUNING, { bootMaxMs: 400, roomMs: 100 });
+    rig.builds.set('web:after-full', { ms: 1000 });
+    for (const op of ['restart', 'start']) {
+      if (op === 'start') {
+        await rig.call('POST', `/${app.id}/stop`);
+        await rig.until('the stop', async () => (await pg`SELECT state FROM sandboxes WHERE id = ${one.sandbox_id}`)[0]!.state === 'stopped');
+      }
+      const { body } = await rig.call('POST', `/${app.id}/${op}`);
+      await rig.until('its build', async () => (await rig.release(body.deployment.id)).status === 'building');
+      rig.full.add(rig.host);
+      const d = await rig.ended(body.deployment.id);
+      expect([op, d.status, d.error.code, d.error.step]).toEqual([op, 'failed', 'boot_failed', 'boot']);
+      expect(d.error.message).toMatch(/capacity|room/i);
+      rig.full.clear();
+      await rig.until('room', async () => (await pg`SELECT state FROM hosts WHERE id = ${rig.host}`)[0]!.state === 'ready');
+    }
+    await monitorPass();
+    await rig.until('its VM', async () => (await askedOf(one.sandbox_id)).endsWith('stop start'));
+    expect((await live(app.id)).id).toBe(one.id);
+  } finally { Object.assign(worker.TUNING, was); rig.full.clear(); }
+  await remove(app.id);
+});
+
 dbTest('an app that went down by itself is brought back from the image it has', async () => {
   const { monitorPass } = await import('./monitor');
   const app = await rig.create('web:after-down', 'down', await onVolume());

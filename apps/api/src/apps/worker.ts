@@ -41,7 +41,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
+import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -631,6 +631,15 @@ type Look = { v: VmRow } | { v: VmRow; failed: Failure };
  */
 const waitsForRoom = (d: DeploymentRow, app: AppRow): boolean =>
   d.status === 'live' || (!!d.restoreOf && !d.rollbackOf && d.restoreOf === app.currentDeploymentId);
+/**
+ * Whether this is the live release built again because its image starts the app too early (deploys.ts startsEarly), while
+ * the VM it has is still there. That one serves, or is started once this has ended (monitor.ts startLive).
+ */
+async function besideItsVm(d: DeploymentRow, app: AppRow): Promise<boolean> {
+  const live = await liveRelease(app);
+  return !!live && live.id !== d.id && live.templateId !== d.templateId && await startsEarly(live, app)
+    && !!app.currentSandboxId && (await on.vmState(app.currentSandboxId)).state !== 'gone';
+}
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path.
@@ -645,7 +654,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     if (!v.sandboxId) {
       // No capacity for this long, or a volume that never closed: say so, rather than wait without end.
       const refused = (why: string): Look => ({ v, failed: { code: 'boot_failed', message: why, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } });
-      const waits = waitsForRoom(c.d, app);
+      const waits = waitsForRoom(c.d, app) && !await besideItsVm(c.d, app);
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
