@@ -18,6 +18,14 @@ type End = { lost: string } | { exitCode: number; timedOut: boolean; output: str
 let plan: () => End | null = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
 let sent: { sandboxId: string; cmd: string[]; timeoutMs: number }[] = [];
 let startCmd: (id: string) => Promise<string> = async () => 'p1';
+/** What every delete of a VM is answered, if not done. */
+let refuses: string | null = null;
+/** The VM's part, as the tests say. */
+const standIn = () => cron.__setCronPlatformForTests({
+  startCmd: async (sandboxId, cmd, timeoutMs) => { sent.push({ sandboxId, cmd, timeoutMs }); return startCmd(sandboxId); },
+  cmdEnd: async () => plan(),
+  deleteVm: async (d, id, wait) => { if (refuses) throw new Error(refuses); return (await import('./platform')).platform.deleteVm(d, id, wait); },
+});
 const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50, perProcess: 50, perProcessEnding: 25, batch: 50, perPass: 500, putOffMs: 30_000 };
 
 beforeAll(async () => {
@@ -27,15 +35,12 @@ beforeAll(async () => {
   const { TUNING } = await import('./worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500 });
   Object.assign(cron.CRON, TUNED);
-  cron.__setCronPlatformForTests({
-    startCmd: async (sandboxId, cmd, timeoutMs) => { sent.push({ sandboxId, cmd, timeoutMs }); return startCmd(sandboxId); },
-    cmdEnd: async () => plan(),
-  });
+  standIn();
 });
 afterEach(() => {
   plan = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
   startCmd = async () => 'p1';
-  setSystemTime(); sent = []; rig.holdBoots = false; rig.holdDeletes = false;
+  setSystemTime(); sent = []; refuses = null; rig.holdBoots = false; rig.holdDeletes = false;
   if (DB_READY) Object.assign(cron.CRON, TUNED);
 });
 afterAll(async () => {
@@ -347,12 +352,7 @@ describe('a cron job', () => {
       expect(Date.now() - from).toBeLessThan(TUNED.closeMs / 2);
       expect((await runs(last!))[0]).toMatchObject({ status: 'succeeded', look_at: null });
       for (const id of ids.slice(0, 2)) expect((await runs(id))[0].status).toBe('running');
-    } finally {
-      cron.__setCronPlatformForTests({
-        startCmd: async (sandboxId, cmd, timeoutMs) => { sent.push({ sandboxId, cmd, timeoutMs }); return startCmd(sandboxId); },
-        cmdEnd: async () => plan(),
-      });
-    }
+    } finally { standIn(); }
     plan = () => ({ exitCode: 0, timedOut: false, output: '' });
     await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ANY(${ids}) AND look_at IS NOT NULL`;
     await cron.driveRuns();
@@ -441,6 +441,29 @@ describe('a cron job', () => {
     rig.holdBoots = false; rig.holdDeletes = false;
     Object.assign(cron.CRON, TUNED);
     for (const id of [failed, silent, never]) await look(id);
+    await remove(a.id);
+  });
+
+  dbTest('a VM whose delete is refused each time holds the job no longer than the time limit, and goes when its lifetime is over', async () => {
+    const a = await live(), { reapExpiredSandboxes } = await import('../sandboxTtl');
+    const id = await job(a.id, { timeoutS: 60 });
+    const look = async () => { await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id} AND look_at IS NOT NULL`; await cron.driveRuns(); return (await runs(id))[0]; };
+    refuses = 'sandbox has children';
+    await beat();
+    const { sandbox_id: vm } = await look();
+    await dueAgain(id); await cron.startDue();
+    expect((await runs(id)).map((r) => [r.status, r.error])).toEqual([['succeeded', null], ['skipped', 'the run before it had not ended']]);
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '181 seconds' WHERE cron_id = ${id} AND sent_at IS NOT NULL`;
+    expect((await look()).look_at).toBeNull();
+    await dueAgain(id); await cron.startDue();
+    expect((await runs(id)).at(-1)).toMatchObject({ status: 'running' });
+    // Nobody here asks for its delete any more. Its lifetime does, and that is as long as the limit and a quarter of an hour.
+    expect((await gone(vm)).deleted_at).toBeNull();
+    refuses = null;
+    await pg`UPDATE sandboxes SET expires_at = now() WHERE id = ${vm}`;
+    expect((await reapExpiredSandboxes()).deleted).toContain(vm);
+    await rig.until('the VM to be gone', async () => (await gone(vm)).state === 'deleted');
+    await cron.driveRuns();
     await remove(a.id);
   });
 });

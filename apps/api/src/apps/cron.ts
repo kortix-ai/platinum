@@ -11,7 +11,7 @@
 // SENT ONCE. sent_at is written before the command is, so a control plane that dies in between leaves a run that failed
 // and says that nobody knows; it is never sent again.
 //
-// ONE AT A TIME. The next run waits until this one can write no more (canWrite). Until then look_at is set, and an index
+// ONE AT A TIME. The next run waits until this one can write no more (endVm). Until then look_at is set, and an index
 // allows one such row a job. What is due meanwhile is skipped, not queued.
 //
 // NO STORM. The next time is always counted from now, or from this one if our clock is behind the database's. What came due while nothing here ran is one row that says missed,
@@ -225,21 +225,25 @@ async function look(run: CronRunRow): Promise<number | null> {
 }
 
 /**
- * Whether the command of a run that is over can still write. Not if it was never sent: sent_at is written before it is,
- * and only while the run is running. Not once its host says that the VM is gone. And not after its time limit: the VM
- * stops it then by itself, and a host that is never heard of again does not hold the job up for good. What is left is a
- * program that the command put in a session of its own, in a VM that could not be deleted.
+ * Delete the VM of a run that is over, and hold the job until its command can write no more.
+ *
+ * It cannot if it was never sent: sent_at is written before it is, and only while the run is running. Nor once its host
+ * says that the VM is gone. Nor after its time limit: the VM stops it then by itself, so a host that is never heard of
+ * again, or a delete that is refused each time, does not hold the job up for good. What is left is a program that the
+ * command put in a session of its own, in a VM that could not be deleted.
+ *
+ * A VM that is not deleted by then has its lifetime, and the sweep of those (sandboxTtl.ts) goes on asking.
  */
-async function canWrite(run: CronRunRow): Promise<boolean> {
-  if (!run.sandboxId || !run.sentAt || Date.now() - run.sentAt.getTime() > run.timeoutS * 1000 + CRON.graceMs) return false;
-  return !await on.hostEndedVm(run.sandboxId);
-}
-
-/** Delete the VM of a run that is over, and hold the job until the command can write no more. */
 async function endVm(run: CronRunRow): Promise<number | null> {
+  const past = Date.now() - (run.sentAt ?? run.createdAt).getTime() > run.timeoutS * 1000 + CRON.graceMs;
   if (run.sandboxId) {
-    if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId);
-    if (await canWrite(run)) return CRON.pollMs;
+    try {
+      if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId);
+      if (run.sentAt && !past && !await on.hostEndedVm(run.sandboxId)) return CRON.pollMs;
+    } catch (e: any) {
+      if (!past) throw e;
+      console.warn(`[apps] cron run ${run.id}: its VM is left to its lifetime: ${e?.message ?? e}`);
+    }
   }
   await db.update(appCronRuns).set({ lookAt: null }).where(eq(appCronRuns.id, run.id));
   return null;
