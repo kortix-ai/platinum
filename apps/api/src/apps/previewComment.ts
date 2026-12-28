@@ -33,6 +33,8 @@ export const COMMENT = {
   pages: 10,
   /** Installations served at once, and how long one rests after a request that failed. */
   atOnce: 10, againMs: 60_000,
+  /** How long a round is waited for that asks which are due. The database gives up on a question sooner (db/client.ts), so after this no answer comes any more, or one that is too old. */
+  askMs: 60_000,
 };
 
 // ── what it says ────────────────────────────────────────────────────────────
@@ -162,18 +164,21 @@ async function write(d: Due): Promise<void> {
 const rests = new Map<number, number>();
 /** Those that failed the last time, which is told once. */
 const failing = new Set<number>();
-/** While a round asks which are due: another would be told the same ones, and give their places back before they are written. */
-let asking = false;
+/** The last round that asked which are due, and until when it is waited for: another would be told the same ones, and give their places back before they are written. */
+let asked = 0, askedUntil = 0;
 
 /** Write the comments that do not say what is so, one for each installation. The next round need not wait for this one to end. */
 export async function writeComments(): Promise<void> {
-  if (asking) return;
+  if (Date.now() < askedUntil) return;
   for (const [id, until] of rests) if (until <= Date.now()) rests.delete(id);
   const room = COMMENT.atOnce - [...rests.values()].filter((until) => until === Infinity).length;
   if (room <= 0) return;
+  const round = ++asked;
+  askedUntil = Date.now() + COMMENT.askMs;
   let next: Due[];
-  asking = true;
-  try { next = await due([...rests.keys()], room); } finally { asking = false; }
+  try { next = await due([...rests.keys()], room); } finally { if (round === asked) askedUntil = 0; }
+  // It took too long, and another has asked since: what this one was told is no longer so.
+  if (round !== asked) return;
   await Promise.all(next.map(async (d) => {
     const { installationId: id } = d;
     rests.set(id, Infinity);

@@ -5,6 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
 import { K, __setConfigValueForTest as set } from '../config';
+import { dbGlobal } from '../db/global';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import type { AppRepo } from './github';
@@ -495,10 +496,16 @@ dbTest('an installation has one written at a time: those with a preview first, t
   expect(await order(4)).toEqual(['9', '8', '7', 'none']);
 });
 
-dbTest('one that GitHub keeps waiting is not asked twice, and only so many are at once', async () => {
-  Object.assign(COMMENT, { atOnce: 2 });
+/** Three that wait, each of another installation, the first for longest. */
+async function three(): Promise<AppRepo[]> {
   const repos = [await repo(), await repo(), await repo()];
   for (const [i, r] of repos.entries()) await pull(r, i + 1, { [(await app(r)).id]: { waits: 'turn' } }, { event_at: ago((9 - i) * MINUTE) });
+  return repos;
+}
+
+dbTest('one that GitHub keeps waiting is not asked twice, and only so many are at once', async () => {
+  Object.assign(COMMENT, { atOnce: 2 });
+  const repos = await three();
   let answer!: () => void, ended = 0;
   const later = new Promise<void>((ok) => { answer = ok; }), round = () => writeComments().then(() => { ended++; });
   instead = () => later;
@@ -512,6 +519,41 @@ dbTest('one that GitHub keeps waiting is not asked twice, and only so many are a
   await Promise.all(rounds);
   await writeComments();
   expect([asked.length, ...repos.map((r, i) => said(r, i + 1).length)]).toEqual([6, 1, 1, 1]);
+});
+
+dbTest('a round that the database does not answer holds the others up for a while only, and does nothing when it is answered after all', async () => {
+  Object.assign(COMMENT, { atOnce: 2, askMs: MINUTE });
+  const repos = await three(), ask = dbGlobal.transaction.bind(dbGlobal), now = Date.now;
+  let on = 0, answer!: () => void;
+  const clock = spyOn(Date, 'now').mockImplementation(() => now() + on), later = new Promise<void>((ok) => { answer = ok; });
+  /** What the first two rounds are told is how things are when they ask, and they are told it when the test says so. */
+  const tell: (() => void)[] = [], late = async (...q: Parameters<typeof ask>) => { const is = await ask(...q); await new Promise<void>((ok) => { tell.push(ok); }); return is; };
+  const db = spyOn(dbGlobal, 'transaction').mockImplementationOnce(late as typeof ask).mockImplementationOnce(late as typeof ask);
+  const ends = async (which: string, round = writeComments()) => { let over = false; void round.then(() => { over = true; }); await until(`${which} ends`, () => over); };
+  instead = () => later;
+  try {
+    const first = writeComments();
+    await until('the first round asks', () => tell.length === 1);
+    await ends('one within a minute');
+    expect(db).toHaveBeenCalledTimes(1);
+    on += MINUTE;
+    const second = writeComments();
+    await until('one after a minute asks as well', () => tell.length === 2);
+    // The first is told now, while the second is waited for: it begins nothing, and the others still wait for the second.
+    tell[0]!();
+    await ends('the first', first); await ends('one while the second is waited for');
+    expect([asked, db.mock.calls.length]).toEqual([[], 2]);
+    on += MINUTE;
+    const third = writeComments();
+    await until('the third has two of them written', () => asked.length >= 2);
+    // The second is told while those are written: it does not write them again, and does not give their places away.
+    tell[1]!();
+    await ends('the second', second); await ends('one while both places are taken');
+    expect(asked.toSorted()).toEqual(['look 1', 'look 2']);
+    answer();
+    await third; await writeComments();
+    expect([asked.length, ...repos.map((r, i) => said(r, i + 1).length)]).toEqual([6, 1, 1, 1]);
+  } finally { answer(); for (const t of tell) t(); db.mockRestore(); clock.mockRestore(); }
 });
 
 dbTest('one that takes too long is given up on before another leader may write it', async () => {
