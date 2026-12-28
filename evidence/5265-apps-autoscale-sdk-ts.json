@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-autoscale-sdk-ts",
+  "pr": 5265,
+  "commit": "7334d8bc7150819dc7442638be1f7fc467583e58",
+  "claim": "The TypeScript SDK gives an app a range of VMs, changes it and turns it off: 4 of 4 steps, where the SDK before this stops after 1.",
+  "metrics": [
+    {
+      "name": "steps of an app's range of VMs with the SDK: create, change, a number that is refused, off",
+      "unit": "steps",
+      "before": 1,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "apps_sdk_ts_autoscale_steps of apps.sdk_ts_autoscale on a control plane of this commit on a build machine, with Postgres and no VM host, #5262 and #5264; before: the same check with the packages/sdk-ts of #5262, whose create passes the field on and whose update refuses it"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_autoscale_sdk.py::apps.sdk_ts_autoscale",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_autoscale",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of #5262: create passes the field on, then update() refused it before any request was sent"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-autoscale.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-autoscale.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of #5262: 0 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7334d8bc7150819dc7442638be1f7fc467583e58",
+      "result": "pass",
+      "detail": "apps.sdk_ts_autoscale passed once, in 45.3 s, of which most is switching Apps on and off. The app has no source, so no VM runs.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_autoscale"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "more and fewer VMs under real load, set up through this client",
+      "why": "the client only sends the range; the scaling itself was run on real VMs through the API, see evidence/5264-apps-autoscale.json of #5264"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the range they have."
+}
