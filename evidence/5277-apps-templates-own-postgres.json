@@ -1,0 +1,69 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-templates-own-postgres",
+  "pr": 5277,
+  "commit": "beba77e709e0383d5927cefa9ca0f8a50ecad7b7",
+  "claim": "2 more templates, a feed reader and a GraphQL API that use a Postgres of the user, each ran as a real app on an empty database.",
+  "metrics": [
+    {
+      "name": "templates the API lists to an organization that has Apps",
+      "unit": "templates",
+      "before": 3,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "apps.templates_list on a control plane of this commit and a host with real VMs, both on a build machine; before: the files in the base commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_templates.py::apps.templates_list",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/templates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/templates.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the new files the test that says who may open each template, and what it asks for, fails"
+    },
+    {
+      "id": "apps/api/src/api/apps.templates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.templates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "beba77e709e0383d5927cefa9ca0f8a50ecad7b7",
+      "result": "pass",
+      "detail": "apps.templates_list passed once, in 70.2 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list"
+    },
+    {
+      "kind": "bench",
+      "commit": "beba77e709e0383d5927cefa9ca0f8a50ecad7b7",
+      "result": "pass",
+      "detail": "The feed reader was live in 20 s and the GraphQL API in 61 s, each on an empty Postgres 17. The password and the admin secret made for them worked; a wrong password got 401 and a query without the secret was refused.",
+      "source": "a script that deploys each template through POST /v1/apps/templates/:id/deploy, visits it and deletes it; the template files were these, on a control plane of the last commit of this stack"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the same on Development",
+      "why": "Apps is switched off there for the test organization"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: the list no longer has them. Apps that were made from them stay."
+}
