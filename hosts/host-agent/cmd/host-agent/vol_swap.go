@@ -22,6 +22,9 @@ import (
 // one that answers errVolNoSwap.
 const volGuestSwapCap = "vol1.swap"
 
+// volGuestMoveCap: a swap can be a Move (the change log's mv).
+const volGuestMoveCap = "vol1.move"
+
 // errVolNoSwap: the guest changed nothing, the volume's filesystem is none
 // that swap_files is for (the agent's swapUnsupported).
 var errVolNoSwap = errors.New("swap_files: unsupported filesystem")
@@ -83,6 +86,7 @@ type volSwapReq struct {
 	Tmp    string        `json:"tmp,omitempty"`
 	Staged *volSwapStamp `json:"staged,omitempty"` // what the host staged at Tmp
 	Del    bool          `json:"del,omitempty"`
+	Move   bool          `json:"move,omitempty"`   // Tmp is a file of the guest's, and Staged its version
 	Expect *volSwapStamp `json:"expect,omitempty"` // nil: no file is there
 	Force  bool          `json:"force,omitempty"`
 	Kept   bool          `json:"kept,omitempty"` // Path is a name an unfinished call left (volTempSweepScript)

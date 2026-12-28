@@ -260,20 +260,21 @@ func TestVolStageFilesPartialFailure(t *testing.T) {
 // one file per call; only one that names the cap gets batches.
 func TestVolGuestStageCapsFallback(t *testing.T) {
 	for _, tc := range []struct {
-		answer                         volGuestResp
-		noReplace, wantBatch, wantSwap bool
+		answer                                   volGuestResp
+		noReplace, wantBatch, wantSwap, wantMove bool
 	}{
-		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage", "vol1.swap"}}, false, true, true},
-		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage"}}, false, true, false},
-		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync"}}, false, false, false},
-		{volGuestResp{OK: false, Error: "unknown op: agent_info"}, true, false, false},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage", "vol1.swap", "vol1.move"}}, false, true, true, true},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage", "vol1.swap"}}, false, true, true, false},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage"}}, false, true, false, false},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync"}}, false, false, false, false},
+		{volGuestResp{OK: false, Error: "unknown op: agent_info"}, true, false, false, false},
 	} {
 		fakeGuest(t, "sbx_caps", func(req map[string]json.RawMessage, c net.Conn) {
 			_ = writeJSON(c, tc.answer)
 		})
-		noRep, batch, swap := volGuestStageCaps(context.Background(), "sbx_caps")
-		if noRep != tc.noReplace || batch != tc.wantBatch || swap != tc.wantSwap {
-			t.Errorf("caps %v: noReplace=%v batch=%v swap=%v", tc.answer.Caps, noRep, batch, swap)
+		noRep, batch, swap, move := volGuestStageCaps(context.Background(), "sbx_caps")
+		if noRep != tc.noReplace || batch != tc.wantBatch || swap != tc.wantSwap || move != tc.wantMove {
+			t.Errorf("caps %v: noReplace=%v batch=%v swap=%v move=%v", tc.answer.Caps, noRep, batch, swap, move)
 		}
 	}
 	items := []volStageItem{{e: &volimg.Entry{Size: 10}}, {e: &volimg.Entry{Size: volLogSmallFile + 1}}}

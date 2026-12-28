@@ -32,8 +32,9 @@ type settleRig struct {
 	info func(mi *vold.MountInfo)
 	// hold, when set, answers a hold first (true: answered).
 	hold func(w http.ResponseWriter, r *http.Request, holdMs int64) bool
-	// adopt, when set, runs before the daemon answers that it recorded copies.
-	adopt func()
+	// adopt, when set, runs before the daemon answers that it recorded copies,
+	// or that they are in place.
+	adopt func(r *http.Request)
 }
 
 func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
@@ -75,8 +76,8 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 			rig.mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		default:
-			if rig.adopt != nil && strings.HasSuffix(r.URL.Path, "/adopt") {
-				rig.adopt()
+			if rig.adopt != nil && (strings.HasSuffix(r.URL.Path, "/adopt") || strings.HasSuffix(r.URL.Path, "/placed")) {
+				rig.adopt(r)
 			}
 			_, _ = w.Write([]byte(`{}`))
 		}

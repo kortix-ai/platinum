@@ -2,13 +2,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -416,5 +423,187 @@ func TestVolLogNSRmdirAfterASyncBroughtTheFolderToANewerVersion(t *testing.T) {
 	}
 	if steps := plan(map[string]vold.AdoptEntry{"X": made}, mIdx); len(steps) != 0 {
 		t.Fatalf("an outdated record let a stale removal through: %+v", steps)
+	}
+}
+
+// A log round with folders and moves. An agent whose swaps can be moves gets
+// those, each with the versions the plan was made on, and in their place among
+// the folders. A file it could not move yet stays for the next sync, one that a
+// program has touched since is not recorded as the writer's, and when it does
+// not answer, what was done before is recorded all the same. An older agent
+// gets the script for all of it.
+func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		caps   []string
+		answer []string // for a -> n/a and b -> c
+		moved  bool     // by the agent; else by the script
+		tree   map[string]string
+		n      map[string]int
+		ctimes map[string]int64 // reported in place
+		slow   time.Duration    // what the first call takes
+	}{
+		{"moved", []string{volGuestMoveCap}, []string{"OK 77", "OK 78"}, true, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 77, "c": 78}, 0},
+		{"touched since", []string{volGuestMoveCap}, []string{"OK 0", "OK 78 COPY c (conflict)"}, true, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": volSwapTouched, "c": 78}, 0},
+		{"in use", []string{volGuestMoveCap}, []string{"OK 77", "BUSY"}, true, map[string]string{"n/a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 3, "kept": 1}, map[string]int64{"n/a": 77}, 0},
+		{"no answer", []string{volGuestMoveCap}, nil, true, map[string]string{"a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 1}, nil, 0},
+		{"no time left", []string{volGuestMoveCap}, nil, true, map[string]string{"a": "old a", "b": "old b", "c": "old c"}, map[string]int{"applied": 1}, nil, 8 * time.Second},
+		{"another filesystem", []string{volGuestMoveCap}, []string{errVolNoSwap.Error()}, false, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 0, "c": 0}, 0},
+		{"an older agent", nil, nil, false, map[string]string{"n/a": "old a", "c": "old b"}, map[string]int{"applied": 4}, map[string]int64{"n/a": 0, "c": 0}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sbx, mount = "sbx_moves", "vm_moves"
+			d := newSwapDrive(t, sbx, mount)
+			var base []*volimg.Entry
+			for i, p := range []string{"a", "b", "c"} {
+				if err := os.WriteFile(filepath.Join(d.root, p), []byte("old "+p), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				s, e := swapStamp(t, filepath.Join(d.root, p)), d.file(p, byte(i+1), 5)
+				e.Ino, e.MtimeNs, e.CtimeNs = s.Ino, s.MtimeNs, s.CtimeNs
+				base = append(base, e)
+			}
+			if err := os.Mkdir(filepath.Join(d.root, "gone"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			s := swapStamp(t, filepath.Join(d.root, "gone"))
+			base = append(base, &volimg.Entry{Path: "gone", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{9}, Ino: s.Ino, CtimeNs: s.CtimeNs})
+			d.base = d.commit("vc_base", base...)
+			head := d.commit("vc_head", &volimg.Entry{Path: "n", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{10}}, d.file("n/a", 11, 5), d.file("c", 12, 5))
+			info := d.rig.info
+			d.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
+			vid := func(b byte) string { return volimg.VidString([16]byte{b}) }
+			entries := []volLogEntry{
+				{Seq: 1, Path: "n", Op: "mkdir", Vid: vid(10), Commit: head},
+				{Seq: 2, Path: "n/a", Op: "mv", Vid: vid(11), SrcPath: "a", SrcBaseVid: vid(1), Commit: head},
+				{Seq: 3, Path: "c", Op: "mv", Vid: vid(12), BaseVid: vid(3), SrcPath: "b", SrcBaseVid: vid(2), Commit: head},
+				{Seq: 4, Path: "gone", Op: "rmdir", BaseVid: vid(9)},
+			}
+
+			var mu sync.Mutex
+			ctimes, madeFolder := map[string]int64{}, false
+			d.rig.adopt = func(r *http.Request) {
+				var b struct{ Adopt, Placed []vold.AdoptEntry }
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				mu.Lock()
+				defer mu.Unlock()
+				for _, e := range b.Placed {
+					ctimes[e.Path] = e.CtimeNs
+				}
+				for _, e := range b.Adopt {
+					madeFolder = madeFolder || e.Path == "n" && e.Ino != 0
+				}
+			}
+			want := []volSwapReq{
+				{Path: d.root + "/n/a", Tmp: d.root + "/a", Move: true, Staged: swapStamp(t, d.root+"/a")},
+				{Path: d.root + "/c", Tmp: d.root + "/b", Move: true, Staged: swapStamp(t, d.root+"/b"), Expect: swapStamp(t, d.root+"/c")},
+			}
+			scriptMoved := false
+			volStageGuest(t, sbx, append([]string{volGuestStageCap, volGuestSwapCap}, tc.caps...), func(files []volSwapReq) (lines []string, failed string) {
+				if tc.slow > 0 || !reflect.DeepEqual(files, want) {
+					t.Errorf("asked %+v, want %+v", files, want)
+				}
+				for i, l := range tc.answer {
+					if strings.HasPrefix(l, "OK") {
+						_ = os.Rename(files[i].Tmp, files[i].Path)
+					} else if l == errVolNoSwap.Error() {
+						return nil, l
+					}
+				}
+				return tc.answer, ""
+			}, func(cmd []string) {
+				if cmd[2] != volNSScript {
+					return
+				}
+				scriptMoved = scriptMoved || slices.Contains(cmd, "M")
+				t.Cleanup(monoclock.Advance(tc.slow))
+			})
+			st := &volLogRunState{gate: volLogGate{mountID: mount}}
+			_, n, err := volLogApply(context.Background(), st, sbx, mount, volLogFold(nil, entries), 0, func() bool { return false })
+			st.gate.drop()
+
+			if answered := tc.answer != nil || tc.caps == nil; (err == nil) != answered || scriptMoved == tc.moved {
+				t.Errorf("%v; the script moved: %v", err, scriptMoved)
+			}
+			for k, v := range tc.n {
+				if n[k] != v {
+					t.Errorf("counted %v, want %v", n, tc.n)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(ctimes) != len(tc.ctimes) || len(ctimes) > 0 && !reflect.DeepEqual(ctimes, tc.ctimes) || !madeFolder {
+				t.Errorf("reported in place %v, want %v; the folder recorded: %v", ctimes, tc.ctimes, madeFolder)
+			}
+			done, _ := volSynced.Load(mount)
+			for p, ct := range tc.ctimes {
+				if _, ok := done.(map[string]volSyncedFile)[p]; ok != (ct != volSwapTouched) {
+					t.Errorf("%s recorded as the writer's: %v", p, ok)
+				}
+			}
+			got := map[string]string{}
+			for _, p := range []string{"a", "b", "c", "n/a"} {
+				if b, err := os.ReadFile(filepath.Join(d.root, p)); err == nil {
+					got[p] = string(b)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.tree) {
+				t.Errorf("%v, want %v", got, tc.tree)
+			}
+			if _, e := os.Stat(d.root + "/gone"); (e == nil) != (err != nil) {
+				t.Errorf("the folder that goes last: %v", e)
+			}
+		})
+	}
+}
+
+// volStageGuest is a guest with these capabilities. swap answers swap_files:
+// lines, or an error, or, with neither, not at all; ran sees every command.
+func volStageGuest(t *testing.T, sandboxID string, caps []string, swap func(files []volSwapReq) (lines []string, failed string), ran func(cmd []string)) {
+	fakeGuest(t, sandboxID, func(req map[string]json.RawMessage, c net.Conn) {
+		var op string
+		_ = json.Unmarshal(req["op"], &op)
+		switch op {
+		case "agent_info":
+			_ = writeJSON(c, volGuestResp{OK: true, Caps: append([]string{vold.GuestCap}, caps...)})
+		case "exec":
+			var cmd []string
+			_ = json.Unmarshal(req["cmd"], &cmd)
+			ran(cmd)
+			volGuestExec(req, c)
+		case "swap_files":
+			var files []volSwapReq
+			_ = json.Unmarshal(req["swaps"], &files)
+			if lines, failed := swap(files); lines != nil || failed != "" {
+				_ = writeJSON(c, volGuestFileResp{OK: failed == "", Error: failed, Results: lines})
+			}
+		default:
+			t.Errorf("asked %s", op)
+			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + op})
+		}
+	})
+}
+
+// What an earlier step of the chunk moves has another ctime by then, so a later
+// step on it expects none.
+func TestVolLogPlanNSCtimes(t *testing.T) {
+	g := newNSGuest(t)
+	g.write("a", "one")
+	g.write("b", "two")
+	l := map[string]volLocal{}
+	for p, s := range map[string]*volSwapStamp{"a": swapStamp(t, g.abs("a")), "b": swapStamp(t, g.abs("b"))} {
+		x := g.stat(p)[p]
+		x.ctimeNs, x.cline = s.CtimeNs, x.raw+"|"+time.Unix(0, s.CtimeNs).Format("2006-01-02 15:04:05.999999999 -0700")
+		l[p] = x
+	}
+	known := versions{"a": {"A1", l["a"].raw}, "b": {"B1", l["b"].raw}}
+	steps, _ := volLogPlanNS([]volLogEntry{mvEntry(1, "a", "c", "A2", "A1", ""), mvEntry(2, "b", "c", "B2", "B1", "A2"), mvEntry(3, "c", "d", "B3", "B2", "")}, l, known.cur, folders{}.of)
+	if len(steps) != 3 {
+		t.Fatalf("planned %+v", steps)
+	}
+	a, b := *swapStamp(t, g.abs("a")), *swapStamp(t, g.abs("b"))
+	noCtime := func(s volSwapStamp) volSwapStamp { s.CtimeNs = 0; return s }
+	if *steps[0].src != a || steps[0].dst != nil || *steps[1].src != b || *steps[1].dst != noCtime(a) || *steps[2].src != noCtime(b) || steps[2].dst != nil {
+		t.Errorf("a %+v, b %+v: %+v", a, b, steps)
 	}
 }

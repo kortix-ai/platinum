@@ -831,7 +831,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// Never the scripts of an old agent because a newer one did not say.
 		return nil, fmt.Errorf("%w: the guest's agent does not say what it can do: %v", errVolSyncStalled, err)
 	}
-	g.noReplace, g.batchStage, g.swap = volStageCaps(caps)
+	g.noReplace, g.batchStage, g.swap, g.move = volStageCaps(caps)
 	g.sqlite = slices.Contains(caps, volGuestSQLiteCap)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
@@ -1925,8 +1925,9 @@ type volGuestFS struct {
 	batchStage bool
 	// swap: the guest agent has swap_files (vol_swap.go). mountID: whose
 	// files in use it counts, and whose tree it has searched after a failure.
-	// held: the hold of the commits it runs under.
+	// held: the hold of the commits it runs under. move: a swap can be a move.
 	swap    bool
+	move    bool
 	mountID string
 	held    *volHeld
 	// sqlite: it has swap_sqlite (vol_sync_sqlite.go).
