@@ -35,6 +35,7 @@ import {
   optionalSubimageWaitMs, prepareOne, privateMountRefusal, runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
+import { fenceSql, type MountFence } from './volumeMountState';
 
 type Tx = any;
 
@@ -86,12 +87,14 @@ const requestOf = (m: Pick<MountRow, 'errorDetail'>): HeldRequest => {
  * the row was optional and is now held; false for a required mount (the
  * caller ends it as before), a mount already ended, or a deleted sandbox.
  * Its device, share and replica are let go: the next attach decides them
- * again.
+ * again. Only while the row is still the attempt that failed (`tried`): the
+ * answer can be late, and a start since then gave the row a newer device,
+ * which a hold would hide from everything that counts the volume's mounts.
  */
-export async function holdAfterHostFailure(mountId: string, f: { code?: string | null; error?: string | null }): Promise<boolean> {
+export async function holdAfterHostFailure(mountId: string, f: { code?: string | null; error?: string | null }, tried: MountFence = {}): Promise<boolean> {
+  const still = and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ...fenceSql(tried));
   const [row] = await db.select({ m: volumeMounts, deleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
-    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-    .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).limit(1);
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).where(still).limit(1);
   // A detach in flight owns the row (hostApi volume.mount): its completion ends it.
   if (!row || row.m.required !== false || row.deleted || row.m.state === 'unmounting') return false;
   const code = f.code && /^[a-z0-9_]{1,64}$/.test(f.code) ? f.code : 'attach_failed';
@@ -110,7 +113,7 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
   const [got] = await db.update(volumeMounts).set({
     ...holdSet(d, attempts, requestOf(row.m), null), ...(noSupport ? { retryAt: null } : {}), deviceId: null, serial: null, commandId: null,
     shareEffective: null, shareFallbackReason: null, replicaId: null,
-  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'))).returning({ id: volumeMounts.id });
+  }).where(and(still, ne(volumeMounts.state, 'unmounting'))).returning({ id: volumeMounts.id });
   if (!got) return false;
   optionalMountStats.hostFailed++;
   console.warn(`[vol] optional mount ${mountId} (${row.m.mountPath} on ${row.m.sandboxId}) held ${d.state} after its host failed it: ${code}: ${d.error}`);

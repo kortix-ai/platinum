@@ -3584,7 +3584,7 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
   // it): held for the retry loop, not ended (vol/optionalMounts.ts).
   if (r.state === 'failed' && row.m.required === false && !row.sbxDeleted) {
     const { holdAfterHostFailure } = await import('./optionalMounts');
-    if (await holdAfterHostFailure(mountId, { code: r.code, error: r.error })) return true;
+    if (await holdAfterHostFailure(mountId, { code: r.code, error: r.error }, { hostId, generation: Number(row.m.generation) })) return true;
   }
   // A mounted report of a parked row whose sandbox is archived (or being
   // archived) left its host before the stop and landed after it: no VM runs
