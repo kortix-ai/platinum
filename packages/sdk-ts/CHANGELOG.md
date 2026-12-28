@@ -8,6 +8,8 @@
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.
 - `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
+- `apps.logTargets`: send the log lines of your apps, or of one, to a service of yours (`create`, `update`, `delete`), see how that
+  goes (`list`), and send one line now (`test`). The address and the headers can hold a token, so no answer has them.
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 
