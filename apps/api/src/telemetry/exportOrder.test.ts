@@ -8,12 +8,12 @@ import { LogExport } from './logExport';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const SINCE = '2026-12-01T00:00:00.000Z';
-const t = (id: string, version = 'v1', change = version, off = false): Listed => ({ id, version, change, off: off ? SINCE : null });
+const t = (id: string, version = 'v1', change = version, off = false): Listed => ({ id, rev: 1, version, change, off: off ? SINCE : null });
 const list = (at: number, ...targets: Listed[]) => ({ read: [at, 0] as ReadAt, targets });
 /** The rule with a clock, and an address given at once for whatever is asked for. */
 function rule() {
   const r = { o: nothing(1_000), now: 1_000, gone: [] as string[], feed: (l: ReturnType<typeof list>): boolean => { const by = takeList(r.o, l, r.now); if (by) { r.o = by.order; r.gone.push(...by.deeds.gone); } return !!by; },
-    tell: (ticket: number, ...of: Listed[]): string[] => { const a = takeAddresses(r.o, ticket, Object.fromEntries(of.map((x) => [x.id, x.version]))); r.o = a.order; return a.took; },
+    tell: (ticket: number, ...of: Listed[]): string[] => { const a = takeAddresses(r.o, ticket, looked(of)); r.o = a.order; return a.took; },
     sends: (id: string): boolean => maySend(r.o, id, 'v1', r.now), paused: (id: string): boolean => !!r.o.targets.get(id)?.paused };
   return r;
 }
@@ -76,8 +76,8 @@ test('a late list that has a target before a change begins nothing anew; once so
   // The database was put back.
   r.now += 61_000;
   expect(anew(list(9, was))).toEqual([]);
-  const by = takeAddresses(r.o, r.o.ticket, { a: 'v1' });
-  expect([by.anew, takeAddresses(by.order, r.o.ticket, { a: 'v1' }).anew, takeList(by.order, list(9, was), r.now)!.deeds.anew]).toEqual([['a'], [], []]);
+  const by = takeAddresses(r.o, r.o.ticket, { a: was });
+  expect([by.anew, takeAddresses(by.order, r.o.ticket, { a: was }).anew, takeList(by.order, list(9, was), r.now)!.deeds.anew]).toEqual([['a'], [], []]);
 });
 
 test('off as the first that is heard of a target: what waits for it is given up by the second list that says so', () => {
@@ -85,6 +85,33 @@ test('off as the first that is heard of a target: what waits for it is given up 
   expect([deeds(true), deeds(true)]).toEqual([[[], false], [['a'], false]]);
   r.o = nothing(r.now);
   expect(deeds(false)).toEqual([['a'], false]);
+});
+
+test('off was heard: no list takes that back, of the same moment or newer, and only somebody who looked since does', () => {
+  const r = rule(), on = t('a', 'v1'), off = t('a', 'v1', 'v1', true), feed = (l: ReturnType<typeof list>) => { const by = takeList(r.o, l, r.now, () => true)!; r.o = by.order; return [by.deeds.off, r.sends('a'), lacks(r.o)]; };
+  // Two that read the targets in the same moment, and only one of them that this one is off. Then one that read them later, and that before it was off.
+  expect(feed(list(5, off))).toEqual([[], false, ['a']]);
+  const asked = r.o.ticket;
+  expect([feed(list(5, on)), feed(list(6, on))]).toEqual([[[], false, ['a']], [[], false, ['a']]]);
+  expect(takeAddresses(r.o, asked, { a: off }).off).toEqual(['a']);
+  r.tell(asked, off);
+  expect([r.sends('a'), feed(list(7, on))]).toEqual([false, [[], false, []]]);
+  // It was found to be on, by somebody who looked before the next list that says off, and is looked at again.
+  r.o = nothing(r.now); feed(list(5, off)); r.tell(r.o.ticket, on);
+  expect(r.sends('a')).toBe(true);
+  const before = r.o.ticket;
+  expect(feed(list(8, off)).slice(0, 2)).toEqual([['a'], false]);
+  expect([r.tell(before, on), feed(list(8, on))[1]]).toEqual([[], false]);
+  // Its owner changes it.
+  feed(list(9, t('a', 'v2'))); r.tell(r.o.ticket, t('a', 'v2'));
+  expect(maySend(r.o, 'a', 'v2', r.now)).toBe(true);
+});
+
+test('missing for two days, and its lines are still there: the list that finds them does not delete it, and the next does', () => {
+  const r = rule(); let waits = true;
+  r.feed(list(10, t('a'))); r.now += 2 * MIN; r.feed(list(9)); r.now += 2 * DAY + 1;
+  const gone = () => { const by = takeList(r.o, list(9), r.now, () => waits)!; r.o = by.order; return by.deeds.gone; };
+  expect(gone()).toEqual([]); waits = false; expect(gone()).toEqual(['a']);
 });
 
 test('off by a late list: nothing is sent and nothing is given up. By one that is as new as the newest that had it, it is off', () => {
@@ -102,6 +129,7 @@ test('off by a late list: nothing is sent and nothing is given up. By one that i
   r.tell(r.o.ticket, a);
   expect(may('v2')).toBe(true);
   expect(deeds(list(1161, t('a', 'v2', 'v2', true)))).toEqual(['a']);
+  r.tell(r.o.ticket, t('a', 'v2', 'v2', true));
   expect([may('v2'), may('v2', true)]).toEqual([false, true]);
 });
 
@@ -119,6 +147,8 @@ function world(seed: number) {
   let db = new Map<string, Listed>(), at = 1, made = 0, backup = { db: new Map(db), at }, step = 0, lists = [list(1)], newest = { l: list(0), step: 0 };
   /** `read`: what somebody saw who looked for the addresses at `step`. */
   type Ask = { ticket: any; read: Map<string, Listed>; step: number };
+  /** Changes that were heard to be off, of a list that was gone by or of somebody who looked. It stays true of them, whatever comes later. */
+  const heard = new Set<string>();
   const asks: Ask[] = [], given = new Map<string, number>();
   /** Changes that were found to be off. That is known beside the database, and stays when that is put back. */
   const off = new Set<string>(), had = new Map<string, { read: ReadAt; off: boolean }>();
@@ -143,7 +173,9 @@ function world(seed: number) {
     },
     look: () => list(at, ...[...db.values()].map((x) => t(x.id, x.version, x.change, off.has(x.change)))),
     /** What waits for it is given up, as it is off. */
-    judgeOff(id: string): void { if (had.get(id)?.off === false) w.say(`what waits for ${id} is given up as it is off, which the newest list that has it does not say`); },
+    judgeOff(id: string): void { if (had.get(id)?.off === false) w.say(`what waits for ${id} is given up as it is off, which neither the newest list that has it says nor who looked since`); },
+    /** This list was gone by. */
+    heard(l: ReturnType<typeof list>): void { for (const x of l.targets) if (x.off) heard.add(x.change); },
     /** It is deleted in the process: nothing waits for it. */
     deleted: (id: string) => { had.delete(id); },
     /** This list is delivered now. */
@@ -153,10 +185,13 @@ function world(seed: number) {
       return l;
     },
     /** Somebody looks now where the targets are, and says so now or later. */
-    asked: (ticket: any) => { asks.push({ ticket, read: new Map(db), step }); },
+    asked: (ticket: any) => { asks.push({ ticket, read: new Map(w.look().targets.map((x) => [x.id, x])), step }); },
     /** The process was told so of this target. */
     given: (id: string, a: Ask) => { const it = `${id} ${a.read.get(id)!.version}`; given.set(it, Math.max(a.step, given.get(it) ?? 0)); },
-    judge(id: string, version: string): void {
+    /** And went by it. */
+    told: (x: Listed) => { if (x.off) { heard.add(x.change); had.set(x.id, { read: had.get(x.id)?.read ?? [0, 0], off: true }); } },
+    judge(id: string, version: string, change?: string): void {
+      if (change && heard.has(change)) w.say(`${id} at ${version} is sent to, which was heard to be off`);
       const looked = given.get(`${id} ${version}`), there = newest.l.targets.some((x) => x.id === id && x.version === version);
       if (looked === undefined) w.say(`${id} at ${version} is sent to, and nobody said where that is`);
       if (!there && looked! < newest.step) w.say(`${id} at ${version} is sent to, which the newest list lacks, and nobody has looked since`);
@@ -166,7 +201,7 @@ function world(seed: number) {
 }
 
 test('lists and addresses in any order, late, twice, of a database that is put back: never to a target that the newest list lacks, but where somebody looked since, and nothing is given up that need not be', () => {
-  let sent = 0, offs = 0, held = 0, back = 0, deleted = 0, looked = 0, restarts = 0;
+  let sent = 0, offs = 0, held = 0, back = 0, deleted = 0, looks = 0, restarts = 0;
   for (let seed = 1; seed <= 3_000; seed++) {
     const w = world(seed);
     let now = 1_000, o: Order = nothing(now), silence = now, last = list(0);
@@ -183,7 +218,7 @@ test('lists and addresses in any order, late, twice, of a database that is put b
         // The newest is always gone by, and an older one only after a silence.
         if (!!by !== (!older(l.read, was.read) || now - silence > MIN)) w.say(`${l.read} is ${by ? '' : 'not '}gone by after ${was.read}`);
         if (!by) continue;
-        o = by.order; silence = now; last = l;
+        o = by.order; silence = now; last = l; w.heard(l);
         for (const x of l.targets) if (!had.has(x.id) || !older(l.read, had.get(x.id)!)) { had.set(x.id, l.read); missing.delete(x.id); begins(x.id, x.change, by.deeds.anew); } else if (by.deeds.anew.includes(x.id)) w.say(`${x.id} begins anew by an older list`);
         for (const x of l.targets) if (!o.targets.has(x.id)) w.say(`${x.id} is not there`);
         for (const id of by.deeds.off) { offs++; w.judgeOff(id); }
@@ -195,15 +230,15 @@ test('lists and addresses in any order, late, twice, of a database that is put b
         }
         if (lacks(o).length) w.asked(o.ticket);
       } else if (ask) {
-        const all = takeAddresses(o, ask.ticket, versions(ask.read));
-        o = all.order; looked += all.took.length;
-        for (const id of all.took) { w.given(id, ask); missing.delete(id); begins(id, ask.read.get(id)!.change, all.anew); }
+        const all = takeAddresses(o, ask.ticket, looked([...ask.read.values()]));
+        o = all.order; looks += all.took.length;
+        for (const id of all.took) { const x = ask.read.get(id)!; w.given(id, ask); w.told(x); missing.delete(id); begins(id, x.change, all.anew); if (all.off.includes(id) !== !!x.off) w.say(`${id} was looked at, and is ${x.off ? 'not ' : ''}off`); }
       }
       for (const [id, k] of o.targets) {
         if (!!k.paused !== missing.has(id)) w.say(`${id} is ${k.paused ? '' : 'not '}paused`);
         if (!maySend(o, id, k.version, now)) continue;
         sent++;
-        w.judge(id, k.version);
+        w.judge(id, k.version, k.change);
         if (last.targets.some((x) => x.id === id && x.off)) w.say(`${id} is sent to, which the last list says is off`);
         if (now - silence > MIN) w.say(`${id} is sent to, and no list came for ${now - silence} ms`);
       }
@@ -211,14 +246,15 @@ test('lists and addresses in any order, late, twice, of a database that is put b
     // Then all goes well: each target that there is has an address, and nothing else is sent to.
     now += 61_000;
     const l = w.comes(w.look());
-    for (let i = 0; i < 2; i++) { const by = takeList(o, l, now)!; o = takeAddresses(by.order, by.order.ticket, versions(l.targets)).order; }
+    for (let i = 0; i < 2; i++) { const by = takeList(o, l, now)!; o = takeAddresses(by.order, by.order.ticket, looked(l.targets)).order; }
     expect([...o.targets].filter(([id, k]) => maySend(o, id, k.version, now)).map(([id, k]) => `${id} ${k.version}`).sort()).toEqual(l.targets.filter((x) => !x.off).map((x) => `${x.id} ${x.version}`).sort());
     back += w.back;
   }
   // So that it is no test of nothing.
-  expect([sent > 10_000, back > 1_000, deleted > 1_000, looked > 3_000, offs > 1_000, held > 100, restarts > 1_000]).toEqual([true, true, true, true, true, true, true]);
+  expect([sent > 10_000, back > 1_000, deleted > 1_000, looks > 3_000, offs > 1_000, held > 100, restarts > 1_000]).toEqual([true, true, true, true, true, true, true]);
 });
-const versions = (of: Map<string, Listed> | Listed[]) => Object.fromEntries((Array.isArray(of) ? of : [...of.values()]).map((x) => [x.id, x.version]));
+/** What somebody says who looked. */
+function looked(of: readonly Listed[]) { return Object.fromEntries(of.map((x) => [x.id, { version: x.version, off: x.off }])); }
 
 test('the sender goes by it: the same with real queues, while lines come all the time, and at the end each target gets what is new', async () => {
   let posts = 0;
@@ -233,7 +269,7 @@ test('the sender goes by it: the same with real queues, while lines come all the
       return new Response(null, { status: 200 });
     } });
     const print = async () => { x.take([{ org_id: 'org_a', app_id: 'app_1', ts: '2026-12-28T10:00:00.123Z', sandbox_id: 's', boot: 'b', pos: ++n, release: 1, source: 'app', level: 'info', line: `n${n}` }]); await x.tick(); await Bun.sleep(1); };
-    const feed = (l: ReturnType<typeof list>) => x.feed({ ...l, targets: l.targets.map((y) => ({ ...y, org: 'org_a', app: null, format: 'jsonl', rev: 1 })), names: {}, ours: [] });
+    const feed = (l: ReturnType<typeof list>) => x.feed({ ...l, targets: l.targets.map((y) => ({ ...y, org: 'org_a', app: null, format: 'jsonl' })), names: {}, ours: [] });
     /** As the process says how each does: from then on that it is off, what waited for it is lost. */
     const feeds = async (l: ReturnType<typeof list>) => {
       const was = x.states(), a = await feed(l);
@@ -242,16 +278,13 @@ test('the sender goes by it: the same with real queues, while lines come all the
       for (const s of a.states) if (s.status === 'off' && was.find((y) => y.target === s.target)?.status !== 'off') try { w.judgeOff(s.target); } catch (e: any) { wrong.push(e.message); }
       return a;
     };
-    const tell = (ticket: string, of: Map<string, Listed> | Listed[]) => {
-      const targets = Object.fromEntries(Object.entries(versions(of)).map(([id, version]) => [id, { version, to: { url: `https://x.test/${id}/${version}`, headers: {} } }]));
-      x.told({ ticket, targets });
-    };
+    const tell = (ticket: string, of: readonly Listed[]) => x.told({ ticket, targets: Object.fromEntries(of.map(({ id, version, off }) => [id, { version, off, to: { url: `https://x.test/${id}/${version}`, headers: {} } }])) });
     try {
       for (let i = 0; i < 40; i++) {
         const { list: l, ask, ms = 0 } = w.next();
         now += ms;
         if (l) { const a = await feeds(l); if (a.need.length) w.asked(a.ticket); }
-        else if (ask) { for (const id of ask.read.keys()) w.given(id, ask); tell(ask.ticket, ask.read); }
+        else if (ask) { for (const id of ask.read.keys()) w.given(id, ask); tell(ask.ticket, [...ask.read.values()]); }
         await print();
       }
       now += 61_000;

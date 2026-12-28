@@ -8,7 +8,7 @@
 // Every control plane and not only the leader: each box has a process of its own with queues of its own, and one that
 // hears of no targets sends nothing. Nothing here is done where no store is configured, as no process reads logs there.
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { and, eq, gt, inArray, isNull, lt, ne, not, or, sql } from 'drizzle-orm';
+import { type SQL, and, eq, gt, inArray, isNull, lt, ne, not, or, sql } from 'drizzle-orm';
 import { appsDomain } from '../appDomain';
 import { capabilityLost } from '../capabilityLoss';
 import { db } from '../db/client';
@@ -107,18 +107,24 @@ export async function targetList(): Promise<TargetList> {
     .from(sql`(select 1) as one`).leftJoin(appLogTargets, sql`true`).orderBy(appLogTargets.id);
   const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'> & { updatedAt: Date }]));
   const [off, named, ips] = await Promise.all([
-    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev, since: appLogTargetState.since }).from(appLogTargetState).where(eq(appLogTargetState.box, NO_BOX)),
+    offs(),
     // One that was just deleted still has lines that wait.
     rows.length ? dbGlobal.select({ id: apps.id, slug: apps.slug }).from(apps).where(and(
       inArray(apps.orgId, [...new Set(rows.map((r) => r.org))]), or(isNull(apps.deletedAt), gt(apps.deletedAt, new Date(Date.now() - DAY_MS))))) : [],
     ourAddresses(),
   ]);
-  const found = new Map(off.map((o) => [o.id, o]));
-  return { read: readAt(all[0]!.snapshot), targets: rows.map(({ updatedAt, ...r }) => { const o = found.get(r.id); return { ...r, off: o && isOff({ rev: r.rev, updatedAt }, o) ? o.since.toISOString() : null }; }), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
+  return { read: readAt(all[0]!.snapshot), targets: rows.map(({ updatedAt, ...r }) => ({ ...r, off: off({ ...r, updatedAt }) })), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
 }
-async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
-  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
-  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, to: openTo(r) }]));
+/** Which targets were found to be off, and when. Whether that is of one as it is now says `isOff`: so read this after the targets, never before. */
+const offs = async (of?: SQL): Promise<(t: Pick<TargetRow, 'id' | 'rev' | 'updatedAt'>) => string | null> => {
+  const found = new Map((await db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev, since: appLogTargetState.since }).from(appLogTargetState).where(and(eq(appLogTargetState.box, NO_BOX), of))).map((o) => [o.id, o]));
+  return (t) => { const o = found.get(t.id); return o && isOff(t, o) ? o.since.toISOString() : null; };
+};
+/** For whoever looks (telemetry/exportOrder.ts): as each is now, with whether it is off. */
+export async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
+  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, rev: appLogTargets.rev, updatedAt: appLogTargets.updatedAt, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
+  const off = await offs(inArray(appLogTargetState.targetId, ids));
+  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, off: off(r), to: openTo(r) }]));
 }
 /** Targets whose addresses and headers go at once: each is under 30 KB, and the route takes 1 MiB. */
 const SECRETS = 30;

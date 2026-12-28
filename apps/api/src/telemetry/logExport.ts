@@ -42,10 +42,10 @@ export type { ReadAt };
 /** Every target there is, the names of the apps they are about, and the addresses that are our own. */
 export type TargetList = { read: ReadAt; targets: Target[]; names: Record<string, string>; ours: string[] };
 /**
- * Where targets are, by id: read after the answer that `ticket` is of, and sent once for each that the process says there it
- * lacks. `to` null: the control plane cannot read it.
+ * Where targets are, by id, and since when one is off: read after the answer that `ticket` is of, and sent once for each that
+ * the process says there it lacks. `to` null: the control plane cannot read it.
  */
-export type TargetSecrets = { ticket: string; targets: Record<string, { version: string; to: To | null }> };
+export type TargetSecrets = { ticket: string; targets: Record<string, Pick<Target, 'version' | 'off'> & { to: To | null }> };
 /** Why a request had no answer, in a word. `address`: one of ours, or not a public one. `key`: `to` is null. */
 export type Fault = 'address' | 'name' | 'timeout' | 'certificate' | 'unreachable' | 'key';
 /** How one target does on this box. The receiver's own words are nowhere in it: they can repeat a token. */
@@ -72,6 +72,8 @@ type Saved = { v: 1; read: ReadAt; names: Record<string, string>; targets: (Kept
 type Live = Kept & {
   /** Undefined: not known. */
   to: To | null | undefined; failures: number; nextAt: number; lastAt: number; slow: boolean;
+  /** `since` on the clock that only goes forward. */
+  began: number;
   /** A test was sent last: what waits goes before the next one. */
   tested: boolean;
   /** Of the file that goes now: how often the receiver failed on it by itself (HTTP 500), and the most bytes of it at once, after one was too large. */
@@ -93,7 +95,8 @@ export type LogExportOptions = {
   dir: string; stateDir: string;
   box: string;
   post?: (url: string, init: PinnedInit) => Promise<Response>;
-  now?: () => number;
+  /** What time it is, and a clock that only goes forward, which is `now` where that alone is given. */
+  now?: () => number; steady?: () => number;
   queue?: Partial<Pick<ExportQueueOptions, 'limits' | 'free'>>;
 };
 
@@ -111,22 +114,32 @@ export class LogExport {
   /** Targets that a test waits for its turn at, or is sent to. */
   private testing = new Set<string>();
   private queue: ExportQueue;
+  /**
+   * `now` can be put back or forward at any moment, so it is for what is shown and for what is compared with the times of
+   * others. How long something lasted is asked of `steady`, which begins as `now` does. Two of those times are kept for the
+   * next process: since when a target is missing, and since when it fails. One that is later than now is now there. So
+   * over a restart such a wait is wrong by as much as the clock was set meanwhile, and too long by a day or three at most.
+   */
   private now: () => number;
+  private steady: () => number;
   private file: string;
   private savedAt = 0;
   private ending = new AbortController();
 
   constructor(private o: LogExportOptions) {
     this.now = o.now ?? Date.now;
-    this.order = nothing(this.now());
+    const ahead = Date.now() - performance.now();
+    this.steady = o.steady ?? o.now ?? (() => ahead + performance.now());
+    const began = this.steady();
+    this.order = nothing(began);
     this.file = join(o.stateDir, 'log-export.json');
     // Lines are taken for these from the first moment: the list comes only seconds after the reader begins.
     try {
       const s = JSON.parse(readFileSync(this.file, 'utf8')) as Saved;
       if (s.v === 1) {
         this.names = s.names;
-        this.order = { ...this.order, read: s.read, targets: new Map(s.targets.map((k) => [k.id, { version: k.version, change: k.change, begun: k.change, seen: s.read, listed: true, off: false, paused: 0, ...k.order, known: false, from: 0 }])) };
-        for (const { order: _, ...k } of s.targets) this.live.set(k.id, alive(k));
+        this.order = { ...this.order, read: s.read, targets: new Map(s.targets.map(({ order, ...k }) => [k.id, { rev: k.rev, version: k.version, change: k.change, begun: k.change, seen: order?.seen ?? s.read, listed: order?.listed ?? true, off: false, paused: Math.min(order?.paused ?? 0, began), known: false, from: 0 }])) };
+        for (const { order: _, ...k } of s.targets) this.live.set(k.id, alive(k, Math.min(k.since, began)));
       }
     } catch { /* there never was a target, or the file is gone: the list says which there are */ }
     this.sort();
@@ -141,7 +154,7 @@ export class LogExport {
   // ── lines in ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Takes lines of one org for its targets. Never throws and never waits: a reader calls it. */
   take(rows: readonly LogRow[]): void {
-    const targets = this.byOrg.get(rows[0]?.org_id ?? '')?.filter((l) => !lost(this.order.targets.get(l.id)!, this.now()));
+    const targets = this.byOrg.get(rows[0]?.org_id ?? '')?.filter((l) => !this.lost(l));
     if (!targets?.length) return;
     try {
       const made = new Map<string, Chunk[]>();
@@ -154,6 +167,8 @@ export class LogExport {
     } catch (e: any) { console.warn(`[telemetry] lines for the targets of ${rows[0]!.org_id} were left out: ${e?.message ?? e}`); }
   }
   private encode(format: LogFormat, rows: readonly LogRow[]): Chunk[] { return encode(format, rows, (app) => (app ? this.names[app] ?? app : 'platinum')); }
+
+  private lost(l: Live): boolean { return lost(this.order.targets.get(l.id)!, this.steady()); }
 
   private dropped(id: string, lines: number, why: Gone): void {
     const l = this.live.get(id);
@@ -168,7 +183,11 @@ export class LogExport {
   // ── the list ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** The whole list, from a control plane beside this process. Answers how each target does here. */
   async feed(list: TargetList): Promise<TargetAnswer> {
-    const by = takeList(this.order, list, this.now(), (id) => !!this.queue.used(id).files);
+    // What is due by the clock comes first: this list can have a target again that was missing for too long.
+    const late = [...this.live.values()].filter((l) => this.lost(l)), given = new Set<string>(), give = () => { for (const l of late) if (this.queue.used(l.id).lines) given.add(l.id); this.sweep(); };
+    // Twice, for what was on its way to the disk.
+    if (late.length) { give(); await this.queue.flush(); give(); }
+    const by = takeList(this.order, list, this.steady(), (id) => given.has(id) || !!this.queue.used(id).files);
     if (by) {
       this.order = by.order;
       this.names = list.names;
@@ -181,46 +200,50 @@ export class LogExport {
       await this.queue.end(by.deeds.gone);
       this.pump();
     }
-    // One that could not be read is asked for each time: the key may be there by now. One that is off is not, but where it may be on again.
-    const unread = [...this.live.values()].filter((l) => l.to === null).map((l) => l.id), off = (id: string) => { const k = this.order.targets.get(id)!; return this.live.get(id)!.status === 'off' && (k.off || !unsure(k)); };
+    // One that could not be read is asked for each time: the key may be there by now. One that is off is not, but where it may have been changed.
+    const unread = [...this.live.values()].filter((l) => l.to === null).map((l) => l.id), off = (id: string) => this.live.get(id)!.status === 'off' && !unsure(this.order.targets.get(id)!);
     return { box: this.o.box, states: this.states(), need: [...new Set([...lacks(this.order), ...unread])].filter((id) => !off(id)), ticket: `${this.boot}.${this.order.ticket}` };
   }
   /** Does what a list came to. Answers whether that is worth to be written down. */
   private follow(targets: readonly Target[], { gone, forget, anew, off }: Deeds): boolean {
-    const now = this.now(), ends = new Set(off);
+    const ends = new Set(off);
     let changed = gone.length + forget.length + anew.length > 0;
     for (const id of gone) this.live.delete(id);
     for (const id of forget) this.live.get(id)!.to = undefined;
     this.begin(anew);
     for (const { off: since, ...t } of targets) {
       let l = this.live.get(t.id);
-      if (!l) { changed = true; this.live.set(t.id, l = alive({ ...t, status: 'ok', since: now, http: null, error: null, sentAt: 0, lines: 0, bytes: 0, dropped: 0, untold: 0, why: [] })); }
+      if (!l) { changed = true; this.live.set(t.id, l = alive({ ...t, status: 'ok', since: this.now(), http: null, error: null, sentAt: 0, lines: 0, bytes: 0, dropped: 0, untold: 0, why: [] }, this.steady())); }
       // How it does is of the change it was found at, and is said of that one until this one is sure.
       Object.assign(l, t, unsure(this.order.targets.get(t.id)!) && { rev: l.rev, change: l.change });
-      if (ends.has(t.id) && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: Date.parse(since!) }); }
+      if (ends.has(t.id) && l.status !== 'off') { changed = true; this.end(l, since!); }
     }
     return changed;
   }
   /** Changed: that begins anew what failed, and may bring back what was switched off. What waits goes to where it is now. */
   private begin(anew: readonly string[]): void {
-    for (const id of anew) Object.assign(this.live.get(id)!, FRESH, { status: 'ok', since: this.now(), http: null, error: null, change: this.order.targets.get(id)!.change });
+    for (const id of anew) { const { rev, change } = this.order.targets.get(id)!; Object.assign(this.live.get(id)!, FRESH, { status: 'ok', since: this.now(), http: null, error: null, rev, change }); }
   }
+  /** It was found to be off, here or elsewhere. */
+  private end(l: Live, since: string): void { if (l.status !== 'off') Object.assign(l, { status: 'off', since: Date.parse(since) }); }
   told({ ticket, targets }: TargetSecrets): void {
     const [boot, n] = ticket.split('.');
     if (boot !== this.boot) return;
-    const { order, took, anew } = takeAddresses(this.order, Number(n), Object.fromEntries(Object.entries(targets).map(([id, t]) => [id, t.version])));
+    this.sweep();
+    const { order, took, anew, off } = takeAddresses(this.order, Number(n), targets);
     this.order = order;
     this.begin(anew);
-    if (anew.length) this.sort();
+    for (const id of off) this.end(this.live.get(id)!, targets[id]!.off!);
+    if (anew.length || off.length) { this.sort(); this.sweep(); }
     for (const id of took) this.live.get(id)!.to = targets[id]!.to;
     this.pump();
   }
   /**
    * What waits for a target that is off, or is missing for too long, is lost. It is off by what was found here (failed) or by
-   * a deed of takeList, never by what a list says. What is being written or sent at this moment is looked at the next time.
+   * a deed of exportOrder.ts, never by what a list says. What is being written or sent at this moment is looked at the next time.
    */
   private sweep(): void {
-    for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); else if (lost(this.order.targets.get(l.id)!, this.now())) this.queue.empty(l.id, 'missing');
+    for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); else if (this.lost(l)) this.queue.empty(l.id, 'missing');
   }
 
   states(): TargetState[] {
@@ -237,7 +260,7 @@ export class LogExport {
    * so, for lines and for tests. A test may go to one that is off: its owner looks whether it would work again.
    */
   private may(l: Live, version: string, test = false): boolean {
-    return !this.ending.signal.aborted && this.live.get(l.id) === l && maySend(this.order, l.id, version, this.now(), test) && (test || l.status !== 'off');
+    return !this.ending.signal.aborted && this.live.get(l.id) === l && maySend(this.order, l.id, version, this.steady(), test) && (test || l.status !== 'off');
   }
   /** How many more requests there may be, and how many of them to targets that are slow, or of which nobody knows: tests. */
   private places(): { all: number; slow: number } {
@@ -255,7 +278,7 @@ export class LogExport {
   private soon(): void { this.due ??= setTimeout(() => { this.due = null; this.pump(); }, 5); }
   /** Begins as many requests as there may be: who waited longest goes first. */
   private pump(): void {
-    const now = this.now(), free = this.places();
+    const now = this.steady(), free = this.places();
     for (const l of [...this.live.values()].filter((x) => !this.under.has(x.id) && (!this.testing.has(x.id) || x.tested) && x.nextAt <= now && this.may(x, x.version)).sort((a, b) => a.lastAt - b.lastAt)) {
       if (free.all <= 0) return;
       if (l.slow && free.slow <= 0) continue;
@@ -264,7 +287,7 @@ export class LogExport {
       if (!w) continue;
       free.all--; if (l.slow) free.slow--;
       l.lastAt = now; l.tested = false;
-      void this.place(l.id, l.slow, () => this.send(l, w).catch((e) => { console.error('[telemetry] sending to a target failed:', e?.stack ?? e); this.queue.back(w); l.nextAt = this.now() + EXPORT_RETRY_MAX_MS; })
+      void this.place(l.id, l.slow, () => this.send(l, w).catch((e) => { console.error('[telemetry] sending to a target failed:', e?.stack ?? e); this.queue.back(w); l.nextAt = this.steady() + EXPORT_RETRY_MAX_MS; })
         .finally(() => this.sweep()));
     }
   }
@@ -305,13 +328,13 @@ export class LogExport {
   }
 
   private failed(l: Live, a: Answered): void {
-    const now = this.now();
+    const now = this.steady();
     // A key that is missing here is our fault and not the target's: that alone never switches it off.
-    if (l.status !== 'failing' || (l.error === 'key') !== (a.error === 'key')) { l.status = 'failing'; l.since = now; }
+    if (l.status !== 'failing' || (l.error === 'key') !== (a.error === 'key')) { l.status = 'failing'; l.since = this.now(); l.began = now; }
     l.http = a.status; l.error = a.error; l.failures++;
     l.nextAt = now + Math.max(a.retryMs, waitFor(a, l.failures));
-    if (l.error === 'key' || now - l.since < EXPORT_OFF_MS) return;
-    l.status = 'off'; l.since = now;
+    if (l.error === 'key' || now - l.began < EXPORT_OFF_MS) return;
+    l.status = 'off'; l.since = this.now();
     this.sort();
     this.sweep();
   }
@@ -367,13 +390,13 @@ export class LogExport {
     await this.queue.flush();
     this.sweep();
     this.pump();
-    if (this.now() - this.savedAt >= SAVE_MS) this.save();
+    if (this.steady() - this.savedAt >= SAVE_MS) this.save();
   }
   private said = '';
   /** Neither an address nor a header is in it. */
   private save(): boolean {
-    this.savedAt = this.now();
-    const { read } = this.order, targets = [...this.live.values()].map(({ to: _to, failures: _f, nextAt: _n, lastAt: _l, slow: _s, tested: _t, file: _file, ...kept }): Saved['targets'][number] => {
+    this.savedAt = this.steady();
+    const { read } = this.order, targets = [...this.live.values()].map(({ to: _to, began: _b, failures: _f, nextAt: _n, lastAt: _l, slow: _s, tested: _t, file: _file, ...kept }): Saved['targets'][number] => {
       const { seen, paused, listed } = this.order.targets.get(kept.id)!;
       return { ...kept, ...(paused || older(read, seen) ? { order: { seen, paused, listed } } : {}) };
     }), text = JSON.stringify({ v: 1, read, names: this.names, targets } satisfies Saved);
@@ -403,7 +426,7 @@ export class LogExport {
 
 /** Of a target that nothing was sent to since the start, or since a change. */
 const FRESH = { to: undefined, failures: 0, nextAt: 0, slow: false, tested: false, file: { id: '', failed: 0, most: Infinity } };
-const alive = (k: Kept): Live => ({ ...k, ...FRESH, lastAt: 0 });
+const alive = (k: Kept, began: number): Live => ({ ...k, ...FRESH, lastAt: 0, began });
 const ok = (status: number | null): boolean => !!status && status >= 200 && status < 300;
 const bytesOf = (b: Part) => b.sizes.reduce((n, s) => n + s[0], 0);
 const linesOf = (b: Part) => b.sizes.reduce((n, s) => n + s[1], 0);
