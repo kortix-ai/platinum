@@ -63,6 +63,18 @@ func (r goneRecords) take(adopt, placed []vold.AdoptEntry) {
 	}
 }
 
+// posted takes the records that a request to the daemon carries.
+func (r goneRecords) posted(req *http.Request) {
+	if !strings.HasSuffix(req.URL.Path, "/adopt") && !strings.HasSuffix(req.URL.Path, "/placed") {
+		return
+	}
+	b, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewReader(b))
+	var body struct{ Adopt, Placed []vold.AdoptEntry }
+	_ = json.Unmarshal(b, &body)
+	r.take(body.Adopt, body.Placed)
+}
+
 func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about goneAbout) {
 	sbx, mount := fmt.Sprintf("sbx_gone%d", i), fmt.Sprintf("vm_gone%d", i)
 	dr, ctx := newSwapDrive(t, sbx, mount), context.Background()
@@ -117,16 +129,9 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 	var mu sync.Mutex
 	records := goneRecords{}
 	dr.rig.posted = func(r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/adopt") && !strings.HasSuffix(r.URL.Path, "/placed") {
-			return
-		}
-		b, _ := io.ReadAll(r.Body)
-		r.Body = io.NopCloser(bytes.NewReader(b))
-		var req struct{ Adopt, Placed []vold.AdoptEntry }
-		_ = json.Unmarshal(b, &req)
 		mu.Lock()
 		defer mu.Unlock()
-		records.take(req.Adopt, req.Placed)
+		records.posted(r)
 	}
 	answer := s.answer
 	goneGuest(t, sbx, func() string {
@@ -402,6 +407,47 @@ func TestVolSaveTakesTheSecondDeleteAtTheLatest(t *testing.T) {
 	}
 }
 
+// A folder is as a file: the guest's own answer that it kept it takes back the
+// record of the removal, and a lost answer does not.
+func TestVolFolderTheGuestKeptLeavesNoRecord(t *testing.T) {
+	for i, via := range []string{"log", "sync"} {
+		for j, answer := range []string{"answered", "lost", "refused"} {
+			t.Run(via+", "+answer, func(t *testing.T) {
+				n := 10*i + j
+				sbx, mount := fmt.Sprintf("sbx_dir%d", n), fmt.Sprintf("vm_dir%d", n)
+				dr := newSwapDrive(t, sbx, mount)
+				p := filepath.Join(dr.root, "d")
+				if err := os.Mkdir(p, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				st, vid := swapStamp(t, p), vidAt(time.Now().UnixMilli()-60_000, 'v')
+				d := &volimg.Entry{Path: "d", Type: volimg.TypeDir, Mode: 0o40755, Ino: st.Ino, MtimeNs: st.MtimeNs, CtimeNs: st.CtimeNs}
+				d.Vid, _ = volimg.ParseULID(vid)
+				dr.base = dr.commit("vc_base", d)
+				records := goneRecords{}
+				dr.rig.posted = records.posted
+				goneGuest(t, sbx, func() string { return answer })
+				if via == "sync" {
+					dr.head = dr.commit("vc_head")
+					dr.rig.run()
+				} else {
+					st := &volLogRunState{gate: volLogGate{mountID: mount}}
+					defer st.gate.drop()
+					_, _, _ = volLogApply(context.Background(), st, sbx, mount,
+						volLogFold(nil, []volLogEntry{{Seq: 1, Path: "d", Op: "rmdir", BaseVid: vid}}), 0, func() bool { return false })
+				}
+				_, err := os.Lstat(p)
+				if gone := os.IsNotExist(err); gone != (answer != "refused") {
+					t.Errorf("the folder is gone: %v (%v)", gone, err)
+				}
+				if got := records["d"].Gone; got != (answer != "refused") {
+					t.Errorf("recorded as head's removal: %v, records %+v", got, records)
+				}
+			})
+		}
+	}
+}
+
 // goneGuest makes what it is asked, really; how says whether it answers.
 func goneGuest(t *testing.T, sbx string, how func() string) {
 	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
@@ -441,6 +487,18 @@ func goneGuest(t *testing.T, sbx string, how func() string) {
 			}
 			if !strings.HasPrefix(a, "lost") {
 				_ = writeJSON(c, volGuestFileResp{OK: true, Results: lines})
+			}
+		case "delete_path":
+			var p string
+			_ = json.Unmarshal(req["path"], &p)
+			a, res := how(), volGuestFileResp{OK: true}
+			if a == "refused" {
+				res = volGuestFileResp{Error: "directory not empty"}
+			} else {
+				_ = os.Remove(p)
+			}
+			if !strings.HasPrefix(a, "lost") {
+				_ = writeJSON(c, res)
 			}
 		case "exec":
 			var cmd []string
