@@ -128,7 +128,7 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				versions, entries = append(versions, now), append(entries, e)
 			}
 
-			var mu sync.Mutex
+			var mu sync.Mutex     // also of the answers
 			var daemon vold.Mount // the records of a real one
 			refuse := strings.HasPrefix(tc.name, "the records")
 			dr.rig.adopt = func(r *http.Request) {
@@ -148,6 +148,8 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				caps = nil
 			}
 			volStageGuest(t, sbx, caps, func(files []volSwapReq) (lines []string, failed string) {
+				mu.Lock()
+				defer mu.Unlock()
 				for _, f := range files {
 					l := answers[0]
 					if answers = answers[1:]; l == "" {
@@ -175,7 +177,10 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				if n["skipped"] > 0 || (err != nil) != (len(left) > 0) {
 					t.Fatalf("%v: %v, %d left", n, err, len(left))
 				}
-				if rest = left; len(answers) == 0 {
+				mu.Lock()
+				told := len(answers) == 0
+				mu.Unlock()
+				if rest = left; told {
 					break
 				}
 			}
