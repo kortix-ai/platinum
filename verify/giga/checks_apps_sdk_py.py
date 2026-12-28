@@ -11,13 +11,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 WORDS = ["node", "", " a  b ", "it's", "$HOME `id`", "two\nlines", "-x", "é"]
 
 
-async def _flow(pt, image, slug, saw):
-    """One user's way through client.apps, on the sync client or the async one. What each step saw goes into ``saw``."""
+async def do(call):
+    """The answer of a call on the sync client, or on the async one."""
+    return await call if inspect.isawaitable(call) else call
+
+
+async def _life(pt, slug, saw):
+    """An app from its first release to its end. What each step saw goes into ``saw``."""
     from platinum import NotFoundError, ValidationError
 
-    async def do(call):
-        return await call if inspect.isawaitable(call) else call
-    a = await do(pt.apps.create(slug=slug, port=80, source={"kind": "image", "image": image}, runtime_env={"MODE": "a", "KEY": {"value": "s", "secret": True}}, wait_for_live=True))
+    a = await do(pt.apps.create(slug=slug, port=80, source={"kind": "image", "image": IMAGE}, runtime_env={"MODE": "a", "KEY": {"value": "s", "secret": True}}, wait_for_live=True))
     saw["create"] = a["deployment"]["status"]
     b = await do(pt.apps.update(a["id"], access_mode="password", access_secret="correct horse", replicas=2))
     saw["no release for access and replicas"] = ("deployment" not in b, b["access_mode"], b["replicas"])
@@ -42,34 +45,63 @@ async def _flow(pt, image, slug, saw):
         saw["deleted"] = gone.status
 
 
-WANT = {"create": "live", "no release for access and replicas": (True, "password", 2), "start_cmd word for word": True, "refused by the API": 400,
+LIFE = {"create": "live", "no release for access and replicas": (True, "password", 2), "start_cmd word for word": True, "refused by the API": 400,
         "merge": ("live", None, {"KEY": {"secret": True}, "ADDED": {"secret": False, "value": "1"}}), "the release": (True, True, True),
         "rollback": ("live", "rollback"), "deleted": 404}
+
+
+def _both(ctx, metric, flow, want):
+    """Runs ``flow`` on the sync client, then on the async one, each with an app name of its own, and compares what it saw."""
+    from platinum import AsyncPlatinum, Platinum, PlatinumError
+
+    async def on_async(slug, saw):
+        async with AsyncPlatinum(token=ctx.t.key, api_url=ctx.t.api) as pt:
+            await flow(pt, slug, saw)
+
+    async def on_sync(slug, saw):
+        with Platinum(token=ctx.t.key, api_url=ctx.t.api) as pt:
+            await flow(pt, slug, saw)
+
+    with apps_on(ctx) as apps:
+        for client, run in (("sync", on_sync), ("async", on_async)):
+            slug, saw, said = _name(ctx), {}, ""
+            try:
+                asyncio.run(run(slug, saw))
+            except (PlatinumError, AttributeError, TypeError, KeyError) as e:
+                said = f"; stopped at {type(e).__name__}: {str(e)[:200]}"
+            finally:
+                _named(apps, slug)  # still there only if the flow stopped half way
+            ctx.metric(f"{metric}_{client}_steps", sum(saw.get(k) == v for k, v in want.items()))
+            if said or saw != want:
+                raise Fail(f"{client}: {({k: v for k, v in saw.items() if v != want[k]})}, not seen: {[k for k in want if k not in saw]}{said}")
 
 
 @check("apps.sdk_py", "lifecycle", kind="correctness", cost="light", serial=True)
 def sdk_py(ctx):
     """This revision's Python SDK, sync and async: it makes an app and waits until it is live, sets access and the number of
     VMs without a release, gives it a start command word for word, merges variables, rolls back and deletes it."""
-    from platinum import AsyncPlatinum, Platinum, PlatinumError
+    _both(ctx, "apps_sdk_py", _life, LIFE)
 
-    async def on_async(slug, saw):
-        async with AsyncPlatinum(token=ctx.t.key, api_url=ctx.t.api) as pt:
-            await _flow(pt, IMAGE, slug, saw)
 
-    def on_sync(slug, saw):
-        with Platinum(token=ctx.t.key, api_url=ctx.t.api) as pt:
-            asyncio.run(_flow(pt, IMAGE, slug, saw))
+async def _run_in(pt, slug, saw):
+    from platinum import ConflictError
 
-    with apps_on(ctx) as apps:
-        for client, run in (("sync", on_sync), ("async", lambda slug, saw: asyncio.run(on_async(slug, saw)))):
-            slug, saw, said = _name(ctx), {}, ""
-            try:
-                run(slug, saw)
-            except (PlatinumError, AttributeError, TypeError, KeyError) as e:
-                said = f"; stopped at {type(e).__name__}: {str(e)[:200]}"
-            finally:
-                _named(apps, slug)  # still there only if the flow stopped half way
-            ctx.metric(f"apps_sdk_py_{client}_steps", sum(saw.get(k) == v for k, v in WANT.items()))
-            if said or saw != WANT:
-                raise Fail(f"{client}: {({k: v for k, v in saw.items() if v != WANT[k]})}, not seen: {[k for k in WANT if k not in saw]}{said}")
+    a = await do(pt.apps.create(slug=slug, port=80, source={"kind": "image", "image": IMAGE}, wait_for_live=True))
+    x = await do(pt.apps.exec(a["id"], ["sh", "-c", 'printf %s "$V"; echo no >&2; exit 7'], env={"V": "a 'b' $(id)"}))
+    saw["exec"] = (x["exit_code"], x["stdout"], x["stderr"], x["truncated"])
+    saw["logs"] = isinstance((await do(pt.apps.logs(a["id"], lines=5)))["logs"], str)
+    m = await do(pt.apps.metrics(a["id"], range="24h"))
+    saw["metrics"] = (isinstance(m["points"], list), "mem_limit_mb" in m)
+    await do(pt.apps.stop(a["id"]))
+    try:
+        await do(pt.apps.exec(a["id"], ["true"]))
+    except ConflictError as e:
+        saw["stopped"] = (e.code, e.body["state"])
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_exec(ctx):
+    """This revision's Python SDK, sync and async, runs a command in an app with its words, variables, output and exit code
+    kept, reads the app's output and its metrics, and is told that a stopped app runs none."""
+    _both(ctx, "apps_sdk_py_exec", _run_in, {"exec": (7, "a 'b' $(id)", "no\n", False), "logs": True, "metrics": (True, True), "stopped": ("not_running", "stopped")})

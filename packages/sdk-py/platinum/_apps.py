@@ -5,6 +5,7 @@ behind a stable URL::
                          source={"kind": "git", "repo": "https://github.com/acme/api", "ref": "main"})
     pt.apps.update(app["id"], env_mode="merge", runtime_env={       # queues a release
         "LOG_LEVEL": "debug", "API_KEY": {"value": "...", "secret": True}})
+    pt.apps.exec(app["id"], ["ls", "-la"])["stdout"]                # in its live VM
     pt.apps.rollback(app["id"])                                     # back to the one before
 
 Answers are the API's JSON objects as they are. Both the sync and the async (``platinum.aio``) surfaces live here, so
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 
 #: Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time.
 _WAIT_FOR_LIVE_S = 21 * 60.0
+#: What the API gives a command that names no ``timeout_ms``, and the room its answer gets beyond the command's own time.
+_EXEC_DEFAULT_MS, _EXEC_ANSWER_S = 30_000, 30.0
 
 #: One environment value: a bare string is a plain value; ``{"value": "...", "secret": True}`` is never shown again. An
 #: update also takes ``{"keep": True}`` (leave a stored one as it is) and ``None`` (remove it).
@@ -33,6 +36,8 @@ AppEnv = Dict[str, Union[str, Dict[str, Any], None]]
 AppVolumes = Dict[str, Union[str, Dict[str, Any]]]
 #: Who may open the app's URL: anyone, or whoever sends the app's password or token (``access_secret``).
 AppAccessMode = Literal["public", "password", "token"]
+#: How far back ``metrics`` looks. An installation that keeps no telemetry has only ``1h`` and ``24h``.
+AppMetricsRange = Literal["1h", "6h", "24h", "7d", "30d"]
 
 
 class _Omitted:
@@ -150,6 +155,14 @@ def _update_body(fields: Dict[str, Any], env_mode: Any) -> Dict[str, Any]:
             raise _refused("env_mode", 'env_mode must be "replace" or "merge"')
         body["env_mode"] = env_mode
     return body
+
+
+def _exec(cmd: Any, cwd: Optional[str], env: Any, timeout_ms: Optional[int]) -> Dict[str, Any]:
+    """The body of an exec, and how long its answer may take."""
+    if env is not None and (not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values())):
+        raise _refused("env", "env must be a dict of KEY: string")
+    return {"body": _compact({"cmd": _argv(cmd, "cmd"), "cwd": cwd, "env": env, "timeout_ms": timeout_ms}),
+            "read_s": (_EXEC_DEFAULT_MS if timeout_ms is None else timeout_ms) / 1000.0 + _EXEC_ANSWER_S}
 
 
 def _rollback_body(to_release: Optional[int], to_deployment_id: Optional[str]) -> Dict[str, Any]:
@@ -295,6 +308,28 @@ class _Apps:
         """Stop a release before it switches the URL (409 once it has)."""
         return cast("Dict[str, Any]", _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))
 
+    def exec(self, app_id: str, cmd: List[str], *, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
+             timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Run a command in the app's live VM and answer when it ends: ``exit_code`` (-1 when it has none), ``stdout``,
+        ``stderr``, ``duration_ms`` and ``truncated`` (each stream is cut at 1 MiB); ``timed_out`` or ``error`` when it did not
+        end or did not run.
+
+        ``cmd`` is the program and its arguments, not a shell line: for one, ``["sh", "-c", line]``. ``env`` is set for this
+        command only. It is stopped after ``timeout_ms`` (100 to 85000, default 30000).
+
+        Sent once: when the call fails without an answer, or with a 502 or a 413 ``output_too_large``, the command may have
+        run. An app that is asleep or stopped is a 409 ``not_running`` (its ``state`` in the error's body) and is not woken."""
+        path = _app(app_id, "exec")
+        return cast("Dict[str, Any]", _send(self._c, "POST", path, **_exec(cmd, cwd, env, timeout_ms)))
+
+    def logs(self, app_id: str, *, lines: Optional[int] = None) -> Dict[str, Any]:
+        """The last ``lines`` (1 to 2000, default 200) of the running app's output, in ``logs``; ``truncated`` when it printed more."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "logs"), query={"lines": lines}))
+
+    def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        """CPU, memory and disk (``points``) over the last hour or over ``range``, of all the app's VMs or of one (``vm``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))
+
 
 class _AsyncApps:
     """``client.apps``: the async mirror of :class:`_Apps`."""
@@ -382,3 +417,14 @@ class _AsyncApps:
 
     async def cancel_deployment(self, app_id: str, deployment_id: str) -> Dict[str, Any]:
         return cast("Dict[str, Any]", await _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))
+
+    async def exec(self, app_id: str, cmd: List[str], *, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
+                   timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        path = _app(app_id, "exec")
+        return cast("Dict[str, Any]", await _send(self._c, "POST", path, **_exec(cmd, cwd, env, timeout_ms)))
+
+    async def logs(self, app_id: str, *, lines: Optional[int] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "logs"), query={"lines": lines}))
+
+    async def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))

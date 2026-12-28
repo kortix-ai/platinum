@@ -83,6 +83,13 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.get_deployment("app_1", "dep_2"), "GET", "/v1/apps/app_1/deployments/dep_2", {}, None),
     (lambda a: a.deployment_logs("app_1", "dep_2", cursor=40), "GET", "/v1/apps/app_1/deployments/dep_2/logs", {"cursor": "40"}, None),
     (lambda a: a.cancel_deployment("app_1", "dep_2"), "POST", "/v1/apps/app_1/deployments/dep_2/cancel", {}, {}),
+    (lambda a: a.exec("app_1", ["ls", "-la"]), "POST", "/v1/apps/app_1/exec", {}, {"cmd": ["ls", "-la"]}),
+    (lambda a: a.exec("app_1", ["env"], cwd="/srv", env={"K": "v"}, timeout_ms=85_000), "POST", "/v1/apps/app_1/exec", {},
+     {"cmd": ["env"], "cwd": "/srv", "env": {"K": "v"}, "timeout_ms": 85_000}),
+    (lambda a: a.logs("app_1"), "GET", "/v1/apps/app_1/logs", {}, None),
+    (lambda a: a.logs("app_1", lines=50), "GET", "/v1/apps/app_1/logs", {"lines": "50"}, None),
+    (lambda a: a.metrics("app_1"), "GET", "/v1/apps/app_1/metrics", {}, None),
+    (lambda a: a.metrics("app_1", range="7d", vm="sbx_1"), "GET", "/v1/apps/app_1/metrics", {"range": "7d", "vm": "sbx_1"}, None),
 ]
 
 
@@ -146,6 +153,8 @@ REFUSED: List[Call] = [
     lambda a: a.create(slug="web", port=80, runtime_env=["PORT=80"]),
     lambda a: a.create(slug="web", port=80, build_env={"A": {"secret": True}}),
     lambda a: a.update("app_1", volumes=["/data"]),
+    lambda a: a.exec("app_1", "ls -la"),
+    lambda a: a.exec("app_1", ["env"], env={"N": 1}),
 ]
 
 
@@ -214,6 +223,18 @@ def test_waiting_extends_only_the_time_to_answer_and_never_shortens_it() -> None
     assert [t["connect"] for t in seen] == [30.0] * 4 + [1800.0] * 2
 
 
+def test_a_command_has_time_to_run_and_to_answer() -> None:
+    reads: List[float] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        reads.append(r.extensions["timeout"]["read"])
+        return httpx.Response(200, json={})
+    _both(lambda a: a.exec("app_1", ["sleep", "80"], timeout_ms=85_000), h, timeout=5.0)
+    _both(lambda a: a.exec("app_1", ["true"]), h, timeout=5.0)
+    _both(lambda a: a.exec("app_1", ["true"], timeout_ms=1_000), h, timeout=300.0)
+    assert reads == [115.0, 115.0, 60.0, 60.0, 300.0, 300.0]
+
+
 def test_an_error_answer_raises_its_class() -> None:
     for r in _both(lambda a: a.get("app_1"), _recorder([], 404, {"error": "app not found"})):
         assert isinstance(r, NotFoundError)
@@ -223,7 +244,8 @@ def test_the_module_docstring_example_runs() -> None:
     doc = inspect.cleandoc(_apps.__doc__ or "")
     code = textwrap.dedent("\n".join(ln for ln in doc.splitlines() if ln.startswith("    ")))
     seen: Seen = []
-    answer = {"id": "app_1", "deployment": {"id": "dep_1", "seq": 1, "status": "live"}}
+    answer = {"id": "app_1", "stdout": "", "deployment": {"id": "dep_1", "seq": 1, "status": "live"}}
     with Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen, 200, answer))) as pt:
         exec(compile(code, "_apps.py", "exec"), {"pt": pt})
-    assert [(m, p) for m, p, _, _ in seen] == [("POST", "/v1/apps"), ("PATCH", "/v1/apps/app_1"), ("POST", "/v1/apps/app_1/rollback")]
+    assert [(m, p) for m, p, _, _ in seen] == [("POST", "/v1/apps"), ("PATCH", "/v1/apps/app_1"), ("POST", "/v1/apps/app_1/exec"),
+                                              ("POST", "/v1/apps/app_1/rollback")]

@@ -9,6 +9,7 @@
   `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
   `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
   `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
+- `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
 
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
