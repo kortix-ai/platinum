@@ -20,7 +20,7 @@ import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
-import type { AppSource, DeployCommit } from '../apps/schema';
+import type { AppAutoscaleNote, AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { refusalText } from '../apps/loopback';
@@ -245,8 +245,8 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
-function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, autoscale: _autoscale, alerts: _alerts,
+function appView(a: AppRow, x: { health?: string; autoscale?: AppAutoscaleNote | null; state?: AppState; deployments?: DeploymentRow[] } = {}) {
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -270,6 +270,9 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     stopped_at: stoppedAt,
     // Idle minutes before the VM sleeps until the next request; null = always on.
     sleep_after_minutes: sleepAfterMinutes ?? null,
+    // With a range (autoscale: {min, max, cpu}): what the platform last changed `replicas` to and why, and why it adds no VM now.
+    autoscale_last: (a.autoscale && x.autoscale?.last) ?? null,
+    autoscale_waits: (a.autoscale && !a.stoppedAt && x.autoscale?.waits) || null,
     health: x.health ?? 'unknown',
     ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
   };
@@ -303,7 +306,7 @@ async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise
 export async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
   const health = await healthOf(rows.map((a) => a.id));
   const asleep = await sleepStates(rows, health);
-  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
+  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, autoscale: health.get(a.id)?.autoscale, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
 }
 
 /** The app as it is now, for a mutation's response. */
@@ -676,8 +679,6 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
  * that does not would answer that there is no such app. Null asks for none, so it is taken.
  */
 const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
-/** Refused until every control plane keeps to it (apps/autoscale.ts): one from before this would drop it without a word. */
-const NoAutoscaleYetZ = z.null({ message: 'not available yet; set `replicas`' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -689,6 +690,9 @@ const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again',
 
 /** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
 const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+/** The range in which the platform moves that number by itself, to keep the CPU under `cpu` percent (apps/autoscale.ts). Null: it does not. */
+const AutoscaleZ = z.object({ min: z.number().int().min(1).max(MAX_REPLICAS), max: z.number().int().min(1).max(MAX_REPLICAS), cpu: z.number().int().min(10).max(90).default(70) }).strict()
+  .refine((r) => r.min <= r.max, { message: 'min must not be more than max', path: ['min'] }).nullable().optional();
 const AUTOSCALE_ON = { error: 'the platform sets the number of VMs of this app; change the range in `autoscale`, or send `autoscale: null` with `replicas` to set it yourself', code: 'autoscale_on' } as const;
 type Several = Pick<AppRow, 'replicas' | 'autoscale'>;
 /** What an edit makes of the number of VMs and its range, or null: the number was sent, and the range decides. The same number again is no edit. */
@@ -713,7 +717,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  autoscale: NoAutoscaleYetZ,
+  autoscale: AutoscaleZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -746,7 +750,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  autoscale: NoAutoscaleYetZ,
+  autoscale: AutoscaleZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -868,7 +872,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
     }
     const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
-    const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
+    const several = severalEdit({ replicas: 1, autoscale: null }, body);
+    if (!several) return c.json(AUTOSCALE_ON, 409);
+    const no = await moreVmsRefusal(several.replicas - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
     if (no) return c.json(no.body, no.status);
 
     // Per-org live-app quota. A preview is not counted: previews have limits of their own.
@@ -922,7 +928,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), ...several,
         ...access,
         state: 'created', createdBy: auth.userId ?? null,
       }, source ? { by: auth, createdBy: auth.userId ?? null } : null);

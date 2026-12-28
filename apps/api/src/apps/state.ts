@@ -20,7 +20,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms } from './schema';
-import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
+import type { AppAutoscaleNote, AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
@@ -154,8 +154,8 @@ export async function liveVmState(sandboxId: string | null): Promise<string | nu
   return !s || s.deletedAt ? 'gone' : s.state;
 }
 
-/** `several`: its VMs each have their own (apps/vms.ts). */
-export type Health = { health: AppHealth; restarting: boolean; several?: boolean };
+/** `several`: its VMs each have their own (apps/vms.ts). `autoscale`: what became of the app's range (apps/autoscale.ts). */
+export type Health = { health: AppHealth; restarting: boolean; several?: boolean; autoscale?: AppAutoscaleNote | null };
 const WORST: readonly AppHealth[] = ['unhealthy', 'unknown', 'healthy', 'sleeping'];
 /** What an app's health is, from its VMs' that serve: what its owner asked of one is not carried out yet, else the worst; it sleeps when all of them do. */
 export function healthOfVms(vms: { health: AppHealth; restart: VmRestart | null }[]): Health {
@@ -175,13 +175,13 @@ export const byRows = (live: SQL | typeof apps.currentDeploymentId = apps.curren
  */
 export async function healthOf(appIds: string[]): Promise<Map<string, Health>> {
   if (!appIds.length) return new Map();
-  const known = await db.select({ appId: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail, perVm: byRows() }).from(appRuntime)
+  const known = await db.select({ appId: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail, autoscale: appRuntime.autoscale, perVm: byRows() }).from(appRuntime)
     .innerJoin(apps, eq(apps.id, appRuntime.appId)).where(inArray(appRuntime.appId, appIds)).limit(appIds.length);
   const several = known.filter((k) => k.perVm).map((k) => k.appId);
   const rows = several.length ? await db.select({ appId: appVms.appId, health: appVms.health, restart: appVms.restart }).from(appVms)
     .where(and(inArray(appVms.appId, several), eq(appVms.state, 'serving'))).orderBy(asc(appVms.createdAt), asc(appVms.id)).limit(several.length * MAX_REPLICAS * 2) : [];
-  return new Map(known.map((k) => [k.appId, k.perVm ? { ...healthOfVms(rows.filter((r) => r.appId === k.appId)), several: true }
-    : { health: k.health, restarting: k.detail === RESTARTING || k.detail === COLD_RESTART }]));
+  return new Map(known.map((k) => [k.appId, { autoscale: k.autoscale, ...(k.perVm ? { ...healthOfVms(rows.filter((r) => r.appId === k.appId)), several: true }
+    : { health: k.health, restarting: k.detail === RESTARTING || k.detail === COLD_RESTART }) }]));
 }
 
 /** The VMs that serve each of these apps, as appStateOf reads them: the state of the one worst off, asleep only when all are. */
