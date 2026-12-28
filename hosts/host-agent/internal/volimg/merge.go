@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Merge reasons (contract 4.1 CommitResult).
@@ -917,9 +918,13 @@ func ConflictCopyName(p, label string, room int) string {
 	stem, ext := conflictBase(BaseOf(p))
 	suffix := " (" + label + ")" + ext
 	// Shorten the stem, never the suffix: the suffix is what makes the name
-	// unique.
+	// unique. Between characters: half of one does not come through JSON.
 	if over := len(stem) + len(suffix) + room - 255; over > 0 {
-		stem = stem[:max(len(stem)-over, 0)]
+		n := max(len(stem)-over, 0)
+		for k := 0; k < utf8.UTFMax-1 && n > 0 && !utf8.RuneStart(stem[n]); k++ {
+			n--
+		}
+		stem = stem[:n]
 	}
 	return Join(ParentOf(p), stem+suffix)
 }

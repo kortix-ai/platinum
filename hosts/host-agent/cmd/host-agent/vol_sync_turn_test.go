@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -38,6 +42,14 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 	}
 	never := func(string) error { return errors.New("asked to make it all the same") }
 	copied := func(x string) error { return os.WriteFile(x+" ("+volSwapLabel()+")", []byte("mine"), 0o644) }
+	allCopied := func(x string) error {
+		for n := 2; n <= volAsideNames; n++ {
+			if err := os.WriteFile(fmt.Sprintf("%s (%s %d)", x, volSwapLabel(), n), []byte("mine"), 0o644); err != nil {
+				return err
+			}
+		}
+		return copied(x)
+	}
 	for _, tc := range []struct {
 		name     string
 		was, now string // what x is in this mount's commit, and at head: a folder, a link, a file
@@ -62,7 +74,9 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 		{"open for long, to folder", "old", "/", "BUSY, KEPT", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
 		{"open for long, to link", "old", "->to", "BUSY, KEPT", "", nil, "x->to x (conflict)=old", [2]int{1, 0}},
 		{"open for long, and there is a copy", "old", "->to", "BUSY, KEPT", "aside", copied, "x->to x (conflict)=old x (conflict)=mine", [2]int{1, 0}},
-		{"open for long, and saved just then", "old", "/", "BUSY, KEPT", "aside", saved, "x=mine", [2]int{0, 0}},
+		{"open for long, and no name is free", "old", "/", "BUSY, KEPT", "aside", allCopied, "x=old" + strings.Repeat(" x (conflict)=mine", volAsideNames), [2]int{0, 1}},
+		{"open for long, and saved just then", "old", "/", "BUSY, KEPT", "aside", saved, "x=mine", [2]int{0, 1}},
+		{"the same, and the sync after it", "old", "/", "BUSY, KEPT, ", "aside", saved, "x=mine", [2]int{0, 0}},
 		{"open, and changed before the 5 s", "old", "/", "KEPT", "aside", never, "x=old", [2]int{0, 0}},
 		{"a database open for long", "old", "/", "BUSY, BUSY BUSY", "", nil, "x=old", [2]int{0, 1}},
 		{"changed before it is removed", "old", "/", "KEPT", "", nil, "x=old", [2]int{0, 0}},
@@ -162,6 +176,10 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 			if got := [2]int{r["applied"].(int), behind}; got != tc.result || (r["mountedCommitId"] == nil) != (behind > 0) {
 				t.Errorf("result %v, want %v applied and behind", r, tc.result)
 			}
+			if waits := !volSwapStateOf(mount, x).busySince.IsZero(); waits != (behind > 0) && rounds[len(rounds)-1] != "" {
+				t.Errorf("it is known since when the file is open: %v", waits)
+			}
+			volSwapNote(mount, x, volSwapState{})
 			if got := turnTree(d.root); got != tc.want {
 				t.Errorf("there is %q, want %q", got, tc.want)
 			}
@@ -193,7 +211,7 @@ func turnNothingAhead(t *testing.T, root string, records map[string]vold.AdoptEn
 		if _, err := os.Lstat(filepath.Join(root, p)); err == nil {
 			continue
 		}
-		for _, e := range []*volimg.Entry{{Type: volimg.TypeDir, Ino: 1}, {Type: volimg.TypeSymlink, Size: 2, Ino: 1}} {
+		for _, e := range []*volimg.Entry{{Type: volimg.TypeDir, Ino: 1}, {Type: volimg.TypeSymlink, Target: "to", Size: 2, Ino: 1}} {
 			if volAdoptMatches(e, a) {
 				t.Errorf("%s was not made, and a program's own would pass as head's: %+v", p, a)
 			}
@@ -277,6 +295,131 @@ func TestVolSyncEndsWhileItSetsAFileAside(t *testing.T) {
 	}
 	if len(seen) != len(want) {
 		t.Errorf("not all of it was seen: %v", seen)
+	}
+}
+
+// The agent may say of a database that a program has open that it has changed,
+// before it looks what it is. It stays with that program all the same, which
+// goes on with it: SQLite refuses to write to a database that was moved, and
+// without its -wal the last commits are gone.
+func TestVolSyncLeavesADatabaseToItsProgram(t *testing.T) {
+	needPython3SQLite(t)
+	const sbx, mount = "sbx_db", "vm_db"
+	defer func(d time.Duration) { volSwapBusyFor = d }(volSwapBusyFor)
+	volSwapBusyFor = 0
+	const program = `import sqlite3,sys
+c=sqlite3.connect(sys.argv[1],isolation_level=None); mode=sys.argv[2]; c.execute('pragma synchronous=off')
+if mode!='new':
+    c.execute('pragma journal_mode='+mode); c.execute('create table t(a)'); c.execute('pragma wal_checkpoint(truncate)')
+else:
+    c.execute('begin'); c.execute('create table t(a)')
+for l in sys.stdin:
+    try: c.execute('insert into t values(1)'); mode!='new' or c.in_transaction and l=='end\n' and c.execute('commit'); print('ok',flush=True)
+    except Exception as e: print(e,flush=True)
+c.close(); c=sqlite3.connect(sys.argv[1]); print(c.execute('select count(*) from t').fetchone()[0],c.execute('pragma integrity_check').fetchone()[0])
+`
+	for _, mode := range []string{"wal", "delete", "new"} { // new: its first transaction, so it is empty yet
+		t.Run(mode, func(t *testing.T) {
+			d := newSwapDrive(t, sbx, mount)
+			x := filepath.Join(d.root, "x")
+			py := exec.Command("python3", "-c", program, x, mode)
+			in, _ := py.StdinPipe()
+			out, _ := py.StdoutPipe()
+			if err := py.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer py.Wait()
+			defer in.Close()
+			said := bufio.NewScanner(out)
+			insert := func(l string) {
+				t.Helper()
+				if _, err := io.WriteString(in, l+"\n"); err != nil || !said.Scan() || said.Text() != "ok" {
+					t.Errorf("the program cannot write: %v %q", err, said.Text())
+				}
+			}
+			insert("")
+			var e *volimg.Entry
+			if b, err := os.ReadFile(x); err != nil {
+				t.Fatal(err)
+			} else {
+				st := swapStamp(t, x)
+				e = d.file("x", 1, uint64(len(b)))
+				e.Ino, e.MtimeNs, e.CtimeNs = st.Ino, st.MtimeNs, st.CtimeNs
+			}
+			d.base = d.commit("vc_base", e)
+			d.head = d.commit("vc_head", &volimg.Entry{Path: "x", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{2}})
+			volSwapNote(mount, x, volSwapState{busySince: time.Now()})
+			defer volSwapNote(mount, x, volSwapState{})
+			turnGuest(t, sbx, true, nil, func(string) string { return "" }, func(f volSwapReq) string {
+				insert("")
+				return "KEPT"
+			})
+			if r := d.rig.sync(t); r["behind"] != 1 || r["mountedCommitId"] != nil {
+				t.Errorf("result %v, want it synced again", r)
+			}
+			if got := swapStamp(t, x).Ino; got != e.Ino {
+				t.Errorf("another file is there: %d, was %d", got, e.Ino)
+			}
+			insert("end")
+			in.Close()
+			if said.Scan(); said.Text() != "3 ok" {
+				t.Errorf("the database has %q", said.Text())
+			}
+			if m, _ := filepath.Glob(d.root + "/*conflict*"); len(m) > 0 {
+				t.Errorf("there is %q", m)
+			}
+		})
+	}
+}
+
+// Setting a file aside is one mv, and a program may come right before it. mv is
+// what the guest has as one: at runs first, unless it is only asked for help.
+func TestVolSetAside(t *testing.T) {
+	const sbx = "sbx_mv"
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("\u00e9", 125) + ".md" // 253 bytes
+	for _, tc := range []struct {
+		name, file, help, at string
+		aside, logged        bool
+		want                 string
+	}{
+		{"nobody comes", "x", "-T", "", true, false, "x (conflict)=old"},
+		{"mv fails", "x", "-T", "exit 1", false, true, "x=old"},
+		{"another file is there by then", "x", "-T", `printf mine > new; "$MV" new x`, true, true, "x (conflict)=mine"},
+		{"it is gone by then", "x", "-T", "rm x", false, true, ""},
+		{"a folder has the name by then", "x", "-T", `mkdir "$to"`, false, true, "x=old x (conflict)/"},
+		{"the same, and the guest ends there", "x", "-T", `mkdir "$to"; "$MV" "$@"; kill -9 $PPID; exit`, false, true, "x=old x (conflict)/"},
+		{"a folder has the name by then, and mv has no -T", "x", "", `mkdir "$to"`, false, true, "x=old x (conflict)/"},
+		{"a file has the name by then", "x", "-T", `printf mine > "$to"`, false, true, "x=old x (conflict)=mine"},
+		{"the -wal of a database", "x-wal", "-T", "", false, false, "x=db x-wal=old"},
+		{"a long name", long, "-T", "", true, false, strings.Repeat("\u00e9", 112) + " (conflict).md=old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin := t.TempDir(), t.TempDir()
+			script := "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'mv " + tc.help + "'; exit 0; fi\nfor to; do :; done\nif [ ! -e " + bin + "/came ]; then touch " + bin + "/came; cd " + root + " || exit 1\n" + tc.at + "\nfi\nexec \"$MV\" \"$@\"\n"
+			if err := errors.Join(os.WriteFile(filepath.Join(bin, "mv"), []byte(script), 0o755), os.WriteFile(filepath.Join(root, tc.file), []byte("old"), 0o644)); err != nil {
+				t.Fatal(err)
+			}
+			if db, ok := strings.CutSuffix(tc.file, "-wal"); ok {
+				_ = os.WriteFile(filepath.Join(root, db), []byte("db"), 0o644)
+			}
+			t.Setenv("MV", mv)
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			fakeGuest(t, sbx, volGuestExec)
+			var logged strings.Builder
+			log.SetOutput(&logged)
+			defer log.SetOutput(os.Stderr)
+			aside, err := volGuestFS{sandboxID: sbx, root: root}.setAside(t.Context(), tc.file, swapStamp(t, filepath.Join(root, tc.file)).Ino)
+			if err != nil || aside != tc.aside || (logged.Len() > 0) != tc.logged {
+				t.Errorf("aside: %v, %v; logged %q", aside, err, logged.String())
+			}
+			if got := turnTree(root); got != tc.want {
+				t.Errorf("there is %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
