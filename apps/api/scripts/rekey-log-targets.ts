@@ -3,8 +3,8 @@
 //   cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; set +a; bun scripts/rekey-log-targets.ts
 //
 // A row that only the previous key opens is sealed under PT_SECRETS_KEY. Any other is left as it is, so a second run
-// changes nothing, and one that was stopped halfway goes on. `rev` stays, as the lines go where they went. The telemetry
-// processes ask for the address once more, and a target that fails has its three days again.
+// changes nothing, and one that was stopped halfway goes on. `rev` and `updated_at` stay, as the lines go where they went:
+// the telemetry processes ask for the address once more, and a target that fails or is off does so as before.
 //
 // What is written was opened and compared first, and only if the row still holds what was read. It prints ids and counts,
 // never an address or a header. The last line says whether log targets still need another key than PT_SECRETS_KEY. The exit
