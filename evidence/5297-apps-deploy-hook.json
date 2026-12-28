@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-hook",
+  "pr": 5297,
+  "commit": "fcb74f4a6d580a5c44eda7c8092e538911f99b4f",
+  "claim": "An app can have a deploy hook: a secret address, and one POST to it deploys the app. It is shown once, can be replaced and removed, and grants nothing but that deploy.",
+  "metrics": [
+    {
+      "name": "deploys started by one POST without an API key",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "the live check apps.deploy_hook. Before: a control plane of main 9b7b341c0, which has no such route"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_deploy_hook.py::apps.deploy_hook",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.deploy_hook",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: POST /v1/apps/:id/deploy-hook answers 404, no such route"
+    },
+    {
+      "id": "apps/api/src/api/appDeployHook.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/appDeployHook.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new; main has no such route"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fcb74f4a6d580a5c44eda7c8092e538911f99b4f",
+      "result": "pass",
+      "detail": "apps.deploy_hook passed, in 53.3 s: made, called without a key, replaced (the old address is refused) and removed.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.deploy_hook, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a deploy by the hook up to a running VM",
+      "why": "the machine has no VM host. The hook queues a release with the same call as a push and a deploy by hand"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The addresses stop working. The column of migration 0303 can stay."
+}
