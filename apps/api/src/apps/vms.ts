@@ -335,11 +335,11 @@ export async function repoint(tx: Tx, app: AppRow): Promise<void> {
   await onApps(tx).update(apps).set({ currentSandboxId: to.sandboxId }).where(and(eq(apps.id, app.id), isNull(apps.deletedAt)));
 }
 
-/** Write to a row that is still in the state it was read in. Null = it is not. Health goes with it only where the rows hold it. */
-export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db): Promise<VmRow | null> {
+/** Write to a row that is still in the state it was read in, and only `when`. Null = it is not. Health goes with it only where the rows hold it. */
+export async function setVm(v: VmRow, patch: VmPatch, ex: Tx | typeof db = db, when?: SQL): Promise<VmRow | null> {
   const moved = patch.state !== undefined && patch.state !== v.state ? { stateAt: sql`now()` } : {};
-  if (patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   const [row] = await ex.update(appVms).set({ ...patch, ...moved })
-    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state))).returning();
+    .where(and(eq(appVms.id, v.id), eq(appVms.state, v.state), when)).returning();
+  if (row && patch.state === 'serving' && ex !== db) regrouped.add(ex as Tx);
   return row ? { ...row, perVm: v.perVm } : null;
 }

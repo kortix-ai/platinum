@@ -51,7 +51,7 @@ import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
-import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, restorable, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
@@ -68,6 +68,8 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
+  /** How many more VMs than it wants may run for an app that loses one after the other while no host answers (tend). */
+  maxExtra: 2,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
   buildMaxMs: 100 * 60_000,
   bootMaxMs: 10 * 60_000,
@@ -816,7 +818,8 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
  *
  * One that is given up, or one too many, holds its place from then until it has
  * ended, for as long as that is waited for (platform.ts endOf): no more of them
- * run than the app wants. Only while none serves is one more let on its way.
+ * run than the app wants. Only while none serves is one more let on its way, and
+ * that too waits once there may be TUNING.maxExtra more than it wants.
  */
 async function tend(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
@@ -858,7 +861,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   let came = false;
   const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), none = !own.some((v) => v.state === 'serving' && !v.unhealthySince);
   // How many can be made now: one for each free place. While none serves, one more than that is let on its way.
-  let free = Math.max(0, own.length - held) + (none ? 1 : 0) - own.filter((v) => v.sandboxId).length;
+  let free = Math.min(Math.max(0, own.length - held) + (none ? 1 : 0), own.length + TUNING.maxExtra - held) - own.filter((v) => v.sandboxId).length;
   const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
@@ -886,7 +889,9 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
   const serves = !!await withVms(v.appId, async (tx, a) => {
     await c.hold(tx);
     if (a.currentDeploymentId !== v.deploymentId || a.stoppedAt) return false;
-    if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx)) return false;
+    // Fewer may be wanted than when its check began. Then as many serve without it, and it is one too many for the next look.
+    const wanted = sql`(SELECT count(*) FROM app_vms o WHERE o.deployment_id = ${v.deploymentId} AND o.state = 'serving' AND o.unhealthy_since IS NULL) < ${replicasOf(a, c.d)}`;
+    if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx, wanted)) return false;
     await repoint(tx, a);
     return true;
   });
