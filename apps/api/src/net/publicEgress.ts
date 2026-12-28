@@ -172,7 +172,8 @@ export type PinnedInit = Omit<RequestInit, 'redirect'> & {
   timeoutMs?: number;
   /** The only port that may be dialed. */
   port?: number;
-  /** An address that is public and still not to be dialed: one of our own. Asked about every answer, as isBlockedIp is. */
+  /** An address that is public and still not to be dialed: one of our own. Asked about every answer, as isBlockedIp is, and
+   *  again about each right before it is dialed: what the caller goes by may have changed while the one before was tried. */
   refuse?: (address: string) => boolean;
 };
 
@@ -201,7 +202,8 @@ export async function pinnedFetch(url: string, init: PinnedInit = {}, lookup: Lo
   const signals = [init.signal, timeoutMs ? AbortSignal.timeout(timeoutMs) : null].filter((s) => !!s);
   const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
   const addrs = await unless(signal, resolvePublic(u.hostname, lookup));
-  if (refuse && addrs.some(refuse)) throw new EgressRefused('blocked_address', `${u.hostname} resolves to an address that is not called`);
+  const refused = () => new EgressRefused('blocked_address', `${u.hostname} resolves to an address that is not called`);
+  if (refuse && addrs.some(refuse)) throw refused();
   const host = u.host;
   const serverName = u.hostname.replace(/^\[|\]$/g, '');
   const headers = new Headers(init.headers);
@@ -211,6 +213,7 @@ export async function pinnedFetch(url: string, init: PinnedInit = {}, lookup: Lo
   for (const addr of addrs.slice(0, 4)) {
     const dial = new URL(u.toString());
     dial.hostname = addr.includes(':') ? `[${addr}]` : addr;
+    if (refuse?.(addr)) throw refused();
     try {
       return await fetch(dial.toString(), {
         ...rest, headers, redirect: 'manual',

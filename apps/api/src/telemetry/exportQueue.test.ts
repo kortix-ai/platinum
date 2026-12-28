@@ -121,7 +121,7 @@ test('memory is bounded, and is free again once lines are written or their targe
   expect(gone).toEqual([['alt_2', 1, 'memory']]);
   await q.flush();
   q.push('alt_2', [chunk('b'.repeat(60))]);
-  await q.keep(new Set(['alt_1']));
+  await q.end(['alt_2']);
   q.push('alt_1', [chunk('c'.repeat(60))]); await q.flush();
   expect([gone.length, (await takeAll(q, 'alt_1')).flat().map((l) => l[0])]).toEqual([1, ['a', 'c']]);
 });
@@ -133,7 +133,7 @@ test('a target that is no more has nothing left, whether it waited, was being wr
   const sent = q.next('alt_2')!;
   q.push('alt_1', [chunk('more')]);
   const writing = q.flush();
-  await q.keep(new Set(['alt_3'])); await writing;
+  await q.end(['alt_1', 'alt_2', 'alt_never']); await writing;
   expect(readdirSync(dir)).toEqual(['alt_3']);
   expect(await q.read(sent)).toBeNull();
   q.settle(sent, [[7, 1]]);
@@ -196,7 +196,6 @@ test('a file that was sent in part has the rest, which is added to, is told as l
   q.push('alt_1', [chunk('e')]); await q.flush();
   expect(q.used('alt_1')).toMatchObject({ lines: 3, files: 1 });
   const again = new ExportQueue({ dir, dropped: () => {} });
-  again.resume('alt_1', q.begun('alt_1')!);
   expect([(await words(again)).lines, again.used('alt_1').lines]).toEqual([['c', 'd', 'e'], 3]);
   const two = await words(q, 0);
   q.settle(two.w, two.part.sizes, 'refused');
@@ -207,6 +206,31 @@ test('a file that was sent in part has the rest, which is added to, is told as l
   q.settle(three.w, three.part.sizes);
   q.push('alt_1', [chunk('f')]); q.empty('alt_1', 'off');
   expect([gone, q.used('alt_1').lines, readdirSync(join(dir, 'alt_1'))]).toEqual([[['alt_1', 1, 'refused'], ['alt_1', 1, 'off'], ['alt_1', 1, 'off']], 0, []]);
+});
+
+test('how far a file was sent is on the disk before the next part goes; while the disk does not take it, unsaved() says how many lines go twice', async () => {
+  const { q, dir } = rig(), own = join(dir, 'alt_1'), part = async (from: ExportQueue, n: number) => { const w = from.next('alt_1')!, p = (await from.read(w, 2 * n))!; from.settle(w, p.sizes); return p.sizes.length; };
+  const next = () => { const x = new ExportQueue({ dir, dropped: () => {} }); return x.used('alt_1').lines; };
+  q.push('alt_1', Array.from({ length: 20 }, () => chunk('a'))); await q.flush();
+  expect([await part(q, 5), q.unsaved(), next()]).toEqual([5, 0, 15]);
+  // Something is in its way.
+  const [file] = readdirSync(own).filter((f) => f.endsWith('.seg')), way = join(own, file!.replace('.seg', '.done.tmp'));
+  mkdirSync(way);
+  expect([await part(q, 5), q.unsaved()]).toEqual([5, 10]);
+  await q.flush();
+  expect(q.unsaved()).toBe(10);
+  // Out of the way: the next flush writes it.
+  rmSync(way, { recursive: true });
+  await q.flush();
+  expect([q.unsaved(), next()]).toEqual([0, 10]);
+  // What it says is of no use without the lines, and goes with them.
+  while (q.used('alt_1').lines) await part(q, 5);
+  expect([readdirSync(own), next(), readdirSync(dir)]).toEqual([[], 0, []]);
+  // Not a number: from the beginning.
+  const b = rig(); b.q.push('alt_1', [chunk('a'), chunk('b')]); await b.q.flush();
+  const seg = join(b.dir, 'alt_1', readdirSync(join(b.dir, 'alt_1'))[0]!);
+  writeFileSync(seg.replace('.seg', '.done'), '');
+  expect(new ExportQueue({ dir: b.dir, dropped: () => {} }).used('alt_1').lines).toBe(2);
 });
 
 test('the head of a file has room for a body of the shortest chunks there can be', async () => {
@@ -238,6 +262,6 @@ test('whatever happens in whatever order, each line is taken once, or counted as
   const waits = ids.map((t) => q.used(t));
   expect(taken + lost + waits.reduce((n, u) => n + u.lines, 0)).toBe(pushed);
   expect([taken > 50, lost > 50]).toEqual([true, true]);
-  ids.forEach((t, i) => { const d = join(dir, t); expect(existsSync(d) ? readdirSync(d).reduce((n, f) => n + statSync(join(d, f)).size, 0) : 0).toBe(waits[i]!.size); });
+  ids.forEach((t, i) => { const d = join(dir, t); expect(existsSync(d) ? readdirSync(d).filter((f) => f.endsWith('.seg')).reduce((n, f) => n + statSync(join(d, f)).size, 0) : 0).toBe(waits[i]!.size); });
   expect(waits.every((u) => u.size <= 300 * KiB && u.files <= 6)).toBe(true);
 }, 30_000);
