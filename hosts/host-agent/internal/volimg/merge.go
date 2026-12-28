@@ -446,7 +446,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return writes[i].Path < writes[j].Path
 	})
 
-	copies := &conflictCopies{h: h, plan: plan, b: b, m: m, sub: subPath, o: &o, used: map[string]bool{}}
+	copies := &conflictCopies{h: h, plan: plan, b: b, m: m, sub: subPath, o: &o, fams: fams, used: map[string]bool{}}
 
 	// SQLite databases first: what they remove or move aside goes before the
 	// deletes (an rm -rf of their directory then finds it empty), what they
@@ -900,6 +900,7 @@ type conflictCopies struct {
 	b, m Tree // the job's, and sub its place in the volume
 	sub  string
 	o    *PlanOpts
+	fams map[string]bool // the databases this job decides whole
 	used map[string]bool // the paths this job puts a copy at
 }
 
@@ -1043,10 +1044,22 @@ func (c *conflictCopies) leaves(ctx context.Context, p string, head *Entry) (boo
 // whole is head's version cur of p, with the -wal and -journal when it is a
 // database that has one.
 func (c *conflictCopies) whole(ctx context.Context, p string, cur *Entry) ([]*Entry, error) {
-	if hs, err := lookupSide(ctx, c.h, SQLiteMembers(p)); err != nil || cur.Type == TypeFile && (hs[1] != nil || hs[2] != nil) {
-		return hs[:3], err
+	version := []*Entry{cur, nil, nil}
+	for i, suffix := range sqliteSidecars[:2] {
+		name := p + suffix
+		if cur.Type != TypeFile || c.fams[strings.TrimPrefix(strings.TrimPrefix(name, c.sub), "/")] {
+			continue // the job wrote to a database of that name
+		}
+		part, err := sqlitePart(ctx, c.h, name)
+		if err != nil {
+			return nil, err
+		}
+		version[i+1] = part
 	}
-	return []*Entry{cur}, nil
+	if version[1] == nil && version[2] == nil {
+		version = version[:1]
+	}
+	return version, nil
 }
 
 // aside moves head's version of p to its conflict copy, or only removes it
@@ -1130,6 +1143,22 @@ func lookupSide(ctx context.Context, t Tree, paths [4]string) (s sqliteSide, err
 	return s, nil
 }
 
+// sqlitePart is what t has at p, the name of a database's -wal or -journal, if
+// that is part of the database: no folder or link, and no file with a -wal or
+// -journal of its own, which is a database itself.
+func sqlitePart(ctx context.Context, t Tree, p string) (*Entry, error) {
+	s, err := lookupSide(ctx, t, SQLiteMembers(p))
+	if err != nil || s[0] == nil || s[0].Type != TypeFile {
+		return nil, err
+	}
+	for _, own := range s[1:3] {
+		if own != nil && own.Type == TypeFile {
+			return nil, nil
+		}
+	}
+	return s[0], nil
+}
+
 func sameVersion(a, b *Entry) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -1169,20 +1198,24 @@ func (s sqliteSide) writeTime(o *PlanOpts, bounded bool) (t int64) {
 // -journal beside it in M or in head. A family needs the database file on
 // some side, and every member present on any side a regular file; anything
 // else stays per file (a lone "notes-journal" is just a file). In drive mode
-// head may have a folder or a link at the database's name: the job's database
-// is then kept beside it, and whole.
+// head or the base may have a folder or a link at the database's name: a
+// database that the job wrote to is then kept beside head's, and whole.
 func sqliteFamilies(ctx context.Context, h *HeadView, b, m Tree, cs []Change, pre func(string) string, keepBoth bool) (map[string]bool, error) {
-	cand := map[string]bool{}
+	cand := map[string]bool{} // whether the job wrote to it
 	for _, c := range cs {
 		if db, ok := SQLiteSidecar(c.Path); ok {
-			cand[db] = true
+			cand[db] = cand[db] || c.M != nil && !IsSQLiteShm(c.Path)
 			continue
 		}
 		e := c.M
 		if e == nil {
 			e = c.B
 		}
-		if e == nil || e.Type != TypeFile || cand[c.Path] {
+		if e == nil || e.Type != TypeFile {
+			continue
+		}
+		if _, ok := cand[c.Path]; ok {
+			cand[c.Path] = cand[c.Path] || c.M != nil
 			continue
 		}
 		for _, s := range sqliteSidecars[:2] {
@@ -1195,14 +1228,14 @@ func sqliteFamilies(ctx context.Context, h *HeadView, b, m Tree, cs []Change, pr
 				return nil, err
 			}
 			if inM || inH {
-				cand[c.Path] = true
+				cand[c.Path] = c.M != nil
 				break
 			}
 		}
 	}
 	out := map[string]bool{}
 next:
-	for k := range cand {
+	for k, wrote := range cand {
 		if k == "" || !ValidIndexPath(k) {
 			continue
 		}
@@ -1211,7 +1244,7 @@ next:
 		for i := range abs {
 			abs[i] = pre(abs[i])
 		}
-		hasDB := false
+		hasDB, replaced := false, false
 		for n, side := range []struct {
 			t     Tree
 			paths [4]string
@@ -1221,11 +1254,29 @@ next:
 				return nil, err
 			}
 			for i, e := range s {
-				if e != nil && e.Type != TypeFile && !(keepBoth && n == 2 && i == 0) {
+				if e == nil || e.Type == TypeFile {
+					continue
+				}
+				if replaced = i == 0 && n != 1 && keepBoth && wrote; !replaced {
 					continue next
 				}
 			}
-			hasDB = hasDB || s[0] != nil
+			hasDB = hasDB || s[0] != nil && s[0].Type == TypeFile
+		}
+		for i := 1; replaced && i < 3; i++ {
+			// One of the names can be a database itself, and is that then.
+			for _, side := range []struct {
+				t Tree
+				p string
+			}{{m, rel[i]}, {h, abs[i]}} {
+				if _, ok, err := side.t.Lookup(ctx, side.p); err != nil {
+					return nil, err
+				} else if part, err := sqlitePart(ctx, side.t, side.p); err != nil {
+					return nil, err
+				} else if ok && part == nil {
+					continue next
+				}
+			}
 		}
 		if hasDB {
 			out[k] = true
@@ -1320,7 +1371,16 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		}
 		return nil, nil
 	}
-	if remote && !hs.empty() && o.KeepBoth && (hs[0] != nil && hs[0].Type == TypeDir || ms.writeTime(&o, true) < hs.writeTime(&o, false)) {
+	for i := 1; i < 3 && hs[0] != nil && hs[0].Type != TypeFile; i++ {
+		// No part of head's folder or link. What the job wrote over or removed goes.
+		if e := hs[i]; e != nil && sameVersion(e, bs[i]) && !sameVersion(e, ms[i]) {
+			h.remove(abs[i])
+			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: abs[i]})
+			hs[i] = nil
+		}
+	}
+	folder := hs[0] != nil && hs[0].Type == TypeDir
+	if o.KeepBoth && (folder || remote && !hs.empty() && ms.writeTime(&o, true) < hs.writeTime(&o, false)) {
 		// Head's is the newer write, or a folder: the job's version is the
 		// conflict copy.
 		cp, kept, err := copies.place(ctx, abs[0], true, ms[:3]...)

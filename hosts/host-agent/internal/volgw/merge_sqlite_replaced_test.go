@@ -85,3 +85,46 @@ func TestDriveDatabaseAndAFolderOfItsNameAreBothKept(t *testing.T) {
 		})
 	}
 }
+
+// One mount makes a file and, beside it, a folder that is named like the -wal
+// or the -journal of a database. Another makes a folder of the file's name. The
+// file has a conflict copy, and the first folder stays where it is, with what is
+// in it, also when the second mount is merged once more.
+func TestDriveFolderNamedLikeAPartOfADatabaseStaysInPlace(t *testing.T) {
+	for _, suffix := range []string{"-wal", "-journal"} {
+		t.Run(suffix, func(t *testing.T) {
+			r := newMergeRig(t, 0)
+			r.tick = time.Second
+			mkdir := func(fs *volimg.Volfs, p string) {
+				_, err := fs.Mkdir(p, volimg.Attrs{Mode: 0o755})
+				r.must(err)
+			}
+			head := r.genesis(64<<20, func(fs *volimg.Volfs, _ *volimg.Layered) { mkdir(fs, "a") })
+			base := head
+			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
+			r.must(err)
+			var out *MergeComplete
+			merge := func(mount string, build func(*volimg.Volfs, *volimg.Layered)) {
+				job := driveJob(r.commitID(), mount, r.side(base, build), base, false)
+				out, err = g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: []MergeJob{job}})
+				r.must(err)
+				head = volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}
+			}
+			merge("m1", func(fs *volimg.Volfs, img *volimg.Layered) {
+				writeBench(r, fs, img, "a/x", benchBytes(1, 100))
+				mkdir(fs, "a/x"+suffix)
+				writeBench(r, fs, img, "a/x"+suffix+"/precious", benchBytes(2, 200))
+			})
+			for range 2 {
+				merge("m2", func(fs *volimg.Volfs, img *volimg.Layered) {
+					mkdir(fs, "a/x")
+					writeBench(r, fs, img, "a/x/k", benchBytes(3, 300))
+				})
+				tree := headTree(r, out)
+				if lineOf(tree, "a/x"+suffix+"/precious") == "" || lineOf(tree, "a/x/k") == "" || strings.Count(tree, "a/x (conflict ") != 1 {
+					t.Errorf("want a/x%s/precious, a/x/k and one conflict copy of a/x, have:\n%s", suffix, tree)
+				}
+			}
+		})
+	}
+}
