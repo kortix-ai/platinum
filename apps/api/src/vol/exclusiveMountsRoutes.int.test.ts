@@ -54,6 +54,7 @@ mock.module('./rootVolume', () => ({
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
 const { retryHeldMounts } = await import('./optionalMounts');
+const { __resetBucketsForTest } = await import('../rateLimit');
 const { K, setConfig, resetConfig } = await import('../config');
 
 let auth: any = null;
@@ -402,6 +403,93 @@ dbTest('a sandbox that boots from its template mounts a volume exclusively; the 
   expect((await liveMounts(b.body.id)).map((m: any) => [m.mount_path, m.exclusive, m.mounted_commit_id])).toEqual([['/workspace', true, work.head]]);
 });
 
+dbTest('a mount that only waits for a volume keeps no one-writer mount out, and is tried again once that one has been gone for a minute', async () => {
+  auth = keyAuth(null);
+  const ended = async (id: string, ago = '0 seconds', q: any = pg) => {
+    await q`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${id}`;
+    await q`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() - ${ago}::interval WHERE sandbox_id = ${id}`;
+  };
+  for (const [inUse, mountOf] of [
+    ['volume_in_use', (volume: string) => ({ volumes: { '/data': { volume, exclusive: true } } })],
+    ['root_volume_in_use', (volume: string) => ({ root_volume: { volume } })],
+  ] as const) {
+    __resetBucketsForTest(); // more creates than the route takes from one address at once
+    const work = await volume(false);
+    const oneWriter = { template: TPL, ...mountOf(work.name) };
+    const a = await post('/v1/sandboxes', oneWriter);
+    expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
+    // B can do without the volume (required: false): it is made, and its mount waits.
+    const b = await post('/v1/sandboxes', { template: TPL, volumes: { '/data': { volume: work.name, required: false } } });
+    expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+    await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE id = ${b.body.id}`;
+    const waiting = async () => (await pg`SELECT state, error_code, retry_at IS NOT NULL AS waits FROM volume_mounts WHERE sandbox_id = ${b.body.id} AND unmounted_at IS NULL`)[0];
+    const due = async () => { await pg`UPDATE volume_mounts SET retry_at = now() WHERE sandbox_id = ${b.body.id}`; return retryHeldMounts(); };
+    expect(await waiting()).toEqual({ state: 'pending', error_code: inUse, waits: true });
+
+    // A was replaced: its successor gets the volume, and B neither before it nor beside it. Not even
+    // when A closes just after B's turn came: the retry reads its host before it looks at the volume, and waits there.
+    let retry!: Promise<unknown>;
+    await pg.begin(async (t: any) => {
+      await t`LOCK TABLE hosts IN ACCESS EXCLUSIVE MODE`;
+      const [{ pid }] = await t`SELECT pg_backend_pid() AS pid`;
+      retry = due();
+      await blockedBy(Number(pid));
+      await ended(a.body.id, '0 seconds', t);
+    });
+    expect(await retry, inUse).toEqual({ claimed: 1, attached: 0 });
+    expect(await due(), inUse).toEqual({ claimed: 0, attached: 0 });
+    const c = await post('/v1/sandboxes', oneWriter);
+    expect(c.status, JSON.stringify(c.body)).toBeLessThan(300);
+    await ended(a.body.id, '2 minutes');
+    expect(await due(), inUse).toEqual({ claimed: 1, attached: 0 });
+    expect(await waiting()).toEqual({ state: 'pending', error_code: inUse, waits: true });
+
+    // Nobody has replaced C for a minute: B gets the volume, and now keeps a one-writer mount out.
+    await ended(c.body.id, '2 minutes');
+    expect(await due(), inUse).toEqual({ claimed: 1, attached: 1 });
+    expect(await waiting()).toEqual({ state: 'pending', error_code: null, waits: false });
+    const d = await post('/v1/sandboxes', oneWriter);
+    expect([d.status, d.body?.code]).toEqual([409, inUse]);
+    // An exclusive mount is told by whom.
+    if (inUse === 'volume_in_use') {
+      expect([d.body.mounts, d.body.sandbox_id]).toEqual([1, b.body.id]);
+      expect(d.body.error).toContain(b.body.id);
+    }
+  }
+});
+
+dbTest('a sandbox created with the volume as its root disk while a waiting mount is tried again is its one writer: that mount goes on waiting', async () => {
+  auth = keyAuth(null);
+  const { sql } = await import('drizzle-orm');
+  const { db } = await import('../db/client');
+  const { writeCreateMounts } = await import('./createMounts');
+  const { holdAfterHostFailure } = await import('./optionalMounts');
+  const { prepareRootMount } = await import('./rootVolume');
+  const work = await volume(false);
+  // The create looks at the volume while nobody has it. Only then B asks for it, its host fails that, and it waits.
+  const root = await prepareRootMount(ORG, { volume: work.name } as any, {} as any, 1, { kind: 'system', id: null } as any);
+  const b = await post('/v1/sandboxes', { template: TPL, volumes: { '/data': { volume: work.name, required: false } } });
+  expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+  await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE id = ${b.body.id}`;
+  const [m] = await liveMounts(b.body.id);
+  expect(await holdAfterHostFailure(m!.id, { code: 'attach_failed' })).toBe(true);
+  await pg`UPDATE volume_mounts SET retry_at = now() WHERE id = ${m!.id}`;
+
+  // The create's own transaction: its lock, its row and its checks. The retry prepares beside it, sees no root disk yet, and waits for the lock.
+  const boots = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST });
+  let retry!: Promise<unknown>;
+  await db.transaction(async (tx: any) => {
+    const [{ pid }] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+    await writeCreateMounts(tx, boots, ORG, HOST, [root], TPL, [], false);
+    retry = retryHeldMounts();
+    await blockedBy(Number(pid));
+  });
+  await retry;
+  expect((await liveMounts(boots)).map((r: any) => [r.mount_path, r.volume_id])).toEqual([['/', work.id]]);
+  const [w] = await pg`SELECT state, error_code, retry_at IS NOT NULL AS waits, mounted_commit_id, generation FROM volume_mounts WHERE id = ${m!.id}`;
+  expect(w).toEqual({ state: 'pending', error_code: 'root_volume_in_use', waits: true, mounted_commit_id: work.head, generation: m!.generation });
+});
+
 // A has the volume as its one writer, W asks for it with required: false and waits, and A's host is lost.
 // What A had not saved comes when that host is back: it lands only when nobody has had the volume since.
 dbTest('what a lost host still sends lands only when nobody has had the volume since: a mount that waited counts from when it got it', async () => {
@@ -411,7 +499,6 @@ dbTest('what a lost host still sends lands only when nobody has had the volume s
   const { holdAfterHostFailure } = await import('./optionalMounts');
   const { submitCommit } = await import('./commits');
   const { runRetention } = await import('./gc');
-  const { __resetBucketsForTest } = await import('../rateLimit');
   const lost = await makeHost(pg, { state: 'lost', lastHeartbeat: new Date(Date.now() - 11 * 60_000) });
   let images = 0;
   const run = async (steps: string[]) => {
@@ -432,12 +519,21 @@ dbTest('what a lost host still sends lands only when nobody has had the volume s
       const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${work.id}`;
       return v!.head_commit_id === r.commitId ? 'landed' : v!.head_commit_id === work.head ? 'kept' : 'lost';
     };
+    const left = async (sandbox: string) => {
+      await gone(sandbox);
+      await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE sandbox_id = ${sandbox}`;
+    };
     let a = '', w = '';
     for (const step of steps) {
       if (step === 'A') a = await made({ exclusive: true });
       else if (step === 'W waits') {
+        const before = a ? '' : await made({ exclusive: true });
         w = await made({ required: false });
         expect((await row(w)).retry_at, step).not.toBeNull();
+        if (before) { await left(before); await pass('2 minutes'); }
+      } else if (step === 'W has it') {
+        w = await made({ required: false });
+        expect((await row(w)).retry_at, step).toBeNull();
       } else if (step === 'W asked before A') await pg`UPDATE volume_mounts SET created_at = ${(await row(a)).created_at}::timestamptz - interval '1 second' WHERE sandbox_id = ${w}`;
       else if (step === 'and had it then') await pg`UPDATE volume_mounts SET mounted_commit_id = ${work.head} WHERE sandbox_id = ${w}`;
       else if (step === 'A is lost') {
@@ -450,10 +546,8 @@ dbTest('what a lost host still sends lands only when nobody has had the volume s
         expect((await retryHeldMounts()).attached, step).toBe(1);
       } else if (step === 'its host fails W') {
         expect(await holdAfterHostFailure((await row(w)).id, { code: 'attach_failed' }), step).toBe(true);
-      } else if (step === 'W leaves') {
-        await gone(w);
-        await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE sandbox_id = ${w}`;
-      } else if (step === 'A saves') await save(a);
+      } else if (step === 'W leaves') await left(w);
+      else if (step === 'A saves') await save(a);
       else if (step === 'W\'s row goes') {
         await pass('31 days');
         await pg`UPDATE volume_mounts SET last_commit_at = now() - interval '1 day' WHERE sandbox_id = ${a}`;
@@ -482,6 +576,12 @@ dbTest('what a lost host still sends lands only when nobody has had the volume s
       [['A', 'W waits', 'W asked before A', 'A is lost', 'W gets it', 'W leaves'], 'kept'],
       [['A', 'W waits', 'A is lost', 'W gets it', 'W asked before A'], 'kept'],
       [['A', 'A is lost', 'the volume becomes a shared one'], 'kept'],
+      [['W waits', 'A', 'A is lost'], 'landed'],
+      [['W waits', 'A', 'A is lost', 'W gets it'], 'kept'],
+      [['W waits', 'A', 'A is lost', 'W gets it', 'W leaves'], 'kept'],
+      [['W waits', 'A', 'A is lost', 'W gets it', 'its host fails W'], 'kept'],
+      [['W waits', 'A', 'A is lost', 'W gets it', 'W leaves', 'A saves', 'W\'s row goes'], 'kept'],
+      [['W has it', 'its host fails W', 'A', 'A is lost'], 'landed'],
       [['A', 'W waits', 'A is lost', 'the volume becomes a shared one', 'W gets it', 'W leaves'], 'kept'],
       [['A', 'W waits', 'A is lost', 'the volume becomes a shared one', 'W gets it', 'its host fails W'], 'kept'],
     ] as Array<[string[], string]>) {

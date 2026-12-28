@@ -714,13 +714,17 @@ async function assertMountableFromLive(
   if (holder) throw exclusiveHolderRefusal(vol, holder);
   if (!exclusive) return;
   // Only an exclusive request asks whether any mount is live, and how many
-  // for its refusal: a shared mount's check never counts them.
+  // for its refusal: a shared mount's check never counts them. A held one
+  // (retry_at set, optionalMounts.ts) has no device: it only waits for the
+  // volume, and is refused in its turn while this one has it.
   const [live] = await ex.execute(sql`
-    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
-  `) as Array<{ n: number }>;
+    SELECT count(*)::int AS n, min(sandbox_id) AS sandbox FROM volume_mounts
+     WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND retry_at IS NULL
+  `) as Array<{ n: number; sandbox: string | null }>;
   if (Number(live?.n ?? 0) > 0) {
     const n = Number(live!.n);
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${n} other mount(s); an exclusive mount must be its only mount`, { mounts: n });
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${n} other mount(s), one of them in sandbox ${live!.sandbox}; an exclusive mount must be its only mount`,
+      { mounts: n, sandbox_id: live!.sandbox });
   }
   await assertNothingMovesHead(vol, ex);
 }
