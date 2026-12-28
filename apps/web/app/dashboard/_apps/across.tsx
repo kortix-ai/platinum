@@ -9,6 +9,7 @@ import { GithubMark } from '@/components/github-mark';
 import { Button } from '@/components/ui/button';
 import { appsHref, deploymentState, durationOf, errText, fmtDuration, isActive, releaseTitle, type AppDeployment, type AppsRoute } from '@/lib/apps';
 import { Ago, Blank, CommitMeta, go, LoadError, StaleNote, StatusIcon, Trigger, useApps, useAppsRoute, useConnectGithub, useLive, useNow } from './parts';
+import { Crumbs } from './app-page';
 import { RowsSkeleton } from './AppsTab';
 
 const PAGES: Array<[Extract<AppsRoute, { page: 'list' | 'deployments' }>, string]> = [
@@ -86,15 +87,14 @@ export function GithubAccounts() {
   }
   return (
     <>
-      {button && <div className="mb-4 flex justify-end">{button}</div>}
+      <div className="ap-hrow"><Crumbs items={[{ label: 'Apps', href: '#apps' }, { label: 'GitHub accounts' }]} />{button}</div>
       <ul className="ap-rows" aria-label="GitHub accounts">
         {conns.map((c) => {
           const name = c.account_login || c.name || 'GitHub';
           return (
-            <li key={c.id} className="ap-row flex items-center gap-3">
+            <li key={c.id} className="ap-row ap-row-conn">
               <GithubMark size={18} />
-              <span className="ap-row-main flex-1">{name}</span>
-              <span className="ap-meta">{c.kind === 'pat' ? 'Access token' : 'GitHub App'}</span>
+              <span className="ap-row-main"><span className="ap-row-name">{name}</span><span className="ap-meta">{c.kind === 'pat' ? 'Access token' : 'GitHub App'}</span></span>
               <Button size="sm" variant="ghost" disabled={busy === c.id} aria-label={`Remove ${name}`} onClick={() => remove(c.id, name)}>Remove</Button>
             </li>
           );

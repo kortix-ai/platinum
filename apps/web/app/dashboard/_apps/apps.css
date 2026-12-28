@@ -105,8 +105,10 @@
 @media (hover: hover) and (pointer: fine) { li.ap-row:hover { background: var(--dx-tint); } }
 .ap-row-app { grid-template-columns: minmax(0, 1.5fr) 110px minmax(0, 1fr) 72px; }
 .ap-row-dpl { grid-template-columns: 18px minmax(0, 1fr) 76px 108px 64px 64px 32px; }
+.ap-row-conn { grid-template-columns: 18px minmax(0, 1fr) auto; }
 .ap-row-main { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
 .ap-row-link { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; color: var(--dx-text); }
+.ap-row-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; color: var(--dx-text); }
 .ap-row-link::after { content: ''; position: absolute; inset: 0; }
 .ap-row-link:focus-visible { outline: none; }
 .ap-row-link:focus-visible::after { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
