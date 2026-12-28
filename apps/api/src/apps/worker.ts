@@ -75,6 +75,8 @@ export const TUNING = {
   roomMs: 60_000,
   /** The release command's wall time, after its VM is running. */
   releaseCmdMaxMs: 5 * 60_000,
+  /** After that, for a VM that did not say that it stopped the command. */
+  releaseGraceMs: 2 * 60_000,
   /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
   releaseVmEndMaxMs: 5 * 60_000,
   /** A first start can run migrations or unpack itself before it serves. */
@@ -317,7 +319,7 @@ async function step(c: Claim): Promise<Next> {
   // EXPERIMENTAL Apps needs both switches at each step, including work queued
   // before an org lost its grant. Finish claimed operations; never block cleanup.
   if (pending && !appsEnabled(app.orgId)) {
-    if (c.d.releaseSandboxId && await endReleaseVm(c)) await c.write({ releaseSandboxId: null });
+    if (c.d.releaseSandboxId && await endReleaseCmd(c)) await c.write({ releaseSandboxId: null });
     return 5000;
   }
   switch (c.d.status) {
@@ -343,6 +345,15 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
     if (busy) return TUNING.pollMs;
+    // One that has ended, whose command may not have: both would write the same volumes, or the same database.
+    const [left] = site ? [] : await tx.select({ seq: appDeployments.seq, releaseSentAt: appDeployments.releaseSentAt }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), isNotNull(appDeployments.releaseSandboxId), isNotNull(appDeployments.releaseSentAt), ne(appDeployments.id, c.d.id)))
+      .orderBy(desc(appDeployments.releaseSentAt)).limit(1);
+    if (left && Date.now() <= cmdOverAt(left)) {
+      const why = `the release command of release ${left.seq} can still be running. This one starts when its VM has ended, at ${new Date(cmdOverAt(left)).toISOString().slice(11, 16)} UTC at the latest`;
+      if (c.d.errorMessage !== why) await tx.update(appDeployments).set({ errorMessage: why }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued')));
+      return TUNING.pollMs;
+    }
     if (ready && !c.d.templateId) {
       // An earlier release's, found before the lock: giveTemplateUp may have taken it since. Look again.
       const [there] = await tx.select({ id: appDeployments.id }).from(appDeployments)
@@ -354,7 +365,7 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const steps = withSteps(c.d.steps, site ? { build: c.d.siteId ? 'skipped' : 'running', release: 'skipped', boot: 'skipped', health: 'skipped' }
       : warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', ...afterBuild(c.d, app) } : { build: 'running' });
-    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
+    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready, errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
     if (!row) throw new NotOurs();
     c.d = row;
@@ -601,6 +612,19 @@ async function endReleaseVm(c: Claim): Promise<boolean> {
   const id = c.d.releaseSandboxId!;
   if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id);
   return on.vmEnded(id);
+}
+
+/** A sent command can still write until this: past it the VM has stopped it by itself (hosts/invm-agent main.go runExec). */
+const cmdOverAt = (d: Pick<DeploymentRow, 'releaseSentAt'>): number => d.releaseSentAt!.getTime() + TUNING.releaseCmdMaxMs + TUNING.releaseGraceMs;
+/**
+ * Delete the VM of a release that ended with its command under way. False while the command can still write: it was
+ * sent, its time is not over, and the host has not said that the VM is gone. Until then the row keeps the VM's id, which
+ * is what the next release waits for (begin).
+ */
+async function endReleaseCmd(c: Claim): Promise<boolean> {
+  const id = c.d.releaseSandboxId!;
+  if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id);
+  return !c.d.releaseSentAt || Date.now() > cmdOverAt(c.d) || await on.hostEndedVm(id);
 }
 
 /** What to do about a health check that does not pass, from what it last saw. */
@@ -979,7 +1003,10 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: O
 // ── giving back what a finished release holds ─────────────────────────────
 
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
-  if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
+  if (c.d.releaseSandboxId) {
+    if (!await endReleaseCmd(c)) return TUNING.pollMs;
+    await c.write({ releaseSandboxId: null });
+  }
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
   if (d.source.kind === 'static') return giveBackSite(c, app);

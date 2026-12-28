@@ -65,6 +65,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
         )}
         {e && d.status === 'cancelled' && <p className="ap-sub">{sentence(e.message)}.</p>}
         {ahead && <Alert title={`Waiting for #${ahead.seq} to finish`} actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: ahead.id })}>View #{ahead.seq}</LinkButton>}>An app deploys one release at a time. A newer deploy takes this one’s place.</Alert>}
+        {e && d.status === 'queued' && !ahead && <Alert title="Waiting to start">{sentence(e.message)}.</Alert>}
         <ol className="ap-steps" aria-label="Steps">{stepsOf(d, !!app.release_cmd).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
         {ran && shown === 'runtime' ? <ReleaseOutput key={d.id} app={app} d={d} title={which} /> : <section>
           {which && <div className="ap-hrow">{which}</div>}

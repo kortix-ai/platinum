@@ -449,6 +449,15 @@ export const platform = {
     return !s || s.state === 'deleted';
   },
 
+  /** Whether a deleted VM's host said that it deleted it, or it is on none. A delete that failed is no word of its host. */
+  async hostEndedVm(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({
+      host: sandboxes.hostId,
+      last: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !s?.host || s.last === 'done';
+  },
+
   /** The VM a release made, when its id was never written down. */
   async findVm(d: DeploymentRow): Promise<string | null> {
     const [k] = await db.select({ id: sandboxIdempotencyKeys.sandboxId }).from(sandboxIdempotencyKeys)

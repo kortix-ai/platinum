@@ -431,6 +431,70 @@ describe('a cancel or a delete', () => {
     });
   }
 
+  /** A deploy whose command runs and does not end, cancelled, on a host that does not say that the VM is gone. */
+  const cancelledMidway = async (name: string): Promise<{ id: string; d: string; vm: string }> => {
+    rig.releaseCmds.set('*', { until: new Promise(() => {}) });
+    const a = await rig.createWithCmd(`web:${name}`, name, MIGRATE);
+    await rig.until('the command to run', async () => rig.ran.length === 1);
+    rig.holdDeletes = true;
+    await cancel(a);
+    await rig.until('its VM to be deleted', async () => (await releaseVmsGone(a.id))[0]);
+    rig.releaseCmds.clear();
+    return { ...a, vm: rig.ran[0]!.sandboxId };
+  };
+
+  dbTest('the next deploy waits until the command of a cancelled one can write no more, says so, and can be cancelled', async () => {
+    const { reconcileDriftedTombstones } = await import('../reconciler');
+    const a = await cancelledMidway('rc-next');
+    const next = await rig.deploy(a.id, 'web:rc-next-2');
+    const waiting = () => rig.until('it to say why it waits', async () => (await rig.call('GET', `/${a.id}/deployments/${next}`)).body.errorMessage);
+    expect(await waiting()).toContain('the release command of release 1');
+    // The delete fails. The row then says deleted, and the VM can still run.
+    await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${a.vm} AND op = 'sandbox.delete'`;
+    await reconcileDriftedTombstones();
+    expect((await pg`SELECT state FROM sandboxes WHERE id = ${a.vm}`)[0]!.state).toBe('deleted');
+    await Bun.sleep(TUNED.pollMs * 8);
+    expect([(await rig.release(next)).status, rig.ran.length]).toEqual(['queued', 1]);
+    expect((await rig.release(a.d)).release_sandbox_id).toBe(a.vm);
+    // It can be cancelled as any other, and the one after it waits as well.
+    await cancel({ id: a.id, d: next });
+    const third = await rig.deploy(a.id, 'web:rc-next-3');
+    await Bun.sleep(TUNED.pollMs * 8);
+    expect([(await rig.release(next)).status, (await rig.release(third)).status]).toEqual(['cancelled', 'queued']);
+    // The second delete works.
+    rig.holdDeletes = false;
+    expect(await rig.ended(third)).toMatchObject({ status: 'live', error_message: null });
+    expect(rig.ran.length).toBe(2);
+    await rig.settled(a.id);
+    expect((await rig.release(a.d)).release_sandbox_id).toBeNull();
+    await remove(a.id);
+  });
+
+  dbTest('a host that never answers holds the next deploy no longer than the time limit of the command', async () => {
+    const a = await cancelledMidway('rc-silent');
+    const next = await rig.deploy(a.id, 'web:rc-silent-2');
+    await Bun.sleep(TUNED.pollMs * 8);
+    expect((await rig.release(next)).status).toBe('queued');
+    await pg`UPDATE app_deployments SET release_sent_at = now() - ${`${TUNING.releaseCmdMaxMs + TUNING.releaseGraceMs + 1000} milliseconds`}::interval WHERE id = ${a.d}`;
+    await rig.until('it to go on', async () => (await rig.release(next)).status !== 'queued');
+    rig.holdDeletes = false;
+    expect((await rig.ended(next)).status).toBe('live');
+    await remove(a.id);
+  });
+
+  dbTest('a deploy cancelled before its command was sent holds up nobody', async () => {
+    rig.holdBoots = true;
+    const a = await rig.createWithCmd('web:rc-unsent', 'rc-unsent', MIGRATE);
+    await rig.until('its VM', async () => (await rig.release(a.d)).release_sandbox_id);
+    rig.holdDeletes = true;
+    await cancel(a);
+    const next = await rig.deploy(a.id, 'web:rc-unsent-2');
+    await rig.until('it to go on', async () => (await rig.release(next)).status !== 'queued');
+    rig.holdBoots = false; rig.holdDeletes = false;
+    expect((await rig.ended(next)).status).toBe('live');
+    await remove(a.id);
+  });
+
   // What it printed says what it changed. Cancelled is cancelled all the same.
   for (const [what, stop] of [['a cancel', cancel], ['a delete', drop], ['a delete that died half way', deleteHalf]] as const) {
     dbTest(`${what} just as the command ends: its output is in the log, once and without secrets, and the release stays ended`, async () => {
@@ -860,7 +924,7 @@ describe('a control plane of its own', () => {
   dbTest('after the run was taken, and the VM is gone before another looks: how it ended is still not known, not that it never started', () =>
     killedAt('release:ran', async (_a, d) => {
       expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: the deploy stopped while it ran', 1]);
-    }, (a) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = (SELECT release_sandbox_id FROM app_deployments WHERE id = ${a.d})`));
+    }, (a) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now(), host_id = NULL WHERE id = (SELECT release_sandbox_id FROM app_deployments WHERE id = ${a.d})`));
 
   dbTest('with a region\'s own grants, where the global tables are copies it may only read, a deploy runs its command and goes live', async () => {
     const role = `rc_region_${process.pid}`;
