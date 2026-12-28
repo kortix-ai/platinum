@@ -96,6 +96,10 @@ const postgres = (await import('postgres')).default;
 //   own        the rest: its own round trip and server time.
 // A gate is a lone statement, or a transaction from its BEGIN to its last statement.
 type TraceQ = { text: string; kind: string; handle: number; written: number; done: number; conn: number; pid: number; df?: boolean; prep?: boolean };
+// Which request a statement came from (CPB_TRACE): the create route ('create'), a host's report ('complete') or a delete
+// ('delete'), set around each call below; the create's gates keep their own kinds (admit, reserve, rank, spawn).
+const { AsyncLocalStorage: ALS } = await import('node:async_hooks');
+const caller = new ALS<string>();
 const TRACE = process.env.CPB_TRACE === '1';
 const traced: TraceQ[] = [];
 /** Each database backend (pid) and when this process first wrote a statement to it: a connection opened then. */
@@ -110,8 +114,10 @@ if (TRACE) {
   Query.prototype.handle = function (this: any) {
     if (!this.executed && !this[REC]) {
       const s = Array.isArray(this.strings) ? this.strings.join('$') : String(this.strings ?? '');
+      const by = caller.getStore();
       const kind = s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
-        : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn' : 'other';
+        : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn'
+        : by === 'complete' ? 'complete' : by === 'delete' ? 'delete' : 'other';
       const r: TraceQ = { text: s.replace(/\s+/g, ' ').trim().slice(0, 120), kind, handle: performance.now(), written: NaN, done: NaN, conn: -1, pid: 0 };
       this[REC] = r;
       traced.push(r);
@@ -150,7 +156,7 @@ function gateReport(from: number, to: number): string[] {
   type Gate = { kind: string; wait: number; behind: number; own: number; total: number; n: number };
   const gates: Gate[] = [];
   const kindOf = (stmts: TraceQ[]): string => {
-    const k = ['admit', 'reserve', 'rank', 'spawn', 'other'].find((x) => stmts.some((s) => s.kind === x))!;
+    const k = ['admit', 'reserve', 'rank', 'spawn', 'complete', 'delete', 'other'].find((x) => stmts.some((s) => s.kind === x))!;
     return stmts.length > 1 ? `${k}-tx` : k;
   };
   for (const list of byConn.values()) {
@@ -362,7 +368,7 @@ async function fakeHosts(): Promise<void> {
       if (seen.has(c.id)) continue;
       seen.add(c.id);
       const run = RUN_LO + Math.random() * Math.max(0, RUN_HI - RUN_LO);
-      reported.push(Bun.sleep(run).then(async () => {
+      reported.push(Bun.sleep(run).then(() => caller.run('complete', async () => {
         if (FOREIGN) forgetBoot(c.sandbox_id);
         const r = await (PEER ? (path: string, init: RequestInit) => fetch(`${peerUrl}${path}`, init) : hostApp.request.bind(hostApp))(`/internal/hosts/${c.host_id}/commands/complete`, {
           method: 'POST', headers: { 'content-type': 'application/json' },
@@ -370,7 +376,7 @@ async function fakeHosts(): Promise<void> {
             sandboxStateUpdate: { sandboxId: c.sandbox_id, state: 'running', internalIp: '10.77.250.1' } }),
         });
         if (r.status !== 200) log(`fake host: report of ${c.op} ${c.id} answered ${r.status}: ${await r.text()}`);
-      }));
+      })));
     }
     await Bun.sleep(2);
   }
@@ -430,13 +436,18 @@ for (const [i, arm] of ARMS.entries()) {
   reported.length = 0;
   const hostLoop = COMPLETE ? fakeHosts() : Promise.resolve();
   const after: Promise<unknown>[] = [];
+  const deleteMs: number[] = [];
   const res = await Promise.all(Array.from({ length: N }, async () => {
     const s = performance.now();
-    const r = await create(COMPLETE);
+    const r = await caller.run('create', () => create(COMPLETE));
     const ms = performance.now() - s;
     const answeredAt = Date.now();
     const body = await r.json().catch(() => null) as any;
-    if (AFTER === 'delete' && body?.id) after.push(api.request(`/v1/sandboxes/${body.id}`, { method: 'DELETE', headers }).then((x) => x.text()));
+    if (AFTER === 'delete' && body?.id) {
+      const d0 = performance.now();
+      after.push(caller.run('delete', () => api.request(`/v1/sandboxes/${body.id}`, { method: 'DELETE', headers }).then((x) => x.text()))
+        .then(() => { deleteMs.push(performance.now() - d0); }));
+    }
     return { status: r.status, ms, host: body?.host_id ?? body?.hostId ?? null, code: body?.code ?? body?.error ?? null,
              id: body?.id as string | undefined, state: body?.state as string | undefined, answeredAt };
   }));
@@ -454,7 +465,8 @@ for (const [i, arm] of ARMS.entries()) {
                              WHERE sandbox_id IN ${pg(ids)} AND op IN ('sandbox.create', 'sandbox.restore_clone')` as any[]) fin.set(r.sandbox_id, Number(r.f));
     const w = res.filter((r) => r.id && fin.has(r.id)).map((r) => r.answeredAt - fin.get(r.id!)!);
     const running = res.filter((r) => r.state === 'running').length;
-    afterReport = ` | running ${running}/${N} | report -> answer p50/p95/max ${Math.round(q(w, 0.5))}/${Math.round(q(w, 0.95))}/${Math.round(Math.max(...w))} ms (n=${w.length})`;
+    afterReport = ` | running ${running}/${N} | report -> answer p50/p95/max ${Math.round(q(w, 0.5))}/${Math.round(q(w, 0.95))}/${Math.round(Math.max(...w))} ms (n=${w.length})`
+      + (deleteMs.length ? ` | delete p50/p95 ${Math.round(q(deleteMs, 0.5))}/${Math.round(q(deleteMs, 0.95))} ms` : '');
     if (peerUrl) {
       const hw = res.filter((r) => r.id && fin.has(r.id) && heardAt.has(r.id!));
       const a = hw.map((r) => heardAt.get(r.id!)! - fin.get(r.id!)!), b = hw.map((r) => r.answeredAt - heardAt.get(r.id!)!);

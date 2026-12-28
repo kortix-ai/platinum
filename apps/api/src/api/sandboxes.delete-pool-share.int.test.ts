@@ -1,0 +1,132 @@
+// flags.delete_pool_share (per org deletePoolShare, deletePoolShare.ts): an org's DELETE transactions hold at most half
+// of the process's request pool at once; the next of its deletes waits in the process, in order. Another org's deletes
+// are never held.
+//
+// Each delete's transaction is kept open by a row lock on its sandbox's billing watermark taken from another connection
+// (the settlement behind its COMMIT reads that row FOR UPDATE), so a delete holds its connection until the lock goes.
+// With the request pool published as 4 the share is 2: of 5 deletes sent at once only 2 reach their transaction (2
+// tombstones) until the locks go; then all 5 finish, each once, as without the setting.
+//
+// Run: cd apps/api && DATABASE_URL=postgres://…/platinum_test bun test ./src/api/sandboxes.delete-pool-share.int.test.ts
+import { beforeAll, afterAll, afterEach, expect } from 'bun:test';
+import postgres from 'postgres';
+import { Hono } from 'hono';
+import { url } from '../db/client';
+import { sandboxesRoute } from './sandboxes';
+import { dbTest, DB_READY, intPg, isDisposableTestDatabaseUrl } from '../test/integration';
+import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { flushAudit } from '../audit';
+import { __setConfigValueForTest, K, loadConfig } from '../config';
+import { drainDeleteSettlements } from '../deleteSettlement';
+import { publishRequestPoolMax, requestPoolMax } from '../db/poolSize';
+import { __resetDeletePoolShare, deletePoolShareNow, deletePoolShareStats } from '../deletePoolShare';
+
+let pg: ReturnType<typeof intPg>, org = '', host = '', tpl = '';
+let saved: any[] = [];
+const ids: string[] = [];
+const keys = [K.BILLING_ENFORCED, K.BILLING_WRITE_MODE, K.COMPACT_READ_FROM, K.BILLING_RESUME_AT];
+const app = new Hono();
+app.use('*', async (c: any, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: null, userId: null, scopes: ['*'] }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  if (!isDisposableTestDatabaseUrl(url)) throw new Error('the delete pool share proof requires disposable PostgreSQL');
+  pg = intPg(); org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
+  saved = await pg`SELECT * FROM app_config WHERE key=ANY(${keys})`;
+  for (const [key, value] of [[K.BILLING_ENFORCED, false], [K.BILLING_WRITE_MODE, 'accumulators'],
+    [K.COMPACT_READ_FROM, new Date(0).toISOString()], [K.BILLING_RESUME_AT, '']] as const) {
+    await pg`INSERT INTO app_config(key,value,updated_by) VALUES(${key},${pg.json(value)},'delete-pool-share')
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`;
+  }
+  await loadConfig();
+});
+afterEach(() => {
+  __setConfigValueForTest(K.DELETE_POOL_SHARE, undefined);
+  __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  __resetDeletePoolShare();
+});
+afterAll(async () => {
+  if (!pg) return;
+  await drainDeleteSettlements(5_000);
+  await flushAudit();
+  await pg`DELETE FROM app_config WHERE key=ANY(${keys})`;
+  for (const r of saved) await pg`INSERT INTO app_config(key,value,updated_by,updated_at)
+    VALUES(${r.key},${pg.json(r.value)},${r.updated_by},${r.updated_at})`;
+  await loadConfig();
+  for (const table of ['billing_settlement_outbox', 'billing_usage_segments', 'billing_events', 'host_commands', 'sandbox_billing_watermark', 'sandboxes']) {
+    await pg.unsafe(`DELETE FROM ${table} WHERE ${table === 'sandboxes' ? 'id' : 'sandbox_id'}=ANY($1)`, [ids]);
+  }
+  await pg`DELETE FROM templates WHERE id=${tpl}`;
+  await pg`DELETE FROM hosts WHERE id=${host}`;
+  await cleanupOrg(pg, org); await pg.end();
+});
+
+async function runningBox(): Promise<string> {
+  const id = await makeSandbox(pg, { orgId: org, templateId: tpl, hostId: host }, { state: 'running' }); ids.push(id);
+  await pg`UPDATE sandbox_billing_watermark SET billed_through=now()-interval '60 seconds',
+    storage_billed_through=now()-interval '60 seconds' WHERE sandbox_id=${id}`;
+  return id;
+}
+
+/** Hold every watermark row lock of `boxes` from another connection until release(). */
+async function holdWatermarks(boxes: string[]) {
+  const blocker = postgres(url, { max: 1, onnotice() {} });
+  let release!: () => void, taken!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const ready = new Promise<void>((r) => { taken = r; });
+  const tx = blocker.begin(async (t) => {
+    await t`SELECT sandbox_id FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${boxes}) FOR UPDATE`;
+    taken(); await held;
+  });
+  await ready;
+  return { release: async () => { release(); await tx; await blocker.end({ timeout: 2 }); } };
+}
+
+const tombstoned = async (boxes: string[]) =>
+  (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE id = ANY(${boxes}) AND deleted_at IS NOT NULL`)[0].n as number;
+
+async function burst(n: number) {
+  const boxes = await Promise.all(Array.from({ length: n }, () => runningBox()));
+  const lock = await holdWatermarks(boxes);
+  const answers = boxes.map((id) => Promise.resolve(app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' })));
+  await Bun.sleep(1_200);
+  const during = { tombstoned: await tombstoned(boxes), gate: deletePoolShareNow() };
+  await lock.release();
+  const statuses = await Promise.all(answers.map(async (a) => (await a).status));
+  return { boxes, during, statuses, after: await tombstoned(boxes) };
+}
+
+dbTest('setting ON: of 5 deletes sent at once with a share of 2, only 2 hold a transaction; the rest wait in order, then all finish', async () => {
+  const pool = requestPoolMax();
+  publishRequestPoolMax(4);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true } });
+    const r = await burst(5);
+    expect(r.during).toEqual({ tombstoned: 2, gate: { held: 2, waiting: 3, cap: 2 } });
+    expect(r.statuses).toEqual([200, 200, 200, 200, 200]);
+    expect(r.after).toBe(5);
+    expect(deletePoolShareStats.waited).toBe(3);
+    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
+    const cmds = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ANY(${r.boxes}) AND op = 'sandbox.delete'`;
+    expect(cmds[0].n).toBe(5);
+  } finally { publishRequestPoolMax(pool); }
+}, 20_000);
+
+dbTest('setting OFF, or an org without createGateBatch: all 5 deletes hold their transactions at once, as before', async () => {
+  const pool = requestPoolMax();
+  publishRequestPoolMax(4);
+  try {
+    for (const overrides of [undefined, { [org]: { deletePoolShare: true } }]) {
+      __setConfigValueForTest(K.DELETE_POOL_SHARE, true);
+      __setConfigValueForTest(K.ORG_OVERRIDES, overrides);
+      __resetDeletePoolShare();
+      // With the flag on and no createGateBatch for the org, or with the org's override absent and the org not batching.
+      const r = await burst(5);
+      expect(r.during.tombstoned).toBe(5);
+      expect(r.during.gate.held + r.during.gate.waiting).toBe(0);
+      expect(r.statuses).toEqual([200, 200, 200, 200, 200]);
+    }
+  } finally { publishRequestPoolMax(pool); }
+}, 30_000);

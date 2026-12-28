@@ -3017,6 +3017,9 @@ app.get('/metrics', async (c) => {
   };
   // flags.create_reserve_setwise (scheduler.ts reservationSetwise): the reservation batches applied as one statement.
   const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
+  // flags.delete_pool_share (deletePoolShare.ts): deletes holding a slot, waiting for one, and those that waited.
+  const dps = await import('./deletePoolShare');
+  const dpsNow = dps.deletePoolShareNow();
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
@@ -3384,6 +3387,17 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_create_reserve_setwise_batches_total Reservation batches applied as one statement (flags.create_reserve_setwise), by process.`,
     `# TYPE platinum_create_reserve_setwise_batches_total counter`,
     `platinum_create_reserve_setwise_batches_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.batches}`,
+    `# HELP platinum_delete_pool_share Deletes of orgs with flags.delete_pool_share holding one of the slots (at most cap: half the request pool), and waiting for one.`,
+    `# TYPE platinum_delete_pool_share gauge`,
+    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="held"} ${dpsNow.held}`,
+    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="waiting"} ${dpsNow.waiting}`,
+    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="cap"} ${dpsNow.cap}`,
+    `# HELP platinum_delete_pool_share_waits_total Deletes that waited for a slot.`,
+    `# TYPE platinum_delete_pool_share_waits_total counter`,
+    `platinum_delete_pool_share_waits_total{instance="${HEALTH_INSTANCE_ID}"} ${dps.deletePoolShareStats.waited}`,
+    `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds the deletes that waited for a slot waited, in all.`,
+    `# TYPE platinum_delete_pool_share_wait_ms_total counter`,
+    `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}"} ${Math.round(dps.deletePoolShareStats.waitedMs)}`,
     `# HELP platinum_create_reserve_setwise_batched_total Reservations those set-wise batches carried, by process.`,
     `# TYPE platinum_create_reserve_setwise_batched_total counter`,
     `platinum_create_reserve_setwise_batched_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.items}`,
