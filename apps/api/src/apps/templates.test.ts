@@ -93,5 +93,6 @@ test('who may open each one, and what it asks for, is decided here', () => {
     searxng: 'password',
     hasura: 'public HASURA_GRAPHQL_DATABASE_URL',
     miniflux: 'public DATABASE_URL',
+    umami: 'password DATABASE_URL',
   });
 });
