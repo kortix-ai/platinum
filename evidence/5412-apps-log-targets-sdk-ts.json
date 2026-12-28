@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-targets-sdk-ts",
+  "pr": 5412,
+  "commit": "46210726673b8b9e749c90882cbc8882fa2dbc3a",
+  "claim": "The TypeScript SDK sets, changes, lists and deletes a place that app logs are sent to: 7 of 7 calls did what they say on a running control plane. The SDK of the parent branch has no such calls.",
+  "metrics": [
+    {
+      "name": "calls on log targets that did what they say",
+      "unit": "calls",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_log_targets, run 20261228T200437-0bd396: a create with an app's own address that is refused, a create, an update to a new address without the headers that is refused, an update, a list, a delete, a list after it; before: the parent branch's SDK has no apps.logTargets"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_log_targets_sdk.py::apps.sdk_ts_log_targets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_log_targets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-ts/src of the parent branch at 24416213e the check fails, there is no apps.logTargets, run 20261228T200529-e58a57"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-log-targets.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-log-targets.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/sdk-ts/src of the parent branch at 24416213e: 0 of 3 pass, undefined is not an object (evaluating 'list.pt.apps.logTargets.list')"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "46210726673b8b9e749c90882cbc8882fa2dbc3a",
+      "result": "pass",
+      "detail": "apps.sdk_ts_log_targets passed in 45.3 s, of which most is switching Apps on and off: neither the token nor the path of the address was in any answer.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_log_targets, on a control plane and a telemetry process of this commit on a build machine, with Postgres, a log store and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "logTargets.test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/sdk-ts/test/apps-log-targets.test.ts has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Targets that are set stay in the API."
+}
