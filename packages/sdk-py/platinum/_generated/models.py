@@ -84,6 +84,57 @@ class AppAlertEvent(BaseModel):
     notices: list[Notice] = Field(..., description='What was told of it.')
 
 
+class Format(Enum):
+    otlp = 'otlp'
+    jsonl = 'jsonl'
+
+
+class Status(Enum):
+    """
+    `failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.
+    """
+    ok = 'ok'
+    failing = 'failing'
+    off = 'off'
+    no_data = 'no_data'
+
+
+class Error(Enum):
+    """
+    Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.
+    """
+    address = 'address'
+    name = 'name'
+    timeout = 'timeout'
+    certificate = 'certificate'
+    unreachable = 'unreachable'
+    key = 'key'
+    NoneType_None = None
+
+
+class AppLogTarget(BaseModel):
+    """
+    A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.
+    """
+    id: str
+    format: Format
+    host: str
+    header_names: list[str]
+    app_id: str | None = Field(..., description='Null: all apps of the organization, also those to come.')
+    status: Status = Field(..., description='`failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.')
+    since: AwareDatetime | None
+    http_status: int | None = Field(..., description='What the target last answered; null when it gave no answer.')
+    error: Error | None = Field(..., description='Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.')
+    last_sent_at: AwareDatetime | None
+    sent_lines: int
+    sent_bytes: int = Field(..., description='Before they were compressed.')
+    dropped_lines: int = Field(..., description='Lines that were never sent: 24 hours or 64 MiB waited already, or the target refused them. A line in the target says so too, where it was our doing.')
+    waiting_bytes: int
+    oldest_waiting_at: AwareDatetime | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
 class Size(Enum):
     """
     4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
@@ -335,7 +386,7 @@ class BrowserHandoff(BaseModel):
     note: str | None = Field(..., description='What the person or the API said when it ended.')
 
 
-class Status(Enum):
+class Status1(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
     """
@@ -383,7 +434,7 @@ class Viewport(BaseModel):
     height: int
 
 
-class Status1(Enum):
+class Status2(Enum):
     """
     recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
     """
@@ -413,7 +464,7 @@ class BrowserRecording(BaseModel):
     """
     id: str = Field(..., description='brec_<ulid>')
     browser_id: str
-    status: Status1 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
+    status: Status2 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
     started_at: str = Field(..., description='When its first frame was taken.')
     ended_at: str | None = Field(..., description='When its last frame was taken; null while recording.')
     end_reason: EndReason | None = Field(..., description='Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.')
@@ -486,7 +537,7 @@ class Mode(Enum):
     manual = 'manual'
 
 
-class Status2(Enum):
+class Status3(Enum):
     pending = 'pending'
     passed = 'passed'
     solved = 'solved'
@@ -506,7 +557,7 @@ class BrowserCaptchaSolve(BaseModel):
     type: Type = Field(..., description='datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).')
     host: str | None = Field(None, description="The page's host (never its path).")
     mode: Mode | None = None
-    status: Status2
+    status: Status3
     method: Method | None = None
     code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
     via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
@@ -622,7 +673,7 @@ class CdpAccess(Enum):
     restricted = 'restricted'
 
 
-class Format(Enum):
+class Format1(Enum):
     """
     state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
     """
@@ -1056,7 +1107,7 @@ class InferenceUsage(BaseModel):
     series: list[Series]
 
 
-class Error(BaseModel):
+class Error1(BaseModel):
     message: str
     type: str | None = None
     code: int | str | None = None
@@ -1066,7 +1117,7 @@ class InferenceError(BaseModel):
     """
     OpenAI error shape.
     """
-    error: Error
+    error: Error1
 
 
 class BrowserEventType(Enum):
@@ -1570,7 +1621,7 @@ class Problem(BaseModel):
     reason: str
 
 
-class Error1(BaseModel):
+class Error2(BaseModel):
     code: str | None = None
     message: str | None = None
 
@@ -1596,7 +1647,7 @@ class VolumeSourceRun(BaseModel):
     resumable: bool | None = Field(None, description='A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.')
     summary: dict[str, float] | None = Field(None, description="A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.")
     problems: list[Problem] | None = Field(None, max_length=100)
-    error: Error1 | None = None
+    error: Error2 | None = None
 
 
 class Provider(Enum):
@@ -1626,7 +1677,7 @@ class VolumeSource(BaseModel):
     bucket: str
     prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
     state: State3
-    error: Error1 | None = None
+    error: Error2 | None = None
     last_import_at: str | None = None
     last_export_at: str | None = None
     created_at: str
@@ -1684,7 +1735,7 @@ class VolumeDiffSide(BaseModel):
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status3(Enum):
+class Status4(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1692,7 +1743,7 @@ class Status3(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status3
+    status: Status4
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
     type: Type6
@@ -2180,7 +2231,7 @@ class State7(Enum):
     ready = 'ready'
 
 
-class Status4(Enum):
+class Status5(Enum):
     ready = 'ready'
 
 
@@ -2191,7 +2242,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State7
-    status: Status4
+    status: Status5
 
 
 class State8(Enum):
@@ -2200,7 +2251,7 @@ class State8(Enum):
     failed = 'failed'
 
 
-class Status5(Enum):
+class Status6(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -2213,11 +2264,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State8
-    status: Status5
+    status: Status6
     retry_after_ms: conint(ge=1)
 
 
-class Status6(Enum):
+class Status7(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -2226,7 +2277,7 @@ class Status6(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status6
+    status: Status7
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -2572,7 +2623,7 @@ class RunnerLive(BaseModel):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
+    status: Status1 = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
     sandbox_id: str | None
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
@@ -2618,7 +2669,7 @@ class BrowserProfile(BaseModel):
     """
     id: str = Field(..., description='bpf_<ulid>')
     name: str
-    format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
+    format: Format1 = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
     chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.')
     cookie_count: int
