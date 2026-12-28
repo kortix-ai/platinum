@@ -8,7 +8,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('browser-profiles'), { pg } = rig, id = (n: number) => `bpf_rk${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_profiles WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_profiles WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const rows = () => pg`SELECT * FROM browser_profiles WHERE org_id = ${rig.org} ORDER BY id`;
 const state = (r: any) => r.state_enc && opens(r.state_enc, profileAad(r.org_id, r.id));
 const deks = (r: any) => r.archives.map((a: any) => a.dek && opens(a.dek, archiveAad(r.org_id, r.id, a.version)));
