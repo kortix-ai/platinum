@@ -9,7 +9,7 @@ import { ASK_SH, programEnded } from './askToEnd';
 
 test('only what the VM says itself is waited for: nobody answers, the script fails, or it says what makes no sense, and it is over', async () => {
   const says = (s: string | null) => programEnded('sbx_ask', 100, async () => s);
-  expect([await says('ended'), await says('ending')]).toEqual([true, false]);
+  expect([await says('ended'), await says('ending'), await says('younger')]).toEqual([true, false, false]);
   for (const s of [null, '', '-5', 'later']) expect(await says(s)).toBe(true);
   expect(await programEnded('sbx_ask', 100, async () => { throw new Error('no answer'); })).toBe(true);
 });
@@ -57,15 +57,21 @@ describe('the script, among the processes of a VM', () => {
     expect(r.said).toHaveLength(1);
   });
   on('asked by several at the same moment it still gets one signal', () => {
-    const r = run(TRAPS, 'all=; for i in 1 2 3 4 5 6 7 8; do ask & all="$all $!"; done; wait $all');
+    // Two signals in a row can look like one to a shell: each that is sent is written down.
+    const r = run(TRAPS, `{ echo 'kill() { echo "$1 $2" >> out; command kill "$@"; }'; cat ask.sh; } > a2; all=; for i in 1 2 3 4 5 6 7 8; do sh a2 "$PWD/mark" "$PWD/log" 0 >> out & all="$all $!"; done; wait $all`);
     expect(r.log).toEqual(['up', 'term']);
-    expect(r.said).toEqual(Array(8).fill('ending'));
+    expect([r.said.filter((l) => l.startsWith('-TERM')).length, r.said.filter((l) => l === 'ending').length]).toEqual([1, 8]);
   });
   on('a file of an earlier boot is none, and one that cannot be written sends no signal', () => {
     expect(run(TRAPS, 'for p in 1 2 3 4 5 6 7 8 9; do : > mark-another-boot-$p; done; ask')).toEqual({ said: ['ending'], log: ['up', 'term'] });
     expect(run(TRAPS, 'sh ask.sh "$PWD/none/mark" "$PWD/log" 0 >> out || echo refused >> out')).toEqual({ said: ['refused'], log: ['up'] });
   });
   on('a VM booted since it was sent is left alone: what runs there was not to end', () => {
-    expect(run(TRAPS, 'read -r u _ < /proc/uptime; ask $((${u%%.*} + 5)) || echo refused >> out')).toEqual({ said: ['refused'], log: ['up'] });
+    // The test's machine has been up for more than 20 s: half of what the row says will do, less will not.
+    expect(run(TRAPS, 'read -r u _ < /proc/uptime; ask $((${u%%.*} * 2 + 9))')).toEqual({ said: ['younger'], log: ['up'] });
+    expect(run(TRAPS, 'read -r u _ < /proc/uptime; ask $((${u%%.*} + 5))')).toEqual({ said: ['ending'], log: ['up', 'term'] });
+    // One that has just booted.
+    const young = (up: number) => run(TRAPS, `sed 's#/proc/uptime#uptime#' ask.sh > a2; echo '3.10 1' > uptime; sh a2 "$PWD/mark" "$PWD/log" ${up} >> out`);
+    expect([young(4), young(3)]).toEqual([{ said: ['younger'], log: ['up'] }, { said: ['ending'], log: ['up', 'term'] }]);
   });
 });

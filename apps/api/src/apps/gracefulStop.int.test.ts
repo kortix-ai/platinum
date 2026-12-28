@@ -172,23 +172,34 @@ dbTest('of several VMs, started again, those are booted that were asked, and non
 
 dbTest('a VM resumed with its memory still lacks its program, one that came up without it has it, whatever its stop was', async () => {
   const a = await live();
-  const again = async (stop: object, start: object) => {
-    for (const [op, payload, result] of [['sandbox.stop', stop, {}], ['sandbox.start', {}, start]] as [string, any, any][]) {
-      await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result) SELECT ${`cmd_${crypto.randomUUID()}`}, host_id, id, ${op}, ${pg.json(payload)}, 'done', ${pg.json(result)} FROM sandboxes WHERE id = ${a.vm}`;
-    }
-    await pg`UPDATE sandboxes SET started_at = now() + interval '1 second' WHERE id = ${a.vm}`;
+  /** Stopped so, and started: what its host says of it is written with the start, `agoS` before it for one of an earlier start. */
+  const again = async (stop: object, ram?: boolean, agoS = 0) => {
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) SELECT ${`cmd_${crypto.randomUUID()}`}, host_id, id, 'sandbox.stop', ${pg.json(stop as any)}, 'done' FROM sandboxes WHERE id = ${a.vm}`;
+    const at = new Date(Date.now() + 1000);
+    await pg`UPDATE sandboxes SET started_at = ${at}, metadata = metadata - 'last_start' || ${pg.json(ram === undefined ? {} : { last_start: { ram_restored: ram, at: new Date(at.getTime() - agoS * 1000).toISOString() } })} WHERE id = ${a.vm}`;
     return (await platform.vmState(a.vm)).askedMs === undefined;
   };
-  const MEMORY = { restore: 'memory', ramRestored: true }, DISK = { restore: 'disk_only', ramRestored: false }, COLD = { discardMemory: true };
+  const COLD = { discardMemory: true };
   await askedByAnother(a.vm);
-  expect(await again({}, MEMORY)).toBe(false);
-  // Stopped with its memory, and it came up without: on another host, or its memory was not to be used.
-  expect(await again({}, DISK)).toBe(true);
+  expect(await again({}, true)).toBe(false);
+  // Stopped with its memory, and it came up without: on another host, or its memory was not to be used. No command is left to ask.
+  expect(await again({}, false)).toBe(true);
   expect((await pg`SELECT metadata FROM sandboxes WHERE id = ${a.vm}`)[0]!.metadata).not.toHaveProperty('app_asked');
-  // A host that does not say what it did: by the stop.
+  // Nothing was written with this start, or only with an earlier one: by the stop.
   await askedByAnother(a.vm);
-  expect(await again({}, {})).toBe(false);
-  expect(await again(COLD, {})).toBe(true);
+  expect([await again({}), await again({}, false, 60), await again(COLD, true, 60)]).toEqual([false, false, true]);
+  await remove(a.id);
+});
+
+dbTest('a VM that was booted again since it was looked at is neither marked nor asked for what it was then', async () => {
+  const a = await live(), seen = await platform.vmState(a.vm), look = platform.vmState;
+  await pg`UPDATE sandboxes SET started_at = now() + interval '1 second' WHERE id = ${a.vm}`;
+  rig.ends = () => false;
+  // The look of a worker that then stood still for a while.
+  platform.vmState = async () => seen;
+  try { expect([await platform.askToEnd(a.vm), rig.asked]).toEqual([false, []]); } finally { platform.vmState = look; }
+  expect((await pg`SELECT metadata FROM sandboxes WHERE id = ${a.vm}`)[0]!.metadata).not.toHaveProperty('app_asked');
+  expect([await platform.askToEnd(a.vm), rig.asked]).toEqual([false, [a.vm]]);
   await remove(a.id);
 });
 
@@ -248,7 +259,8 @@ dbTest('the sweep says how many went, also when several go at the same moment', 
   try {
     for (const o of all) await live0(o.id);
     // Nobody can delete a row until both are at it.
-    rig.ends = () => rows ??= new Promise((held) => void pg.begin(async (tx) => { await tx`SELECT 1 FROM app_vms WHERE state = 'draining' FOR UPDATE`; held(true); await Bun.sleep(1500); }));
+    const both = async () => (await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'delete from "app_vms"%'`).length === 2;
+    rig.ends = () => rows ??= new Promise((held) => void pg.begin(async (tx) => { await tx`SELECT 1 FROM app_vms WHERE state = 'draining' FOR UPDATE`; held(true); await rig.until('both to be at it', both); }));
     expect(await worker.sweepVms()).toBe(2);
   } finally { worker.TUNING.perProcess = 4; }
   for (const x of all) { rig.ends = () => true; await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }

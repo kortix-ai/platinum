@@ -30,11 +30,14 @@ const MARK = '/run/pt-app-asked';
 // Only the shell and `sleep` are used: an image can lack all else. A postgres is asked with SIGINT, as its image names
 // it (STOPSIGNAL): at SIGTERM it waits for its clients. No other image can say so here yet.
 // Prints `ended`, or `ending`. A process is asked by whoever makes its file, so once, also when two control planes ask at
-// the same moment: some programs take a second signal as "at once". Without the file there is no signal. Nor is there one
-// in a VM that has been up for less than the `up` seconds it had been when this was sent: it was stopped and booted
-// meanwhile, and its program is not the one that was to end.
+// the same moment: some programs take a second signal as "at once". Without the file there is no signal.
+// Prints `younger`, and sends none, in a VM that was stopped and booted since this was sent: what runs there was not to
+// end. Its uptime tells: less than the `up` seconds the VM had been up. A clock in a VM falls behind while it is paused,
+// so from 20 s on, which no VM that was booted in the few seconds a call takes can have, half of them will do.
 export const ASK_SH = String.raw`mark=$1 log=$2 up=$3
-read -r now _ < /proc/uptime && [ "${'$'}{now%%.*}" -ge "$up" ] && read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+read -r now _ < /proc/uptime && read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+now=${'$'}{now%%.*}
+[ "$now" -ge "$up" ] || { [ "$now" -ge 20 ] && [ $((now * 2)) -ge "$up" ]; } || { echo younger; exit 0; }
 n=0
 while :; do
   left=
@@ -62,6 +65,12 @@ const inVm = async (sandboxId: string, upS: number) => {
   return r.exit_code === 0 ? (r.stdout ?? '').trim() : null;
 };
 
-/** Ask the app's program in a VM that has run for `upS` seconds to end. True: it has, or nobody there answers. False: it is still at it. */
-export const programEnded = async (sandboxId: string, upS: number, ask = inVm): Promise<boolean> =>
-  await ask(sandboxId, upS).catch(() => null) !== 'ending';
+/**
+ * Ask the app's program in a VM that has run for `upS` seconds to end. True: it has, or nobody there answers. False: it is
+ * still at it, or the VM was booted since `upS` was read, and is to be looked at again.
+ */
+export const programEnded = async (sandboxId: string, upS: number, ask = inVm): Promise<boolean> => {
+  const said = await ask(sandboxId, upS).catch(() => null);
+  if (said === 'younger') console.warn(`[apps] VM ${sandboxId}: its program was not asked to end: the VM has not been up for the ${upS} s its row says`);
+  return said !== 'ending' && said !== 'younger';
+};

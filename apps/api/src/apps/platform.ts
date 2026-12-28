@@ -21,7 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
-import { startRestoreFromResult } from '../startRestore';
+import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -235,8 +235,8 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 /** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
-/** `upS`: for how many seconds it has run. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; upS?: number; askedMs?: number };
+/** `started`: when it last started, in ms; `upS`: seconds since. `askedMs`: how long ago its program was asked to end (askToEnd); since then what runs there is no longer the app. */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; started?: number | null; upS?: number; askedMs?: number };
 
 /** On the row of an app's VM, in its metadata: when its program was asked to end, in ms. */
 export const ASKED_KEY = 'app_asked';
@@ -433,17 +433,20 @@ export const platform = {
     const [s] = await db.select({
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
       autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
-      hostLost: onLostHostSql(sql`${sandboxId}`), startedAt: sandboxes.startedAt, asked: sql<string | null>`${sandboxes.metadata}->>${ASKED_KEY}`, now: nowMs,
+      hostLost: onLostHostSql(sql`${sandboxId}`), startedAt: sandboxes.startedAt, last: sql<{ ram_restored?: boolean; at?: string } | null>`${sandboxes.metadata}->${LAST_START_KEY}`, asked: sql<string | null>`${sandboxes.metadata}->>${ASKED_KEY}`, now: nowMs,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
     const now = Number(s.now), started = s.startedAt?.getTime() ?? now;
     let askedMs = s.asked === null ? undefined : now - Number(s.asked);
-    // Booted since: it runs the app again. Resumed with its memory it does not. Looked up once: the mark goes.
-    if (s.asked !== null && started > Number(s.asked) && await platform.bootedAfresh(sandboxId)) {
+    // Booted since: it runs the app again. Resumed with its memory it does not. Its host says which, in the write that
+    // makes it running (api/hosts.ts): a VM stopped with its memory can come up without. If none was written with this
+    // start, by how it was stopped. Settled once: the mark goes.
+    const said = s.last && Math.abs(Date.parse(s.last.at ?? '') - started) < 5_000 ? s.last.ram_restored : undefined;
+    if (s.asked !== null && started > Number(s.asked) && (said === undefined ? await platform.stoppedCold(sandboxId) : !said)) {
       await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - ${ASKED_KEY}::text` }).where(and(eq(sandboxes.id, sandboxId), sql`${sandboxes.metadata}->>${ASKED_KEY} = ${s.asked}`));
       askedMs = undefined;
     }
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, started: s.startedAt?.getTime() ?? null, upS: Math.max(0, Math.floor((now - started) / 1000)), askedMs };
   },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
@@ -480,10 +483,12 @@ export const platform = {
     const vm = await platform.vmState(sandboxId);
     if (vm.state !== 'running' || vm.hostLost) return true;
     if (vm.askedMs === undefined) {
-      // The older word stands, if another control plane asked just now.
+      // The older word stands, if another control plane asked just now. Only for the start that was read: one that was
+      // stopped and booted since runs a new program, and is looked at again.
       const [marked] = await db.update(sandboxes).set({ metadata: sql`jsonb_build_object(${ASKED_KEY}::text, ${nowMs}::bigint) || COALESCE(${sandboxes.metadata}, '{}'::jsonb)` })
-        .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
-      if (!marked) return true;
+        .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt),
+          vm.started ? sql`date_trunc('milliseconds', ${sandboxes.startedAt}) = ${new Date(vm.started).toISOString()}::timestamptz` : isNull(sandboxes.startedAt))).returning({ id: sandboxes.id });
+      if (!marked) return false;
     } else if (!(vm.askedMs >= 0 && vm.askedMs < ASK.maxMs)) return true;
     return platform.programEnded(sandboxId, vm.upS ?? 0);
   },
@@ -511,16 +516,6 @@ export const platform = {
     const [stop] = await db.select({ discard: sql<boolean>`COALESCE((${hostCommands.payload}->>'discardMemory')::boolean, false)` }).from(hostCommands)
       .where(and(eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.stop'))).orderBy(desc(hostCommands.createdAt)).limit(1);
     return stop?.discard === true;
-  },
-  /**
-   * Whether the last start of a VM booted it from its disk. Its host says so: a VM stopped with its memory can come up
-   * without it, on another host for one. A host too old to say goes by how the VM was stopped.
-   */
-  async bootedAfresh(sandboxId: string): Promise<boolean> {
-    const [start] = await db.select({ result: hostCommands.result }).from(hostCommands)
-      .where(and(eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.start'), eq(hostCommands.status, 'done'))).orderBy(desc(hostCommands.createdAt)).limit(1);
-    const did = startRestoreFromResult(start?.result);
-    return did ? !did.ramRestored : platform.stoppedCold(sandboxId);
   },
   async startVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
     const { sandboxesRoute } = await import('../api/sandboxes');
