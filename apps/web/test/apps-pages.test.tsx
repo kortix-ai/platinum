@@ -35,7 +35,7 @@ test('a new app is given a password or a token with its create; one that will no
     const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
     const refused = async (why: RegExp) => {
       await deploy();
-      const said = node.querySelector('[role="alert"]'), section = [...node.querySelectorAll('details')].find((d: any) => /^Who can open it/.test(d.textContent));
+      const said = node.querySelector('[role="alert"]'), section = [...node.querySelectorAll('details')].find((d: any) => /^Access/.test(d.textContent));
       assert.match(said.textContent, why); assert.deepEqual([section.open, said.closest('details'), sent], [false, null, []]);
     };
     await press(/^Docker image$/); await type('Image', 'nginx:1.27');
@@ -435,7 +435,7 @@ test('Settings of a static site: where it came from, who can open it, its name a
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);
-    assert.deepEqual([...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent), ['Source', 'Who can open it', 'Display name', 'Delete app']);
+    assert.deepEqual([...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent), ['Source', 'Access', 'Display name', 'Delete app']);
     await press(/^Password$/); await type('Password', 'open-sesame'); await press(/^Save/);
   });
   assert.deepEqual(sent, [{ access_mode: 'password', access_secret: 'open-sesame' }]);

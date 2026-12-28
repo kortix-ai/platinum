@@ -84,7 +84,7 @@ export function NewApp() {
         <RuntimeFields form={run} onChange={(p) => { if (p.port !== undefined) setOwnPort(true); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
-      <More label="Who can open it" hint={{ public: 'Public', password: 'Password', token: 'Token' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
+      <More label="Access" hint={{ public: 'Public', password: 'Password', token: 'Token' }[access.mode]}><AccessFields value={access} stored={false} onChange={setAccess} /></More>
       <More label="Sleep when idle" hint={sleepProblem(sleep) ? undefined : fmtSleep(sleepValue(sleep))}><SleepFields value={sleep} onChange={setSleep} /></More>
       {source.kind === 'git' && <More label="Build"><BuildFields form={source} onChange={changeSource} />
         <div className="flex flex-col gap-2"><span className="ui-label">Build variables</span><EnvEditor label="Build variables" rows={build} onChange={setBuild} runtime={false} /></div></More>}

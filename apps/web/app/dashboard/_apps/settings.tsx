@@ -109,7 +109,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
       {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
-      {app.access_mode !== undefined && <section><h2 className="ap-h">Who can open it</h2>
+      {app.access_mode !== undefined && <section><h2 className="ap-h">Access</h2>
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
@@ -161,7 +161,7 @@ export function AccessFields({ value, stored, onChange }: { value: AccessForm; s
   const swap = (secret: string | null) => { setShow(false); onChange({ ...value, secret }); requestAnimationFrame(() => (box.current?.querySelector('input, button') as HTMLElement | null)?.focus()); };
   return (
     <>
-      <div className="ap-presets" role="group" aria-label="Who can open it">
+      <div className="ap-presets" role="group" aria-label="Access">
         {ACCESS_MODES.map(([mode, label, Icon]) => <button key={mode} type="button" aria-pressed={value.mode === mode} onClick={() => onChange({ ...value, mode })}><Icon size={16} aria-hidden />{label}</button>)}
       </div>
       {value.mode !== 'public' && <div className="ap-secret" ref={box}>
