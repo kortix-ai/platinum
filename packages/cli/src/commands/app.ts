@@ -4,13 +4,13 @@ import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
-import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
+import { orNoProjects, project } from './appProject';
+import { ENV_ARGS, changesTo, checkSettings, envEdit, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -141,12 +141,15 @@ const create = defineCommand({
     ...SOURCE_ARGS,
     port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
     ...RUNTIME_ARGS, region: { type: 'string' },
+    project: { type: 'string', description: 'Id of the project to put it in (`pt app project ls`)' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
     const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
+    // Asked first: a server from before projects would make the app, and in none.
+    if (args.project !== undefined) await ctx.client.get(`/v1/apps/projects/${resourceIdSegment(args.project, 'project id')}`).catch(orNoProjects);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
@@ -290,11 +293,6 @@ const deploy = defineCommand({
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
 });
-const ENV_ARGS = {
-  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
-  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
-} as const;
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
   args: {
@@ -303,20 +301,10 @@ const env = defineCommand({
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
-    // Read before the API is asked: what is mistyped changes nothing.
-    const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
-    const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
-    const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
-    if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
-    for (const key of toRead) {
-      checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
-      if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
-      secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
-      checkSettings({ runtime_env: secret });
-    }
-    if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    const edit = await envEdit(ctx, args, 'app env APP_ID --secret KEY');
+    if (!edit) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
     // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: edit });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });
@@ -331,32 +319,37 @@ const SET_ARGS = {
   'clear-release-cmd': { type: 'boolean', description: 'Run no command before a release' },
   'start-cmd': RUNTIME_ARGS['start-cmd'],
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
+  project: { type: 'string', description: 'Put it in this project, by id (`pt app project ls`)' },
+  'clear-project': { type: 'boolean', description: 'Take it out of its project' },
   access: { type: 'string', description: 'Who may open the URL: public, password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after, --access or --project needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
+    if (args.project !== undefined && args['clear-project']) throw new CliError('--project and --clear-project: give one');
     const body: Record<string, unknown> = checkSettings({
-      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
+      ...settingsOfExisting(args), ...(args['clear-project'] ? { project_id: null } : {}), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before a command would save the rest of the edit, and deploy it without that command.
     const commands = COMMANDS.filter(([k]) => k in body), app = commands.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
     for (const [k, what] of commands) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    if ('project_id' in body && r?.project_id !== body.project_id) throw new CliError('this server does not support projects: the app is in none', 'update the server');
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
     // these are new ones: the same mounts again keep the secret.
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'project_id', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
+    if ('project_id' in body) note(ctx, paint.dim('  the variables of a project come and go with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
     if (body.sleep_after_minutes) note(ctx, paint.dim('  background jobs stop while your app sleeps'));
@@ -838,7 +831,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, rm, delete: rm,
+    domain, traces, trace, alert, preview, project, rm, delete: rm,
   },
 });
 

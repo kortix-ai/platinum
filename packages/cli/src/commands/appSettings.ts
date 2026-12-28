@@ -3,7 +3,8 @@
 // value and normalization.
 // No message repeats a value (flags.ts says why).
 import { isDeepStrictEqual } from 'node:util';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
+import { readSecretValue } from './secret';
 import { VOLUME_NAME } from './volume';
 
 type EnvIn = Record<string, { value: string; secret?: boolean }>;
@@ -27,6 +28,27 @@ export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
     env[kv.slice(0, i)] = { value: kv.slice(i + 1), ...(secret ? { secret: true } : {}) };
   }
   return env;
+}
+
+export const ENV_ARGS = {
+  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
+  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
+} as const;
+/** What those flags change, as the API's edit of a map of variables; null: nothing. `command` is how to pipe a secret to it. */
+export async function envEdit(ctx: Ctx, args: Record<string, any>, command: string): Promise<Record<string, { value: string; secret?: boolean } | null> | null> {
+  // Read before the API is asked: what is mistyped changes nothing.
+  const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
+  const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
+  const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
+  if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
+  for (const key of toRead) {
+    checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
+    if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
+    secret[key] = { value: await readSecretValue(ctx, command), secret: true };
+    checkSettings({ runtime_env: secret });
+  }
+  return args.set || args.secret || args.unset ? { ...set, ...secret, ...gone } : null;
 }
 
 export type Mounts = Record<string, { volume: string; read_only?: true; subdir?: string }>;
@@ -75,6 +97,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args.region !== undefined) body.region = args.region;
+  if (args.project !== undefined) body.project_id = args.project;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
   const secret = args['access-secret'] ?? (args.access === 'public' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);
