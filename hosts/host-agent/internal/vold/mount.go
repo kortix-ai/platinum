@@ -1589,6 +1589,10 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 func (m *Mount) adoptLocked(e AdoptEntry) {
 	cur, ok := m.adopt[e.Path]
 	switch {
+	case e.Refused:
+		if ok && cur.Gone && cur.Vid == e.Vid {
+			delete(m.adopt, e.Path)
+		}
 	case ok && sameAdopt(cur, e):
 		if e.PlacedAt > cur.PlacedAt {
 			if e.CtimeNs == 0 {

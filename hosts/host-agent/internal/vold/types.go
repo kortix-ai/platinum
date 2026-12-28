@@ -891,6 +891,10 @@ type AdoptEntry struct {
 	// is never adopted as anything, and the drive change log does not send
 	// it back.
 	Gone bool `json:"gone,omitempty"`
+	// Refused, with Gone: the guest answered that it did not remove version Vid,
+	// so the record of that goes again. Whoever removes the path later does it on
+	// this mount's account.
+	Refused bool `json:"refused,omitempty"`
 	// LogAt (unix ms), when set, says the drive change log brought this
 	// change (a copy at Vid, or the removal of Vid), so the mount also keeps
 	// it as a log-applied record (Mount.LogApplied) after the commit settles

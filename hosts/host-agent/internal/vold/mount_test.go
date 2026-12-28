@@ -454,6 +454,30 @@ func TestPlacedAdoptionRecordIsNotReplacedByAnUnplacedOne(t *testing.T) {
 	})
 }
 
+// The record of a removal goes again when the guest answered that it did not
+// make it, and only that record: not one of another version, nor one of a copy.
+func TestARefusedRemovalLeavesNoRecord(t *testing.T) {
+	const v1, v2 = "01J0000000000000000000000A", "01J0000000000000000000000B"
+	refused := AdoptEntry{Path: "d", Vid: v1, Gone: true, Refused: true}
+	for _, c := range []struct {
+		name string
+		rec  []AdoptEntry
+		left int
+	}{
+		{"that removal", []AdoptEntry{{Path: "d", Vid: v1, Gone: true}}, 0},
+		{"no record", nil, 0},
+		{"a removal of a later version", []AdoptEntry{{Path: "d", Vid: v2, Gone: true}}, 1},
+		{"a copy", []AdoptEntry{{Path: "d", Vid: v1, Size: 3}}, 1},
+	} {
+		m := newTestMount(t, 4*BlockSize)
+		m.Adopt(c.rec)
+		m.Adopt([]AdoptEntry{refused})
+		if got := m.adoptSnapshot(); len(got) != c.left || len(got) > 0 && got[0] != c.rec[0] {
+			t.Errorf("%s: records %+v, want %d of %+v", c.name, got, c.left, c.rec)
+		}
+	}
+}
+
 // The folders a sync or the change log made stay known until a commit
 // indexes them, however old their log records get: the drive log's rmdir
 // tells by them whether the guest's folder is the writer's.

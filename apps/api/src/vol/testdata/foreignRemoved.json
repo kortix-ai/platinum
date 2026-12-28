@@ -1,0 +1,42 @@
+[
+  {
+    "name": "a save",
+    "saves": [
+      {"id": "vc_01J00000000000000000000002", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {"foreign_removed": ["both", "both/theirs/", "d/", "dir/"], "removed_copies": [{"path": "copy", "vid": "01J00000000000000000000009"}]}}
+    ],
+    "jobs": [
+      {"side": {"commitId": "vc_01J00000000000000000000002"}, "base": {"commitId": "vc_01J00000000000000000000001"}, "removed": [{"path": "copy", "vid": "01J00000000000000000000009"}], "foreignRemoved": ["both", "both/theirs/", "d/", "dir/"]}
+    ]
+  },
+  {
+    "name": "the same save, whose merge failed, sent again with the image of a later one",
+    "saves": [
+      {"id": "vc_01J00000000000000000000002", "base": "vc_01J00000000000000000000001", "merge": "failed", "stats": {"foreign_removed": ["both", "both/theirs/", "d/", "dir/"], "removed_copies": [{"path": "copy", "vid": "01J00000000000000000000009"}]}},
+      {"id": "vc_01J00000000000000000000003", "base": "vc_01J00000000000000000000002", "merge": "done", "stats": {"foreign_removed": ["e/"], "removed_copies": [{"path": "copy2", "vid": "01J00000000000000000000009"}]}},
+      {"id": "vc_01J00000000000000000000004", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {"resubmit_of": "vc_01J00000000000000000000002"}}
+    ],
+    "jobs": [
+      {"side": {"commitId": "vc_01J00000000000000000000004"}, "base": {"commitId": "vc_01J00000000000000000000001"}, "removed": [{"path": "copy", "vid": "01J00000000000000000000009"}], "foreignRemoved": ["both", "both/theirs/", "d/", "dir/", "e/"], "ownCommits": ["vc_01J00000000000000000000002"], "resubmitOf": "vc_01J00000000000000000000002"}
+    ]
+  },
+  {
+    "name": "a name that is not UTF-8",
+    "saves": [
+      {"id": "vc_01J00000000000000000000005", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {"foreign_removed": ["/"]}}
+    ],
+    "jobs": [
+      {"side": {"commitId": "vc_01J00000000000000000000005"}, "base": {"commitId": "vc_01J00000000000000000000001"}, "foreignRemoved": ["/"]}
+    ]
+  },
+  {
+    "name": "a database: its log is written, then a sync removes the file, both merged at once",
+    "saves": [
+      {"id": "vc_01J00000000000000000000006", "base": "vc_01J00000000000000000000001", "merge": "pending", "stats": {}},
+      {"id": "vc_01J00000000000000000000007", "base": "vc_01J00000000000000000000006", "merge": "pending", "stats": {"foreign_removed": ["x.db/"]}}
+    ],
+    "jobs": [
+      {"side": {"commitId": "vc_01J00000000000000000000006"}, "base": {"commitId": "vc_01J00000000000000000000001"}},
+      {"side": {"commitId": "vc_01J00000000000000000000007"}, "base": {"commitId": "vc_01J00000000000000000000006"}, "foreignRemoved": ["x.db/"]}
+    ]
+  }
+]

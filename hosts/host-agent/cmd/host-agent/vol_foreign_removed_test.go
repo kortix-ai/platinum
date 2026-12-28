@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -33,94 +38,196 @@ func (v layeredView) Size() int64 { return v.size }
 // sandbox's next save has a file of its own in it, so it is merged. It takes
 // from the volume what its own program deleted, and nothing else: on real
 // images, from the records of the removals to the merge.
+//
+// What the control plane does between the two is in foreignRemoved.json: the
+// saves say that here, and commits.int.test.ts makes those jobs of them.
 func TestVolSaveTakesOnlyItsOwnRemovalsFromTheVolume(t *testing.T) {
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
 		t.Skip("PT_VOLFS_TEST_HELPER is not set")
 	}
-	const size, org, vol = int64(64 << 20), "org_fr", "vol_fr"
-	id := func(n int) string { return fmt.Sprintf("vc_01J0000000000000000000000%d", n) }
-	ctx, st := context.Background(), volimg.NewMemStore()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	raw := filepath.Join(t.TempDir(), "img")
-	if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(size), "--out", raw).CombinedOutput(); err != nil {
-		t.Fatalf("mkfs: %v %s", err, out)
+	var cases []struct {
+		Name  string
+		Saves []struct {
+			ID, Base string
+			Stats    vold.CommitStats
+		}
+		Jobs []volgw.MergeJob
 	}
-	data, err := os.ReadFile(raw)
+	raw, err := os.ReadFile("../../../../apps/api/src/vol/testdata/foreignRemoved.json")
 	must(err)
-	img := volimg.NewLayered(ctx, st, org, volimg.NewEmptyMap(size, volimg.FSInfo{Type: "ext4", BlockSize: 4096}), 1<<30)
-	_, err = img.WriteAt(data, 0)
-	must(err)
-	// save makes a commit of what change does to img, as a mount does.
-	save := func(id string, base vold.CommitRef, adopt []vold.AdoptEntry, change func(fs *volimg.Volfs)) (vold.CommitRef, vold.IndexResult) {
+	must(json.Unmarshal(raw, &cases))
+
+	const size, org, vol = int64(64 << 20), "org_fr", "vol_fr"
+	id := func(n int) string { return fmt.Sprintf("vc_01J0000000000000000000000%d", n) }
+	vid := func(n int) string { return volimg.VidString(volimg.VidOf(id(n))) }
+	ctx, st := context.Background(), volimg.NewMemStore()
+	refs := map[string]vold.CommitRef{}
+	// save makes commit id of what change does to the image of base, as a mount
+	// does with these records.
+	save := func(id, base string, adopt []vold.AdoptEntry, change func(fs *volimg.Volfs, img *volimg.Layered)) vold.IndexResult {
+		from := volimg.NewEmptyMap(size, volimg.FSInfo{Type: "ext4", BlockSize: 4096})
+		if base != "" {
+			from, err = volimg.LoadImage(ctx, st, org, vol, volimgRef(refs[base]))
+			must(err)
+		}
+		img, was := volimg.NewLayered(ctx, st, org, from, 1<<30), volimg.NewLayered(ctx, st, org, from, 1<<30)
+		if base == "" {
+			mkfs := filepath.Join(t.TempDir(), "img")
+			if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(size), "--out", mkfs).CombinedOutput(); err != nil {
+				t.Fatalf("mkfs: %v %s", err, out)
+			}
+			data, err := os.ReadFile(mkfs)
+			must(err)
+			_, err = img.WriteAt(data, 0)
+			must(err)
+		}
 		fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, RW: true}, img)
 		must(err)
-		change(fs)
+		change(fs, img)
 		must(fs.Close())
+		var dirty []vold.Extent
+		a, b := make([]byte, 4096), make([]byte, 4096)
+		for off := int64(0); off < size; off += 4096 {
+			must(layeredView{img, size}.ReadAt(ctx, a, off))
+			must(layeredView{was, size}.ReadAt(ctx, b, off))
+			if !bytes.Equal(a, b) {
+				dirty = append(dirty, vold.Extent{Off: off, Len: 4096})
+			}
+		}
 		m, sha, _, err := img.Publish(ctx, volimg.CommitDir(org, vol, id), 16)
 		must(err)
-		r, err := volIndexer{st: st}.Build(ctx, vold.IndexReq{Org: org, VolumeID: vol, CommitID: id, Base: base, Image: layeredView{img, size},
-			Dirty: []vold.Extent{{Len: size}}, Helper: helper, Adopt: adopt, Drive: true})
+		// The daemon has the records from JSON.
+		records, err := json.Marshal(adopt)
 		must(err)
-		return vold.CommitRef{CommitID: id, ImageSha: sha, IndexSha: volimg.Sum(r.Root).String(), SizeBytes: m.Desc.SizeBytes}, r
-	}
-	file := func(fs *volimg.Volfs, p string) {
-		_, err := volimg.WriteFile(fs, img, p, volimg.Attrs{Mode: 0o644, MtimeNs: 1_700_000_000e9}, &volimg.BytesFile{Data: []byte(p)}, nil)
+		must(json.Unmarshal(records, &adopt))
+		r, err := volIndexer{st: st}.Build(ctx, vold.IndexReq{Org: org, VolumeID: vol, CommitID: id, Base: refs[base], Image: layeredView{img, size},
+			Dirty: dirty, Helper: helper, Adopt: adopt, Drive: true})
 		must(err)
+		refs[id] = vold.CommitRef{CommitID: id, ImageSha: sha, IndexSha: volimg.Sum(r.Root).String(), SizeBytes: m.Desc.SizeBytes}
+		return r
 	}
-	theirs := []string{"d", "dir/a", "dir/sub/b"}
-	base, _ := save(id(1), vold.CommitRef{}, nil, func(fs *volimg.Volfs) {
+	file := func(fs *volimg.Volfs, img *volimg.Layered, paths ...string) {
+		for _, p := range paths {
+			_, err := volimg.WriteFile(fs, img, p, volimg.Attrs{Mode: 0o644, MtimeNs: 1_700_000_000e9}, &volimg.BytesFile{Data: []byte(p)}, nil)
+			must(err)
+		}
+	}
+	files := []string{"mine", "both/mine", "both/theirs", "d", "dir/a", "dir/sub/b", "e", "bad\xff", "bad\uFFFD", "x.db"}
+	save(id(1), "", nil, func(fs *volimg.Volfs, img *volimg.Layered) {
 		for _, d := range []string{"dir", "dir/sub", "both"} {
 			_, err := fs.Mkdir(d, volimg.Attrs{Mode: 0o755})
 			must(err)
 		}
-		for _, p := range append([]string{"mine", "both/mine", "both/theirs"}, theirs...) {
-			file(fs, p)
-		}
+		file(fs, img, files...)
 	})
-	vid := volimg.VidString(volimg.VidOf(id(1)))
-	var records []vold.AdoptEntry
-	for _, p := range append([]string{"dir", "dir/sub", "both", "both/theirs"}, theirs...) {
-		records = append(records, vold.AdoptEntry{Path: p, Vid: vid, Gone: true})
+	// What the volume is restored to: that version, and two files of another
+	// mount that a sync brings here before the saves below.
+	save(id(9), id(1), nil, func(fs *volimg.Volfs, img *volimg.Layered) { file(fs, img, "copy", "copy2") })
+	gone := func(paths ...string) (out []vold.AdoptEntry) {
+		for _, p := range paths {
+			out = append(out, vold.AdoptEntry{Path: p, Vid: vid(1), Gone: true})
+		}
+		return out
 	}
-	side, r := save(id(2), base, records, func(fs *volimg.Volfs) {
-		must(fs.Remove("mine", false))
-		must(fs.Remove("both/mine", false))
-		for _, p := range []string{"d", "dir", "both"} {
+	copied := func(p string) vold.AdoptEntry { return vold.AdoptEntry{Path: p, Vid: vid(9), Size: 4, PlacedAt: 1} }
+	remove := func(fs *volimg.Volfs, paths ...string) {
+		for _, p := range paths {
 			must(fs.Remove(p, true))
 		}
-		file(fs, "own")
-	})
-	if r.ForeignOnly {
-		t.Fatal("the save has a file of its own")
 	}
-	if want := []string{"both", "both/theirs/", "d/", "dir/"}; !slices.Equal(r.ForeignRemoved, want) {
-		t.Errorf("the save names %q, want %q", r.ForeignRemoved, want)
+	saves := map[string]struct {
+		records []vold.AdoptEntry
+		change  func(fs *volimg.Volfs, img *volimg.Layered)
+	}{
+		id(2): {append(gone("both", "both/theirs", "d", "dir", "dir/a", "dir/sub", "dir/sub/b"), copied("copy")), func(fs *volimg.Volfs, img *volimg.Layered) {
+			remove(fs, "mine", "both/mine", "both", "d", "dir")
+			file(fs, img, "own")
+		}},
+		id(3): {append(gone("e"), copied("copy2")), func(fs *volimg.Volfs, img *volimg.Layered) {
+			remove(fs, "e")
+			file(fs, img, "own2")
+		}},
+		id(5): {gone("bad\xff"), func(fs *volimg.Volfs, img *volimg.Layered) {
+			remove(fs, "bad\xff", "bad\uFFFD")
+			file(fs, img, "own")
+		}},
+		id(6): {nil, func(fs *volimg.Volfs, img *volimg.Layered) { file(fs, img, "x.db-wal") }},
+		id(7): {gone("x.db"), func(fs *volimg.Volfs, img *volimg.Layered) {
+			remove(fs, "x.db")
+			file(fs, img, "own")
+		}},
 	}
-	job := volgw.MergeJob{JobID: "j", Side: volimgRef(side), Base: volimgRef(base), KeepBoth: true, ForeignRemoved: r.ForeignRemoved}
-	gw, err := volgw.New(volgw.Config{Store: st, Helper: helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
-	must(err)
-	// The volume is at the version that has them all: what a restore makes.
-	out, err := gw.Merge(ctx, volgw.MergeReq{VolumeID: vol, OrgID: org, Head: volimgRef(base), NewCommitID: id(3), Jobs: []volgw.MergeJob{job}})
-	must(err)
-	idx, err := volimg.LoadIndex(ctx, st, org, vol, volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes})
-	must(err)
-	var got []string
-	must(idx.Walk(ctx, "", func(e *volimg.Entry) bool {
-		if e.Type == volimg.TypeFile {
-			got = append(got, e.Path)
-		}
-		return true
-	}))
-	want := append([]string{"both/theirs", "own"}, theirs...)
-	slices.Sort(got)
-	if slices.Sort(want); !slices.Equal(got, want) {
-		t.Errorf("the volume has %q, want %q", got, want)
+	// What the volume has then, besides files: what the program deleted is not
+	// there (-), what it made is.
+	want := [][]string{
+		{"-mine", "-both/mine", "-copy", "own"},
+		{"-mine", "-both/mine", "-copy", "own"}, // own2 was merged before the restore, which took it out
+		{"own"},                                 // bad\uFFFD, which the program deleted, is back once: the names cannot say which of the two it was
+		{"x.db-wal", "own"},
+	}
+	for i, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			for _, s := range c.Saves {
+				if s.Stats.ResubmitOf != "" { // a copy of the image that the mount has
+					last := refs[c.Saves[len(c.Saves)-2].ID]
+					for _, name := range []string{"image.json", "index.bin"} {
+						b, err := st.GetFile(ctx, volimg.CommitDir(org, vol, last.CommitID)+"/"+name)
+						must(err)
+						must(st.PutFile(ctx, volimg.CommitDir(org, vol, s.ID)+"/"+name, b))
+					}
+					last.CommitID = s.ID
+					refs[s.ID] = last
+					continue
+				}
+				r := save(s.ID, s.Base, saves[s.ID].records, saves[s.ID].change)
+				if r.ForeignOnly {
+					t.Fatalf("save %s has a file of its own", s.ID)
+				}
+				if got := (vold.CommitStats{RemovedCopies: r.Removed, ForeignRemoved: r.ForeignRemoved}); !reflect.DeepEqual(got, s.Stats) {
+					t.Errorf("save %s says %+v, want %+v", s.ID, got, s.Stats)
+				}
+			}
+			for i := range c.Jobs {
+				j := &c.Jobs[i]
+				j.JobID, j.KeepBoth = fmt.Sprint(i), true
+				j.Side, j.Base = volimgRef(refs[j.Side.CommitID]), volimgRef(refs[j.Base.CommitID])
+			}
+			gw, err := volgw.New(volgw.Config{Store: st, Helper: helper, ScratchDir: t.TempDir(), Logf: t.Logf, IndexCheckEvery: 1})
+			must(err)
+			t.Cleanup(gw.WaitAudits)
+			out, err := gw.Merge(ctx, volgw.MergeReq{VolumeID: vol, OrgID: org, Head: volimgRef(refs[id(9)]), NewCommitID: id(8), Jobs: c.Jobs})
+			must(err)
+			idx, err := volimg.LoadIndex(ctx, st, org, vol, volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes})
+			must(err)
+			has := map[string]bool{}
+			must(idx.Walk(ctx, "", func(e *volimg.Entry) bool {
+				if e.Type == volimg.TypeFile {
+					has[e.Path] = true
+				}
+				return true
+			}))
+			expect := map[string]bool{"copy": true, "copy2": true}
+			for _, p := range files {
+				expect[p] = true
+			}
+			for _, p := range want[i] {
+				if name, ok := strings.CutPrefix(p, "-"); ok {
+					delete(expect, name)
+				} else {
+					expect[p] = true
+				}
+			}
+			if !maps.Equal(has, expect) {
+				t.Errorf("the volume has %q, want %q", slices.Sorted(maps.Keys(has)), slices.Sorted(maps.Keys(expect)))
+			}
+		})
 	}
 }
 
@@ -153,6 +260,9 @@ func TestVolForeignRemovedNames(t *testing.T) {
 		{"a folder is one name", del("d/s/x", "d/s", "d/y", "d", "d2"), gone("d", "d/s", "d/s/x", "d/y", "d2"), []string{"d/", "d2/"}},
 		{"a folder the program deleted something in", del("d", "d/s", "d/s/x", "d/s/mine", "d/y"), gone("d", "d/s", "d/s/x", "d/y"), []string{"d", "d/s", "d/s/x/", "d/y/"}},
 		{"a folder with a file that stays", del("d/x"), gone("d/x"), []string{"d/x/"}},
+		{"a name that is not UTF-8", del("bad\xff", "mine"), gone("bad\uFFFD"), []string{"/"}},
+		{"a name that can be of another file", del("bad\uFFFD", "mine"), gone("bad\uFFFD"), []string{"/"}},
+		{"such a name of its own", del("a", "bad\xff"), gone("a"), []string{"a/"}},
 		{"as long as allowed", del("0123456789", "1123456789", "mine"), gone("0123456789", "1123456789"), []string{"0123456789/", "1123456789/"}},
 		{"longer", del("0123456789", "1123456789", "2123456789", "mine"), gone("0123456789", "1123456789", "2123456789"), []string{"/"}},
 	} {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -46,7 +47,11 @@ func (r goneRecords) take(adopt, placed []vold.AdoptEntry) {
 		return ok && r[p] == e
 	}
 	for _, e := range adopt {
-		if !same(e.Path, e) {
+		if cur := r[e.Path]; e.Refused {
+			if cur.Gone && cur.Vid == e.Vid {
+				delete(r, e.Path)
+			}
+		} else if !same(e.Path, e) {
 			r[e.Path] = e
 		}
 	}
@@ -263,6 +268,18 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 		about.it = "c"
 	}
 	rm := func(p string) { _ = os.Remove(filepath.Join(dr.root, p)) }
+	bringBack := func() {
+		volSyncedForget(mount)
+		volLogMu.Lock() // the minute has passed in which a sync keeps off a path the change log changed
+		delete(volLogRecs, mount)
+		volLogMu.Unlock()
+		if msg := sync("vc_restored", volume); msg != "" {
+			t.Fatal(msg)
+		}
+		if guest()["d"] == nil {
+			t.Fatalf("%+v: the sync did not bring d", s)
+		}
+	}
 	had = sizes(volume)
 	if s.file {
 		write("own", 7)
@@ -278,14 +295,17 @@ func (s goneSeq) run(t *testing.T, i int) (got, had map[string]uint64, about gon
 		rm("d")
 	case "saves, syncs, deletes":
 		save()
-		volSyncedForget(mount)
-		if msg := sync("vc_restored", volume); msg != "" {
-			t.Fatal(msg)
-		}
+		bringBack()
+		rm("d")
+	case "makes, deletes, and again":
 		if guest()["d"] == nil {
-			t.Fatalf("%+v: the sync did not bring d", s)
+			write("d", 9)
 		}
 		rm("d")
+		if save(); volume["d"] != nil {
+			bringBack()
+			rm("d")
+		}
 	}
 	save()
 	return sizes(volume), had, about
@@ -347,11 +367,37 @@ func TestVolSaveTakesWhatTheProgramDeleted(t *testing.T) {
 		{goneSeq{op: "move", volume: "before", own: "saves, syncs, deletes"}, "map[own:7]"},
 		{goneSeq{op: "removal", volume: "before", own: "saves, syncs, deletes"}, "map[own:7]"},
 		{goneSeq{op: "removal", volume: "older", own: "saves, syncs, deletes"}, "map[own:7]"},
+		// The guest had refused the removal, so the file was still there.
+		{goneSeq{op: "removal", volume: "before", own: "deletes", answer: "refused"}, "map[own:7]"},
+		{goneSeq{op: "removal", volume: "before", own: "deletes", answer: "refused", via: "log"}, "map[own:7]"},
+		{goneSeq{op: "removal", volume: "before", own: "deletes", answer: "refused", disk: "cold"}, "map[own:7]"},
+		{goneSeq{op: "move", volume: "before", own: "deletes", answer: "refused", via: "log"}, "map[own:7]"},
 	} {
-		c.via, c.answer, c.disk, c.file = "sync", "answered", "warm", true
+		c.via, c.answer, c.disk, c.file = cmp.Or(c.via, "sync"), cmp.Or(c.answer, "answered"), cmp.Or(c.disk, "warm"), true
 		got, had, about := c.run(t, 10_000+i)
 		if fmt.Sprint(got) != c.want {
 			t.Errorf("%+v: the volume had %v, and has %v, want %s (%s)", c.goneSeq, had, got, c.want, about.saves)
+		}
+	}
+}
+
+// Whatever became of the removal in the guest: a program that wants the file
+// gone deletes it twice at the most.
+func TestVolSaveTakesTheSecondDeleteAtTheLatest(t *testing.T) {
+	i := 20_000
+	for _, op := range []string{"move", "move over", "removal"} {
+		for _, via := range []string{"log", "sync"} {
+			for _, answer := range []string{"answered", "lost", "lost, asked again", "refused"} {
+				for _, disk := range []string{"warm", "cold", "cold, undone"} {
+					for _, volume := range []string{"before", "older"} {
+						s := goneSeq{op: op, via: via, answer: answer, disk: disk, volume: volume, own: "makes, deletes, and again", file: true}
+						i++
+						if got, had, about := s.run(t, i); got["d"] != 0 {
+							t.Errorf("%+v: the volume had %v, and has %v (%s)", s, had, got, about.saves)
+						}
+					}
+				}
+			}
 		}
 	}
 }

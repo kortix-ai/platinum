@@ -577,10 +577,17 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 	now := time.Now()
 	made := volNSMadeRecords(steps, lines, now)
 	vid := func(s string) [16]byte { v, _ := volimg.ParseULID(s); return v }
+	refused := map[string]bool{}
 	for i, l := range lines {
 		s := steps[i]
 		if tag, _, _ := strings.Cut(l, " "); tag != "OK" {
 			n["kept"]++
+			switch s.kind {
+			case 'M':
+				refused[s.e.SrcPath] = true
+			case 'R':
+				refused[s.e.Path] = true
+			}
 			continue
 		}
 		n["applied"]++
@@ -607,5 +614,6 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		}
 	}
 	volPlaced(ctx, c, mountID, gen, placed)
+	volRefused(ctx, func(ctx context.Context, back []vold.AdoptEntry) error { return c.Adopt(ctx, mountID, gen, back) }, recs, refused)
 	return nil
 }

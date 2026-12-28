@@ -8,9 +8,11 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -565,7 +567,7 @@ func (a *volAdopter) op(op volimg.EntryOp) {
 	if len(a.byPath) == 0 {
 		return
 	}
-	path := op.Path
+	path := volRecordPath(op.Path)
 	if op.Entry != nil {
 		path = op.Entry.Path
 	}
@@ -774,15 +776,20 @@ func volGone(adopt []vold.AdoptEntry) map[string]bool {
 	return gone
 }
 
+// volRecordPath is p as a record has it. The records come as JSON, which holds
+// U+FFFD for a byte that is not UTF-8: one with it can be any such file's.
+func volRecordPath(p string) string { return string([]rune(p)) }
+
 // volForeignRemovedBytes bounds the names of volForeignRemoved: they ride in
 // the commit's stats to its merge job. A var for the tests.
 var volForeignRemovedBytes = 64 << 10
 
 // volForeignRemoved names the removals in a commit's delta that are recorded as
 // head's (see volimg.ForeignRemoved). With more than volForeignRemovedBytes of
-// names it is "/", every removal of the commit: a file that the mount itself
-// deleted then comes back with the next sync, while a removal of head's that is
-// not named can take a restored file from the volume.
+// names, or one that can be another file's (volRecordPath), it is "/", every
+// removal of the commit: a file that the mount itself deleted then comes back
+// with the next sync, while a removal of head's that is not named can take a
+// restored file from the volume.
 func volForeignRemoved(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 	gone := volGone(adopt)
 	if len(gone) == 0 {
@@ -794,7 +801,10 @@ func volForeignRemoved(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		if !op.Del {
 			continue
 		}
-		if gone[op.Path] {
+		if gone[volRecordPath(op.Path)] {
+			if strings.ContainsRune(op.Path, utf8.RuneError) {
+				return []string{"/"}
+			}
 			paths = append(paths, op.Path)
 			continue
 		}
