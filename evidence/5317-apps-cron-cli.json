@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cron-cli",
+  "pr": 5317,
+  "commit": "e0d1fdb90be9f479923ddb5e506b711c93ee3c82",
+  "claim": "The command line can make, change, run and read an app's cron jobs, and pt app deploy makes those that platinum.toml lists. Before, it could do neither.",
+  "metrics": [
+    {
+      "name": "ways to set a cron job without calling the API by hand",
+      "unit": "ways",
+      "before": 0,
+      "after": 2,
+      "n": 7,
+      "where": "local",
+      "source": "the 7 tests of packages/cli/test/app-cron.test.ts: pt app cron, and [[cron]] in platinum.toml. Before: the code of the API PR, where all 7 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_cron_cli.py::apps.cli_cron",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_cron",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the command line before it: pt app cron is not known and pt exits 1"
+    },
+    {
+      "id": "packages/cli/test/app-cron.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-cron.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code before it: 0 pass, 7 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e0d1fdb90be9f479923ddb5e506b711c93ee3c82",
+      "result": "pass",
+      "detail": "apps.cli_cron passed in 46.1 s, on a control plane of #5316 with Postgres and a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_cron"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The jobs stay as they are and the API still changes them."
+}
