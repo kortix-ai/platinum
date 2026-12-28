@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
-const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, patchEnv, releaseSecrets, sealEnv, secretsOf, sourceSecrets } = await import('./env');
+const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, patchEnv, releaseSecrets, sameEnv, sameSource, sealEnv, secretsOf, sourceSecrets } = await import('./env');
 const { encrypt } = await import('../secrets');
 
 const stored = sealEnv({ DB_URL: { value: 'postgres://x', secret: true }, MODE: { value: 'prod' } });
@@ -93,4 +93,29 @@ test('a variable named __proto__ is refused, not dropped', () => {
   }
   expect(EnvInZ.parse({ constructor: { value: 'x' } })).toEqual({ constructor: { value: 'x' } } as any);
   expect(EnvEditZ.safeParse('text').success).toBe(false);
+});
+
+describe('comparing what an app and its release have', () => {
+  const env = (token = 'tok-123456') => sealEnv({ TOKEN: { value: token, secret: true }, MODE: { value: 'prod' } });
+  test('one value sealed twice is the same; another value, another name, one more, and the same one not marked secret, are not', () => {
+    const a = env();
+    expect(a).not.toEqual(env());
+    expect(sameEnv(a, env())).toBe(true);
+    const { TOKEN, MODE } = env();
+    for (const b of [env('tok-123457'), { TOKEN2: TOKEN!, MODE: MODE! }, { ...a, MORE: { value: '' } }, { MODE: MODE! }, { ...a, TOKEN: { value: 'tok-123456' } }, {}, null]) {
+      expect([sameEnv(a, b), sameEnv(b, a)]).toEqual([false, false]);
+    }
+    expect([sameEnv(null, {}), sameEnv({ OLD: 'plain' }, { OLD: 'plain' }), sameEnv({ constructor: { value: 'x' } }, { B: { value: 'x' } })]).toEqual([true, true, false]);
+  });
+  test('a source is the same with the same token, however it is sealed', () => {
+    const git = (token: string | null, ref = 'main') => ({ kind: 'git' as const, repo: 'https://git.test/r', ref, ...(token ? { token_enc: encrypt(token) } : {}) });
+    expect([sameSource(git('one'), git('one')), sameSource(git(null), git(null))]).toEqual([true, true]);
+    expect([sameSource(git('one'), git('two')), sameSource(git('one'), git(null)), sameSource(git('one'), git('one', 'dev')), sameSource(git('one'), { kind: 'image', image: 'x:1' })]).toEqual([false, false, false, false]);
+  });
+  test('one that cannot be opened is only like itself', () => {
+    const [x, y] = ['a', 'b'].map((c) => ({ K: { secret: { n: Buffer.alloc(12).toString('base64'), c: Buffer.from(c.repeat(20)).toString('base64') } } }));
+    expect([sameEnv(x, structuredClone(x)), sameEnv(x, y), sameEnv(x, sealEnv({ K: { value: 'a', secret: true } }))]).toEqual([true, false, false]);
+    const none = { K: { secret: null } } as any;
+    expect([sameEnv(none, { K: { secret: null } } as any), sameEnv(none, x)]).toEqual([true, false]);
+  });
 });

@@ -11,7 +11,7 @@ import { canonicalJson, sha256hex } from '../idempotency';
 import { appRouteChanged, forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
-import { maskEnv } from './env';
+import { maskEnv, sameEnv, sameSource } from './env';
 import { resolveCommit } from './git';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
@@ -48,11 +48,18 @@ function buildSource(source: AppSource): unknown {
   const { repo, subdir, dockerfile } = source;
   return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null };
 }
-/** Two releases with the same key would build the same thing. A secret's key is its ciphertext: kept, it is the same. */
+/** What gets built, without the build variables. */
+const builtFrom = (source: AppSource, commit: DeployCommit | null) => [buildSource(source), commit?.sha ?? null, source.kind === 'git' && !commit ? source.ref ?? null : null];
+/**
+ * Two releases with the same key would build the same thing. A secret is in it as it is sealed, so two with another key
+ * may still: sameBuild tells. Kept as it always was, for a control plane from before that, which goes by the key alone.
+ */
 export function buildKeyOf(source: AppSource, commit: DeployCommit | null, buildEnv: DeploymentRow['buildEnv']): string {
-  const ref = source.kind === 'git' && !commit ? source.ref ?? null : null;
-  return sha256hex(canonicalJson([buildSource(source), commit?.sha ?? null, ref, buildEnv ?? {}])).slice(0, 32);
+  return sha256hex(canonicalJson([...builtFrom(source, commit), buildEnv ?? {}])).slice(0, 32);
 }
+type Build = Pick<DeploymentRow, 'source' | 'commit' | 'buildEnv'>;
+/** Whether two releases would build the same thing, each secret by its value. */
+export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.source, a.commit), builtFrom(b.source, b.commit)) && sameEnv(a.buildEnv, b.buildEnv);
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
@@ -108,12 +115,12 @@ const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
 };
 
 /**
- * Whether the app says something else than this release was made from. A kept
- * secret is the same ciphertext. Not the sleep policy: the live VM is given it in place.
+ * Whether the app says something else than this release was made from. A secret is
+ * compared by its value. Not the sleep policy: the live VM is given it in place.
  */
 export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
-  const shape = (m: Made) => ({ ...m, config: runShape(m.config) });
-  return !sameAs(shape(madeOfRelease(d, a)), shape(madeOfApp(a)));
+  const was = madeOfRelease(d, a), is = madeOfApp(a);
+  return !(sameAs(runShape(was.config), runShape(is.config)) && sameSource(was.source, is.source) && sameEnv(was.envSnapshot, is.envSnapshot) && sameEnv(was.buildEnv, is.buildEnv));
 };
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
@@ -312,7 +319,7 @@ export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Pr
  */
 export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false): Promise<DeploymentRow> {
   const base = moved ? null : await baseRelease(x.app, x.tx);
-  return base && sameAs(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
+  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
     : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
 }
 

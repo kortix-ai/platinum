@@ -41,7 +41,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
+import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -380,12 +380,13 @@ async function reusableTemplate(d: DeploymentRow, app: AppRow): Promise<string |
   if (d.templateId) return usable(d.templateId);
   if (d.trigger !== 'env' || !d.buildKey) return null;
   const size = vmSize(d.config ?? {});
-  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
-    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
+  // Few: a release whose image nobody can go back to any more has given it up.
+  const rows = await db.select({ templateId: appDeployments.templateId, source: appDeployments.source, commit: appDeployments.commit, buildEnv: appDeployments.buildEnv }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
+    eq(appDeployments.appId, d.appId), isNotNull(appDeployments.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
     lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
     hasVolumes(d, app) ? WAITS_FOR_VOLUMES : undefined,
-  )).orderBy(desc(appDeployments.seq)).limit(5);
-  for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
+  )).orderBy(desc(appDeployments.seq));
+  for (const r of rows) { const id = sameBuild(r, d) ? await usable(r.templateId) : null; if (id) return id; }
   return null;
 }
 
