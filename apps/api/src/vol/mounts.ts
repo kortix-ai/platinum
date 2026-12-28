@@ -34,6 +34,7 @@ import { parseShare, parseShareFallback, requestedShare, shareColumns, type Shar
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { admitSharedfsWriter, hostSharedfsV, isSharedfs, sharedfsBootEntry, sharedfsSpecProblem, SHAREDFS_SHARE_COLUMNS, type VolSharedfsMount } from './sharedfs';
 import { heldUnsavedWrites, recordHostLostWrites, type LostMountRow } from './hostLostWrites';
+import { mountOwnerError, ownerError } from './ownerError';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -508,7 +509,7 @@ export async function subimageInRange(volumeId: string, subPath: string, minSeq:
 
 /** A derivation that failed. 503 'unavailable' for a required mount, as before; held sub_path_derive_failed for an optional one. */
 const deriveFailed = (msg: string | null | undefined) =>
-  withHoldCode(new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${msg ?? 'unknown error'}`), 'sub_path_derive_failed');
+  withHoldCode(new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${ownerError(msg, 'the host could not do it') ?? 'unknown error'}`), 'sub_path_derive_failed');
 
 /** The head's sub_path image is not derived yet. */
 const stillDeriving = () =>
@@ -3006,7 +3007,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
     base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, pinned_commit_id: m.pinnedCommitId ?? null, last_commit_id: m.lastCommitId,
     last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
-    error: m.error ?? null,
+    error: mountOwnerError(m),
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
     stale, durability: dur.durability, durability_fallback_reason: dur.reason, exclusive: m.exclusive === true,
@@ -3040,7 +3041,7 @@ function holdFields(m: Pick<MountRow, 'required' | 'errorCode' | 'errorDetail' |
 export function serializeUnresolvedHold(h: HeldMount) {
   return {
     mount_path: h.spec.mountPath, volume: h.spec.volume, subdir: h.spec.subdir ? apiPath(h.spec.subdir) : '/', read_only: h.spec.readOnly,
-    required: false as const, state: 'failed' as const, code: h.code, error: h.error,
+    required: false as const, state: 'failed' as const, code: h.code, error: mountOwnerError({ error: h.error, errorCode: h.code }),
   };
 }
 

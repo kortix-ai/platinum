@@ -728,6 +728,23 @@ export const hostRecentReservations = pgTable('host_recent_reservations', {
   hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
 }));
 
+// A host's room given back by a delete's report and not yet folded into its counters (hosts.capacity_giveback_setwise,
+// scheduler.ts foldCapacityGivebacks): written in the report's own transaction instead of an UPDATE of the host's row
+// (one row lock per host, every report of a burst in line for it), and folded into the row's *_allocated counters per
+// host in one statement, or by the capacity recomputes, which take the rows they read in the same statement. One row per
+// command: a report sent twice gives back once. No foreign key: a reference to hosts would take a lock on the host row.
+export const hostCapacityGivebacks = pgTable('host_capacity_givebacks', {
+  commandId: text('command_id').primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostIdx: index('host_capacity_givebacks_host_idx').on(t.hostId),
+}));
+
 export const cloudProviders = pgTable('cloud_providers', {
   id:          text('id').primaryKey(),
   kind:        text('kind').notNull(),

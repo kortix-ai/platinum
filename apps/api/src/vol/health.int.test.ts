@@ -32,6 +32,8 @@ const { newCommitId, newIntentId, newMergeJobId, newMountId, newVolumeId } = awa
 const { loadConfig } = await import('../config');
 
 type GwState = { lock?: { held: boolean; op?: string; heldMs?: number; waiters?: number }; uploads?: string[]; status?: number };
+/** A storage call that cannot connect, in a host's own words. */
+const NO_STORE = 'commit_failed: upload part 3 of 9: hostword: connection refused';
 const gw = new Map<string, GwState>();
 let gwCalls = 0;
 const gateway = Bun.serve({
@@ -44,6 +46,7 @@ const gateway = Bun.serve({
     gwCalls++;
     const st = gw.get(u.searchParams.get('volume') ?? '') ?? {};
     if (st.status === 404) return new Response('404 page not found', { status: 404 });
+    if (st.status) return Response.json({ code: 'internal', error: NO_STORE }, { status: st.status });
     const l = st.lock ?? { held: false };
     return Response.json({
       lock: { held: l.held, op: l.op ?? '', since: l.held ? new Date(Date.now() - (l.heldMs ?? 0)).toISOString() : '', heldMs: l.heldMs ?? 0, waiters: l.waiters ?? 0 },
@@ -605,4 +608,37 @@ dbTest('ext4 reports and health work on a control plane that runs before its mig
   } finally {
     await pg`ALTER TABLE volume_ext4_features_hidden RENAME TO volume_ext4_features`;
   }
+});
+
+dbTest('a storage call that could not connect: its owner reads what failed, the rows keep what the hosts said', async () => {
+  await beat();
+  const v = await volume();
+  gw.set(v.id, { status: 500 });
+  const failed = await addMount(v.id, { mountedCommitId: v.head, state: 'failed' });
+  const held = await addMount(v.id, { mountedCommitId: v.head, state: 'pending' });
+  const unnamed = await addMount(v.id, { mountedCommitId: v.head, state: 'pending' });
+  await pg`UPDATE volume_mounts SET error = ${NO_STORE} WHERE volume_id = ${v.id}`;
+  await pg`UPDATE volume_mounts SET required = false, retry_at = now() + interval '1 hour', error_code = 'attach_failed' WHERE id = ${held}`;
+  await pg`UPDATE volume_mounts SET required = false, retry_at = now() + interval '1 hour', error_code = 'ref_not_found', error = 'v9 is not a tag or commit of volume work' WHERE id = ${unnamed}`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, error, failures)
+           VALUES (${newMergeJobId()}, ${v.id}, ${newCommitId()}, 'failed', ${NO_STORE}, 9)`;
+  const before = await digest(v.id);
+
+  const { body } = await health(v.id);
+  const told = (code: string) => (body.reasons as any[]).find((r) => r.code === code)?.message as string;
+  expect(told('gateway_probe_failed')).toContain('(status 500)');
+  expect(told('merge_job_parked')).toContain('commit_failed: the merge did not complete on its host');
+  expect(told('mount_failed')).toContain('commit_failed: the last operation on this mount did not complete on its host');
+  expect(body.reasons.filter((r: any) => r.code === 'mount_held').map((r: any) => r.message.split('control plane: ')[1]).sort()).toEqual([
+    'attach_failed: commit_failed: the host could not attach the mount', 'ref_not_found: v9 is not a tag or commit of volume work',
+  ]);
+  const list = await (await (await app()).request(`/v1/volumes/${v.id}/mounts`)).json() as any;
+  const error = Object.fromEntries(list.mounts.map((m: any) => [m.id ?? m.mount_id, m.error]));
+  expect(error).toEqual({
+    [failed]: 'commit_failed: the last operation on this mount did not complete on its host',
+    [held]: 'commit_failed: the host could not attach the mount',
+    [unnamed]: 'v9 is not a tag or commit of volume work',
+  });
+  for (const out of [body, list]) expect(JSON.stringify(out)).not.toMatch(/hostword|part 3 of 9/);
+  expect(await digest(v.id)).toBe(before);
 });

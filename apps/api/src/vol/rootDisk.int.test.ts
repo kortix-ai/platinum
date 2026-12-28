@@ -92,7 +92,7 @@ dbTest('GET /:id of a box whose root disk stopped saving carries the warning', a
     warning: {
       code: 'tree_too_large',
       message: "This box's disk is not being saved: the folder tree is too large to save; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — delete files (node_modules, caches, docker data) or move them to a scratch path to recover.",
-      detail: TREE,
+      detail: 'tree_too_large: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)',
     },
     // Its size: the default free tier (10 GB per sandbox) gives a root disk
     // up to 5x that, and a root disk autogrows by default.

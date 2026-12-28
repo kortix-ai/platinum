@@ -17,6 +17,7 @@ import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue, type Attribution, type OnBehalfOf } from './validate';
 import { entryOut, listEntryOut } from './listEntry';
+import { ownerError } from './ownerError';
 import type { FilePieces } from './sharedfsFiles';
 
 export const MERGE_WAIT_MS = 30_000;
@@ -52,7 +53,7 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
     return st && st.state !== 'pending' ? st : null;
   });
   if (!done) return null;
-  if (done.state === 'failed') throw new VolConflict(503, 'commit_failed', `merging the commit failed: ${done.job.error ?? 'unknown error'}`, { retryable: true });
+  if (done.state === 'failed') throw new VolConflict(503, 'commit_failed', `merging the commit failed: ${ownerError(done.job.error, 'it did not complete on its host') ?? 'unknown error'}`, { retryable: true });
   const side = await commitById(commitId);
   const { overwritten, skipped } = splitOverwritten(side?.overwritten);
   return { outcome: 'merged', head_commit_id: done.job.resultCommitId!, overwritten, skipped, overwritten_count: side?.overwrittenCount ?? 0 };
