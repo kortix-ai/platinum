@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-projects-cli",
+  "pr": 5284,
+  "commit": "a6d7e94fb8486066880b2320907ef46cc75838d9",
+  "claim": "pt app project makes, lists, renames, deploys and deletes projects and sets their shared variables. pt app set and create put an app in one.",
+  "metrics": [
+    {
+      "name": "commands of the live check of projects that do what they say",
+      "unit": "commands",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "apps_cli_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project: share a plain and a secret variable, put an app in, deploy, a delete that is refused, take the app out, delete. Before: the same check with the CLI of #5282"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects_cli.py::apps.cli_project",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI of #5282: the first command is unknown and exits 1"
+    },
+    {
+      "id": "packages/cli/test/app-project.test.ts",
+      "kind": "integration",
+      "command": "cd packages/cli && bun test test/app-project.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5282: 0 pass, 6 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "a6d7e94fb8486066880b2320907ef46cc75838d9",
+      "result": "pass",
+      "detail": "apps.cli_project passed once, 6 of 6 commands.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "deploying a project with an app that waits, against a real API",
+      "why": "it needs a release that is live, and the build machine has no VM host. The API's own tests cover the answer, and the tests here what is done with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Projects stay as they are, and the API still edits them."
+}
