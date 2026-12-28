@@ -111,13 +111,12 @@ func (p *Plan) skip(path, reason string) {
 type HeadView struct {
 	base    Tree
 	puts    map[string]*Entry
-	removed map[string]bool     // subtree roots removed from base
-	copies  map[string][]string // the conflict copies this batch made of a path
+	removed map[string]bool // subtree roots removed from base
 }
 
 // NewHeadView wraps the head index.
 func NewHeadView(base Tree) *HeadView {
-	return &HeadView{base: base, puts: map[string]*Entry{}, removed: map[string]bool{}, copies: map[string][]string{}}
+	return &HeadView{base: base, puts: map[string]*Entry{}, removed: map[string]bool{}}
 }
 
 func (h *HeadView) baseHidden(p string) bool {
@@ -709,9 +708,6 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		case me.Type != TypeDir && cur.Type == TypeDir && o.KeepBoth:
 			// R6, drive mode: the directory stays; this job's non-dir is
 			// written beside it as a conflict copy.
-			if err := copies.dropOwn(ctx, p, []*Entry{w.B}, []*Entry{w.M}); err != nil {
-				return nil, err
-			}
 			if err := copies.beside(ctx, p, &me); err != nil {
 				return nil, err
 			}
@@ -758,9 +754,6 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 							break
 						}
 						continue
-					}
-					if err := copies.dropOwn(ctx, p, []*Entry{w.B}, []*Entry{w.M}); err != nil {
-						return nil, err
 					}
 					if newer {
 						if err := copies.aside(ctx, p, cur); err != nil {
@@ -967,36 +960,8 @@ func (c *conflictCopies) place(ctx context.Context, p string, side bool, version
 			return cp, kept, err
 		}
 	}
-	var vid [16]byte
-	for _, e := range version {
-		if e != nil {
-			vid = e.Vid
-			break
-		}
-	}
-	tag := conflictTag(vid)
 	for n := 1; ; n++ {
-		label := "conflict " + tag
-		switch {
-		case n > 1000:
-			// Past a thousand the version id names it, numbered only when
-			// a file not of this version already has that name: a copy is
-			// never written over another file.
-			label = "conflict " + VidString(vid)
-			if n > 1001 {
-				label += fmt.Sprintf(" %d", n-1000)
-			}
-		case n > 1:
-			label += fmt.Sprintf(" %d", n)
-		}
-		suffix := " (" + label + ")" + ext
-		// Shorten the stem, never the suffix: the suffix is what makes the
-		// name unique.
-		st := stem
-		if over := len(st) + len(suffix) + maxLen(sqliteSidecars[:len(version)-1]) - 255; over > 0 {
-			st = st[:max(len(st)-over, 0)]
-		}
-		cp := Join(dir, st+suffix)
+		cp := copyName(p, n, version)
 		kept, free, err := look(cp)
 		if free {
 			for _, name := range SQLiteMembers(cp) {
@@ -1004,10 +969,41 @@ func (c *conflictCopies) place(ctx context.Context, p string, side bool, version
 			}
 		}
 		if err != nil || kept || free {
-			c.h.copies[p] = append(c.h.copies[p], cp)
 			return cp, kept, err
 		}
 	}
+}
+
+// copyName is the n-th name for a conflict copy of a version of p.
+func copyName(p string, n int, version []*Entry) string {
+	var vid [16]byte
+	for _, e := range version {
+		if e != nil {
+			vid = e.Vid
+			break
+		}
+	}
+	label := "conflict " + conflictTag(vid)
+	switch {
+	case n > 1000:
+		// Past a thousand the version id names it, numbered only when a file
+		// not of this version already has that name: a copy is never written
+		// over another file.
+		label = "conflict " + VidString(vid)
+		if n > 1001 {
+			label += fmt.Sprintf(" %d", n-1000)
+		}
+	case n > 1:
+		label += fmt.Sprintf(" %d", n)
+	}
+	stem, ext := conflictBase(BaseOf(p))
+	suffix := " (" + label + ")" + ext
+	// Shorten the stem, never the suffix: the suffix is what makes the name
+	// unique.
+	if over := len(stem) + len(suffix) + maxLen(sqliteSidecars[:len(version)-1]) - 255; over > 0 {
+		stem = stem[:max(len(stem)-over, 0)]
+	}
+	return Join(ParentOf(p), stem+suffix)
 }
 
 // rel is the job's path of a path of the volume.
@@ -1038,109 +1034,86 @@ func (c *conflictCopies) leaves(ctx context.Context, p string, head *Entry) (boo
 	return !c.o.own(now.Vid) || sameVersion(head, now), nil
 }
 
-// dropOwn removes the conflict copy of p that holds just the version (was) that
-// this mount had at p with its commit before, if there is one. The mount has
-// written over that version itself since (now), as it would have without a
-// conflict: a program that goes on writing then has one copy, not one for each
+// dropOwn removes the conflict copy of the database p that is of the version
+// (was) which this mount had there with its commit before. The mount has written
+// over that version itself since (now), as it would have without a conflict: a
+// program that keeps the database open then leaves one copy, not one for each
 // commit.
 //
-// That is so only when it wrote into the same file. A sync that puts head's
-// version at p never writes into the file there: what a program then writes
-// comes after head's version, and was is in the copy alone. A copy that anyone
-// has changed is another version, one that another mount wrote is not this
-// mount's to remove, and one that has got another name since is a user's file.
-func (c *conflictCopies) dropOwn(ctx context.Context, p string, was, now []*Entry) error {
+// That is so only when it wrote in the same files. A sync that puts head's
+// version there never writes in them: what a program then writes comes after
+// head's version, and was is in the copy alone. A copy that anyone has changed
+// is another version, and one with another name since is a user's file.
+//
+// Only a version with a -wal or -journal: a copy of a file alone can stand for
+// the version of another mount that wrote the same bytes (place).
+func (c *conflictCopies) dropOwn(ctx context.Context, p string, was, now sqliteSide) error {
 	sameFile := func(i int) bool {
-		w, n := was[i], now[i]
-		return w != nil && n != nil && w.Type == TypeFile && n.Type == TypeFile && w.Ino == n.Ino && w.Igen == n.Igen
+		return was[i] != nil && now[i] != nil && was[i].Ino == now[i].Ino && was[i].Igen == now[i].Igen
 	}
-	if !c.o.BaseOwn || !sameFile(0) {
+	// What the commit before wrote can be the -wal (or -journal) alone, and
+	// head's version can have come in that file alone.
+	own := slices.IndexFunc(was[:3], func(e *Entry) bool { return e != nil && e.Vid == c.o.BaseVid })
+	if !c.o.BaseOwn || was[1] == nil && was[2] == nil || own < 0 || !sameFile(own) || !sameFile(0) {
 		return nil
 	}
-	// What the commit before wrote: of a database it can be the -wal (or
-	// -journal) alone, and head's version can have come in that file alone.
-	own := slices.IndexFunc(was, func(e *Entry) bool { return e != nil && e.Vid == c.o.BaseVid })
-	if own < 0 || !sameFile(own) {
-		return nil
-	}
-	if twin, err := c.hasTwin(ctx, p, was[own]); err != nil || twin {
+	if other, err := c.wroteAnother(ctx, p); err != nil || other {
 		return err
 	}
-	drop := func(cp string) (bool, error) {
-		names, want := SQLiteMembers(cp), [3]*Entry{}
-		copy(want[:], was)
-		for i, w := range want {
-			there, found, err := c.h.Lookup(ctx, names[i])
-			if err != nil {
-				return false, err
-			}
-			if found != (w != nil) || found && (there.Type != w.Type || there.Vid != w.Vid || there.Size != w.Size || there.MtimeNs != w.MtimeNs) {
-				return false, nil
-			}
-			if ok, err := c.leaves(ctx, names[i], there); err != nil || !ok {
-				return false, err
-			}
-		}
-		for i, w := range want {
-			if w != nil {
-				c.h.remove(names[i])
-				c.plan.Actions = append(c.plan.Actions, Action{Kind: ActRemove, Path: names[i]})
-			}
-		}
-		return true, nil
-	}
-	for _, cp := range c.h.copies[p] {
-		if ok, err := drop(cp); err != nil || ok {
+	// Copies go, so a name with nothing there is not the last.
+	for n, gap := 1, 0; gap < 8; n++ {
+		names := SQLiteMembers(copyName(p, n, was[:3]))
+		switch there, err := lookupSide(ctx, c.h, names); {
+		case err != nil:
 			return err
-		}
-	}
-	dir := ParentOf(p)
-	stem, ext := conflictBase(BaseOf(p))
-	prefix := Join(dir, stem+" (conflict "+conflictTag(was[0].Vid))
-	for after := prefix; ; {
-		kids, err := c.h.base.Children(ctx, dir, after, 64)
-		if err != nil {
-			return err
-		}
-		for i := range kids {
-			if after = kids[i].Path; !strings.HasPrefix(after, prefix) {
-				return nil
-			}
-			if strings.HasSuffix(after, ")"+ext) {
-				if ok, err := drop(after); err != nil || ok {
-					return err
+		case there.empty():
+			gap++
+		case !there.same(was):
+			gap = 0
+		default:
+			for i, e := range there[:3] {
+				if e != nil {
+					c.h.remove(names[i])
+					c.plan.Actions = append(c.plan.Actions, Action{Kind: ActRemove, Path: names[i]})
 				}
 			}
-		}
-		if len(kids) < 64 {
 			return nil
 		}
 	}
+	return nil
 }
 
-// hasTwin reports whether the job's base commit wrote another file with the vid,
-// size and time of e, its version of p, that a conflict copy named like p's
-// can be of: that name itself, or one that is p's without the labels, or once
-// it is cut to length. Such a copy may then not be p's.
-func (c *conflictCopies) hasTwin(ctx context.Context, p string, e *Entry) (bool, error) {
-	const most = 1000
-	stem, _ := conflictBase(BaseOf(p))
-	from := Join(ParentOf(c.rel(p)), stem)
-	kids, err := c.b.Children(ctx, ParentOf(from), from, most)
+// wroteAnother reports whether the job's base commit wrote another database (or
+// file) whose copies are named like those of p: a copy of that commit can then
+// be of either.
+func (c *conflictCopies) wroteAnother(ctx context.Context, p string) (bool, error) {
+	const most, longest = 1000, 180
+	stem, ext := conflictBase(BaseOf(p))
+	if len(stem) > longest {
+		return true, nil // the names of copies are cut to fit
+	}
+	dir := ParentOf(c.rel(p))
+	from := Join(dir, stem+" (conflict ")
+	others, err := c.b.Children(ctx, dir, from, most)
 	if err != nil {
 		return false, err
 	}
-	if len(kids) == most && strings.HasPrefix(kids[most-1].Path, from) {
+	if len(others) == most && strings.HasPrefix(others[most-1].Path, from) {
 		return true, nil // too many to say
 	}
-	if first, ok, err := c.b.Lookup(ctx, from); err != nil {
+	others = slices.DeleteFunc(others, func(e Entry) bool { return !strings.HasPrefix(e.Path, from) })
+	first, err := lookupSide(ctx, c.b, SQLiteMembers(Join(dir, stem+ext)))
+	if err != nil {
 		return false, err
-	} else if ok {
-		kids = append(kids, *first)
+	}
+	for _, e := range first {
+		if e != nil {
+			others = append(others, *e)
+		}
 	}
 	own := SQLiteMembers(c.rel(p))
-	return slices.ContainsFunc(kids, func(k Entry) bool {
-		return strings.HasPrefix(k.Path, from) && !slices.Contains(own[:], k.Path) && k.Vid == e.Vid && k.Size == e.Size && k.MtimeNs == e.MtimeNs
+	return slices.ContainsFunc(others, func(e Entry) bool {
+		return e.Vid == c.o.BaseVid && !slices.Contains(own[:], e.Path)
 	}), nil
 }
 
@@ -1414,7 +1387,7 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		return nil, nil
 	}
 	if remote && !hs.empty() && o.KeepBoth {
-		if err := copies.dropOwn(ctx, abs[0], bs[:3], ms[:3]); err != nil {
+		if err := copies.dropOwn(ctx, abs[0], bs, ms); err != nil {
 			return nil, err
 		}
 	}

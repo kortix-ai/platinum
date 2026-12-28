@@ -15,7 +15,7 @@ import (
 // tree spec: path -> "f:vid" | "f:vid:size" (1 byte by default) | "d:vid" |
 // "d:vid:perm" (octal, 755 by default) |
 // "l:vid" | "l:vid:target" (symlink, target "x" by default), the vid
-// optionally followed by "@<mtime ns>" and then "#<inode>". An entry's
+// optionally followed by "@<mtime ns>", "#<inode>" and "!<generation>". An entry's
 // inode is otherwise a function of its path, so the same path is the same
 // object in every tree built (a folder made again needs its "#<inode>").
 // The root "" is added as "d:root" when missing.
@@ -35,6 +35,8 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		if !hasTarget {
 			target = "x"
 		}
+		vid, gen, _ := strings.Cut(vid, "!")
+		igen, _ := strconv.ParseUint(gen, 10, 32)
 		vid, n, hasIno := strings.Cut(vid, "#")
 		h := fnv.New64a()
 		h.Write([]byte(p))
@@ -44,7 +46,7 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		}
 		vid, at, _ := strings.Cut(vid, "@")
 		mtime, _ := strconv.ParseInt(at, 10, 64)
-		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, MtimeNs: mtime}
+		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, Igen: uint32(igen), MtimeNs: mtime}
 		switch typ {
 		case "f":
 			e.Type, e.Mode, e.Size = TypeFile, 0o100644, 1
