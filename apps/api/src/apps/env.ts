@@ -103,25 +103,30 @@ export function decryptEnv(env: StoredEnv): Record<string, string> {
  * the same, never that they are not. Neither the values nor anything made from them leaves this function. A text that
  * cannot be opened is only like itself: what it held is not known.
  */
-function sameSecret(a: EncryptedSecret, b: EncryptedSecret): boolean {
+export function sameSealed(a: EncryptedSecret, b: EncryptedSecret): boolean {
   if (canonicalJson(a) === canonicalJson(b)) return true;
   try { return decrypt(a) === decrypt(b); } catch { return false; }
 }
-const isSecret = (v: AppEnvValue | string): v is { secret: EncryptedSecret } => typeof v !== 'string' && 'secret' in v;
-/** Whether two stored maps give an app the same variables, secret or not in the same way. */
+const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null;
+const isSecret = (v: unknown): v is { secret: EncryptedSecret } => isObject(v) && 'secret' in v;
+/**
+ * Whether two stored maps give an app the same variables, secret or not in the same way. Never throws: what a broken row
+ * has where a variable belongs is only like itself.
+ */
 export function sameEnv(a: StoredEnv, b: StoredEnv): boolean {
-  const x = Object.entries(a ?? {}), y = b ?? {};
-  return x.length === Object.keys(y).length && x.every(([k, v]) => {
+  const x = a ?? {}, y = b ?? {};
+  if (!isObject(x) || !isObject(y)) return canonicalJson(x) === canonicalJson(y);
+  return Object.keys(x).length === Object.keys(y).length && Object.entries(x).every(([k, v]) => {
     if (!Object.hasOwn(y, k)) return false;
     const w = y[k]!;
-    return isSecret(v) && isSecret(w) ? sameSecret(v.secret, w.secret) : canonicalJson(v) === canonicalJson(w);
+    return isSecret(v) && isSecret(w) ? sameSealed(v.secret, w.secret) : canonicalJson(v) === canonicalJson(w);
   });
 }
 /** Whether two sources are the same, with the same token. */
 export function sameSource(a: AppSource, b: AppSource): boolean {
   if (a.kind !== 'git' || b.kind !== 'git' || !a.token_enc || !b.token_enc) return canonicalJson(a) === canonicalJson(b);
   const { token_enc: x, ...restA } = a, { token_enc: y, ...restB } = b;
-  return canonicalJson(restA) === canonicalJson(restB) && sameSecret(x, y);
+  return canonicalJson(restA) === canonicalJson(restB) && sameSealed(x, y);
 }
 
 /** The names of the variables marked secret. */

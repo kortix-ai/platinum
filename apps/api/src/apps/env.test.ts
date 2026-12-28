@@ -117,5 +117,8 @@ describe('comparing what an app and its release have', () => {
     expect([sameEnv(x, structuredClone(x)), sameEnv(x, y), sameEnv(x, sealEnv({ K: { value: 'a', secret: true } }))]).toEqual([true, false, false]);
     const none = { K: { secret: null } } as any;
     expect([sameEnv(none, { K: { secret: null } } as any), sameEnv(none, x)]).toEqual([true, false]);
+    // Nor does what an old broken row can have stop anything.
+    const good = sealEnv({ K: { value: 'a', secret: true } });
+    for (const odd of [{ K: null }, { K: 5 }, { K: [] }, { K: {} }, 5, 'K', [], [null]] as any[]) expect([odd, sameEnv(odd, good), sameEnv(good, odd), sameEnv(odd, structuredClone(odd))]).toEqual([odd, false, false, true]);
   });
 });

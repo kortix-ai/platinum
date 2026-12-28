@@ -1,6 +1,7 @@
 // env_mode 'merge' over the real routes and a real Postgres (apps/testRig.ts says
 // what stands in for a host). Run: bun test src/apps/envMerge.int.test.ts
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { eq } from 'drizzle-orm';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -120,6 +121,15 @@ describe("env_mode 'merge'", () => {
     const b = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', build_env: { NPM: { value: 'npm-other', secret: true } } });
     const v3 = await rig.ended(b.body.deployment.id);
     expect([v3.status, v3.template_id === v1.template_id]).toEqual(['live', false]);
+    const [{ builtImages }, { db }, { appDeployments, apps }] = await Promise.all([import('./worker'), import('../db/client'), import('./schema')]);
+    // However many releases had only a variable changed, each image is read once, and an older one is still found.
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, config, status, trigger, env_snapshot, build_env, build_key, template_id)
+      SELECT id || '-' || n, app_id, org_id, seq + 100 + n, source, config, 'failed', 'env', env_snapshot, build_env, build_key, template_id FROM app_deployments, generate_series(1, 200) n WHERE id = ${v3.id}`;
+    const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, v3.id)), [app] = await db.select().from(apps).where(eq(apps.id, a.id));
+    expect((await builtImages({ ...d!, id: 'another' }, app!)).map((i) => i.templateId)).toEqual([v3.template_id, v1.template_id]);
+    const back = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', build_env: { NPM: { value: 'npm-s3cret', secret: true } } });
+    const v4 = await rig.ended(back.body.deployment.id);
+    expect([v4.status, v4.template_id]).toEqual(['live', v1.template_id]);
     // Who wants a new release of the same thing asks for one.
     const again = await rig.call('POST', `/${a.id}/deploy`);
     expect([again.status, (await rig.ended(again.body.deployment.id)).status]).toEqual([202, 'live']);

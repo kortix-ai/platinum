@@ -22,7 +22,7 @@ import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } 
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -1109,7 +1109,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const source = body.source && sealSource(body.source, app.source);
       const bad = repoRefusal(source ?? app.source);
       if (bad) return c.json(bad, 400);
-      const moved = !!source && !sameAs(source, app.source);
+      const moved = !!source && !sameSource(source, app.source);
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
