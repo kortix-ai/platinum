@@ -345,12 +345,14 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
     if (busy) return TUNING.pollMs;
-    // One that has ended, whose command may not have: both would write the same volumes, or the same database.
-    const [left] = site ? [] : await tx.select({ seq: appDeployments.seq, releaseSentAt: appDeployments.releaseSentAt }).from(appDeployments)
-      .where(and(eq(appDeployments.appId, app.id), isNotNull(appDeployments.releaseSandboxId), isNotNull(appDeployments.releaseSentAt), ne(appDeployments.id, c.d.id)))
+    // One that has ended, whose command may not have: two commands would write the same volumes, or the same database. A
+    // release that runs none has nothing to wait for, and a restore is often there to end an outage.
+    const runsCmd = !site && c.d.sandboxId === null && afterBuild(c.d, app).release === 'running';
+    const [left] = !runsCmd ? [] : await tx.select({ seq: appDeployments.seq, until: sql<string>`to_char(${cmdOverAt()} AT TIME ZONE 'UTC', 'HH24:MI')` }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), isNotNull(appDeployments.releaseSandboxId), sql`${cmdOverAt()} >= now()`, ne(appDeployments.id, c.d.id)))
       .orderBy(desc(appDeployments.releaseSentAt)).limit(1);
-    if (left && Date.now() <= cmdOverAt(left)) {
-      const why = `the release command of release ${left.seq} can still be running. This one starts when its VM has ended, at ${new Date(cmdOverAt(left)).toISOString().slice(11, 16)} UTC at the latest`;
+    if (left) {
+      const why = `the release command of release ${left.seq} can still be running. This one starts when its VM has ended, at ${left.until} UTC at the latest`;
       if (c.d.errorMessage !== why) await tx.update(appDeployments).set({ errorMessage: why }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued')));
       return TUNING.pollMs;
     }
@@ -614,17 +616,28 @@ async function endReleaseVm(c: Claim): Promise<boolean> {
   return on.vmEnded(id);
 }
 
-/** A sent command can still write until this: past it the VM has stopped it by itself (hosts/invm-agent main.go runExec). */
-const cmdOverAt = (d: Pick<DeploymentRow, 'releaseSentAt'>): number => d.releaseSentAt!.getTime() + TUNING.releaseCmdMaxMs + TUNING.releaseGraceMs;
+/**
+ * A sent command can still write until this: past it the VM has stopped it by itself (hosts/invm-agent main.go runExec).
+ * Compared in the database only: its clock wrote release_sent_at, and a worker's can be ahead. Null: never sent.
+ */
+const cmdOverAt = () => sql`(${appDeployments.releaseSentAt} + ${`${TUNING.releaseCmdMaxMs + TUNING.releaseGraceMs} milliseconds`}::interval)`;
 /**
  * Delete the VM of a release that ended with its command under way. False while the command can still write: it was
  * sent, its time is not over, and the host has not said that the VM is gone. Until then the row keeps the VM's id, which
  * is what the next release waits for (begin).
+ *
+ * Past that time a delete that is refused holds up nothing more either: the VM has a lifetime (RELEASE_VM_TTL_S), and
+ * the sweep of those (sandboxTtl.ts) goes on asking.
  */
 async function endReleaseCmd(c: Claim): Promise<boolean> {
   const id = c.d.releaseSandboxId!;
-  if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id);
-  return !c.d.releaseSentAt || Date.now() > cmdOverAt(c.d) || await on.hostEndedVm(id);
+  const [past] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(eq(appDeployments.id, c.d.id), sql`${cmdOverAt()} < now()`)).limit(1);
+  try { if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id); }
+  catch (e: any) {
+    if (!past) throw e;
+    console.warn(`[apps] release ${c.d.id}: its command's VM is left to its lifetime: ${e?.message ?? e}`);
+  }
+  return !!past || !c.d.releaseSentAt || await on.hostEndedVm(id);
 }
 
 /** What to do about a health check that does not pass, from what it last saw. */
