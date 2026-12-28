@@ -654,10 +654,15 @@ func TestSwapFilesEndsInTime(t *testing.T) {
 // so that the kept name fits as well.
 func TestSwapFilesNames(t *testing.T) {
 	g := newGapGuest(t)
+	room := 255 - keptPrefix - len(" ("+swapLabel+")") // for the stem of a long name
 	for name, want := range map[string]string{
 		"f (conflict 2026-12-01 0900).txt":                         swapConflict,
 		"f (conflict 2026-12-01 0900) (conflict 2026-12-02 1).txt": swapConflict,
-		strings.Repeat("a", 255):                                   strings.Repeat("a", 255-keptPrefix-len(" ("+swapLabel+")")) + " (" + swapLabel + ")",
+		strings.Repeat("a", 255):                                   strings.Repeat("a", room) + " (" + swapLabel + ")",
+		// Cut between two characters, of two to four bytes each.
+		strings.Repeat("\u00e9", 126) + ".md":    strings.Repeat("\u00e9", (room-3)/2) + " (" + swapLabel + ").md",
+		"a" + strings.Repeat("\u6f22", 84):       "a" + strings.Repeat("\u6f22", (room-1)/3) + " (" + swapLabel + ")",
+		"abc" + strings.Repeat("\U0001f600", 63): "abc" + strings.Repeat("\U0001f600", (room-3)/4) + " (" + swapLabel + ")",
 	} {
 		g.f = g.dir + "/" + name
 		s := g.change("old", false)
