@@ -70,6 +70,7 @@ import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRout
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
+import { wakeElsewhere } from './apps/wakeElsewhere';
 import { Visit } from './telemetry/requests';
 import { telemetryOn } from './telemetry/store';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
@@ -324,9 +325,13 @@ function appRouteOf(r: any, port: number): RouteRow {
     ...onPort(port),
     deleted: !!r.deleted_at,
     autoResume: r.app_sleep > 0 && r.app_stopped !== true,
+    hostUnavailable: r.host_unavailable === true,
     edgeTls: parseEdgeTlsPin(r.edge_tls),
   };
 }
+
+/** It sleeps, and no edge can wake it for a visitor: this process has it woken on another host (apps/wakeElsewhere.ts). */
+const asleepAway = (route: RouteRow): boolean => route.hostUnavailable === true && route.autoResume && route.state !== 'running';
 
 // ── custom domains for apps (apps/domains.ts) ───────────────────────────
 // A verified hostname of the customer's own resolves to its app's live release the
@@ -568,6 +573,8 @@ type RouteRow = {
   // May the host edge wake this sandbox for an inbound request when it is
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
+  /** App routes: its host is silent, or takes no VM. */
+  hostUnavailable?: boolean;
   /** App routes: its owner stopped the app. */
   stopped?: boolean;
   /** App routes: the hostname its visitors use, which the app is told is its own. */
@@ -1226,7 +1233,7 @@ export function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevoca
   });
 }
 type UpgradeVerdict = { kind: 'response'; response: Response } | { kind: 'upgrade'; data: SandboxProxyWSData };
-async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Visit): Promise<UpgradeVerdict> {
+async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Visit, woken = false): Promise<UpgradeVerdict> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   // App-slug host (<slug>.apps.<domain>) or a custom domain resolves to the
@@ -1357,6 +1364,13 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Vis
     const r = notFound('proxy-websockets-overloaded', 503);
     r.headers.set('retry-after', String(e.retryAfterS));
     return { kind: 'response', response: r };
+  }
+  if (asleepAway(route)) {
+    const up = !plumbing && !woken && await wakeElsewhere(route.sbxId);
+    release();
+    if (up) return resolveUpgrade(req, early, visit, true);
+    shun(route.sbxId);
+    return { kind: 'response', response: appVmGone('not-running') };
   }
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
@@ -2012,8 +2026,8 @@ export function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendI
   );
 }
 
-/** `tried`: this request goes to another VM of the same app. Once, and it is still the same `visit`. */
-async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, tried?: Tried): Promise<Response> {
+/** `tried`: this request goes to another VM of the same app. Once, and it is still the same `visit`. `woken`: its VM was just woken for it, on another host. */
+async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, tried?: Tried, woken = false): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -2040,8 +2054,8 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);
-  // Whom the app's gate turns away, or its owner by stopping it, did not visit it.
-  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : route;
+  // Whom the app's gate turns away, or its owner by stopping it, did not visit it. One that woke it counts as that.
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : woken ? visit.to : route;
   if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (route.staticSite) {
@@ -2199,6 +2213,18 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
     if (visit) visit.to = undefined;
     return overloaded(e);
   }
+  // Bun's idle timer on the client's connection would end the wait for the
+  // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
+  // re-arms it through `idle`.
+  holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
+  if (asleepAway(route)) {
+    // Judged once more from the start when it runs, now with where it is. The body was not read.
+    const up = !woken && await wakeElsewhere(route.sbxId);
+    releaseTransfer();
+    if (up) return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, tried, true);
+    const answer = () => appVmGone('not-running');
+    return tried ? answer() : proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId: route.sbxId, appId: route.appAccess!.appId, orgId: route.orgId, answer, dropAuthorization: access.dropAuthorization });
+  }
 
   let reservation: RequestReservation;
   try {
@@ -2216,10 +2242,6 @@ async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?
   const among = (route.among ?? 1) > 1;
   const appId = route.appAccess?.appId, orgId = route.orgId;
   marks.dial = performance.now();
-  // Bun's idle timer on the client's connection would end the wait for the
-  // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
-  // re-arms it through `idle`.
-  holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
   visit?.sending();
   try {
     const res = await forwardOverTcp({

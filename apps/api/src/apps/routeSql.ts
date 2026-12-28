@@ -57,6 +57,8 @@ const vmsOf = (apps: string): TemplateStringsArray => template(`
          (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
          a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
          h.metadata->'edgeTls' AS edge_tls,
+         -- As POST /v1/sandboxes/:id/resume judges it: a VM that sleeps there is started on another host.
+         (h.state <> 'ready' OR h.last_heartbeat < now() - interval '30 seconds') AS host_unavailable,
          CASE WHEN s.id IS NULL THEN d.site_id END AS site_id, COALESCE((d.source->>'spa')::boolean, false) AS spa,
          -- A VM that waits for its turn to restart serves as before until it comes.
          COALESCE(v.unhealthy_since IS NULL AND (v.health = 'healthy' OR v.restart = 'cold'), false) AS well
