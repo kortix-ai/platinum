@@ -25,6 +25,7 @@ const TRACES = [
   { id: 'abc1', t: '2026-12-27T08:05:00.123Z', name: 'GET /orders/:id', route: 'GET /orders/:id', status: 503, ms: 2041.4, error: true, spans: 4, vm: 'sbx_1', release: 2, partial: false },
   { id: 'abc2', t: '2026-12-27T08:05:01Z', name: null, route: null, status: null, ms: null, error: false, spans: 2, vm: 'sbx_1', release: 2, partial: true },
 ];
+const KEY = 'shown-once';
 const step = (id: string, parent: string | null, name: string, at: number, ms: number, more = {}) => ({ id, parent, name, kind: 'internal', start_ms: 1_766_822_700_000 + at, ms, error: false, message: null, attributes: {}, events: [], ...more });
 let traced: Record<string, unknown> = {};
 // As the API sends them: `value` is null unless it fires.
@@ -44,6 +45,7 @@ const PULLS = [
   pull(9, { waits: FULL }), pull(10, { waits: FULL }), pull(11, { title: null, sha: null, held: true }),
 ];
 let previews: Record<string, unknown> = {};
+let hooked: { created_at: string } | null = null;
 let notYet = false; // the API knows the start command and does not take it
 let sentCmd = false; // the API says the release command of what was ended may have run
 
@@ -64,6 +66,7 @@ beforeAll(() => {
     if (u.pathname.endsWith('/traces') && u.searchParams.get('cursor') === 'c1') return Response.json({ traces: [{ ...TRACES[0], id: 'abc3' }], older: null, kept_since: null, capped: [], sampled: [], routes: [] });
     if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: [], routes: ['GET /orders/:id'], ...traced });
     if (old && u.pathname.includes('/previews')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/deploy-hook')) return req.method === 'DELETE' ? Response.json({ deploy_hook: null }) : Response.json({ path: `/v1/apps/app_1/deploy-hook/run?key=${KEY}`, created_at: '2026-12-28T10:00:00Z' }, { status: 201 });
     if (u.pathname.endsWith('/previews/12/deploy')) return Response.json({ error: 'the pull request is closed', code: 'no_preview', reason: 'closed' }, { status: 409 });
     if (u.pathname.includes('/previews/')) return Response.json(PULLS[2], { status: 202 });
     if (u.pathname.endsWith('/previews')) return Response.json({ enabled: true, paused_by: null, total: PULLS.length, pull_requests: PULLS, ...previews });
@@ -97,7 +100,7 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null }) });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, deploy_hook: hooked }) });
     if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd)) {
       return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
@@ -106,7 +109,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; traced = {}; previews = {}; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -463,6 +466,25 @@ describe('pt app', () => {
       const r = await pt('preview', ...args);
       expect([args[0], r.code, r.err.includes('this server has no previews of pull requests yet, or this organization has no apps')]).toEqual([args[0], 1, true]);
     }
+  }, 30_000);
+
+  test('hook create prints the key once, in a header; it ends the hook the app has only with --replace; rm removes it', async () => {
+    const line = `curl -X POST -H "Authorization: Bearer ${KEY}" http://127.0.0.1:${server.port}/v1/apps/app_1/deploy-hook/run\n`;
+    const made = await ptWith({ PLATINUM_OUTPUT: 'table', PLATINUM_DEBUG: '1' }, 'hook', 'create', 'app_1');
+    expect([made.code, made.out]).toEqual([0, line]);
+    expect(made.err).toContain('shown this once');
+    expect(made.err).not.toContain(KEY);
+    expect(JSON.parse((await pt('hook', 'create', 'app_1')).out)).toEqual({ url: `http://127.0.0.1:${server.port}/v1/apps/app_1/deploy-hook/run`, key: KEY, created_at: '2026-12-28T10:00:00Z' });
+    hooked = { created_at: '2026-12-01T10:00:00Z' }; calls = [];
+    const no = await pt('hook', 'create', 'app_1');
+    expect([no.code, no.err.includes('--replace'), calls.filter((c) => c.method !== 'GET')]).toEqual([1, true, []]);
+    expect((await pt('hook', 'create', 'app_1', '--replace')).code).toBe(0);
+    expect(last('POST').path).toBe('/v1/apps/app_1/deploy-hook');
+    expect((await pt('hook', 'rm', 'app_1')).code).toBe(0);
+    expect(last('DELETE').path).toBe('/v1/apps/app_1/deploy-hook');
+    old = true; calls = [];
+    expect((await pt('hook', 'create', 'app_1')).err).toContain('has no deploy hooks yet');
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
   }, 30_000);
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {

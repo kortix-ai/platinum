@@ -470,6 +470,7 @@ const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
 /** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
 const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
 const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+const HOOK_NOTE = 'the key is a secret, shown this once: whoever has it can deploy this app. Do not repeat it, log it or save it in a file';
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
@@ -546,6 +547,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
+  if (a.deploy_hook) lines.push(`deploy hook: made ${a.deploy_hook.created_at} (its address is not shown again)`);
   if (a.git_webhook) lines.push(`push webhook: ${a.git_webhook.path} (its secret is shown in the dashboard)`);
   return lines;
 }
@@ -600,7 +602,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       }, {
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
-        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
+        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, deploy_hook: a.deploy_hook ?? null,
         volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
@@ -919,6 +921,30 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],
         { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
     } catch (e) { return errResult(e, a.app_id); }
+  });
+
+  if (can('manage')) server.registerTool('app_deploy_hook', {
+    title: 'App deploy hook',
+    description: 'A secret address that deploys the app as it is set up, for a tool without an API key (a CMS, a CI job). create: makes it and '
+      + 'answers its url and key, THIS ONCE. replace: the same, and the one the app has stops working at once. remove: ends it. The key is a '
+      + 'SECRET: whoever has it can deploy the app. Hand it to the person or the tool that needs it, and write it nowhere else.',
+    inputSchema: { app_id: appIdSchema, action: z.enum(['create', 'replace', 'remove']) },
+    outputSchema: { app_id: z.string(), action: z.string(), url: z.string().optional(), key: z.string().optional(), created_at: z.string().optional(), note: z.string().optional() },
+    annotations: { destructiveHint: true, idempotentHint: false },
+  }, async ({ app_id, action }) => {
+    try {
+      if (action === 'remove') {
+        await client.apps.deployHook.remove(app_id);
+        return answer([`${app_id} has no deploy hook now`], { app_id, action });
+      }
+      if (action === 'create') {
+        const { deploy_hook: has } = await client.apps.get(app_id);
+        if (has) throw refuse(`the app has a deploy hook, made ${has.created_at}. Nothing was changed: replace makes another and ends that one`);
+      }
+      const { url, key, created_at } = await client.apps.deployHook.create(app_id);
+      return answer([`curl -X POST -H "Authorization: Bearer ${key}" ${url}`, `for a tool that can only call an address: ${url}?key=${key}`, `[${HOOK_NOTE}]`],
+        { app_id, action, url, key, created_at, note: HOOK_NOTE });
+    } catch (e) { return errResult(e, app_id); }
   });
 
   if (can('manage')) server.registerTool('app_delete', {

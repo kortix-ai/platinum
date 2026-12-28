@@ -19,6 +19,8 @@
   release that failed, say when its release command may have run.
 - `app_deploy` takes `start_cmd`, what an app starts with in place of its image's command, and `app_get` shows it. An API
   that cannot set it yet is told apart: the tool says so and changes nothing.
+- `app_deploy_hook` (manage) makes, replaces or removes an app's deploy hook, a secret address that deploys it. It answers the
+  key once and says that it is a secret; `app_get` says only when the hook was made.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

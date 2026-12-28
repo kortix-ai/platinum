@@ -1,8 +1,11 @@
 """An app's deploy hook: a secret address, and one POST to it, with no key of ours, deploys the app."""
+import json
 import urllib.error
 import urllib.request
 
-from checks_apps import IMAGE, _until, apps_on
+from checks_apps import IMAGE, _name, _pt, _until, apps_on
+from checks_apps_mcp import _mcp
+from checks_cli_volume_labels import _cli
 from core import Fail, check
 
 
@@ -45,3 +48,30 @@ def deploy_hook(ctx):
         ctx.metric("apps_deploy_hook_refused", sum(c == 404 for c in refused.values()))
         if set(refused.values()) != {404} or releases != 3:
             raise Fail(f"hooks that are none: {refused}, want 404 for each; the app has {releases} releases, want 3")
+
+
+@check("apps.clients_deploy_hook", "lifecycle", kind="correctness", cost="light", serial=True)
+def clients_deploy_hook(ctx):
+    """pt app hook and an agent's app_deploy_hook each make a hook that the API takes, end one only when told to, and remove it. The app has no source, so the hook answers that there is nothing to deploy: this needs no VM."""
+    with _cli() as cli, apps_on(ctx) as apps:
+        a = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
+        apps.made.append(a["id"])
+        opened = lambda h: _post(ctx.t.api.rstrip("/") + h["url"][h["url"].index("/v1/"):], h["key"])
+        pt = lambda *args: _pt(ctx, cli, "hook", *args, PLATINUM_OUTPUT="json")
+        code, said = pt("create", a["id"])
+        if code:
+            raise Fail(f"pt app hook create exited {code}: {said[-300:]}")
+        first = json.loads(said[said.index("{"):])
+        again, _ = pt("create", a["id"])
+        kept = _mcp(ctx, "app_deploy_hook", app_id=a["id"], action="create")[0]
+        seen = {"made": opened(first), "pt again": again != 0, "agent again": kept}
+        err, text, r = _mcp(ctx, "app_deploy_hook", app_id=a["id"], action="replace")
+        if err or "is a secret" not in text:
+            raise Fail(f"app_deploy_hook replace answered an error: {err}, and says that the key is a secret: {'is a secret' in text}")
+        seen |= {"old": opened(first), "agent's": opened(r)}
+        code, _ = pt("rm", a["id"])
+        seen |= {"rm": code, "removed": opened(r)}
+        want = {"made": 409, "pt again": True, "agent again": True, "old": 404, "agent's": 409, "rm": 0, "removed": 404}
+        ctx.metric("apps_clients_deploy_hook_steps", sum(seen[k] == v for k, v in want.items()))
+        if seen != want:
+            raise Fail(f"the hooks answered {seen}, want {want}")

@@ -179,10 +179,21 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** When its deploy hook was made; null: it has none. The hook's address is never shown again. Absent: this API has no deploy hooks. */
+  deploy_hook?: { created_at: string } | null;
   /** For an app built from a repository on GitHub: what its connection allows there. */
   github_access?: components['schemas']['AppGithubAccess'];
   /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
   preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
+}
+
+/** `apps.deployHook.create()`'s answer, the only one that has the `key`: a secret, for whoever has it can deploy the app. */
+export interface AppDeployHook {
+  /** A POST here with the header `Authorization: Bearer <key>` deploys the app. A tool that can only call an address
+   *  uses `<url>?key=<key>`, which a proxy on the way can log. */
+  url: string;
+  key: string;
+  created_at: string;
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */
@@ -656,6 +667,18 @@ export class AppsClient {
     /** DELETE /v1/apps/:id/domains/:did */
     remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
       this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
+  };
+
+  /** The secret address that deploys the app as it is set up, for a tool that has no API key. It grants that deploy and nothing else. */
+  readonly deployHook = {
+    /** POST /v1/apps/:id/deploy-hook — make it. An app has one: this ends the one it had. The answer is the only one with its key. */
+    create: async (id: string): Promise<AppDeployHook> => {
+      const { path, created_at } = await this.change('POST', `${this.base(id)}/deploy-hook`, {});
+      const at = new URL(this.client.apiUrl.replace(/\/+$/, '') + path);
+      return { url: at.origin + at.pathname, key: at.searchParams.get('key') ?? '', created_at };
+    },
+    /** DELETE /v1/apps/:id/deploy-hook — its address stops working at once. */
+    remove: async (id: string): Promise<{ deploy_hook: null }> => this.change('DELETE', `${this.base(id)}/deploy-hook`),
   };
 
   /** The previews an app has of its pull requests. */

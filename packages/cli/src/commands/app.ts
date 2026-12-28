@@ -784,6 +784,36 @@ const PAUSED: Record<string, string> = {
 /** An older server and an organization that has no apps give the same answer. */
 const orNoPreviews = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no previews of pull requests yet, or this organization has no apps') : e; };
 
+const hookCreate = defineCommand({
+  meta: { name: 'create', description: 'Make the app\'s deploy hook: one POST to it deploys the app. Its key is a secret, shown once.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, replace: { type: 'boolean', description: 'End the hook the app has, and make another' } },
+  run: handler(async (ctx, args) => {
+    const { deploy_hook: has } = await ctx.client.get(`/v1/apps/${args.id}`);
+    if (has === undefined) throw new CliError('this server has no deploy hooks yet', 'update the server');
+    if (has && !args.replace) throw new CliError(`the app has a deploy hook, made ${String(has.created_at).slice(0, 19).replace('T', ' ')}`, '--replace makes another, and that one stops working at once');
+    const r = await ctx.client.post(`/v1/apps/${args.id}/deploy-hook`, {});
+    const at = new URL(ctx.apiUrl.replace(/\/+$/, '') + r.path), url = at.origin + at.pathname, key = at.searchParams.get('key');
+    if (ctx.output !== 'table') return render({ url, key, created_at: r.created_at }, ctx.output);
+    note(ctx, paint.green('✓') + ' this deploys the app:');
+    process.stdout.write(termSafe(`curl -X POST -H "Authorization: Bearer ${key}" ${url}`) + '\n');
+    note(ctx, paint.dim('  the key is a secret, shown this once: whoever has it can deploy the app'));
+    note(ctx, paint.dim('  a tool that can only call an address takes it there, in place of the header: ?key=KEY'));
+  }),
+});
+const hookRm = defineCommand({
+  meta: { name: 'rm', description: 'Remove the app\'s deploy hook. Its address stops working at once.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.del(`/v1/apps/${args.id}/deploy-hook`);
+    note(ctx, paint.green('✓') + ` ${args.id} has no deploy hook now`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const hook = defineCommand({
+  meta: { name: 'hook', description: 'The app\'s deploy hook: a secret address that deploys it, for a tool without an API key.' },
+  subCommands: { create: hookCreate, rm: hookRm, delete: hookRm },
+});
+
 const previewList = defineCommand({
   meta: { name: 'ls', description: 'List the pull requests that have a preview, wait for one, or had theirs deleted. A preview is an app: `pt app logs`, `open` and `rm` take its id.' },
   args: { ...GLOBAL_ARGS, ...APP_ID },
@@ -838,7 +868,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, rm, delete: rm,
+    domain, traces, trace, alert, preview, hook, rm, delete: rm,
   },
 });
 
