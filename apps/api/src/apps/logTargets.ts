@@ -86,27 +86,37 @@ export function readAt(snapshot: string): ReadAt {
 }
 /**
  * What goes where, as one word that is another one after any change of it. `rev` alone does not say it: a database that was
- * put back to an earlier day can count to the same number again with another address. Of the sealed value, so it says nothing.
+ * put back to an earlier day can count to the same number again with another address. Of the sealed value, so it says
+ * nothing, and is another one too once that is sealed again.
  */
 const version = sql<string>`left(encode(sha256(convert_to(jsonb_build_array(${appLogTargets.rev}, ${appLogTargets.appId}, ${appLogTargets.format}, ${appLogTargets.secretEnc})::text, 'UTF8')), 'hex'), 32)`;
+/** One change by its owner, and no other: the time of it does not come back, as `rev` can. Sealing it again is none. */
+const change = sql<string>`${appLogTargets.rev} || '.' || (extract(epoch from ${appLogTargets.updatedAt}) * 1000000)::bigint`;
+/**
+ * Whether what was said of a target being off is of it as it is now: found out after its last change. `rev` alone does not
+ * say it, as it can come back after a restore, and the time of a change does not. Two clocks are compared here, a box's and
+ * the database's. That is safe: a target is off three days after a change at the earliest, and between an earlier finding
+ * and a change after a restore is the restore.
+ */
+const isOff = (t: Pick<TargetRow, 'rev' | 'updatedAt'>, said: Pick<typeof appLogTargetState.$inferSelect, 'rev' | 'since'>): boolean => said.rev === t.rev && said.since >= t.updatedAt;
 
 /** Every target of every organization, whatever region its apps are in: a box has lines only of those that run in its own. */
 export async function targetList(): Promise<TargetList> {
   // One row at least, as an empty list has its moment too.
-  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev, version })
+  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev, version, change, updatedAt: appLogTargets.updatedAt })
     .from(sql`(select 1) as one`).leftJoin(appLogTargets, sql`true`).orderBy(appLogTargets.id);
-  const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'>]));
+  const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'> & { updatedAt: Date }]));
   const [off, named, ips] = await Promise.all([
-    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev }).from(appLogTargetState).where(eq(appLogTargetState.box, NO_BOX)),
+    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev, since: appLogTargetState.since }).from(appLogTargetState).where(eq(appLogTargetState.box, NO_BOX)),
     // One that was just deleted still has lines that wait.
     rows.length ? dbGlobal.select({ id: apps.id, slug: apps.slug }).from(apps).where(and(
       inArray(apps.orgId, [...new Set(rows.map((r) => r.org))]), or(isNull(apps.deletedAt), gt(apps.deletedAt, new Date(Date.now() - DAY_MS))))) : [],
     ourAddresses(),
   ]);
-  const isOff = new Set(off.map((o) => `${o.id}:${o.rev}`));
-  return { read: readAt(all[0]!.snapshot), targets: rows.map((r) => ({ ...r, off: isOff.has(`${r.id}:${r.rev}`) })), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
+  const found = new Map(off.map((o) => [o.id, o]));
+  return { read: readAt(all[0]!.snapshot), targets: rows.map(({ updatedAt, ...r }) => { const o = found.get(r.id); return { ...r, off: o && isOff({ rev: r.rev, updatedAt }, o) ? o.since.toISOString() : null }; }), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
 }
-async function secretsOf(ids: string[]): Promise<TargetSecrets> {
+async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
   const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
   return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, to: openTo(r) }]));
 }
@@ -116,10 +126,13 @@ const SECRETS = 30;
 export type Say = <T>(route: string, what: object) => Promise<T>;
 const say: Say = (route, what) => toProcess(route, what, FEED_EVERY_MS);
 
-/** One round. Answers what was told, and what the process said of it. */
+/**
+ * One round. Answers what was told, and what the process said of it. An address is read after the answer whose ticket goes
+ * with it, never before: the process sends to it on the word of that (telemetry/exportOrder.ts).
+ */
 export async function feedTargets(to: Say = say): Promise<{ list: TargetList; answer: TargetAnswer }> {
   const list = await targetList(), answer = await to<TargetAnswer>(LOG_TARGETS, list);
-  for (let i = 0; i < answer.need.length; i += SECRETS) await to(LOG_TARGET_SECRETS, await secretsOf(answer.need.slice(i, i + SECRETS)));
+  for (let i = 0; i < answer.need.length; i += SECRETS) await to(LOG_TARGET_SECRETS, { ticket: answer.ticket, targets: await secretsOf(answer.need.slice(i, i + SECRETS)) } satisfies TargetSecrets);
   return { list, answer };
 }
 
@@ -127,8 +140,8 @@ export async function feedTargets(to: Say = say): Promise<{ list: TargetList; an
 /**
  * The row of a target and box is written once in WRITE_MS at most, and in ALIVE_MS at least; one that was not for GONE_MS is
  * of a target or box that is no more. After a change it is written at once, so that its owner sees what came of it. Who
- * changes a target in a loop causes one write in FEED_EVERY_MS for each box that has lines for it, however many changes there
- * were, as the process hears of the last one only, and always of the same row.
+ * changes a target in a loop causes one write in FEED_EVERY_MS for each control plane beside a box that has lines for it,
+ * however many changes there were, as the process hears of the last one only, and always of the same row.
  */
 const WRITE_MS = 60_000, ALIVE_MS = 10 * 60_000, GONE_MS = 2 * DAY_MS;
 /** That a target is off is said once for the region, in the row of no box: the boxes that found it out may be gone by now. */
