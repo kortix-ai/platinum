@@ -2,7 +2,7 @@
 //
 // Postgres is the queue. Everything here only writes rows; apps/worker.ts does
 // the work, on any control plane, and picks up where a dead one stopped.
-import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -13,7 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { holdProject, sharedBy, type Shared } from './projects';
+import { holdProject, sharedBy, type ProjectRow, type Shared } from './projects';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -348,6 +348,20 @@ export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | nu
 export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boolean> {
   const last = await newestRelease(x.app.id, x.tx);
   return last?.commit?.sha === commit.sha && ['live', ...PENDING].includes(last.status) && !editedSince(last, x.app, x.shared);
+}
+
+/**
+ * The apps of project `p` that say something else than what they run, or are about to: an edit of the project, or of
+ * the app while it was stopped, waits for their next release. Not one that was never deployed: its first has it all.
+ */
+export async function appsBehind(p: ProjectRow): Promise<Set<string>> {
+  const rows = await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt)));
+  if (!rows.length) return new Set();
+  const live = rows.flatMap((a) => a.currentDeploymentId ?? []);
+  const newest = await db.selectDistinctOn([appDeployments.appId]).from(appDeployments)
+    .where(and(inArray(appDeployments.appId, rows.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
+    .orderBy(appDeployments.appId, desc(appDeployments.seq));
+  return new Set(newest.flatMap((d) => (editedSince(d, rows.find((a) => a.id === d.appId)!, p) ? [d.appId] : [])));
 }
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */

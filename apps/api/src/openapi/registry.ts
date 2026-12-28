@@ -2238,7 +2238,7 @@ export const COMPONENTS: Record<string, JSON> = {
       paused_by: { type: ['string', 'null'], enum: ['moved', 'disconnected', null], description: 'Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.' },
       runtime_env: { ...APP_ENV, description: 'What a preview is given, and nothing of the app\'s own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.' },
       build_env: { ...APP_ENV, description: 'The same, for its build.' },
-      missing: { type: 'object', description: 'The variables of the app itself that its previews are not given, by name.', properties: {
+      missing: { type: 'object', description: 'The variables that the app has, its own and those its project shares, and that its previews are not given, by name.', properties: {
         runtime_env: { type: 'array', items: { type: 'string' } }, build_env: { type: 'array', items: { type: 'string' } },
       }, required: ['runtime_env', 'build_env'] },
       estimate: { type: 'object', description: 'What one preview costs, at today\'s prices and the size that the app has.', properties: {

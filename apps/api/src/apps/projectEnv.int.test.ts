@@ -7,7 +7,7 @@ import { Rig } from './testRig';
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
-const { decryptEnv, sealEnv } = await import('./env');
+const { decryptEnv } = await import('./env');
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -20,8 +20,13 @@ afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 type Env = Record<string, { value: string; secret?: boolean }>;
 let n = 0;
 const project = async () => (await rig.call('POST', '/projects', { name: `p${++n}` })).body.id as string;
-const share = (id: string, runtime: Env, build: Env = {}) =>
-  pg`UPDATE app_projects SET runtime_env = ${pg.json(sealEnv(runtime) as any)}, build_env = ${pg.json(sealEnv(build) as any)} WHERE id = ${id}`;
+/** The project shares these from now on, and nothing else. */
+const share = async (id: string, runtime_env: Env, build_env: Env = {}) => {
+  const was = (await rig.call('GET', `/projects/${id}`)).body;
+  const gone = (env: object) => Object.fromEntries(Object.keys(env).map((k) => [k, null]));
+  const r = await rig.call('PATCH', `/projects/${id}`, { runtime_env: { ...gone(was.runtime_env), ...runtime_env }, build_env: { ...gone(was.build_env), ...build_env } });
+  expect(r.status).toBe(200);
+};
 const live = async (d: string) => { const r = await rig.ended(d); expect([r.status, r.error_message]).toEqual(['live', null]); return r; };
 /** The variables of the VM that release `d` runs in. */
 const inVm = async (d: any) => { const { PORT: _port, ...env } = (await pg`SELECT env_vars FROM sandboxes WHERE id = ${d.sandbox_id}`)[0]!.env_vars; return env; };
@@ -53,7 +58,8 @@ dbTest('an edit of the project makes no release: the next one has it, however th
   const first = await live(a.d);
   await share(p, { K: { value: '2' }, NEW: { value: 'x' } });
   const releases = async () => (await rig.call('GET', `/${a.id}/deployments`)).body.length;
-  expect(await releases()).toBe(1);
+  const behind = async () => (await rig.call('GET', `/projects/${p}`)).body.apps.map((x: any) => x.changes_not_deployed);
+  expect([await releases(), await behind()]).toEqual([1, [true]]);
 
   // Its VM is lost: the same release again, as it was made.
   const { rebuild } = await import('./deploys');
@@ -67,6 +73,7 @@ dbTest('an edit of the project makes no release: the next one has it, however th
   // An edit of the app, a deploy by hand, and a start after a stop.
   const edit = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', runtime_env: { MINE: { value: 'm' } } });
   expect(await inVm(await live(edit.body.deployment.id))).toEqual({ RELEASE: 'one', K: '2', NEW: 'x', MINE: 'm' });
+  expect(await behind()).toEqual([false]);
   await share(p, { K: { value: '3' } });
   expect(await inVm(await live(await rig.deploy(a.id, 'web:1')))).toEqual({ RELEASE: 'one', K: '3', MINE: 'm' });
   await rig.call('POST', `/${a.id}/stop`);
@@ -107,13 +114,67 @@ dbTest('a rollback runs what the release was made with, and leaves the app its o
   await done(a.id);
 });
 
-dbTest('nobody can share one yet, and is told so', async () => {
+dbTest("a project's variables are edited and shown as an app's are, and changed at once both edits stay", async () => {
+  const made = await rig.call('POST', '/projects', { name: 'edits', runtime_env: { TOKEN: { value: 'made-secret', secret: true }, A: { value: '1' } }, build_env: { B: { value: 'b' } } });
+  expect([made.status, made.body.runtime_env, made.body.build_env, made.body.apps]).toEqual([201, { TOKEN: { secret: true }, A: { secret: false, value: '1' } }, { B: { secret: false, value: 'b' } }, []]);
+  const { id } = made.body, stored = async () => decryptEnv((await pg`SELECT runtime_env FROM app_projects WHERE id = ${id}`)[0]!.runtime_env);
+  // Sealed where it is kept.
+  expect(JSON.stringify(await pg`SELECT * FROM app_projects WHERE id = ${id}`)).not.toContain('made-secret');
+  // Replace keeps a secret it does not name, and drops a plain one. Merge changes what it names only.
+  await rig.call('PATCH', `/projects/${id}`, { runtime_env: { C: { value: '3' } } });
+  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3' });
+  const both = await Promise.all(['X', 'Y', 'Z'].map((k) => rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { [k]: { value: k } } })));
+  expect(both.map((r) => r.status)).toEqual([200, 200, 200]);
+  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3', X: 'X', Y: 'Y', Z: 'Z' });
+  // A new name leaves them as they are.
+  expect((await rig.call('PATCH', `/projects/${id}`, { name: 'edits 2' })).body).toMatchObject({ name: 'edits 2', runtime_env: { TOKEN: { secret: true }, C: { value: '3' } }, build_env: { B: { value: 'b' } } });
+
+  const refused = async (body: object, code: string) => expect(await rig.call('PATCH', `/projects/${id}`, body)).toMatchObject({ status: 400, body: { code } });
+  await refused({ runtime_env: { NOPE: { keep: true } } }, 'env_key_not_stored');
+  await refused({ runtime_env: { 'not a name': { value: 'x' } } }, 'bad_request');
+  // Both kinds count, and what is there already.
+  const half = { value: 'x'.repeat(33_000) };
+  expect((await rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { BIG: half } })).status).toBe(200);
+  await refused({ env_mode: 'merge', build_env: { BIG: half } }, 'project_env_too_large');
+  expect(await rig.call('POST', '/projects', { name: 'big', runtime_env: { BIG: half }, build_env: { BIG: half } })).toMatchObject({ status: 400, body: { code: 'project_env_too_large', max: 65536 } });
+  expect((await rig.call('GET', `/projects/${id}`)).body.build_env).toEqual({ B: { secret: false, value: 'b' } });
+});
+
+dbTest('which apps of a project an edit waits for: not one never deployed, one on its way, or one with its own value', async () => {
   const p = await project();
-  for (const kind of ['runtime_env', 'build_env']) {
-    const env = { [kind]: { K: { value: 'v' } } };
-    for (const r of [await rig.call('PATCH', `/projects/${p}`, env), await rig.call('POST', '/projects', { name: 'shares', ...env })]) {
-      expect(r).toMatchObject({ status: 400, body: { issues: [{ path: [kind], message: expect.stringContaining('not available yet') }] } });
-    }
-  }
-  expect((await pg`SELECT runtime_env, build_env FROM app_projects WHERE org_id = ${rig.org} AND (id = ${p} OR name = 'shares')`)).toEqual([{ runtime_env: {}, build_env: {} }] as any);
+  await share(p, { K: { value: '1' } });
+  const ran = await rig.create('web:1', 'one', { project_id: p }), its = await rig.create('web:1', 'one', { project_id: p, runtime_env: { RELEASE: { value: 'one' }, K: { value: 'mine' } } });
+  const never = (await rig.call('POST', '/', { slug: rig.slug(), port: 80, project_id: p })).body;
+  await live(ran.d); await live(its.d);
+  const behind = async () => (await rig.call('GET', `/projects/${p}`)).body.apps.filter((a: any) => a.changes_not_deployed).map((a: any) => a.id);
+  expect(await behind()).toEqual([]);
+  await share(p, { K: { value: '2' } });
+  expect(await behind()).toEqual([ran.id]);
+  rig.holdBoots = true;
+  const next = await rig.deploy(ran.id, 'web:1');
+  expect(await behind()).toEqual([]);
+  // One more edit while that is on its way.
+  await share(p, { K: { value: '3' } });
+  expect(await behind()).toEqual([ran.id]);
+  await rig.call('POST', `/${ran.id}/deployments/${next}/cancel`);
+  rig.holdBoots = false;
+  // Cancelled: the app runs what it ran, and that is behind as well.
+  await share(p, { K: { value: '2' } });
+  expect(await behind()).toEqual([ran.id]);
+  await share(p, { K: { value: '1' } });
+  expect(await behind()).toEqual([]);
+  // Put in the project later, it waits for what that shares.
+  await rig.call('PATCH', `/${ran.id}`, { project_id: null });
+  expect(await behind()).toEqual([]);
+  await rig.call('PATCH', `/${ran.id}`, { project_id: p });
+  expect(await behind()).toEqual([]);
+  for (const id of [ran.id, its.id, never.id]) await done(id);
+});
+
+dbTest('a preview is given none of them, and its app says so', async () => {
+  const p = await project();
+  await share(p, { SHARED: { value: 's' } }, { ARG: { value: 'a' } });
+  const { id } = (await rig.call('POST', '/', { slug: rig.slug(), port: 80, project_id: p, runtime_env: { OWN: { value: 'o' } } })).body;
+  expect((await rig.call('GET', `/${id}/previews`)).body.missing).toEqual({ runtime_env: ['OWN', 'SHARED'], build_env: ['ARG'] });
+  await done(id);
 });

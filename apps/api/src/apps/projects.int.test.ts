@@ -22,7 +22,7 @@ const names = async () => (await rig.call('GET', '/projects')).body.map((p: any)
 
 dbTest('a project is made, listed, renamed and deleted, under a name the organization has once', async () => {
   const shop = await make(' Shop ');
-  expect([shop.status, shop.body]).toEqual([201, { id: expect.stringMatching(/^prj_/), name: 'Shop', apps: [], created_at: expect.any(String), created_by: null, updated_at: expect.any(String) }]);
+  expect([shop.status, shop.body]).toEqual([201, { id: expect.stringMatching(/^prj_/), name: 'Shop', runtime_env: {}, build_env: {}, apps: [], created_at: expect.any(String), created_by: null, updated_at: expect.any(String) }]);
   const blog = (await make('blog')).body;
   expect(await names()).toEqual(['blog', 'Shop']);
   expect((await rig.call('GET', `/projects/${shop.body.id}`)).body).toEqual(shop.body);
