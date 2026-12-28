@@ -2,7 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountOf, orgLabel } from '../app/deploy/account';
+import { accountOf, beforeDeploy, orgLabel } from '../app/deploy/account';
 
 const orgs = [
   { id: 'org_a', name: 'Ada’s workspace', slug: 'ada', role: 'owner' },
@@ -37,4 +37,20 @@ test('an organization reads as its name, then its slug, never as a bare id', () 
   assert.equal(orgLabel({ name: null, slug: null }), 'your organization');
   assert.equal(orgLabel(null), 'your organization');
   assert.equal(accountOf({ user: { email: 'x@example.com' }, orgId: 'org_z', orgs })?.orgName, 'your organization');
+});
+
+test('Deploy goes only to the organization the page names', () => {
+  const me = (orgId: string) => ({ user: { email: 'ada@example.com' }, orgId, orgs });
+  assert.equal(beforeDeploy({ status: 200, me: me('org_a') }, 'org_a').kind, 'go');
+  // Another tab switched it, or a switch went through but its answer was lost: nothing is sent, the new one is named.
+  const changed = beforeDeploy({ status: 200, me: me('org_b') }, 'org_a');
+  assert.equal(changed.kind, 'changed');
+  assert.equal(changed.kind === 'changed' && changed.acct.orgName, 'Acme Robotics');
+});
+
+test('signed out since, or not reached: never deployed, and told apart', () => {
+  assert.equal(beforeDeploy({ status: 401, me: null }, 'org_a').kind, 'signed-out');
+  assert.equal(beforeDeploy({ status: 200, me: { user: null } }, 'org_a').kind, 'signed-out');
+  assert.equal(beforeDeploy({ status: 0, me: null }, 'org_a').kind, 'unreachable');
+  assert.equal(beforeDeploy({ status: 502, me: null }, 'org_a').kind, 'unreachable');
 });

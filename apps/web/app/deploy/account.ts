@@ -17,3 +17,17 @@ export function accountOf(me: any): Account | null {
 
 /** An organization as a person reads it: its name, else its slug, else a plain word (never a bare id). */
 export const orgLabel = (o: Pick<OrgRow, 'name' | 'slug'> | null | undefined) => o?.name?.trim() || o?.slug?.trim() || 'your organization';
+
+export type BeforeDeploy =
+  | { kind: 'go'; acct: Account } | { kind: 'changed'; acct: Account } | { kind: 'signed-out' } | { kind: 'unreachable' };
+
+/**
+ * What Deploy does, from a fresh GET /v1/auth/me (`status` 0: not reached) and the organization the page names.
+ * Another tab, or a switch whose answer was lost, can change the session's organization after the page named one:
+ * then nothing is sent, and the page names the new one instead.
+ */
+export function beforeDeploy(read: { status: number; me: any }, shownOrgId: string | null): BeforeDeploy {
+  const acct = accountOf(read.me);
+  if (!acct) return read.status === 200 || read.status === 401 ? { kind: 'signed-out' } : { kind: 'unreachable' };
+  return acct.orgId === shownOrgId ? { kind: 'go', acct } : { kind: 'changed', acct };
+}

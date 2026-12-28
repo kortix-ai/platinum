@@ -62,11 +62,11 @@ export default async function DeployPage({ searchParams }: { searchParams: Searc
   return (
     <Shell>
       <header className="pt-dp-head">
-        <a className="pt-dp-repo" href={p.source_url}><GithubMark size={14} />{p.repo}{p.ref ? `@${p.ref}` : ''}</a>
+        <a className="pt-dp-repo" href={p.source_url}><GithubMark size={14} /><span>{p.repo}{p.ref ? `@${p.ref}` : ''}</span></a>
         <h1 className="pt-dp-h1">Deploy {p.name}</h1>
         {p.description ? (
           <figure className="pt-dp-said">
-            <figcaption className="sr-only">The repository describes it as</figcaption>
+            <figcaption>{p.repo} says</figcaption>
             <blockquote>{p.description}</blockquote>
           </figure>
         ) : null}
@@ -74,12 +74,16 @@ export default async function DeployPage({ searchParams }: { searchParams: Searc
 
       <section className="pt-dp-card" aria-label={`Deploy ${p.name}`}>
         <dl className="pt-dp-facts">
-          <div><dt>Runs</dt><dd><code>{p.image}</code>{p.command ? <>, starting <code>{p.command}</code></> : null}, on {size(p)}</dd></div>
+          <div><dt>Runs</dt><dd><code>{p.image}</code>{p.command ? <>, starting <code>{p.command}</code></> : null}, on port {p.port}, behind a private link</dd></div>
+          <div><dt>Size</dt><dd>{size(p)}</dd></div>
           <div><dt>Cost</dt><dd className="pt-dp-num">{usd(p.estimate.running_usd_per_hour)} an hour while it runs, {usd(p.estimate.asleep_usd_per_month)} a month asleep. {p.sleep_after_minutes ? `It sleeps after ${p.sleep_after_minutes} idle minutes.` : 'It never sleeps: it runs until you stop it.'}</dd></div>
           {p.secrets.length ? (
             <div><dt>Keys</dt><dd>{p.secrets.map((s) => (
-              <span key={s.env} className="pt-dp-keyline"><code>{s.env}</code>{s.optional ? ' (optional)' : ''}, sent only to {hosts(s.hosts)}</span>
-            ))}</dd></div>
+              <span key={s.env} className="pt-dp-keyline">
+                <code>{s.env}</code>{s.optional ? ' (optional)' : ''}, sent only to {hosts(s.hosts)}
+                {s.description ? <span className="pt-dp-keynote">{p.repo} says: <q>{s.description}</q></span> : null}
+              </span>
+            ))}<span className="pt-dp-keynote">The repository chose these names and hosts. The app sees a placeholder; the real key is added only to requests to them.</span></dd></div>
           ) : null}
           {p.residential_proxy ? (
             <div><dt>Network</dt><dd>Residential IP{p.residential_proxy.country ? ` in ${p.residential_proxy.country.toUpperCase()}` : ''}, $8 per GiB. Without bought credit it starts on a datacenter address.</dd></div>
