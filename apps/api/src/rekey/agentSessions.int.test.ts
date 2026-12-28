@@ -6,7 +6,7 @@ import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('agent-sessions'), { pg } = rig, id = (n: number) => `ses_rk${n}_${process.pid}`, agent = `agt_rk_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM agent_sessions WHERE org_id = ${rig.org}`; await pg`DELETE FROM agents WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM agent_sessions WHERE org_id = ${rig.org}`; await pg`DELETE FROM agents WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const rows = () => pg`SELECT * FROM agent_sessions WHERE org_id = ${rig.org} ORDER BY id`;
 const read = async (keys: Record<string, string>) => (await rows()).map((r) => [r.env_enc, r.worker_token_enc, r.worker_preview_token_enc].map((e) => e && opens(e, null, keys)));
 
