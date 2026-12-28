@@ -882,8 +882,11 @@ type AdoptEntry struct {
 	Dir bool `json:"dir,omitempty"`
 	// Pending: recorded before the sync made the directory or link, so a
 	// host agent killed in between leaves the copy recorded. It matches by
-	// type (and a link's size) until the record with the inode replaces it.
+	// type (and a link's Target) until the record with the inode replaces it.
 	Pending bool `json:"pending,omitempty"`
+	// Target, with Pending, is where the link points. The size alone also fits
+	// a link that a program makes there once the sync has ended without it.
+	Target string `json:"target,omitempty"`
 	// Gone: a sync removed the path (another mount's delete of version Vid).
 	// The commit's delete of it is that mount's change, not this one's: it
 	// is never adopted as anything, and the drive change log does not send

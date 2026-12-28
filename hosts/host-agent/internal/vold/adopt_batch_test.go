@@ -40,6 +40,9 @@ func TestAdoptSendsABigTreeInBatches(t *testing.T) {
 	for i := 0; i < 30000; i++ {
 		entries = append(entries, AdoptEntry{Path: fmt.Sprintf("big/%s/d%05d", strings.Repeat("x", 60), i), Vid: "01J0000000000000000000000A", Dir: true, Pending: true})
 	}
+	for i := 0; i < 500; i++ {
+		entries = append(entries, AdoptEntry{Path: fmt.Sprintf("l%d", i), Vid: "01J0000000000000000000000A", Target: strings.Repeat("t", 4095), Pending: true})
+	}
 	if err := NewClient(sock).Adopt(context.Background(), "vm_x", 1, entries); err != nil {
 		t.Fatal(err)
 	}

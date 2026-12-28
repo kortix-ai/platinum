@@ -878,8 +878,8 @@ func (c *Client) Placed(ctx context.Context, id string, gen int, entries []Adopt
 func (c *Client) adoptBatches(ctx context.Context, id string, gen int, entries []AdoptEntry, placed bool) error {
 	for len(entries) > 0 {
 		n, size := 0, 0
-		for n < len(entries) && (n == 0 || size+len(entries[n].Path) < adoptBatchBytes) {
-			size += len(entries[n].Path) + 160
+		for n < len(entries) && (n == 0 || size+len(entries[n].Path)+len(entries[n].Target) < adoptBatchBytes) {
+			size += len(entries[n].Path) + len(entries[n].Target) + 160
 			n++
 		}
 		req, op := genReq{Gen: gen, Adopt: entries[:n]}, "adopt"

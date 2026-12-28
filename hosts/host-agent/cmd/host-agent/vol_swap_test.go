@@ -582,7 +582,11 @@ func TestVolSwapFilesOnlyUnderTheHold(t *testing.T) {
 						holds = append(holds, ms)
 						return false
 					}
-					d.rig.adopt = func() { t.Cleanup(monoclock.Advance(slow)) }
+					d.rig.adopt = func(r *http.Request) {
+						if strings.HasSuffix(r.URL.Path, "/adopt") {
+							t.Cleanup(monoclock.Advance(slow))
+						}
+					}
 					var asked atomic.Bool
 					swapGuest(t, sbx, func([]volSwapReq) []string {
 						if asked.Store(true); !answers {

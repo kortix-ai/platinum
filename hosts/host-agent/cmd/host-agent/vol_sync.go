@@ -1153,7 +1153,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// mkdir and its record left a copy that read as this mount's own new
 	// directory, and the next commit brought back what another mount (or
 	// this guest, since) had removed. A record made ahead matches by type
-	// (and a link's size) until the inode replaces it.
+	// (and a link's target) until the inode replaces it.
 	// Held from the records made ahead through the records by inode.
 	yield()
 	copied = slices.DeleteFunc(copied, touched)
@@ -1169,7 +1169,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			e := copiedAs[p]
 			pe := vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Pending: true, Dir: e.Type == volimg.TypeDir}
 			if e.Type == volimg.TypeSymlink {
-				pe.Size = int64(len(e.Target))
+				pe.Target = e.Target
 			}
 			pending = append(pending, pe)
 		}
