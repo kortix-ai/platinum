@@ -453,6 +453,14 @@ dbTest('an installation that GitHub holds back, or does not answer, rests, and t
 
 // ── how many at once ────────────────────────────────────────────────────────
 
+/** Wait for what comes at once, or never when something is wrong: then the test ends, and says what it waited for. */
+async function until(what: string, so: () => boolean): Promise<void> {
+  for (const by = Date.now() + 5 * SECOND; !so();) {
+    if (Date.now() > by) throw new Error(`not after 5 seconds: ${what}. Asked so far: ${asked.join(', ') || 'nothing'}`);
+    await Bun.sleep(5);
+  }
+}
+
 dbTest('a comment stays as it is for 30 seconds, and one that waits is told after as long', async () => {
   Object.assign(COMMENT, usual, { atOnce: 100 });
   const late = 31 * SECOND, soon = 29 * SECOND, before = (ms: number) => ({ comment: pg.json({ hash: 'before', at: ago(ms).toISOString() }) });
@@ -491,15 +499,17 @@ dbTest('one that GitHub keeps waiting is not asked twice, and only so many are a
   Object.assign(COMMENT, { atOnce: 2 });
   const repos = [await repo(), await repo(), await repo()];
   for (const [i, r] of repos.entries()) await pull(r, i + 1, { [(await app(r)).id]: { waits: 'turn' } }, { event_at: ago((9 - i) * MINUTE) });
-  let answer!: () => void;
-  const later = new Promise<void>((ok) => { answer = ok; });
+  let answer!: () => void, ended = 0;
+  const later = new Promise<void>((ok) => { answer = ok; }), round = () => writeComments().then(() => { ended++; });
   instead = () => later;
-  const first = Promise.all([writeComments(), writeComments()]);
-  while (asked.length < 2) await Bun.sleep(5);
-  await writeComments();
+  // Of two at one moment, one has both places. There is nothing for the other to do, nor for the one that comes next.
+  const rounds = [round(), round()];
+  await until('two are asked for, and one of the two rounds ends', () => asked.length >= 2 && ended === 1);
+  rounds.push(round());
+  await until('the next round ends while both places are taken', () => ended === 2);
   expect(asked.toSorted()).toEqual(['look 1', 'look 2']);
   answer();
-  await first;
+  await Promise.all(rounds);
   await writeComments();
   expect([asked.length, ...repos.map((r, i) => said(r, i + 1).length)]).toEqual([6, 1, 1, 1]);
 });

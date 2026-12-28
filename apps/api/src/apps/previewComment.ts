@@ -162,13 +162,19 @@ async function write(d: Due): Promise<void> {
 const rests = new Map<number, number>();
 /** Those that failed the last time, which is told once. */
 const failing = new Set<number>();
+/** While a round asks which are due: another would be told the same ones, and give their places back before they are written. */
+let asking = false;
 
 /** Write the comments that do not say what is so, one for each installation. The next round need not wait for this one to end. */
 export async function writeComments(): Promise<void> {
+  if (asking) return;
   for (const [id, until] of rests) if (until <= Date.now()) rests.delete(id);
   const room = COMMENT.atOnce - [...rests.values()].filter((until) => until === Infinity).length;
   if (room <= 0) return;
-  await Promise.all((await due([...rests.keys()], room)).map(async (d) => {
+  let next: Due[];
+  asking = true;
+  try { next = await due([...rests.keys()], room); } finally { asking = false; }
+  await Promise.all(next.map(async (d) => {
     const { installationId: id } = d;
     rests.set(id, Infinity);
     let until = 0;
