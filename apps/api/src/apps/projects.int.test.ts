@@ -49,6 +49,17 @@ dbTest('no app can be put in one yet, and is told so', async () => {
   await rig.call('DELETE', `/projects/${p.id}`);
 });
 
+dbTest('a project that a newer control plane put an app in is not deleted', async () => {
+  const p = (await make('held')).body, slug = rig.slug();
+  const app = (await rig.call('POST', '/', { slug, port: 80 })).body;
+  await pg`UPDATE apps SET project_id = ${p.id} WHERE id = ${app.id}`;
+  expect(await rig.call('DELETE', `/projects/${p.id}`)).toMatchObject({ status: 409, body: { code: 'project_has_apps', apps: [slug] } });
+  expect(await names()).toEqual(['held']);
+  // A deleted app does not hold its project.
+  await rig.call('DELETE', `/${app.id}`);
+  expect((await rig.call('DELETE', `/projects/${p.id}`)).status).toBe(200);
+});
+
 dbTest("another organization's project is not there, and its name is free", async () => {
   await pg`INSERT INTO app_projects (id, org_id, name) VALUES (${`prj_${other}`}, ${other}, 'theirs')`;
   for (const [method, body] of [['GET'], ['PATCH', { name: 'x' }], ['DELETE']] as const) {

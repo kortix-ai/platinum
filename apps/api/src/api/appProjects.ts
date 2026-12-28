@@ -3,7 +3,7 @@
 // access rules of apps, with the same grant, scopes and spend gate.
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { ProjectGone, TooManyProjects, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type ProjectRow } from '../apps/projects';
+import { ProjectGone, ProjectHasApps, TooManyProjects, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type ProjectRow } from '../apps/projects';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { isUniqueViolation } from '../db/pgErrors';
@@ -20,6 +20,7 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
   try { return await work(c.get('auth')); }
   catch (e) {
     if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
+    if (e instanceof ProjectHasApps) return c.json({ error: e.message, code: 'project_has_apps', apps: e.apps.map((a) => a.slug) }, 409);
     if (e instanceof TooManyProjects) return c.json({ error: e.message, code: 'project_limit_exceeded' }, 429);
     if (isUniqueViolation(e)) return c.json({ error: 'the organization has a project with this name', code: 'project_name_taken' }, 409);
     throw e;
