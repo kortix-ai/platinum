@@ -84,7 +84,9 @@ const requestOf = (m: Pick<MountRow, 'errorDetail'>): HeldRequest => {
  * volume.mount or volume.share.attach failed, or it reported it failed):
  * the mount is held pending for the retry loop instead of ended. True when
  * the row was optional and is now held; false for a required mount (the
- * caller ends it as before), a mount already ended, or a deleted sandbox.
+ * caller ends it, and its request fails), a mount already ended, or a
+ * deleted sandbox. A required mount the retry loop attached (attempts > 0:
+ * it was held before) has no request waiting for it: held again too.
  * Its device, share and replica are let go: the next attach decides them
  * again.
  */
@@ -93,7 +95,7 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).limit(1);
   // A detach in flight owns the row (hostApi volume.mount): its completion ends it.
-  if (!row || row.m.required !== false || row.deleted || row.m.state === 'unmounting') return false;
+  if (!row || (row.m.required !== false && !row.m.attempts) || row.deleted || row.m.state === 'unmounting') return false;
   const code = f.code && /^[a-z0-9_]{1,64}$/.test(f.code) ? f.code : 'attach_failed';
   // A guest built before volumes cannot mount anything, and no retry changes
   // the guest: held failed once and never retried (retry_at null), with the fix
