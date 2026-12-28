@@ -2,17 +2,17 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects",
   "pr": 5251,
-  "commit": "90d4971a5b96e899d1ae069a03a176475d351ba4",
+  "commit": "36e0b18dbca0004b49c62f27704eedac17774d4b",
   "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet.",
   "metrics": [
     {
-      "name": "steps of the live check that pass: make a project, refuse its name in capitals, rename it, keep it out of the list of apps, delete it",
+      "name": "steps of the live check of projects that pass",
       "unit": "steps",
       "before": 0,
-      "after": 5,
-      "n": 5,
+      "after": 6,
+      "n": 6,
       "where": "local",
-      "source": "apps_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects; before: the same check against a control plane of main 9b7b341c0"
+      "source": "apps_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects: make a project, refuse its name in capitals, rename it, keep it out of the list of apps, refuse an app in it, delete it. Before: the same check against a control plane of main 9b7b341c0"
     }
   ],
   "tests": [
@@ -28,15 +28,17 @@
       "id": "apps/api/src/apps/projects.int.test.ts",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
-      "result": "pass"
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 9b7b341c0: 0 pass, 5 fail. There is no such route, and an app that names a project is made as if it had not"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "90d4971a5b96e899d1ae069a03a176475d351ba4",
+      "commit": "36e0b18dbca0004b49c62f27704eedac17774d4b",
       "result": "pass",
-      "detail": "apps.projects passed once, 5 of 5 steps, in 45.2 s, of which most is switching Apps on and off.",
+      "detail": "apps.projects passed once, 6 of 6 steps, in 59.8 s, of which most is switching Apps on and off.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
     }
   ],
