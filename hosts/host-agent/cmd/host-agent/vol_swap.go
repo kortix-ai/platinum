@@ -71,8 +71,11 @@ func (h *volHeld) left() time.Duration {
 	if h == nil {
 		return volSwapTimeout
 	}
-	return shorter(volSwapTimeout, time.Duration(h.until.Load()-monoclock.Now())-volSwapAfter)
+	return shorter(volSwapTimeout, h.lasts()-volSwapAfter)
 }
+
+// lasts is how long the hold is there for at least.
+func (h *volHeld) lasts() time.Duration { return time.Duration(h.until.Load() - monoclock.Now()) }
 
 type volSwapStamp struct {
 	Size    int64  `json:"size"`

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -456,8 +457,9 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		placed placed
 		slow   time.Duration // what the first call takes
 	}{
-		{"moved", caps, []string{"OK 77", "OK 0", "OK 79"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, 79}}, 0},
-		{"touched since", caps, []string{"OK 0", "OK 0", "OK 0"}, true, all, counts{"applied": 5}, placed{"n/a": {11, volSwapTouched}, "c": {13, volSwapTouched}}, 0},
+		{"moved", caps, []string{"OK 77", "OK 78", "OK 79"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, 79}}, 0},
+		{"touched since", caps, []string{"OK 77", "OK 78", "OK 0"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, volSwapTouched}}, 0},
+		{"touched before the next", caps, []string{"OK 0", "OK 0", "KEPT"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, volSwapTouched}, "c": {12, volSwapTouched}, "d": {4, was}}, 0},
 		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}, "b": {2, was}, "d": {4, was}}, 0},
 		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}, "d": {4, was}}, 0},
 		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
@@ -507,12 +509,17 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 				daemon.Adopt(b.Adopt)
 				daemon.Placed(b.Placed)
 			}
-			noCtime := swapStamp(t, d.root+"/b") // by then b is at c, after a rename
-			noCtime.CtimeNs = 0
+			b := swapStamp(t, d.root+"/b") // it is at c by then, with the ctime it got there
+			b.CtimeNs = 0
+			if len(tc.answer) > 1 {
+				if n, _ := fmt.Sscanf(tc.answer[1], "OK %d", &b.CtimeNs); n == 1 && b.CtimeNs == 0 {
+					b.CtimeNs = volSwapTouched
+				}
+			}
 			want := []volSwapReq{
 				{Path: d.root + "/n/a", Tmp: d.root + "/a", Move: true, Staged: swapStamp(t, d.root+"/a")},
 				{Path: d.root + "/c", Tmp: d.root + "/b", Move: true, Staged: swapStamp(t, d.root+"/b"), Expect: swapStamp(t, d.root+"/c")},
-				{Path: d.root + "/c", Tmp: d.root + "/d", Move: true, Staged: swapStamp(t, d.root+"/d"), Expect: noCtime},
+				{Path: d.root + "/c", Tmp: d.root + "/d", Move: true, Staged: swapStamp(t, d.root+"/d"), Expect: b},
 			}
 			for p, f := range tc.placed {
 				if f.ctimeNs == was {

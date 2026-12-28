@@ -500,6 +500,12 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "folders":
 		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":
+		// Too late, once its sender has given up: the hold it counted on may
+		// be over, and newer records be here.
+		if err := r.Context().Err(); err != nil {
+			writeErr(w, err)
+			return
+		}
 		m.Adopt(req.Adopt)
 		writeJSON(w, 200, map[string]any{})
 	case "placed":

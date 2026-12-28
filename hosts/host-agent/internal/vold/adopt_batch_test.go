@@ -1,12 +1,14 @@
 package vold
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,5 +47,25 @@ func TestAdoptSendsABigTreeInBatches(t *testing.T) {
 	}
 	if got != len(entries) || biggest > adoptBatchBytes*2 {
 		t.Fatalf("daemon got %d of %d records, biggest request %d bytes", got, len(entries), biggest)
+	}
+}
+
+// Records that come in after their sender has given up are not taken: the hold
+// they were sent under may be over, and a commit have settled the path.
+func TestAdoptOfASenderThatGaveUpIsNotTaken(t *testing.T) {
+	m, _, _ := newFastMount(t, 4*BlockSize, false)
+	m.d.mounts[m.key()] = m
+	for _, gaveUp := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if gaveUp {
+			cancel()
+		}
+		b, _ := json.Marshal(genReq{Gen: m.st.Generation, Adopt: []AdoptEntry{{Path: "a", Vid: "01J0000000000000000000000A", Size: 1}}})
+		w := httptest.NewRecorder()
+		NewServer(m.d, ServerHooks{}).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mounts/"+m.st.MountID+"/adopt", bytes.NewReader(b)).WithContext(ctx))
+		cancel()
+		if took := len(m.adoptSnapshot()) == 1; took == gaveUp || (w.Code == http.StatusOK) == gaveUp {
+			t.Errorf("given up: %v; taken: %v, answer %d %s", gaveUp, took, w.Code, w.Body)
+		}
 	}
 }

@@ -561,6 +561,7 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	defer func() { volLogNote(a.mountID, notes) }()
 	for len(steps) > 0 {
 		n := volNSChunkOf(steps)
+		volNSSinceMoved(steps[:n], left)
 		if err := a.runNS(ctx, steps[:n], dirs, done, notes, left); err != nil {
 			return err
 		}
@@ -587,6 +588,21 @@ func volNSChunkOf(steps []volNSStep) int {
 		}
 	}
 	return len(steps)
+}
+
+// volNSSinceMoved has steps expect the files that the chunks before them moved
+// with the ctime each got there (left). A program can have written to one
+// since, and set its mtime back: that is a new version, which no step takes. One
+// it wrote to right away has volSwapTouched, so it is no step's either.
+func volNSSinceMoved(steps []volNSStep, left map[string]vold.AdoptEntry) {
+	for _, s := range steps {
+		if s.src != nil && s.src.CtimeNs == 0 {
+			s.src.CtimeNs = left[s.e.SrcPath].CtimeNs
+		}
+		if s.dst != nil && s.dst.CtimeNs == 0 {
+			s.dst.CtimeNs = left[s.e.Path].CtimeNs
+		}
+	}
 }
 
 // runNS records, runs and notes one chunk of planned steps.
@@ -617,6 +633,7 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		n["applied"]++
 		switch s.kind {
 		case 'M':
+			delete(done, s.e.Path)
 			if ctimeNs, _ := strconv.ParseInt(rest, 10, 64); ctimeNs != volSwapTouched {
 				done[s.e.Path] = volSyncedFile{vid: vid(s.e.Vid), raw: s.expSrc}
 			}
@@ -629,9 +646,11 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 			notes[s.e.Path] = volLogRec{op: "del", vid: vid(s.e.BaseVid), at: now}
 		}
 	}
-	// Still under the hold, and also when the run was given up meanwhile. If
+	// Also when the run was given up meanwhile, but only under the hold: after
+	// it, a commit may have settled the records, and newer ones be there. If
 	// they cannot be recorded, the steps are planned again.
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.held.lasts()-time.Second)
+	defer cancel()
 	var again, placed []vold.AdoptEntry
 	for _, r := range volNSMadeRecords(steps, lines, now, left) {
 		left[r.Path] = r

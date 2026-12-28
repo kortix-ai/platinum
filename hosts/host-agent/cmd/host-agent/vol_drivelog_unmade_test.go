@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -151,6 +152,9 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				for _, f := range files {
+					if _, err := os.Lstat(f.Tmp); err == nil && !reflect.DeepEqual(f.Staged, swapStamp(t, f.Tmp)) {
+						t.Errorf("expects %+v at %s, there is %+v", f.Staged, f.Tmp, swapStamp(t, f.Tmp))
+					}
 					l := answers[0]
 					if answers = answers[1:]; l == "" {
 						return nil, ""
@@ -244,6 +248,64 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("the volume has %v, want %v; records %+v", got, tc.want, adopt)
+			}
+		})
+	}
+}
+
+// The records of a step that was not made are corrected also when the run was
+// given up meanwhile, but only while the hold of the commits is sure to last.
+func TestVolLogCorrectsRecordsOnlyUnderTheHold(t *testing.T) {
+	const sbx, mount = "sbx_correct", "vm_correct"
+	for _, tc := range []struct {
+		name     string
+		left     time.Duration // of the hold, once the agent has answered
+		corrects bool
+	}{
+		{"in time", 1200 * time.Millisecond, true},
+		{"too late", 500 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := newSwapDrive(t, sbx, mount)
+			info := dr.rig.info
+			dr.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
+			d := dr.has("d")
+			dr.base = dr.commit("vc_base", d)
+			e := volLogEntry{Seq: 1, Path: "c", Op: "mv", Vid: volimg.VidString([16]byte{2}), SrcPath: "d", SrcBaseVid: volimg.VidString(d.Vid), Commit: dr.commit("vc_head", dr.file("c", 2, 3))}
+			asked := make(chan time.Time, 1)
+			dr.rig.adopt = func(r *http.Request) {
+				var b struct{ Adopt []vold.AdoptEntry }
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				if len(b.Adopt) > 0 && b.Adopt[0].Size < 0 {
+					asked <- time.Now()
+					select { // the daemon does not answer
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+					}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			volStageGuest(t, sbx, []string{volGuestStageCap, volGuestSwapCap, volGuestMoveCap}, func([]volSwapReq) ([]string, string) {
+				t.Cleanup(monoclock.Advance(volLogHoldLease - tc.left))
+				defer cancel()
+				return []string{"BUSY"}, ""
+			}, func([]string) {})
+			st := &volLogRunState{gate: volLogGate{mountID: mount}}
+			left, _, err := volLogApply(ctx, st, sbx, mount, volLogFold(nil, []volLogEntry{e}), 0, func() bool { return false })
+			st.gate.drop()
+			if err == nil || len(left) != 1 {
+				t.Errorf("%v, %d left: want the move planned again", err, len(left))
+			}
+			select {
+			case at := <-asked:
+				if took := time.Since(at); !tc.corrects || took > 2*time.Second {
+					t.Errorf("corrected, and waited for %s", took)
+				}
+			default:
+				if tc.corrects {
+					t.Error("not corrected")
+				}
 			}
 		})
 	}
