@@ -4,8 +4,8 @@
 //
 // Each delete's transaction is kept open by a row lock on its sandbox's billing watermark taken from another connection
 // (the settlement behind its COMMIT reads that row FOR UPDATE), so a delete holds its connection until the lock goes.
-// With the request pool published as 4 the share is 2: of 5 deletes sent at once only 2 reach their transaction (2
-// tombstones) until the locks go; then all 5 finish, each once, as without the setting.
+// With the request pool published as 8 each kind's share is 2: of 5 deletes sent at once only 2 reach their transaction
+// (2 tombstones) until the locks go; then all 5 finish, each once, as without the setting.
 //
 // Run: cd apps/api && DATABASE_URL=postgres://…/platinum_test bun test ./src/api/sandboxes.delete-pool-share.int.test.ts
 import { beforeAll, afterAll, afterEach, expect } from 'bun:test';
@@ -53,9 +53,10 @@ beforeAll(async () => {
   }
   await loadConfig();
 });
-afterEach(() => {
+afterEach(async () => {
   __setConfigValueForTest(K.DELETE_POOL_SHARE, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  await slotsBack(); await slotsBack('report');
   __resetDeletePoolShare();
 });
 afterAll(async () => {
@@ -95,6 +96,13 @@ async function holdWatermarks(boxes: string[]) {
   return { release: async () => { release(); await tx; await blocker.end({ timeout: 2 }); } };
 }
 
+/** The slots come back when each transaction has settled, a moment after its answer: wait for them. */
+async function slotsBack(kind: 'delete' | 'report' = 'delete') {
+  const t0 = Date.now();
+  while ((deletePoolShareNow(kind).held || deletePoolShareNow(kind).waiting) && Date.now() - t0 < 3_000) await Bun.sleep(20);
+  return deletePoolShareNow(kind);
+}
+
 const tombstoned = async (boxes: string[]) =>
   (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE id = ANY(${boxes}) AND deleted_at IS NOT NULL`)[0].n as number;
 
@@ -112,15 +120,15 @@ async function burst(n: number, orgs: string[] = [org]) {
 
 dbTest('setting ON: of 5 deletes sent at once with a share of 2, only 2 hold a transaction; the rest wait in order, then all finish', async () => {
   const pool = requestPoolMax();
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   try {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true } });
     const r = await burst(5);
     expect(r.during).toEqual({ tombstoned: 2, gate: { held: 2, waiting: 3, cap: 2 } });
     expect(r.statuses).toEqual([200, 200, 200, 200, 200]);
     expect(r.after).toBe(5);
-    expect(deletePoolShareStats.waited).toBe(3);
-    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
+    expect(deletePoolShareStats.delete.waited).toBe(3);
+    expect(await slotsBack()).toEqual({ held: 0, waiting: 0, cap: 2 });
     const cmds = await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ANY(${r.boxes}) AND op = 'sandbox.delete'`;
     expect(cmds[0].n).toBe(5);
   } finally { publishRequestPoolMax(pool); }
@@ -128,7 +136,7 @@ dbTest('setting ON: of 5 deletes sent at once with a share of 2, only 2 hold a t
 
 dbTest('setting OFF, or an org without createGateBatch: all 5 deletes hold their transactions at once, as before', async () => {
   const pool = requestPoolMax();
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   try {
     for (const overrides of [undefined, { [org]: { deletePoolShare: true } }]) {
       __setConfigValueForTest(K.DELETE_POOL_SHARE, true);
@@ -145,7 +153,7 @@ dbTest('setting OFF, or an org without createGateBatch: all 5 deletes hold their
 
 dbTest('two orgs with the setting share the one half: 6 deletes of both at once, 2 hold a transaction', async () => {
   const pool = requestPoolMax();
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   try {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true }, [org2]: { createGateBatch: true, deletePoolShare: true } });
     const r = await burst(6, [org, org2]);
@@ -157,7 +165,7 @@ dbTest('two orgs with the setting share the one half: 6 deletes of both at once,
 
 dbTest('with delete_settle_after_answer: a delete answers at its commit, and keeps its slot until its settlement drains', async () => {
   const pool = requestPoolMax();
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   try {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true, deleteSettleAfterAnswer: true } });
     const boxes = await Promise.all(Array.from({ length: 4 }, () => runningBox()));
@@ -169,7 +177,7 @@ dbTest('with delete_settle_after_answer: a delete answers at its commit, and kee
     await lock.release();
     expect((await Promise.all(answers.map(async (a) => (await a).status)))).toEqual([200, 200, 200, 200]);
     expect(await drainDeleteSettlements(5_000)).toBe(0);
-    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
+    expect(await slotsBack()).toEqual({ held: 0, waiting: 0, cap: 2 });
   } finally { publishRequestPoolMax(pool); }
 }, 20_000);
 
@@ -178,19 +186,18 @@ dbTest('a transaction holding a slot gives it back when its body throws', async 
   const { acquireDeleteSlot } = await import('../deletePoolShare');
   const { db } = await import('../db/client');
   const pool = requestPoolMax();
-  publishRequestPoolMax(2);
+  publishRequestPoolMax(4);
   try {
     const err = await requestScope.run(true, () => pipelinedTransaction(db, async () => { throw new Error('the body failed (test)'); }, { slot: acquireDeleteSlot }))
       .then(() => null, (e) => String(e?.message ?? e));
     expect(err).toContain('the body failed');
-    await Bun.sleep(20);
-    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 1 });
+    expect(await slotsBack()).toEqual({ held: 0, waiting: 0, cap: 1 });
   } finally { publishRequestPoolMax(pool); }
 });
 
 dbTest('the host\'s reports of those deletes hold the same slots while they wait for the host\'s row; each gives its room back once', async () => {
   const pool = requestPoolMax();
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   try {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true } });
     const boxes = await Promise.all(Array.from({ length: 5 }, () => runningBox()));
@@ -198,7 +205,7 @@ dbTest('the host\'s reports of those deletes hold the same slots while they wait
       const r = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
       expect(r.status, await r.clone().text()).toBe(200);
     }
-    expect(deletePoolShareNow().held).toBe(0);
+    expect((await slotsBack()).held).toBe(0);
     const cmds = await pg`SELECT id, sandbox_id FROM host_commands WHERE sandbox_id = ANY(${boxes}) AND op = 'sandbox.delete'`;
     expect(cmds.length).toBe(5);
     await pg`UPDATE hosts SET cpu_allocated = 100, ram_allocated_mb = 100000, disk_allocated_gb = 1000 WHERE id = ${host}`;
@@ -214,13 +221,13 @@ dbTest('the host\'s reports of those deletes hold the same slots while they wait
       body: JSON.stringify({ commandId: c.id, status: 'done', result: {}, sandboxStateUpdate: { sandboxId: c.sandbox_id, state: 'deleted' } }),
     })));
     await Bun.sleep(1_200);
-    const during = deletePoolShareNow();
+    const during = { report: deletePoolShareNow('report'), delete: deletePoolShareNow('delete') };
     release(); await tx; await blocker.end({ timeout: 2 });
     const statuses = await Promise.all(reports.map(async (r) => (await r).status));
-    expect(during).toEqual({ held: 2, waiting: 3, cap: 2 });
+    expect(during).toEqual({ report: { held: 2, waiting: 3, cap: 2 }, delete: { held: 0, waiting: 0, cap: 2 } });
     expect(statuses).toEqual([200, 200, 200, 200, 200]);
     const [h] = await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`;
     expect(h.cpu).toBe(95);
-    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
+    expect(await slotsBack('report')).toEqual({ held: 0, waiting: 0, cap: 2 });
   } finally { publishRequestPoolMax(pool); }
 }, 20_000);

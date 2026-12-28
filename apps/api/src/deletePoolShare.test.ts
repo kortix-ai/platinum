@@ -14,14 +14,14 @@ afterEach(() => {
   __setConfigValueForTest(K.DELETE_POOL_SHARE, undefined); __setConfigValueForTest(K.CREATE_GATE_BATCH, undefined); __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
 });
 
-test('the share is half the request pool, at least one', () => {
-  publishRequestPoolMax(16); expect(deletePoolShareCap()).toBe(8);
-  publishRequestPoolMax(12); expect(deletePoolShareCap()).toBe(6);
+test('each kind\'s share is a quarter of the request pool (half together), at least one', () => {
+  publishRequestPoolMax(16); expect(deletePoolShareCap()).toBe(4);
+  publishRequestPoolMax(12); expect(deletePoolShareCap()).toBe(3);
   publishRequestPoolMax(1); expect(deletePoolShareCap()).toBe(1);
 });
 
 test('never more than the share at once; the rest in order; a slot handed straight to the next; a release counts once', async () => {
-  publishRequestPoolMax(4);
+  publishRequestPoolMax(8);
   const order: number[] = [];
   const a = await acquireDeleteSlot(), b = await acquireDeleteSlot();
   expect(deletePoolShareNow()).toEqual({ held: 2, waiting: 0, cap: 2 });
@@ -38,7 +38,18 @@ test('never more than the share at once; the rest in order; a slot handed straig
   expect(order).toEqual([3, 4]);
   rc(); rd();
   expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
-  expect(deletePoolShareStats.waited).toBe(2);
+  expect(deletePoolShareStats.delete.waited).toBe(2);
+});
+
+test('deletes and reports are two lines: a delete never waits behind reports holding theirs', async () => {
+  publishRequestPoolMax(4);                   // a share of 1 each
+  const r1 = await requestScope.run(true, () => acquireAnywhere('report'));
+  const r2 = requestScope.run(true, () => acquireAnywhere('report'));
+  const d1 = await acquireDeleteSlot();       // not behind the reports
+  expect(deletePoolShareNow('report')).toEqual({ held: 1, waiting: 1, cap: 1 });
+  expect(deletePoolShareNow('delete')).toEqual({ held: 1, waiting: 0, cap: 1 });
+  d1(); r1(); (await r2)();
+  expect([deletePoolShareNow('report').held, deletePoolShareNow('delete').held]).toEqual([0, 0]);
 });
 
 test('the setting: off by default; the flag reaches only orgs that batch their create gates; the override wins; patchable', () => {
@@ -53,7 +64,7 @@ test('the setting: off by default; the flag reaches only orgs that batch their c
 });
 
 test('a delete outside a request (the TTL sweep, pool retirement) takes no slot and never waits', async () => {
-  publishRequestPoolMax(2);                  // a share of 1
+  publishRequestPoolMax(4);                  // a share of 1
   const a = await acquireDeleteSlot();
   const outside = await acquireAnywhere();   // not in requestScope
   expect(deletePoolShareNow()).toEqual({ held: 1, waiting: 0, cap: 1 });
@@ -62,7 +73,7 @@ test('a delete outside a request (the TTL sweep, pool retirement) takes no slot 
 });
 
 test('a delete waiting past the pool\'s connect deadline fails as a stalled pool does (53300); the line moves on', async () => {
-  publishRequestPoolMax(2);
+  publishRequestPoolMax(4);
   const a = await acquireDeleteSlot();
   const t0 = Date.now();
   const late = acquireDeleteSlot();
@@ -71,7 +82,7 @@ test('a delete waiting past the pool\'s connect deadline fails as a stalled pool
   expect(err?.code).toBe('53300');
   expect(Date.now() - t0).toBeGreaterThanOrEqual(DELETE_SLOT_WAIT_MS - 50);
   expect(await next.then(() => 'got', (e) => e?.code)).toBe('53300');
-  expect(deletePoolShareStats.timedOut).toBe(2);     // both waited past the deadline
+  expect(deletePoolShareStats.delete.timedOut).toBe(2);     // both waited past the deadline
   a();
   expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 1 });
   const again = await acquireDeleteSlot();       // the gate is whole again

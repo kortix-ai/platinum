@@ -3019,7 +3019,6 @@ app.get('/metrics', async (c) => {
   const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
   // flags.delete_pool_share (deletePoolShare.ts): deletes holding a slot, waiting for one, and those that waited.
   const dps = await import('./deletePoolShare');
-  const dpsNow = dps.deletePoolShareNow();
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
@@ -3390,20 +3389,21 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_create_reserve_setwise_batched_total Reservations those set-wise batches carried, by process.`,
     `# TYPE platinum_create_reserve_setwise_batched_total counter`,
     `platinum_create_reserve_setwise_batched_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.items}`,
-    `# HELP platinum_delete_pool_share Deletes of the orgs with flags.delete_pool_share holding one of this process's slots (at most cap: half the request pool), and waiting for one.`,
+    `# HELP platinum_delete_pool_share The slots of flags.delete_pool_share in this process, per kind (delete: a DELETE's transaction; report: its host's report): held, waiting, and the cap of each (a quarter of the request pool).`,
     `# TYPE platinum_delete_pool_share gauge`,
-    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="held"} ${dpsNow.held}`,
-    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="waiting"} ${dpsNow.waiting}`,
-    `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",kind="cap"} ${dpsNow.cap}`,
-    `# HELP platinum_delete_pool_share_waits_total Deletes that waited for a slot.`,
+    ...(['delete', 'report'] as const).flatMap((k) => { const n = dps.deletePoolShareNow(k); return [
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="held"} ${n.held}`,
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="waiting"} ${n.waiting}`,
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="cap"} ${n.cap}`]; }),
+    `# HELP platinum_delete_pool_share_waits_total Those that waited for a slot, per kind.`,
     `# TYPE platinum_delete_pool_share_waits_total counter`,
-    `platinum_delete_pool_share_waits_total{instance="${HEALTH_INSTANCE_ID}"} ${dps.deletePoolShareStats.waited}`,
-    `# HELP platinum_delete_pool_share_timeouts_total Deletes that waited a slot past the pool's connect deadline and answered 503.`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_waits_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${dps.deletePoolShareStats[k].waited}`),
+    `# HELP platinum_delete_pool_share_timeouts_total Those that waited past the pool's connect deadline and answered 503, per kind.`,
     `# TYPE platinum_delete_pool_share_timeouts_total counter`,
-    `platinum_delete_pool_share_timeouts_total{instance="${HEALTH_INSTANCE_ID}"} ${dps.deletePoolShareStats.timedOut}`,
-    `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds the deletes that waited for a slot waited, in all.`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_timeouts_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${dps.deletePoolShareStats[k].timedOut}`),
+    `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds those that waited for a slot waited, in all, per kind.`,
     `# TYPE platinum_delete_pool_share_wait_ms_total counter`,
-    `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}"} ${Math.round(dps.deletePoolShareStats.waitedMs)}`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${Math.round(dps.deletePoolShareStats[k].waitedMs)}`),
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,

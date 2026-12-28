@@ -5711,11 +5711,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // budget of a warm exec, and the same row was just locked and written.
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    }).then(
-      // Committed: the prime may store, what the stop wrote off counts. Rolled back: neither.
+    }), 'report').then(
+      // Committed: the prime may store, what the stop wrote off counts. Rolled back (or no slot came): neither.
       (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
-    ));
+    );
     // A branch above that never ran the transaction settles with nothing.
     settlePrime?.(undefined);
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });

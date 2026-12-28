@@ -15489,7 +15489,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
     // flags.delete_pool_share (deletePoolShare.ts): this delete's transaction, and its host's report of it, hold slots.
     const deletePoolShare = deletePoolShareEnabled(auth.orgId);
-    if (deletePoolShare) noteGatedDelete(id);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -15573,6 +15572,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         'the sandbox lifetime changed after the expiry sweep read it; nothing was deleted');
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
+      // Its host will report it: that report holds a report slot (only a delete that committed, on a host).
+      if (hostId && deletePoolShare) noteGatedDelete(id);
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
       // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged
