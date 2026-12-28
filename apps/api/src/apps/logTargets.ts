@@ -84,10 +84,16 @@ export function readAt(snapshot: string): ReadAt {
   const [, xmax, ran] = snapshot.split(':');
   return [Number(xmax), ran ? -ran.split(',').length : 0];
 }
+/**
+ * What goes where, as one word that is another one after any change of it. `rev` alone does not say it: a database that was
+ * put back to an earlier day can count to the same number again with another address. Of the sealed value, so it says nothing.
+ */
+const version = sql<string>`left(encode(sha256(convert_to(jsonb_build_array(${appLogTargets.rev}, ${appLogTargets.appId}, ${appLogTargets.format}, ${appLogTargets.secretEnc})::text, 'UTF8')), 'hex'), 32)`;
+
 /** Every target of every organization, whatever region its apps are in: a box has lines only of those that run in its own. */
 export async function targetList(): Promise<TargetList> {
   // One row at least, as an empty list has its moment too.
-  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev })
+  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev, version })
     .from(sql`(select 1) as one`).leftJoin(appLogTargets, sql`true`).orderBy(appLogTargets.id);
   const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'>]));
   const [off, named, ips] = await Promise.all([
@@ -101,8 +107,8 @@ export async function targetList(): Promise<TargetList> {
   return { read: readAt(all[0]!.snapshot), targets: rows.map((r) => ({ ...r, off: isOff.has(`${r.id}:${r.rev}`) })), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
 }
 async function secretsOf(ids: string[]): Promise<TargetSecrets> {
-  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, rev: appLogTargets.rev, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
-  return Object.fromEntries(rows.map((r) => [r.id, { rev: r.rev, to: openTo(r) }]));
+  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
+  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, to: openTo(r) }]));
 }
 /** Targets whose addresses and headers go at once: each is under 30 KB, and the route takes 1 MiB. */
 const SECRETS = 30;
@@ -118,12 +124,17 @@ export async function feedTargets(to: Say = say): Promise<{ list: TargetList; an
 }
 
 // ── how each does ──────────────────────────────────────────────────────────────────────────────────────────────────
-/** The row of a target and box is written once in WRITE_MS at most, and in ALIVE_MS at least; one that was not for GONE_MS is of a target or box that is no more. */
+/**
+ * The row of a target and box is written once in WRITE_MS at most, and in ALIVE_MS at least; one that was not for GONE_MS is
+ * of a target or box that is no more. After a change it is written at once, so that its owner sees what came of it. Who
+ * changes a target in a loop causes one write in FEED_EVERY_MS for each box that has lines for it, however many changes there
+ * were, as the process hears of the last one only, and always of the same row.
+ */
 const WRITE_MS = 60_000, ALIVE_MS = 10 * 60_000, GONE_MS = 2 * DAY_MS;
 /** That a target is off is said once for the region, in the row of no box: the boxes that found it out may be gone by now. */
 export const NO_BOX = '';
 /** What this process wrote, so as not to ask the database each time. Which rows may be written it says itself, as there can be several of us. */
-const wrote = new Map<string, { at: number; text: string }>();
+const wrote = new Map<string, { at: number; rev: number; text: string }>();
 export function __forgetWrittenForTests(): void { wrote.clear(); }
 
 /** Answers how many rows of the box were written. */
@@ -134,9 +145,10 @@ export async function keepStates({ box, states }: TargetAnswer, now = Date.now()
     // A box that had no line for it has nothing to say: that is every box but the one that reads.
     if (s.status === 'ok' && !s.sent_lines && !s.dropped_lines && !s.waiting_bytes) return false;
     const had = wrote.get(s.target);
-    return !had || now - had.at >= (had.text === texts.get(s.target) ? ALIVE_MS : WRITE_MS);
+    return !had || had.rev !== s.rev || now - had.at >= (had.text === texts.get(s.target) ? ALIVE_MS : WRITE_MS);
   });
-  const date = (iso: string | null) => (iso ? new Date(iso) : null), off = due.filter((s) => s.status === 'off'), newer = sql`excluded.rev > ${appLogTargetState.rev}`;
+  // What was before a change does not go over what is after it. A row that nobody spoke for since long goes, whatever it says: the database may have been put back.
+  const date = (iso: string | null) => (iso ? new Date(iso) : null), off = due.filter((s) => s.status === 'off'), newer = sql`(excluded.rev > ${appLogTargetState.rev} or excluded.seen_at >= ${appLogTargetState.seenAt} + ${2 * ALIVE_MS}::int * interval '1 millisecond')`;
   for (let i = 0; i < off.length; i += 1_000) await db.insert(appLogTargetState).values(off.slice(i, i + 1_000).map((s) => ({
     targetId: s.target, box: NO_BOX, orgId: s.org, rev: s.rev, status: s.status, since: new Date(s.since), httpStatus: s.http_status, error: s.error, seenAt: new Date(now),
   }))).onConflictDoUpdate({ target: [appLogTargetState.targetId, appLogTargetState.box], set: excluded('rev', 'since', 'http_status', 'error', 'seen_at'), setWhere: newer });
@@ -152,7 +164,8 @@ export async function keepStates({ box, states }: TargetAnswer, now = Date.now()
       // Another control plane beside the same process may have been here a moment ago, or knows of a change that this one does not.
       setWhere: sql`${newer} or (excluded.rev = ${appLogTargetState.rev} and excluded.seen_at >= ${appLogTargetState.seenAt} + ${WRITE_MS}::int * interval '1 millisecond')`,
     }).returning({ id: appLogTargetState.targetId });
-    for (const { id } of done) wrote.set(id, { at: now, text: texts.get(id)! });
+    const revs = new Map(part.map((s) => [s.target, s.rev]));
+    for (const { id } of done) wrote.set(id, { at: now, rev: revs.get(id)!, text: texts.get(id)! });
     written += done.length;
   }
   return written;
