@@ -256,6 +256,10 @@ test('a day\'s limit holds for an app and an org, over a restart and over what o
   expect(await t.ship('logs', long(10).map((r) => ({ ...r, app_id: 'app_9' })))).toBe(10);
   expect(t.dayLeft('logs', 'org_1', 'app_1')).toMatchObject({ by: 'app_day' });
   expect(t.dayLeft('logs', 'org_1', 'app_1').bytes).toBeLessThan(1_100);
+  // A long one has no room, and a short one after it does: `each` hears of the one that was taken.
+  const heard: string[] = [];
+  expect(await t.ship('logs', [line(20, { line: 'x'.repeat(2_000) }), line(21, { line: 'short' })], undefined, undefined, (rows) => heard.push(...rows.map((r) => r.line)))).toBe(1);
+  expect(heard).toEqual(['short']);
   await t.stop();
   // Started again while the store is down: it still knows.
   store.say = () => 'down';
@@ -271,8 +275,8 @@ test('a day\'s limit holds for an app and an org, over a restart and over what o
   await t.stop();
   const told = [...store.rows('app_usage').map((r) => [r.app_id, r.reason, r.rows]), ...(await readBooks(dir)).untold.map(([k, s]: any) => { const [, , app, why] = k.split('\t'); return [app, why, s.rows]; })];
   const sum = (app: string, why: string) => told.filter((x) => x[0] === app && x[1] === why).reduce((n, x) => n + x[2], 0);
-  expect([sum('app_1', 'app_day'), sum('app_9', 'app_day')]).toEqual([10 - first + 20, 0]);
-  expect([sum('app_1', 'stored'), sum('app_9', 'stored')]).toEqual([first, 10]);
+  expect([sum('app_1', 'app_day'), sum('app_9', 'app_day')]).toEqual([10 - first + 21, 0]);
+  expect([sum('app_1', 'stored'), sum('app_9', 'stored')]).toEqual([first + 1, 10]);
 });
 
 let messages = 0;
