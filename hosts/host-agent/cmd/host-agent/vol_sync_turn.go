@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -32,22 +32,24 @@ func (g volGuestFS) makeWay(ctx context.Context, paths []string, locals map[stri
 	if len(paths) == 0 {
 		return 0, 0, nil
 	}
-	ops := make([]volGuardOp, len(paths))
+	ops, long := make([]volGuardOp, len(paths)), make([]bool, len(paths))
 	for i, p := range paths {
 		ops[i] = volGuardOp{del: true, path: p, expect: locals[p].guard()}
 		at := volSwapStateOf(g.mountID, g.abs(p)).busySince
-		if !g.swap || at.IsZero() || time.Since(at) < volSwapBusyFor {
-			continue
-		}
-		if ops[i].expect, err = g.swapEmpty(ctx, p, ops[i].expect); err != nil {
-			return 0, 0, err
-		}
+		long[i] = !at.IsZero() && time.Since(at) >= volSwapBusyFor
 	}
 	res, err := g.guarded(ctx, ops)
 	if err != nil {
 		return 0, 0, err
 	}
 	for i, r := range res {
+		// The agent never removes a file that is open. Asked to all the same,
+		// it says busy only of a database, which stays with its program.
+		if long[i] && !r.done && !r.again {
+			if r.done, err = g.setAside(ctx, paths[i], locals[paths[i]].ino); err != nil {
+				return 0, 0, err
+			}
+		}
 		switch {
 		case r.done:
 			continue
@@ -61,20 +63,28 @@ func (g volGuestFS) makeWay(ctx context.Context, paths []string, locals map[stri
 	return kept, again, nil
 }
 
-// swapEmpty puts an empty file in the place of p's, which a removal never
-// takes from a program that has it open, and returns what to expect there now.
-func (g volGuestFS) swapEmpty(ctx context.Context, p, expect string) (string, error) {
-	tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.sync%x.tmp", time.Now().UnixNano()))
-	if err := g.stageAt(ctx, tmp, &volimg.Entry{Mode: 0o600}, func(io.Writer) error { return nil }); err != nil {
-		return "", err
+// volAsideScript gives the file at "$2" the first of the names after it that is
+// free, if it is still inode "$1", and says so once it is no longer there. One
+// rename: whenever it is cut off, the file has one name or the other, and
+// whoever has it open goes on writing to it.
+const volAsideScript = `
+ino=$1 p=$2; shift 2
+at() { [ "$(stat -c %i -- "$p" 2>/dev/null)" = "$ino" ]; }
+at || exit 0
+for to; do
+  if [ -e "$to" ] || [ -L "$to" ]; then continue; fi
+  mv -n -- "$p" "$to"
+  break
+done
+at || echo ASIDE`
+
+// setAside makes the file at p, inode ino, a conflict copy.
+func (g volGuestFS) setAside(ctx context.Context, p string, ino uint64) (bool, error) {
+	label := volSwapLabel()
+	cmd := []string{"sh", "-c", volAsideScript, "sh", fmt.Sprint(ino), g.abs(p), g.abs(volimg.ConflictCopyName(p, label, 0))}
+	for n := 2; n < 20; n++ {
+		cmd = append(cmd, g.abs(volimg.ConflictCopyName(p, fmt.Sprintf("%s %d", label, n), 0)))
 	}
-	ls, err := g.statAll(ctx, []string{tmp})
-	if err != nil {
-		return "", err
-	}
-	res, err := g.swapFiles(ctx, []volSwapReq{{Path: g.abs(p), Tmp: g.abs(tmp), Staged: volSwapExpect(ls[tmp].raw), Expect: volSwapExpect(expect)}})
-	if err != nil || !res[0].done {
-		return expect, err
-	}
-	return ls[tmp].raw, nil
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 5_000}, nil, 8*time.Second)
+	return strings.TrimSpace(r.Stdout) == "ASIDE", err
 }

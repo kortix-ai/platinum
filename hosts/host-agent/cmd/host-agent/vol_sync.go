@@ -1192,6 +1192,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	copied = slices.DeleteFunc(copied, inWay.has)
 	var links []vold.AdoptEntry
+	var notMade error
 	if len(copied) > 0 {
 		pending := make([]vold.AdoptEntry, 0, len(copied))
 		for _, p := range copied {
@@ -1217,31 +1218,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range copied {
+		for i, p := range copied {
 			l, e := ls[p], copiedAs[p]
+			// For what is not made. The record made ahead would take whatever
+			// a program makes there later for head's: this one matches nothing.
+			rec := vold.AdoptEntry{Path: p, Size: -1}
 			switch {
-			case inWay.has(p):
-				continue
-			case e.Type == volimg.TypeDir && l.exists && !l.isDir:
-				inWay[p] = true // a program has made a file there since: it stays
-				kept++
-				continue
-			case failed[p] != nil:
-				return nil, failed[p]
-			case e.Type == volimg.TypeDir && l.ino != 0:
-				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true})
+			case inWay.has(p): // nor can it be, below what stays
+			case l.exists && l.raw == "" && l.isDir == (e.Type == volimg.TypeDir):
+				rec = pending[i] // the stat does not say more
+				applied++
+			case e.Type == volimg.TypeDir && l.isDir:
+				rec = vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true}
+				applied++
 			case e.Type == volimg.TypeSymlink && l.isLink && l.target == e.Target:
-				ae := vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino}
-				adopt = append(adopt, ae)
-				links = append(links, ae) // made and seen in place above
-			case e.Type == volimg.TypeSymlink && l.raw != "":
-				// The guest's own (volLinkScript). The record made ahead could
-				// take another link for head's: this one matches nothing.
-				adopt = append(adopt, vold.AdoptEntry{Path: p, Size: -1})
+				rec = vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino}
+				links = append(links, rec) // made and seen in place above
+				applied++
+			case l.exists: // a program has made its own there since: it stays
+				inWay[p] = e.Type == volimg.TypeDir
 				kept++
-				continue
 			}
-			applied++
+			if !inWay.has(p) {
+				notMade = errors.Join(notMade, failed[p])
+			}
+			adopt = append(adopt, rec)
 		}
 	}
 	staged = slices.DeleteFunc(staged, func(it volStageItem) bool { return inWay.has(it.path) })
@@ -1255,6 +1256,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}
 		adopt = nil
 		volPlaced(ctx, c, mountID, mi.Generation, links)
+	}
+	if notMade != nil {
+		return nil, notMade
 	}
 	sh.off()
 	volSyncStageOrder(staged)

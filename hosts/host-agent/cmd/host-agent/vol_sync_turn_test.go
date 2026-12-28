@@ -9,8 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +37,7 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 		return os.Rename(x+".new", x)
 	}
 	never := func(string) error { return errors.New("asked to make it all the same") }
+	copied := func(x string) error { return os.WriteFile(x+" ("+volSwapLabel()+")", []byte("mine"), 0o644) }
 	for _, tc := range []struct {
 		name     string
 		was, now string // what x is in this mount's commit, and at head: a folder, a link, a file
@@ -52,17 +57,19 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 		{"an older agent, to folder", "old", "/", "", "", nil, folder, [2]int{4, 0}},
 		{"an older agent, to link", "old", "->to", "", "", nil, "x->to", [2]int{1, 0}},
 
-		{"open, to folder", "old", "/", "BUSY", "mkdir", never, "x=old", [2]int{0, 1}},
+		{"open, to folder", "old", "/", "BUSY", "mkdir x", never, "x=old", [2]int{0, 1}},
 		{"open, to link", "old", "->to", "BUSY", "link", never, "x=old", [2]int{0, 1}},
-		{"open for long, to folder", "old", "/", "BUSY, COPY DEL", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
-		{"open for long, to link", "old", "->to", "BUSY, COPY DEL", "", nil, "x->to x (conflict)=old", [2]int{1, 0}},
+		{"open for long, to folder", "old", "/", "BUSY, KEPT", "", nil, folder + " x (conflict)=old", [2]int{4, 0}},
+		{"open for long, to link", "old", "->to", "BUSY, KEPT", "", nil, "x->to x (conflict)=old", [2]int{1, 0}},
+		{"open for long, and there is a copy", "old", "->to", "BUSY, KEPT", "aside", copied, "x->to x (conflict)=old x (conflict)=mine", [2]int{1, 0}},
+		{"open for long, and saved just then", "old", "/", "BUSY, KEPT", "aside", saved, "x=mine", [2]int{0, 0}},
+		{"open, and changed before the 5 s", "old", "/", "KEPT", "aside", never, "x=old", [2]int{0, 0}},
 		{"a database open for long", "old", "/", "BUSY, BUSY BUSY", "", nil, "x=old", [2]int{0, 1}},
-		{"open for long, and written to at the end", "old", "/", "BUSY, COPY KEPT", "", nil, "x= x (conflict)=old", [2]int{0, 0}},
 		{"changed before it is removed", "old", "/", "KEPT", "", nil, "x=old", [2]int{0, 0}},
 		{"changed before it is removed, an older agent", "old", "->to", "", "D", mine, "x=mine", [2]int{0, 0}},
 		{"changed before the sync", "old", "/", "", "commit", mine, "x=mine", [2]int{0, 0}},
 
-		{"made again before the folder", "old", "/", "DEL", "mkdir", mine, "x=mine", [2]int{0, 0}},
+		{"made again before the folder", "old", "/", "DEL", "mkdir x", mine, "x=mine", [2]int{0, 0}},
 		{"made again before the link", "old", "->to", "DEL", "link", mine, "x=mine", [2]int{0, 0}},
 		{"made again before the file", "/", "new", "KEPT", "swap", mine, "x=mine", [2]int{0, 0}},
 		{"made before the new link", "", "->to", "", "link", mine, "x=mine", [2]int{0, 0}},
@@ -118,12 +125,13 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 					records[a.Path] = a
 				}
 			}
-			before := func(step string) {
+			before := func(step string) string {
 				if tc.program != nil && step == tc.when {
 					if err := tc.program(x); err != nil {
 						t.Error(err)
 					}
 				}
+				return ""
 			}
 			d.rig.commit = func(w http.ResponseWriter, _ *http.Request) {
 				before("commit")
@@ -131,7 +139,7 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 			}
 			rounds := strings.Split(tc.answers, ", ")
 			var answers []string
-			turnGuest(t, sbx, tc.answers != "", before, func(f volSwapReq) string {
+			turnGuest(t, sbx, tc.answers != "", nil, before, func(f volSwapReq) string {
 				if len(answers) == 0 || filepath.Dir(f.Path) != d.root {
 					return "OK"
 				}
@@ -139,8 +147,6 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 				answers = answers[1:]
 				if f.Expect != nil && (swapStamp(t, f.Path).Ino != f.Expect.Ino || swapStamp(t, f.Path).Size != f.Expect.Size) {
 					t.Errorf("%+v expects %+v, there is %+v", f, f.Expect, swapStamp(t, f.Path))
-				} else if said == "COPY" && !f.Force {
-					t.Error("not to be done with the file open")
 				}
 				return said
 			})
@@ -156,19 +162,7 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 			if got := [2]int{r["applied"].(int), behind}; got != tc.result || (r["mountedCommitId"] == nil) != (behind > 0) {
 				t.Errorf("result %v, want %v applied and behind", r, tc.result)
 			}
-			var tree []string
-			_ = filepath.WalkDir(d.root, func(p string, e fs.DirEntry, _ error) error {
-				name, _ := filepath.Rel(d.root, p)
-				if to, err := os.Readlink(p); err == nil {
-					tree = append(tree, name+"->"+to)
-				} else if e.IsDir() && name != "." {
-					tree = append(tree, name+"/")
-				} else if b, err := os.ReadFile(p); err == nil {
-					tree = append(tree, name+"="+string(b))
-				}
-				return nil
-			})
-			if got := strings.Join(tree, " "); got != tc.want {
+			if got := turnTree(d.root); got != tc.want {
 				t.Errorf("there is %q, want %q", got, tc.want)
 			}
 			// What the next commit takes for head's.
@@ -186,14 +180,137 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 					t.Errorf("recorded as head's: %v, want %v (%+v)", !heads, heads, a)
 				}
 			}
+			turnNothingAhead(t, d.root, records)
 		})
 	}
 }
 
+// turnNothingAhead checks that no record is left of what was not made: it
+// would take what a program makes there later for head's.
+func turnNothingAhead(t *testing.T, root string, records map[string]vold.AdoptEntry) {
+	t.Helper()
+	for p, a := range records {
+		if _, err := os.Lstat(filepath.Join(root, p)); err == nil {
+			continue
+		}
+		for _, e := range []*volimg.Entry{{Type: volimg.TypeDir, Ino: 1}, {Type: volimg.TypeSymlink, Size: 2, Ino: 1}} {
+			if volAdoptMatches(e, a) {
+				t.Errorf("%s was not made, and a program's own would pass as head's: %+v", p, a)
+			}
+		}
+	}
+}
+
+// A folder that cannot be made fails the sync. What it did make is recorded,
+// and nothing is left of what it did not.
+func TestVolSyncFolderThatCannotBeMade(t *testing.T) {
+	const sbx, mount = "sbx_full", "vm_full"
+	d := newSwapDrive(t, sbx, mount)
+	dir := func(p string) *volimg.Entry {
+		return &volimg.Entry{Path: p, Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{2}}
+	}
+	d.base = d.commit("vc_base")
+	d.head = d.commit("vc_head", dir("x"), dir("x/more"), &volimg.Entry{Path: "x/more/link", Type: volimg.TypeSymlink, Mode: 0o120777, Size: 2, Target: "to", Vid: [16]byte{2}})
+	var mu sync.Mutex
+	records := map[string]vold.AdoptEntry{}
+	d.rig.adopt = func(r *http.Request) {
+		var b struct{ Adopt []vold.AdoptEntry }
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, a := range b.Adopt {
+			records[a.Path] = a
+		}
+	}
+	turnGuest(t, sbx, true, nil, func(step string) string {
+		if step == "mkdir more" {
+			return "no space left on device"
+		}
+		return ""
+	}, nil)
+	if r, failed := d.rig.run(); !strings.Contains(failed, "no space left") {
+		t.Errorf("it did not fail: %v %q", r, failed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := turnTree(d.root); got != "x/" {
+		t.Errorf("there is %q", got)
+	}
+	if a := records["x"]; a.Ino == 0 || a.Ino != swapStamp(t, d.root+"/x").Ino {
+		t.Errorf("the folder is recorded as %+v", a)
+	}
+	turnNothingAhead(t, d.root, records)
+}
+
+// The host agent can end at any point of a sync that sets a file aside. What
+// is there then goes to the volume with the next commit, so at no time is
+// there anything but the program's file, whole and once, and what head has.
+// cut counts the requests the guest gets, and the pieces of its answers.
+func TestVolSyncEndsWhileItSetsAFileAside(t *testing.T) {
+	const sbx, mount = "sbx_aside", "vm_aside"
+	defer func(d time.Duration) { volSwapBusyFor = d }(volSwapBusyFor)
+	volSwapBusyFor = 0
+	want := []string{"x=old", "x (conflict)=old", "x/ x (conflict)=old"}
+	seen := map[string]bool{}
+	for cut, over := 1, false; !over && cut < 200; cut++ {
+		t.Run(strconv.Itoa(cut), func(t *testing.T) {
+			d := newSwapDrive(t, sbx, mount)
+			d.base = d.commit("vc_base", d.has("x"))
+			d.head = d.commit("vc_head", &volimg.Entry{Path: "x", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{2}})
+			volSwapNote(mount, d.root+"/x", volSwapState{busySince: time.Now()})
+			defer volSwapNote(mount, d.root+"/x", volSwapState{})
+			var n atomic.Int32
+			turnGuest(t, sbx, true, func() bool { return int(n.Add(1)) >= cut }, func(string) string { return "" }, func(f volSwapReq) string {
+				if !f.Del || !f.Force {
+					t.Errorf("asked for %+v", f)
+				}
+				return "KEPT" // it is open
+			})
+			r, failed := d.rig.run()
+			over = r["applied"] == 1
+			got := turnTree(d.root)
+			if !slices.Contains(want, got) || over && got != want[2] {
+				t.Errorf("%v %s: there is %q", r, failed, got)
+			}
+			seen[got] = true
+		})
+	}
+	if len(seen) != len(want) {
+		t.Errorf("not all of it was seen: %v", seen)
+	}
+}
+
+var turnLabel = regexp.MustCompile(` \(conflict [^)]*\)`)
+
+// turnTree is what is below root: x/, x->to, x=content.
+func turnTree(root string) string {
+	var tree []string
+	_ = filepath.WalkDir(root, func(p string, e fs.DirEntry, _ error) error {
+		name, _ := filepath.Rel(root, p)
+		name = turnLabel.ReplaceAllString(name, " (conflict)")
+		if to, err := os.Readlink(p); err == nil {
+			tree = append(tree, name+"->"+to)
+		} else if e.IsDir() && name != "." {
+			tree = append(tree, name+"/")
+		} else if b, err := os.ReadFile(p); err == nil {
+			tree = append(tree, name+"="+string(b))
+		}
+		return nil
+	})
+	return strings.Join(tree, " ")
+}
+
 // turnGuest is a guest whose agent says swap to each file of a swap_files,
-// and does it. before runs ahead of each step.
-func turnGuest(t *testing.T, sbx string, native bool, before func(step string), swap func(f volSwapReq) string) {
+// and does it. before runs ahead of each step, and may say why a folder is not
+// made. Once gone says so, the agent does and says nothing more.
+func turnGuest(t *testing.T, sbx string, native bool, gone func() bool, before func(step string) string, swap func(f volSwapReq) string) {
 	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+		if gone != nil && gone() {
+			return
+		}
+		if gone != nil {
+			c = &turnConn{c, gone}
+		}
 		var r volGuestFileReq
 		b, _ := json.Marshal(req)
 		_ = json.Unmarshal(b, &r)
@@ -212,12 +329,15 @@ func turnGuest(t *testing.T, sbx string, native bool, before func(step string), 
 				before("link")
 			case len(r.Cmd) > 4 && r.Cmd[2] == volGuardScript:
 				before(r.Cmd[4])
+			case len(r.Cmd) > 2 && r.Cmd[2] == volAsideScript:
+				before("aside")
 			}
 			volGuestExec(req, c)
 			return
 		case "mkdir":
-			before("mkdir")
-			if err := os.MkdirAll(r.Path, 0o755); err != nil {
+			if why := before("mkdir " + filepath.Base(r.Path)); why != "" {
+				out = volGuestFileResp{Error: why}
+			} else if err := os.MkdirAll(r.Path, 0o755); err != nil {
 				out = volGuestFileResp{Error: err.Error()}
 			}
 		case "delete_path":
@@ -246,12 +366,9 @@ func turnGuest(t *testing.T, sbx string, native bool, before func(step string), 
 				switch said {
 				case "DEL":
 					_ = os.Remove(f.Path)
-				case "COPY":
-					_ = os.Rename(f.Path, f.Path+" (conflict)")
-					fallthrough
 				case "OK":
 					_ = os.Rename(f.Tmp, f.Path)
-					said = "OK 7 " + said
+					said = "OK 7"
 				default:
 					_ = os.Remove(f.Tmp)
 				}
@@ -262,4 +379,18 @@ func turnGuest(t *testing.T, sbx string, native bool, before func(step string), 
 		}
 		_ = writeJSON(c, out)
 	})
+}
+
+// turnConn is a guest's connection that no answer goes over once gone.
+type turnConn struct {
+	net.Conn
+	gone func() bool
+}
+
+func (c *turnConn) Write(b []byte) (int, error) {
+	if c.gone() {
+		_ = c.Close()
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
 }
