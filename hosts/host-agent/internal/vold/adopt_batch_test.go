@@ -53,20 +53,22 @@ func TestAdoptSendsABigTreeInBatches(t *testing.T) {
 
 // Records that come in after their sender has given up are not taken: the hold
 // they were sent under may be over, and a commit have settled the path.
+// So is a report that the copies are in place.
 func TestAdoptOfASenderThatGaveUpIsNotTaken(t *testing.T) {
 	m, _, _ := newFastMount(t, 4*BlockSize, false)
 	m.d.mounts[m.key()] = m
-	for _, gaveUp := range []string{"before", "while it waited", "never"} {
+	send := func(verb, gaveUp string, req genReq, taken func() bool) {
 		ctx, cancel := context.WithCancel(context.Background())
 		if gaveUp == "before" {
 			cancel()
 		}
-		b, _ := json.Marshal(genReq{Gen: m.st.Generation, Adopt: []AdoptEntry{{Path: "a", Vid: "01J0000000000000000000000A", Size: 1}}})
+		req.Gen = m.st.Generation
+		b, _ := json.Marshal(req)
 		w, served := httptest.NewRecorder(), make(chan struct{})
 		m.adoptMu.Lock() // another call is at the records
 		go func() {
 			defer close(served)
-			NewServer(m.d, ServerHooks{}).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mounts/"+m.st.MountID+"/adopt", bytes.NewReader(b)).WithContext(ctx))
+			NewServer(m.d, ServerHooks{}).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mounts/"+m.st.MountID+"/"+verb, bytes.NewReader(b)).WithContext(ctx))
 		}()
 		if gaveUp == "while it waited" {
 			time.Sleep(100 * time.Millisecond)
@@ -75,8 +77,15 @@ func TestAdoptOfASenderThatGaveUpIsNotTaken(t *testing.T) {
 		m.adoptMu.Unlock()
 		<-served
 		cancel()
-		if took := len(m.adoptSnapshot()) == 1; took == (gaveUp != "never") || (w.Code == http.StatusOK) != took {
-			t.Errorf("given up %s; taken: %v, answer %d %s", gaveUp, took, w.Code, w.Body)
+		if took := taken(); took == (gaveUp != "never") || (w.Code == http.StatusOK) != took {
+			t.Errorf("%s given up %s; taken: %v, answer %d %s", verb, gaveUp, took, w.Code, w.Body)
 		}
+	}
+	a := []AdoptEntry{{Path: "a", Vid: "01J0000000000000000000000A", Size: 1}}
+	for _, gaveUp := range []string{"before", "while it waited", "never"} {
+		send("adopt", gaveUp, genReq{Adopt: a}, func() bool { return len(m.adoptSnapshot()) == 1 })
+	}
+	for _, gaveUp := range []string{"before", "while it waited", "never"} {
+		send("placed", gaveUp, genReq{Placed: a}, func() bool { return m.adoptSnapshot()[0].PlacedAt != 0 })
 	}
 }

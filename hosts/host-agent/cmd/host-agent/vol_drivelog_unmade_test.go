@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -322,13 +323,16 @@ func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
 		name          string
 		left          time.Duration // of the hold, after the step behind the move
 		lost, refused bool          // the report of the ctime
+		older, before bool          // the agent has no swap_files; the program writes before its script runs
 		writers       bool          // the moved file as it is reads as the writer's
 	}{
-		{"in time", volLogHoldLease, false, false, true},
-		{"late", 500 * time.Millisecond, false, false, true},
-		{"after the hold", -time.Second, false, false, true},
-		{"no answer to the report", volLogHoldLease, true, false, true},
-		{"the report is refused", volLogHoldLease, false, true, false},
+		{"in time", volLogHoldLease, false, false, false, false, true},
+		{"late", 500 * time.Millisecond, false, false, false, false, true},
+		{"after the hold", -time.Second, false, false, false, false, true},
+		{"no answer to the report", volLogHoldLease, true, false, false, false, true},
+		{"the report is refused", volLogHoldLease, false, true, false, false, false},
+		{"an older agent", volLogHoldLease, false, false, true, false, true},
+		{"an older agent, written to before", volLogHoldLease, false, false, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dr := newSwapDrive(t, sbx, mount)
@@ -344,6 +348,22 @@ func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
 			at := func(p string) *volimg.Entry {
 				s := swapStamp(t, p)
 				return &volimg.Entry{Path: filepath.Base(p), Type: volimg.TypeFile, Mode: 0o100644, Vid: [16]byte{1}, Size: uint64(s.Size), Ino: s.Ino, MtimeNs: s.MtimeNs, CtimeNs: s.CtimeNs}
+			}
+			edit := func(p string) { // a program's, with the mtime set back
+				was := at(p)
+				f, err := os.OpenFile(p, os.O_WRONLY, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = f.WriteString("the program's"[:was.Size])
+				f.Close()
+				if err := os.Chtimes(p, time.Now(), time.Unix(0, was.MtimeNs)); err != nil {
+					t.Error(err)
+				}
+				if is := at(p); is.Ino != was.Ino || is.Size != was.Size || is.MtimeNs != was.MtimeNs || is.CtimeNs == was.CtimeNs {
+					t.Errorf("%+v, was %+v", is, was)
+				}
 			}
 			src, dir := at(a), at(dr.root+"/gone")
 			dir.Type, dir.Mode, dir.Size = volimg.TypeDir, 0o40755, 0
@@ -370,7 +390,11 @@ func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
 					panic(http.ErrAbortHandler)
 				}
 			}
-			volStageGuest(t, sbx, []string{volGuestStageCap, volGuestSwapCap, volGuestMoveCap}, func([]volSwapReq) ([]string, string) {
+			caps := []string{volGuestStageCap, volGuestSwapCap, volGuestMoveCap}
+			if tc.older {
+				caps = nil
+			}
+			volStageGuest(t, sbx, caps, func([]volSwapReq) ([]string, string) {
 				if err := os.Rename(a, c); err != nil {
 					t.Error(err)
 				}
@@ -378,6 +402,9 @@ func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
 			}, func(cmd []string) {
 				if cmd[2] == volNSScript {
 					t.Cleanup(monoclock.Advance(volLogHoldLease - tc.left))
+				}
+				if cmd[2] == volNSScript && tc.before {
+					edit(a)
 				}
 			})
 			st := &volLogRunState{gate: volLogGate{mountID: mount}}
@@ -398,24 +425,11 @@ func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
 				}
 				return is
 			}
-			moved := at(c)
-			if matches(moved) != tc.writers {
+			if matches(at(c)) != tc.writers {
 				t.Errorf("the moved file reads as the writer's: %v, want %v", !tc.writers, tc.writers)
 			}
-			f, err := os.OpenFile(c, os.O_WRONLY, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = f.WriteString("the program's"[:moved.Size])
-			f.Close()
-			if err := os.Chtimes(c, time.Now(), time.Unix(0, moved.MtimeNs)); err != nil {
-				t.Fatal(err)
-			}
-			edited := at(c)
-			if edited.Ino != moved.Ino || edited.Size != moved.Size || edited.MtimeNs != moved.MtimeNs || edited.CtimeNs == moved.CtimeNs {
-				t.Fatalf("%+v, was %+v", edited, moved)
-			}
-			if matches(edited) {
+			edit(c)
+			if matches(at(c)) {
 				t.Error("what the program wrote reads as the writer's")
 			}
 		})
@@ -501,22 +515,80 @@ func TestVolLogMovesNotBegun(t *testing.T) {
 }
 
 // The script of an older agent ends while there is time to correct the records.
+// If the agent does not answer it may still run, so the hold is left to lapse.
 func TestVolLogScriptEndsInTheHold(t *testing.T) {
 	const sbx = "sbx_script"
 	var ms int
+	silent := false
 	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+		if silent {
+			_, _ = c.Read(make([]byte, 1)) // until the host has given up
+			return
+		}
 		_ = json.Unmarshal(req["timeout_ms"], &ms)
 		_ = writeJSON(c, volGuestFileResp{OK: true, Stdout: "KEPT\n"})
 	})
+	step := []volNSStep{{kind: 'R', e: volLogEntry{Path: "x"}}}
 	for _, tc := range []struct{ hold, least, most time.Duration }{
 		{volLogHoldLease, 9 * time.Second, 10 * time.Second},
 		{volSwapAfter + volSwapTimeout, 4 * time.Second, volSwapTimeout},
 	} {
 		g := volGuestFS{sandboxID: sbx, root: t.TempDir(), held: &volHeld{}}
 		g.held.extend(monoclock.Now(), tc.hold)
-		_, err := g.nsScript(context.Background(), []volNSStep{{kind: 'R', e: volLogEntry{Path: "x"}}}, nil)
-		if got := time.Duration(ms) * time.Millisecond; err != nil || got < tc.least || got > tc.most {
+		_, err := g.nsScript(context.Background(), step, nil)
+		if got := time.Duration(ms) * time.Millisecond; err != nil || got < tc.least || got > tc.most || g.held.unsure.Load() {
 			t.Errorf("%s of the hold left: the script may take %s, %v", tc.hold, got, err)
+		}
+	}
+
+	g := volGuestFS{sandboxID: sbx, root: t.TempDir(), held: &volHeld{}}
+	ms = 0
+	g.held.extend(monoclock.Now(), volSwapAfter)
+	if _, err := g.nsScript(context.Background(), step, nil); !errors.Is(err, errVolNotAsked) || ms != 0 || g.held.unsure.Load() {
+		t.Errorf("no time left: %v, the script was given %d ms", err, ms)
+	}
+	silent = true
+	sock := filepath.Join(jailDirFor(sbx), "vsock.sock")
+	if err := os.Rename(sock, sock+".later"); err != nil { // the agent takes no calls yet
+		t.Fatal(err)
+	}
+	time.AfterFunc(1500*time.Millisecond, func() { _ = os.Rename(sock+".later", sock) })
+	g.held.extend(monoclock.Now(), volSwapAfter+100*time.Millisecond)
+	at := time.Now()
+	_, err := g.nsScript(context.Background(), step, nil)
+	if took := time.Since(at); err == nil || errors.Is(err, errVolNotAsked) || !g.held.unsure.Load() || took > 2500*time.Millisecond {
+		t.Errorf("no answer: %v after %s, the hold is left to lapse: %v", err, took, g.held.unsure.Load())
+	}
+}
+
+// Where the script of an older agent cannot say what it moved, the file counts
+// as the guest's by now.
+func TestVolLogScriptMoveWithoutItsCtime(t *testing.T) {
+	const (
+		sbx  = "sbx_noctime"
+		at   = "3|7|regular file|2026-12-01 10:00:00.5 +0000"
+		was  = "2026-12-01 10:00:00.7 +0000|"
+		then = "|2026-12-01 10:00:01.5 +0000"
+	)
+	touched := fmt.Sprintf("OK %d", volSwapTouched)
+	says := ""
+	fakeGuest(t, sbx, func(_ map[string]json.RawMessage, c net.Conn) {
+		_ = writeJSON(c, volGuestFileResp{OK: true, Stdout: says + "\n"})
+	})
+	g := volGuestFS{sandboxID: sbx, root: t.TempDir()}
+	for line, want := range map[string]string{
+		"KEPT":                             "KEPT",
+		"OK " + was + at + then:            fmt.Sprintf("OK %d", time.Date(2026, 12, 1, 10, 0, 1, 5e8, time.UTC).UnixNano()),
+		"OK " + was:                        touched,
+		"OK " + was + at:                   touched,
+		"OK " + was + at + "|no":           touched,
+		"OK " + was + "4" + at[1:] + then:  touched, // written to since
+		"OK " + then[1:] + "|" + at + then: touched, // and before
+		"OK no|" + at + then:               touched,
+	} {
+		says = line
+		if got, err := g.nsScript(context.Background(), []volNSStep{{kind: 'M', e: volLogEntry{Path: "b", SrcPath: "a"}, expSrc: at, src: volSwapExpect(at + "|" + was[:len(was)-1])}}, nil); err != nil || got[0] != want {
+			t.Errorf("%q: %v %v, want %s", line, got, err, want)
 		}
 	}
 }

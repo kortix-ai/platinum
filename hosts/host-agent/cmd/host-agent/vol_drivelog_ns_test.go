@@ -444,7 +444,7 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		}
 		placed = map[string]file // what the daemon has as the writer's, in place
 	)
-	const was = -9 // a file that was not moved has its ctime
+	const was, is = -9, -8 // the ctime of a file that was not moved, or the script moved
 	caps := []string{volGuestMoveCap}
 	all := tree{"n/a": "old a", "c": "old d"}
 	for _, tc := range []struct {
@@ -464,8 +464,8 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}, "d": {4, was}}, 0},
 		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
 		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{"a": {1, was}, "b": {2, was}}, 8 * time.Second},
-		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
-		{"an older agent", nil, nil, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
+		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, is}, "c": {13, is}}, 0},
+		{"an older agent", nil, nil, false, all, counts{"applied": 5}, placed{"n/a": {11, is}, "c": {13, is}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sbx, mount = "sbx_moves", "vm_moves"
@@ -529,6 +529,9 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 			asked, scriptMoved := 0, false
 			volStageGuest(t, sbx, append([]string{volGuestStageCap, volGuestSwapCap}, tc.caps...), func(files []volSwapReq) (lines []string, failed string) {
 				at := asked
+				if len(tc.answer) == 1 && at == 2 { // the script moved it
+					b.CtimeNs = swapStamp(t, d.root+"/c").CtimeNs
+				}
 				if asked += len(files); tc.slow > 0 || at != 0 && at != 2 || !reflect.DeepEqual(files, want[at:2+at/2]) {
 					t.Fatalf("asked %+v after %d, want %+v", files, at, want) // two moves to c go in two calls
 				}
@@ -555,6 +558,11 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 
 			if answered := tc.answer != nil || tc.caps == nil; (err == nil) != answered || scriptMoved == tc.moved {
 				t.Errorf("%v; the script moved: %v", err, scriptMoved)
+			}
+			for p, f := range tc.placed {
+				if f.ctimeNs == is {
+					tc.placed[p] = file{f.vid, swapStamp(t, filepath.Join(d.root, p)).CtimeNs}
+				}
 			}
 			for k, v := range tc.n {
 				if n[k] != v {

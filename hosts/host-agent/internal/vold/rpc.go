@@ -506,7 +506,10 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		writeJSON(w, 200, map[string]any{})
 	case "placed":
-		m.Placed(req.Placed)
+		if err := m.PlacedFor(r.Context(), req.Placed); err != nil {
+			writeErr(w, err)
+			return
+		}
 		writeJSON(w, 200, map[string]any{})
 	case "fromhead":
 		shas := make([]Sha, 0, len(req.FromHead))

@@ -282,7 +282,8 @@ func volLogVidNewer(a, b string) bool {
 //	                         owner "-" keeps the agent's
 //	R path                   remove the folder if it is one and empty
 //
-// One line per step: OK (K: "OK <stat of the folder>") or KEPT.
+// One line per step: OK (K: "OK <stat of the folder>", M: "OK <ctime before the
+// mv>|<stat after it, with the ctime>") or KEPT.
 const volNSScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 dirok() { [ -d "$1" ] && [ ! -L "$1" ]; }
@@ -292,7 +293,9 @@ while [ $# -gt 0 ]; do
   case $op in
   M) s=$1; d=$2; es=$3; ed=$4; shift 4
      if [ "$ed" = MISSING ]; then absent "$d"; else [ "$(st "$d")" = "$ed" ]; fi
-     if [ $? = 0 ] && [ "$(st "$s")" = "$es" ] && dirok "${d%/*}" && mv -f -- "$s" "$d"; then echo OK; else echo KEPT; fi ;;
+     if [ $? = 0 ] && l=$(stat -c '%s|%i|%F|%y|%z' -- "$s" 2>/dev/null) && [ "${l%|*}" = "$es" ] && dirok "${d%/*}" && mv -f -- "$s" "$d"; then
+       echo "OK ${l##*|}|$(stat -c '%s|%i|%F|%y|%z' -- "$d" 2>/dev/null)"
+     else echo KEPT; fi ;;
   K) p=$1; m=$2; o=$3; shift 3
      if absent "$p" && dirok "${p%/*}" && mkdir -m "$m" -- "$p" 2>/dev/null; then
        if [ "$o" != - ]; then chown -h -- "$o" "$p" 2>/dev/null; chmod -- "$m" "$p" 2>/dev/null; fi
@@ -690,9 +693,9 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 }
 
 // runNSSteps has the guest run steps, in order, and gives a line for each as
-// volNSScript does ("OK <ctime>" for a move of swap_files). On an error, for
-// those before it. No call starts late in the hold of the commits: it could
-// outlast it, or leave no time to correct the records.
+// volNSScript does, but "OK <ctime>" for a move. On an error, for those before
+// it. No call starts late in the hold of the commits: it could outlast it, or
+// leave no time to correct the records.
 func (g volGuestFS) runNSSteps(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
 	var lines []string
 	for len(steps) > 0 {
@@ -719,15 +722,36 @@ func (g volGuestFS) runNSSteps(ctx context.Context, steps []volNSStep, dirs map[
 	return lines, nil
 }
 
+// nsScript runs steps with volNSScript. All of the call, the dial too, ends 3 s
+// before the hold of the commits may lapse, so that the records can still be
+// corrected. A move's line gets the ctime as swap_files gives it. A program can
+// have written to the file and set its mtime back: that is seen by the ctime,
+// but not between the mv and the stat after it.
 func (g volGuestFS) nsScript(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
 	d := g.held.within(10*time.Second, volSwapAfter)
+	if d < time.Millisecond { // the agent takes 0 for no limit given
+		return nil, fmt.Errorf("%w: %d steps left, and %s for them", errVolNotAsked, len(steps), d)
+	}
+	ctx, cancel := context.WithTimeout(ctx, d+2*time.Second)
+	defer cancel()
 	res, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: volNSArgs(g.abs, steps, dirs), TimeoutMs: int(d.Milliseconds())}, nil, d+2*time.Second)
 	if err != nil {
+		g.held.unanswered(err)
 		return nil, err
 	}
 	lines := strings.Split(strings.TrimRight(res.Stdout, "\n"), "\n")
 	if res.ExitCode != 0 || len(lines) != len(steps) {
 		return nil, fmt.Errorf("guest log batch: exit %d, %d of %d answers: %s", res.ExitCode, len(lines), len(steps), strings.TrimSpace(res.Stderr))
+	}
+	for i, s := range steps {
+		if at, ok := strings.CutPrefix(lines[i], "OK "); ok && s.kind == 'M' {
+			was, is, _ := strings.Cut(at, "|")
+			l := volParseLocal(is)
+			if l.ctimeNs == 0 || l.raw != s.expSrc || s.src.CtimeNs != 0 && volParseLocal(s.expSrc+"|"+was).ctimeNs != s.src.CtimeNs {
+				l.ctimeNs = volSwapTouched // not the file the step is about, as far as anyone can tell
+			}
+			lines[i] = fmt.Sprintf("OK %d", l.ctimeNs)
+		}
 	}
 	return lines, nil
 }
