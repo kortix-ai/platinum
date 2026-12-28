@@ -205,6 +205,10 @@ describe('password access', () => {
     }
     const same = await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, { ...https, origin: `https://${host}`, 'sec-fetch-site': 'same-origin' }));
     expect(same.status).toBe(303);
+    // Behind a front door that sets no-referrer, the app's own form arrives with no origin; one from elsewhere does too.
+    for (const [site, status] of [['same-origin', 303], ['same-site', 403], ['cross-site', 403], ['none', 403]] as const) {
+      expect((await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, { ...https, origin: 'null', 'sec-fetch-site': site }))).status).toBe(status);
+    }
     const big = await rig.request(a.slug, '/__pt_access/login', form({ password: 'x'.repeat(9000) }));
     expect(big.status).toBe(413);
 

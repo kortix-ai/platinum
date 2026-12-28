@@ -57,7 +57,7 @@ const chosen = (): AppPreviews => ({ on_since: '2026-12-01T00:00:00Z', on_by: 'u
 const everything = () => ({
   name: 'mark-name', source: source(), port: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
   runtimeEnv: { DATABASE_URL: { value: 'mark-database' }, OWN: { value: 'mark-plain' }, SEALED: { secret: sealed } }, buildEnv: { OWN: 'mark-build', SEALED: { secret: sealed } },
-  volumes: { '/data': { volume: 'vol_mark' } }, releaseCmd: ['mark-migrate'], startCmd: ['node', 'server.js'], replicas: 3, sleepAfterMinutes: 60, autoDeploy: true, autoDeployHold: 'rollback',
+  volumes: { '/data': { volume: 'vol_mark' } }, releaseCmd: ['mark-migrate'], startCmd: ['node', 'server.js'], ports: { admin: 9000 }, replicas: 3, sleepAfterMinutes: 60, autoDeploy: true, autoDeployHold: 'rollback',
   accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user',
 });
 let n = 0;
@@ -73,7 +73,7 @@ dbTest('a preview has this of its app, and nothing else', async () => {
   expect(row).toEqual({
     id: `${of.id}_preview`, orgId: rig.org, slug, previewOf: of.id, previewRepository: 700, previewNumber: 12, createdBy: 'user_who',
     source: { kind: 'git', repo: 'https://github.com/acme/shop', connection_id: connection, subdir: 'web', dockerfile: 'Dockerfile.web' },
-    port: 3000, healthPath: '/ok', healthAllowAuth: true, startCmd: ['node', 'server.js'], cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par', accessMode: 'password', accessSecretEnc: of.accessSecretEnc,
+    port: 3000, healthPath: '/ok', healthAllowAuth: true, startCmd: ['node', 'server.js'], ports: { admin: 9000 }, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par', accessMode: 'password', accessSecretEnc: of.accessSecretEnc,
     runtimeEnv: { ...about, ...of.previews!.runtime_env }, buildEnv: { ...about, ...of.previews!.build_env }, sleepAfterMinutes: 15, replicas: 1,
     name: null, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null, previews: null, alerts: {},
     state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, deletedAt: null, createdAt: expect.any(Date), updatedAt: expect.any(Date),
@@ -98,7 +98,7 @@ dbTest('a preview is deployed with its own variables, and nothing of its app get
   const { PT_APP_CMD, ...env } = vm!.env_vars;
   expect(env).toEqual({ PORT: '3000', DATABASE_URL: 'for previews', KEY: 'a key for previews', PT_PREVIEW_PR: '12', PT_PREVIEW_URL: url });
   expect(PT_APP_CMD).toContain('server.js');
-  expect(live.config).toEqual({ port: 3000, health_path: '/ok', health_allow_auth: true, cpu: 2, ram_mb: 1024, disk_gb: 3, region: 'fr-par', sleep_after_minutes: 15, start_cmd: ['node', 'server.js'] });
+  expect(live.config).toEqual({ port: 3000, health_path: '/ok', health_allow_auth: true, cpu: 2, ram_mb: 1024, disk_gb: 3, region: 'fr-par', sleep_after_minutes: 15, start_cmd: ['node', 'server.js'], ports: { admin: 9000 } });
   expect([rig.ran, (await rig.vms()).length]).toEqual([[], 1]);
   // It asks for the password its app asks for.
   expect((await rig.visit(previewSlug(of, 12))).status).toBe(401);
