@@ -11,6 +11,8 @@
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 - `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
+- `autoscale` on `apps.create` and `apps.update`: a range (`{ min, max, cpu }`) in which the platform chooses `replicas` by the app's
+  CPU load. `apps.get` shows it, the last change and its reason (`autoscale_last`), and what is in its way now (`autoscale_waits`).
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at

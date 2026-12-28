@@ -161,6 +161,12 @@ export interface AppInfo {
   stopped_at: string | null;
   /** Minutes without traffic before the app sleeps; null: always on. */
   sleep_after_minutes: number | null;
+  /** The range in which the platform moves `replicas` by the app's CPU load; null: off. Absent: this API cannot do it yet. */
+  autoscale?: Required<AppAutoscale> | null;
+  /** What it last changed the number to, when and why; null: nothing yet. */
+  autoscale_last?: { at: string; from: number; to: number; reason: string } | null;
+  /** Why it does not add a VM that is needed (credits, a limit), or takes none away (a VM's CPU is not reported); null: nothing is in its way. */
+  autoscale_waits?: string | null;
   createdAt: string;
   createdBy: string | null;
   updatedAt: string;
@@ -192,6 +198,16 @@ export interface AppMutation extends AppInfo {
   deployment?: AppDeploymentRef;
   redeploy_queued?: boolean;
   redeployed?: boolean;
+}
+
+/** Keep the app's CPU, averaged over its VMs, under `cpu` percent with `min` to `max` VMs. */
+export interface AppAutoscale {
+  /** 1 to 10. */
+  min: number;
+  /** 1 to 10, at least `min`. Each VM is charged as any other. */
+  max: number;
+  /** 10 to 90. Default 70. */
+  cpu?: number;
 }
 
 export interface AppCreateOptions {
@@ -230,6 +246,8 @@ export interface AppCreateOptions {
   /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
    *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** Let the platform choose `replicas` by the app's CPU load, within a range; not beside a number of your own. An API that cannot do it yet refuses it (400, `not available yet`). */
+  autoscale?: AppAutoscale | null;
 }
 
 export interface AppUpdateOptions {
@@ -262,6 +280,8 @@ export interface AppUpdateOptions {
    *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
    *  yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** Let the platform choose `replicas` by the app's CPU load, within a range; a number alone is then refused (409 `autoscale_on`). Null: off, and it keeps the number it has or takes `replicas`. An API that cannot do it yet refuses it (400, `not available yet`). */
+  autoscale?: AppAutoscale | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -502,7 +522,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'autoscale',
 ]);
 
 export class AppsClient {
