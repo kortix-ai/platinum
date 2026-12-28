@@ -34,13 +34,26 @@ test('a new app from a repository is created without a port unless one is typed;
   await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
     const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
     await type('Repository', 'https://github.com/acme/site');
-    assert.match(text(), /sizeAutomatic/);
+    assert.match(text(), /sizeAutomatic, /);
     await deploy();
-    await type('Port', '80'); assert.match(text(), /size:80\//); await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\/, /); await deploy();
     await type('Port', '0'); await deploy();
     await type('Port', ''); await deploy();
     await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
     assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
+test('the form for a new app says the size it sends, also with the disk left empty', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, field }) => {
+    const said = () => [...node.querySelectorAll('summary')].find((s: any) => /size/.test(s.textContent)).querySelector('.ap-more-hint').textContent.replaceAll('\u00a0', ' ');
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 4 GiB disk'); await deploy();
+    await type('Disk', '10'); assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 10 GiB disk'); await deploy();
+    await type('Disk', ''); assert.deepEqual([said(), field('Disk').placeholder], [':8080/, 2 vCPU, 2 GiB, 4 GiB disk', '4']); await deploy();
+    assert.deepEqual(sent.map((b) => [b.cpu, b.ram_mb, b.disk_gb]), [[2, 2048, 4], [2, 2048, 10], [2, 2048, 4]]);
   });
 });
 

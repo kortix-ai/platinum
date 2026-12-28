@@ -201,7 +201,8 @@ const CPUS = [1, 2, 4, 8, 16], RAMS = [384, 512, 1024, 2048, 4096, 8192, 16384, 
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
 /** `anyPort`: it may be left to the Dockerfile. */
-export function RuntimeFields({ form, onChange, anyPort = false }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean }) {
+/** `disk`: what an empty disk field stands for, shown in it. */
+export function RuntimeFields({ form, onChange, anyPort = false, disk }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void; anyPort?: boolean; disk?: number }) {
   return (
     <>
       <div className="ap-two ap-two-even">
@@ -213,13 +214,13 @@ export function RuntimeFields({ form, onChange, anyPort = false }: { form: Runti
           {!form.cpu && <option value="">Default</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
         <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
           {!form.ram && <option value="">Default</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
-        <DiskField value={form.disk} onChange={(disk) => onChange({ disk })} />
+        <DiskField value={form.disk} usual={disk} onChange={(disk) => onChange({ disk })} />
       </div>
     </>
   );
 }
-const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+const DiskField = ({ value, usual, onChange }: { value: string; usual?: number; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} placeholder={usual === undefined ? undefined : String(usual)} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {
