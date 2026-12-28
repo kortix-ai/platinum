@@ -238,6 +238,9 @@ async function retryHeld(mountId: string): Promise<boolean> {
         state: 'pending', hostId, generation: cur.generation + 1, baseCommitId: sfs ? null : prepared.baseCommitId, mountedCommitId: sfs ? null : prepared.commit.commitId,
         pinnedCommitId: prepared.pinnedCommitId ?? null, subCurrentCommitId: null, openedDurability: null, ...share,
         retryAt: null, errorCode: null, error: null, errorDetail: { request: requestOf(cur) }, attempts: cur.attempts + 1, updatedAt: new Date(),
+        // It has the volume from here on, behind every one-writer mount that had it while this one waited
+        // (commits.ts keptLateSave): dated under the lock that lets such a mount in only alone.
+        createdAt: sql`clock_timestamp()`,
       }).where(eq(volumeMounts.id, m.id)).returning() as MountRow[];
       const cmd = sfs
         ? await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: sfs.SHARE_ATTACH_OP, payload: sfs.sharedfsAttachPayload(row!) } as any, tx)

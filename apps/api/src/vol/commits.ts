@@ -327,7 +327,7 @@ function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | 
  * hold writes (vold keeps a closed mount's overlay until it saves them) and
  * send them later. rootMountOf no longer sees the row, so such a save used to
  * be judged like a shared mount's: merged file by file over whatever the head
- * held by then. It never is now. With no writable mount of the volume made
+ * held by then. It never is now. When nobody else has had the volume to write
  * since, a save of the row's last generation, from its host, based on the
  * head with nothing queued, is that writer's own fast-forward and lands. Any
  * other is kept as a side commit whose merge job is given up as it is
@@ -338,12 +338,14 @@ function endedSoleWriter(row: GivenRow | null): boolean {
 }
 
 /** Why an ended single writer's save is kept rather than landed (endedSoleWriter); null when it lands. */
-function keptLateSave(row: GivenRow, root: SoleWriter | null, vol: { headCommitId: string | null }, busy: unknown,
+function keptLateSave(row: GivenRow, root: SoleWriter | null, vol: { headCommitId: string | null; fsType: string }, busy: unknown,
   args: Pick<SubmitArgs, 'hostId' | 'generation' | 'baseCommitId'>, subPath: string): string | null {
+  // Its files are elsewhere by now: nobody would see a save on the block history it left behind (driveToShared.ts).
+  if (vol.fsType !== 'block') return 'the volume has become a shared one since';
   if (root) return 'another sandbox now holds the volume';
   // An unmoved head does not say that nobody took over: a later mount may be
   // writing and not have saved yet, or have come and gone.
-  if (row.takenSince) return 'another sandbox has mounted the volume since';
+  if (row.takenSince) return row.takenSince;
   if (!args.hostId || args.hostId !== row.hostId || args.generation == null || Number(args.generation) !== Number(row.generation)) {
     return `generation ${args.generation ?? 'unknown'} on host ${args.hostId ?? 'unknown'} is not the one that last held the mount`;
   }
@@ -435,11 +437,14 @@ async function finishedWith(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<
 /** How far givenBase follows a mount's chain of side commits down to the head commit under it. */
 const GIVEN_CHAIN_MAX = 64;
 
+/** Days a finished row (purged commit, finished intent or merge job, ended mount) is kept for forensics (gc.ts reapEndedRows). */
+export const ROW_EOL_DAYS = 30;
+
 /** The volume_mounts columns that say what a mount was given. */
 type GivenRow = {
   mountPath: string; generation: number; state: string; mounted: string | null; base: string | null; last: string | null;
   /** The row as a single writer: endedSoleWriter reads these. */
-  exclusive?: boolean; hostId?: string | null; unmountedAt?: Date | string | null; takenSince?: boolean;
+  exclusive?: boolean; hostId?: string | null; unmountedAt?: Date | string | null; takenSince?: string | null;
   subCurrent: string | null; prevGeneration: number | null; prevMounted: string | null; prevBase: string | null;
   syncedHeadSeq: number | null; driveLogReadSeq: number | null;
   prevSyncedHeadSeq: number | null; prevDriveLogReadSeq: number | null;
@@ -459,12 +464,17 @@ function givenRowQuery(tx: Tx, volumeId: string, mountId: string) {
     prevMounted: volumeMounts.prevMountedCommitId, prevBase: volumeMounts.prevBaseCommitId,
     syncedHeadSeq: volumeMounts.syncedHeadSeq, driveLogReadSeq: volumeMounts.driveLogReadSeq,
     prevSyncedHeadSeq: volumeMounts.prevSyncedHeadSeq, prevDriveLogReadSeq: volumeMounts.prevDriveLogReadSeq,
-    // Of an ended single writer only (keptLateSave): whether a writable mount
-    // of the volume was made after it. None can be while its row is live, and
-    // a mount keeps its created_at through every start.
-    takenSince: sql<boolean>`CASE WHEN volume_mounts.unmounted_at IS NOT NULL AND (volume_mounts.mount_path = '/' OR volume_mounts.exclusive)
-      THEN EXISTS (SELECT 1 FROM volume_mounts o WHERE o.volume_id = volume_mounts.volume_id AND o.created_at > volume_mounts.created_at AND NOT o.read_only)
-      ELSE false END`,
+    // Of an ended single writer only (keptLateSave): why it may not be the last
+    // to have had the volume to write. The volume was a shared one after it (the
+    // move back to block marks the row: driveToShared.ts). Another mount got it
+    // later (created_at is when it did, for one that waited too: optionalMounts.ts
+    // retryHeld), or has it now, whatever the dates say. One that only waits, or
+    // waited until it ended, never had it: its row names no version.
+    takenSince: sql<string | null>`CASE WHEN volume_mounts.unmounted_at IS NULL OR NOT (volume_mounts.mount_path = '/' OR volume_mounts.exclusive) THEN NULL
+      WHEN volume_mounts.share_effective = 'node' THEN 'the volume has been a shared one since'
+      WHEN volume_mounts.unmounted_at < now() - make_interval(days => ${ROW_EOL_DAYS}) THEN 'it ended so long ago that nobody can tell who has had the volume since'
+      WHEN EXISTS (SELECT 1 FROM volume_mounts o WHERE o.volume_id = volume_mounts.volume_id AND NOT o.read_only AND o.mounted_commit_id IS NOT NULL
+        AND (o.created_at > volume_mounts.created_at OR (o.unmounted_at IS NULL AND o.retry_at IS NULL))) THEN 'another sandbox has mounted the volume since' END`,
   }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
 }
 

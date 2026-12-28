@@ -54,7 +54,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volLimits } from '../config';
 import { sandboxes, volumeMounts, volumes } from '../db/schema';
@@ -1727,6 +1727,10 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
       // A boot turns a node row of a block volume private on its own (mounts.ts); written here too so the rows read right.
       await tx.update(volumeMounts).set({ shareRequested: null, shareEffective: null, replicaId: null, shareFallbackReason: null, updatedAt: new Date() })
         .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
+      // A one-writer mount that ended before the volume was shared may still have a save on a lost host. Anybody may have
+      // had the volume since, and no mount need say so (a share names no version): its own row does, for good (commits.ts keptLateSave).
+      await tx.update(volumeMounts).set({ shareEffective: 'node', updatedAt: new Date() })
+        .where(and(eq(volumeMounts.volumeId, volumeId), isNotNull(volumeMounts.unmountedAt), or(eq(volumeMounts.mountPath, '/'), eq(volumeMounts.exclusive, true))));
     });
   } catch (e: any) {
     return stop('failed', 'flip', e?.message ?? String(e));

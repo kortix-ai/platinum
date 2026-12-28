@@ -53,6 +53,7 @@ mock.module('./rootVolume', () => ({
 
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
+const { retryHeldMounts } = await import('./optionalMounts');
 const { K, setConfig, resetConfig } = await import('../config');
 
 let auth: any = null;
@@ -400,6 +401,102 @@ dbTest('a sandbox that boots from its template mounts a volume exclusively; the 
   expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
   expect((await liveMounts(b.body.id)).map((m: any) => [m.mount_path, m.exclusive, m.mounted_commit_id])).toEqual([['/workspace', true, work.head]]);
 });
+
+// A has the volume as its one writer, W asks for it with required: false and waits, and A's host is lost.
+// What A had not saved comes when that host is back: it lands only when nobody has had the volume since.
+dbTest('what a lost host still sends lands only when nobody has had the volume since: a mount that waited counts from when it got it', async () => {
+  auth = keyAuth(null);
+  const { sql } = await import('drizzle-orm');
+  const { endSoleMountsOnLostHosts } = await import('./mounts');
+  const { holdAfterHostFailure } = await import('./optionalMounts');
+  const { submitCommit } = await import('./commits');
+  const { runRetention } = await import('./gc');
+  const { __resetBucketsForTest } = await import('../rateLimit');
+  const lost = await makeHost(pg, { state: 'lost', lastHeartbeat: new Date(Date.now() - 11 * 60_000) });
+  let images = 0;
+  const run = async (steps: string[]) => {
+    const work = await volume(false);
+    const row = async (sandbox: string) => (await pg`SELECT * FROM volume_mounts WHERE sandbox_id = ${sandbox} ORDER BY created_at LIMIT 1`)[0] as any;
+    const pass = (time: string) => pg`UPDATE volume_mounts SET created_at = created_at - ${time}::interval, unmounted_at = unmounted_at - ${time}::interval, last_commit_at = last_commit_at - ${time}::interval WHERE volume_id = ${work.id}`;
+    const gone = (sandbox: string) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${sandbox}`;
+    const made = async (mount: Record<string, unknown>) => {
+      const r = await post('/v1/sandboxes', { template: TPL, volumes: { '/data': { volume: work.name, ...mount } } });
+      expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+      await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE id = ${r.body.id}`;
+      return r.body.id as string;
+    };
+    const save = async (sandbox: string) => {
+      const m = await row(sandbox);
+      const r = await submitCommit({ volumeId: work.id, commitId: newCommitId(), baseCommitId: work.head, imageSha: (++images).toString(16).padStart(64, 'e'), indexSha: sha('a'),
+        sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', mountId: m.id, hostId: m.host_id, generation: Number(m.generation) });
+      const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${work.id}`;
+      return v!.head_commit_id === r.commitId ? 'landed' : v!.head_commit_id === work.head ? 'kept' : 'lost';
+    };
+    let a = '', w = '';
+    for (const step of steps) {
+      if (step === 'A') a = await made({ exclusive: true });
+      else if (step === 'W waits') {
+        w = await made({ required: false });
+        expect((await row(w)).retry_at, step).not.toBeNull();
+      } else if (step === 'W asked before A') await pg`UPDATE volume_mounts SET created_at = ${(await row(a)).created_at}::timestamptz - interval '1 second' WHERE sandbox_id = ${w}`;
+      else if (step === 'and had it then') await pg`UPDATE volume_mounts SET mounted_commit_id = ${work.head} WHERE sandbox_id = ${w}`;
+      else if (step === 'A is lost') {
+        await gone(a);
+        await pg`UPDATE volume_mounts SET host_id = ${lost}, state = 'mounted' WHERE sandbox_id = ${a}`;
+        expect(await endSoleMountsOnLostHosts(10 * 60_000, sql`h.id = ${lost}`), step).toBe(1);
+        await pass('2 minutes');
+      } else if (step === 'W gets it') {
+        await pg`UPDATE volume_mounts SET retry_at = now() WHERE sandbox_id = ${w}`;
+        expect((await retryHeldMounts()).attached, step).toBe(1);
+      } else if (step === 'its host fails W') {
+        expect(await holdAfterHostFailure((await row(w)).id, { code: 'attach_failed' }), step).toBe(true);
+      } else if (step === 'W leaves') {
+        await gone(w);
+        await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE sandbox_id = ${w}`;
+      } else if (step === 'A saves') await save(a);
+      else if (step === 'W\'s row goes') {
+        await pass('31 days');
+        await pg`UPDATE volume_mounts SET last_commit_at = now() - interval '1 day' WHERE sandbox_id = ${a}`;
+        await runRetention(Date.now(), async () => 0);
+        expect([await row(w), !!(await row(a))], step).toEqual([undefined, true]);
+      } else if (step === 'the volume becomes a shared one') { // as driveToShared.ts flips it
+        await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${work.id}`;
+        await pg`UPDATE volume_mounts SET share_requested = 'node', share_effective = 'node' WHERE volume_id = ${work.id} AND unmounted_at IS NULL`;
+      }
+    }
+    return save(a);
+  };
+  try {
+    await pg`UPDATE hosts SET metadata = metadata || '{"sharedfsV": 2}'::jsonb WHERE id = ${HOST}`;
+    const got: Record<string, string> = {}, want: Record<string, string> = {};
+    for (const [steps, how] of [
+      [['A', 'A is lost'], 'landed'],
+      [['A', 'W waits', 'A is lost'], 'landed'],
+      [['A', 'W waits', 'A is lost', 'W leaves'], 'landed'],
+      [['A', 'W waits', 'A is lost', 'W gets it'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'W gets it', 'W leaves'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'W gets it', 'its host fails W'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'W gets it', 'W leaves', 'A saves', 'W\'s row goes'], 'kept'],
+      [['A', 'W waits', 'W asked before A', 'A is lost'], 'landed'],
+      [['A', 'W waits', 'W asked before A', 'and had it then', 'A is lost'], 'landed'],
+      [['A', 'W waits', 'W asked before A', 'A is lost', 'W gets it', 'W leaves'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'W gets it', 'W asked before A'], 'kept'],
+      [['A', 'A is lost', 'the volume becomes a shared one'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'the volume becomes a shared one', 'W gets it', 'W leaves'], 'kept'],
+      [['A', 'W waits', 'A is lost', 'the volume becomes a shared one', 'W gets it', 'its host fails W'], 'kept'],
+    ] as Array<[string[], string]>) {
+      const story = steps.join(', ');
+      __resetBucketsForTest(); // more creates than the route takes from one address at once
+      got[story] = await run(steps);
+      want[story] = how;
+    }
+    expect(got).toEqual(want);
+  } finally {
+    await pg`UPDATE hosts SET metadata = metadata - 'sharedfsV' WHERE id = ${HOST}`;
+    await pg`UPDATE volume_mounts SET host_id = ${HOST} WHERE host_id = ${lost}`;
+    await pg`DELETE FROM hosts WHERE id = ${lost}`;
+  }
+}, 60_000);
 
 dbTest('no copy of a template sandbox\'s session is paired with its exclusive volume: snapshot, restores, clone, fork and migrate refuse', async () => {
   const { T } = await templateBox('running', 'mounted');

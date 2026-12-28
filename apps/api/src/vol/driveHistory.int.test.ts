@@ -101,6 +101,7 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   if (orgId) {
+    await pg`DELETE FROM volume_mounts WHERE org_id = ${orgId}`;
     await pg`UPDATE volumes SET head_commit_id = NULL WHERE org_id = ${orgId}`;
     await pg`DELETE FROM volume_commits WHERE org_id = ${orgId}`;
     await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
@@ -715,6 +716,47 @@ t('a rollback of a volume that a move holds stops at the check, busy, and change
   try { o = await rollbackDrive(id, { log: () => {} }); } finally { await move.release(); }
   expect(o).toMatchObject({ volumeId: id, result: 'busy', step: 'check', detail: 'another run is moving it' });
   expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('sharedfs');
+}, 180_000);
+
+t('what a lost host still sends of a one-writer mount is kept aside once its volume was shared and moved back, though its head never moved', async () => {
+  const { convertDrive, rollbackDrive } = await import('./driveToShared');
+  const { submitCommit } = await import('./commits');
+  const { runRetention } = await import('./gc');
+  const { holdAfterHostFailure } = await import('./optionalMounts');
+  const { newMountId } = await import('./paths');
+  const { SHAREDFS_SHARE_COLUMNS: share } = await import('./sharedfs');
+  const { volLimits } = await import('../config');
+  const size = volLimits(orgId).volNewGiB * 1024 ** 3;
+  for (const path of ['/data', '/']) {
+    // No files, and the size a new volume has: neither move writes a version, so the head says nothing.
+    const id = await driveOf(path === '/' ? 'there-and-back-root' : 'there-and-back', []);
+    await pg`UPDATE volume_commits SET size_bytes = ${size} WHERE volume_id = ${id}`;
+    const head = (await pg`SELECT head_commit_id FROM volumes WHERE id = ${id}`)[0]!.head_commit_id as string;
+    const ended = async (version: string | null, shared: string | null) => {
+      const m = newMountId();
+      await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, exclusive, generation, base_commit_id, mounted_commit_id, share_requested, share_effective, state, unmounted_at)
+               VALUES (${m}, ${id}, ${orgId}, ${`sbx_${m}`}, ${hostId}, ${shared ? '/shared' : path}, ${!shared && path !== '/'}, 1, ${version}, ${version}, ${shared}, ${shared}, 'unmounted', now())`;
+      return m;
+    };
+    const saveOf = async (mountId: string) => {
+      const c = await submitCommit({ volumeId: id, commitId: newCommitId(), baseCommitId: head, imageSha: sha(`${mountId}i`), indexSha: sha('x'), sizeBytes: size, logicalBytes: 0, fileCount: 0,
+        authorKind: 'sandbox', mountId, hostId, generation: 1 });
+      const [v] = await pg`SELECT v.head_commit_id, j.error FROM volumes v LEFT JOIN volume_merge_jobs j ON j.side_commit_id = ${c.commitId} WHERE v.id = ${id}`;
+      return v!.head_commit_id === c.commitId ? 'landed' : v!.head_commit_id === head ? v!.error : 'lost';
+    };
+
+    const before = await ended(head, null);
+    expect(await convertDrive(id, { log: () => {} })).toMatchObject({ result: 'converted' });
+    await ended(null, share.shareEffective); // had it as a shared one, and left it as it was
+    expect(await rollbackDrive(id, { log: () => {} })).toMatchObject({ result: 'rolled_back' });
+    expect((await pg`SELECT fs_type, head_commit_id FROM volumes WHERE id = ${id}`)[0]).toEqual({ fs_type: 'block', head_commit_id: head });
+    // Neither a failure its host reports late nor the clean-up of ended mounts takes that back.
+    expect(await holdAfterHostFailure(before, { code: 'attach_failed' })).toBe(false);
+    await runRetention(Date.now(), async () => 0);
+    expect(await saveOf(before), path).toContain('the volume has been a shared one since');
+    // A one-writer mount of the volume as it is now is the last to have had it.
+    expect(await saveOf(await ended(head, null)), path).toBe('landed');
+  }
 }, 180_000);
 
 t('a move that loses its lease part way through a copy pass writes no further file', async () => {
