@@ -27,6 +27,7 @@ const call = async (method: string, path: string, body?: unknown) => { const r =
 const make = (more: object = {}) => call('POST', '/log-targets', { format: 'jsonl', url: URL_, headers: { authorization: TOKEN }, ...more });
 const code = async (p: Promise<{ status: number; body: any }>) => { const { status, body } = await p; return [status, body.code]; };
 const list = async () => (await call('GET', '/log-targets')).body.log_targets as any[];
+const revOf = async (id: string) => (await pg`SELECT rev FROM app_log_targets WHERE id = ${id}`)[0]!.rev as number;
 const app = async () => (await call('POST', '/', { slug: `lt-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, port: 80 })).body.id as string;
 
 beforeAll(async () => {
@@ -57,8 +58,8 @@ dbTest('a target is made, listed, changed and deleted, and nothing shows its add
   expect((await call('GET', '/log-targets')).body).toEqual({ log_targets: [made.body], limit: 3 });
   const changed = await call('PATCH', `/log-targets/${id}`, { url: 'https://1.0.0.1/', headers: { 'x-key': 'another-secret' } });
   expect(changed).toMatchObject({ status: 200, body: { id, host: '1.0.0.1', header_names: ['x-key'] } });
-  expect((await pg`SELECT rev FROM app_log_targets WHERE id = ${id}`)[0]!.rev).toBe(2);
   const [row] = await pg`SELECT * FROM app_log_targets WHERE id = ${id}`;
+  expect(row!.rev).toBeGreaterThan(1);
   expect(await call('DELETE', `/log-targets/${id}`)).toEqual({ status: 200, body: { ok: true } });
   expect(await list()).toEqual([]);
   await flushAudit();
@@ -110,6 +111,19 @@ dbTest('a new address needs the headers again, or a token could be sent to a pla
   expect((await call('PATCH', `/log-targets/${id}`, { url: 'https://1.0.0.1/' })).body.host).toBe('1.0.0.1');
   expect(await code(call('PATCH', `/log-targets/${id}`, {}))).toEqual([400, 'bad_request']);
   expect((await call('PATCH', `/log-targets/${id}`, { format: 'otlp' })).status).toBe(400);
+});
+
+dbTest('each change has a number of its own, also in a database that was put back to before some of them', async () => {
+  const { id } = (await make()).body, made = await revOf(id), change = async () => { await call('PATCH', `/log-targets/${id}`, { resume: true }); return revOf(id); };
+  const before = [await change(), await change(), await change()];
+  expect(new Set(before).size).toBe(3);
+  await pg`UPDATE app_log_targets SET rev = ${made} WHERE id = ${id}`;
+  // The clock is behind three changes at one moment by two seconds.
+  await Bun.sleep(3_000);
+  expect(before).not.toContain(await change());
+  // Changes that come faster than the clock count on.
+  await pg`UPDATE app_log_targets SET rev = ${before[0]! + 500} WHERE id = ${id}`;
+  expect(await change()).toBe(before[0]! + 501);
 });
 
 dbTest('three for an organization, also when they are made at the same moment', async () => {
@@ -190,7 +204,7 @@ dbTest('how it does is of its newest change, over all boxes', async () => {
   // Changed: what was said before is of the target as it was, but what was sent stays sent.
   await call('PATCH', `/log-targets/${id}`, { resume: true });
   expect(await how()).toEqual(['no_data', null, 20]);
-  await say('a', 'failing', { rev: 2, http: 500 });
+  await say('a', 'failing', { rev: await revOf(id), http: 500 });
   expect((await how())[0]).toBe('failing');
   // A box that is silent for long says nothing of now.
   expect(standing({ rev: 1 }, [{ rev: 1, status: 'failing', seenAt: new Date(now - 30 * 60_000), since: new Date(now), sentLines: 0, sentBytes: 0, droppedLines: 0, waitingBytes: 0 } as any]).status).toBe('no_data');
@@ -207,9 +221,10 @@ dbTest('a test line goes to a target that was made or changed a moment ago, or i
     expect((await call('PATCH', `/log-targets/${id}`, { url: `${URL_}2`, headers: {} })).status).toBe(200);
     // As it was before the change.
     await expect(tryTarget({ id, rev: 1 }, say)).rejects.toThrow();
-    expect(await tryTarget({ id, rev: 2 }, say)).toEqual(taken);
-    await keepStates({ box: 'gone', need: [], states: [{ target: id, org, rev: 2, status: 'off', since, http_status: 404, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
-    expect(await tryTarget({ id, rev: 2 }, say)).toEqual(taken);
+    const rev = await revOf(id);
+    expect(await tryTarget({ id, rev }, say)).toEqual(taken);
+    await keepStates({ box: 'gone', need: [], states: [{ target: id, org, rev, status: 'off', since, http_status: 404, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
+    expect(await tryTarget({ id, rev }, say)).toEqual(taken);
     expect(got).toEqual([URL_, `${URL_}2`, `${URL_}2`]);
     // Still off once the box that found it out is gone.
     await pg`DELETE FROM app_log_target_state WHERE target_id = ${id} AND box = 'gone'`;

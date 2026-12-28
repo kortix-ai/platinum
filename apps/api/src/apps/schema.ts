@@ -483,7 +483,7 @@ export const appLogTargets = pgTable('app_log_targets', {
   host: text('host').notNull(),
   headerNames: jsonb('header_names').$type<string[]>().notNull().default([]),
   secretEnc: jsonb('secret_enc').$type<{ v: 2; n: string; c: string }>().notNull(),
-  // Adds 1 with every change. What a box says of a target is about one of these, so a change starts one anew that was off.
+  // Goes up with every change (logTargets.ts nextRev). What a box says of a target is about one of these, so a change starts one anew that was off.
   rev: integer('rev').notNull().default(1),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

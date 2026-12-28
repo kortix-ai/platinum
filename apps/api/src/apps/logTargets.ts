@@ -128,9 +128,17 @@ export async function feedTargets(to: Say = say, also: string[] = []): Promise<{
  * so only where its list says: it is told anew first, as the target may have been made or changed a second ago.
  */
 export async function tryTarget(t: Pick<TargetRow, 'id' | 'rev'>, to: Say = say): Promise<Tried> {
-  await feedTargets(to, [t.id]);
-  return to<Tried>(LOG_TARGET_TEST, { id: t.id, rev: t.rev }, EXPORT_REQUEST_MS + 2_000);
+  const now = (await feedTargets(to, [t.id])).list.targets.find((x) => x.id === t.id && x.rev === t.rev);
+  if (!now) throw new Error('the target was changed');
+  // A request with lines of it may be under way, and ends first.
+  return to<Tried>(LOG_TARGET_TEST, { id: t.id, version: now.version }, 2 * EXPORT_REQUEST_MS + 2_000);
 }
+/**
+ * The `rev` after a change: one more, or the seconds since the year began in which this was built, whichever is more. So a
+ * database that was put back to an earlier day does not count to a number again that was there before with something else
+ * under it, which a box may still speak of, or the row that says that the target is off.
+ */
+export const nextRev = sql<number>`greatest(${appLogTargets.rev} + 1, extract(epoch from now() - '2026-01-01T00:00:00Z'::timestamptz)::int)`;
 
 // ── how each does ──────────────────────────────────────────────────────────────────────────────────────────────────
 /**

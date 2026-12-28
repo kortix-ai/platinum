@@ -13,7 +13,7 @@ import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { PreviewRefused } from '../apps/deploys';
 import { ownDomains } from '../apps/domains';
-import { type Standing, type TargetRow, logTargetsOn, openTo, ourAddresses, sealTo, standing, standings, tryTarget } from '../apps/logTargets';
+import { type Standing, type TargetRow, logTargetsOn, nextRev, openTo, ourAddresses, sealTo, standing, standings, tryTarget } from '../apps/logTargets';
 import { appLogTargets, apps } from '../apps/schema';
 import { dbGlobal } from '../db/global';
 import { EgressRefused, canonicalIp, resolvePublic } from '../net/publicEgress';
@@ -164,7 +164,7 @@ export const appLogTargetsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         to = { url: old.url, headers };
       }
       const [row] = await tx.update(appLogTargets).set({
-        ...(u ? { host: u.host } : {}), ...(to ? { headerNames: Object.keys(to.headers), secretEnc: sealTo(to, t) } : {}), rev: t.rev + 1, updatedAt: new Date(),
+        ...(u ? { host: u.host } : {}), ...(to ? { headerNames: Object.keys(to.headers), secretEnc: sealTo(to, t) } : {}), rev: nextRev, updatedAt: new Date(),
       }).where(eq(appLogTargets.id, t.id)).returning();
       return row!;
     });
