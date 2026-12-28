@@ -447,7 +447,7 @@ func TestSwapSQLiteWritesTheFolderFirst(t *testing.T) {
 		g := newDBGuest(t, tc.shape)
 		var n atomic.Int32
 		var opened chan *os.File
-		end := make(chan struct{})
+		end, ended := make(chan struct{}), make(chan struct{})
 		syncFolder = func(fd int) error {
 			n.Add(1)
 			var st unix.Stat_t
@@ -456,6 +456,7 @@ func TestSwapSQLiteWritesTheFolderFirst(t *testing.T) {
 			}
 			if tc.slow {
 				<-end
+				close(ended)
 				return nil
 			}
 			if opened == nil {
@@ -479,7 +480,9 @@ func TestSwapSQLiteWritesTheFolderFirst(t *testing.T) {
 		if d := time.Since(t0); int(n.Load()) != tc.want || g.done(said) != (tc.step == "") || d > swapFor+500*time.Millisecond {
 			t.Errorf("%+v: %v after %v, the folder was written %d times", tc, said, d, n.Load())
 		}
-		close(end)
+		if close(end); tc.slow {
+			<-ended
+		}
 		if opened != nil {
 			(<-opened).Close()
 		}

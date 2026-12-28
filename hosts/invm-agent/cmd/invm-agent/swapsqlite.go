@@ -461,8 +461,8 @@ var syncFolder = unix.Fsync
 // sync has the names outlast a power cut before a program can have the
 // database. What it then commits, and is told is safe, can be in the database
 // file alone (journal_mode MEMORY and OFF, fdatasync): that does not write the
-// folder, and the cut would bring back the file that was there before. No one
-// waits longer than swapFor for a slow disk.
+// folder, and the cut would bring back the file that was there before. A disk
+// that takes longer than swapFor is not waited for.
 func (x *database) sync() {
 	if !x.moved {
 		return
@@ -479,7 +479,7 @@ func (x *database) sync() {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Until(x.since.Add(swapFor))):
+	case <-time.After(swapFor):
 	}
 }
 
