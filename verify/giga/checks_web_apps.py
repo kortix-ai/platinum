@@ -19,6 +19,7 @@ MARKERS = (
     "Folder in the volume",
     "Release command",
     "Start command",
+    "Health command",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
