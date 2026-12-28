@@ -3,11 +3,12 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
+import { requestScope } from './db/backgroundStatements';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
 import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected, RESERVE_BATCH_MAX } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { hostCapacityGivebacks, hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
@@ -184,9 +185,95 @@ function recentReserved(column: AllocColumn): SQL {
                         WHERE r.host_id = h.id AND r.at > now() - make_interval(secs => ${RESERVATION_GRACE_S})), 0)`;
 }
 
-/** The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). */
-export function recomputedAllocation(column: AllocColumn, live: SQL): SQL {
-  return sql`GREATEST(${live}, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}))`;
+/**
+ * The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). `given`:
+ * the room its delete reports gave back and the statement took from host_capacity_givebacks (givebacksTakenFor), taken
+ * off first, as their per-report UPDATEs would have before the recompute (hosts.capacity_giveback_setwise).
+ */
+export function recomputedAllocation(column: AllocColumn, live: SQL, given: SQL = sql`0`): SQL {
+  const current = sql`GREATEST(h.${sql.raw(column)} - ${given}, 0)`;
+  return sql`GREATEST(${live}, LEAST(${current}, ${live} + ${recentReserved(column)}))`;
+}
+
+/**
+ * CTEs `g` and `gs` for a statement that recomputes or folds the counters of the hosts `targets` (a query of host
+ * ids): the given-back rows of those hosts, taken (deleted) by this very statement, and their sums per host (gs.host_id,
+ * gs.cpu, gs.ram_mb, gs.disk_gb, gs.gpus). Taken in the statement that reads the live sum, with its snapshot: a row is
+ * there exactly when its report committed, and its sandbox is then out of the live sum. A row another statement takes
+ * at the same time is taken once (the second DELETE skips it).
+ */
+export function givebacksTakenFor(targets: SQL): SQL {
+  return sql`g AS (
+      DELETE FROM ${hostCapacityGivebacks} gb WHERE gb.host_id IN (${targets})
+      RETURNING gb.host_id, gb.cpu, gb.ram_mb, gb.disk_gb, gb.gpus
+    ), gs AS (
+      SELECT host_id, SUM(cpu)::int AS cpu, SUM(ram_mb)::int AS ram_mb, SUM(disk_gb)::int AS disk_gb, SUM(gpus)::int AS gpus,
+             count(*)::int AS n
+        FROM g GROUP BY host_id
+    )`;
+}
+
+/**
+ * The fold of host `hostId`'s given-back rows into its counters (hosts.capacity_giveback_setwise): ONE statement takes
+ * them all and takes their sums off the row's *_allocated counters, each never below 0, as the per-report UPDATEs
+ * (releaseCapacitySql) would one after another (for room given back, max(max(c - a, 0) - b, 0) = max(c - a - b, 0)).
+ * One row lock of the host per fold, however many reports it carries.
+ */
+export function foldCapacityGivebacksSql(hostId: string): SQL {
+  return sql`
+    WITH ${givebacksTakenFor(sql`SELECT ${hostId}::text`)}
+    UPDATE ${hosts} h
+       SET cpu_allocated     = GREATEST(h.cpu_allocated - gs.cpu, 0),
+           ram_allocated_mb  = GREATEST(h.ram_allocated_mb - gs.ram_mb, 0),
+           disk_allocated_gb = GREATEST(h.disk_allocated_gb - gs.disk_gb, 0),
+           gpu_allocated     = GREATEST(h.gpu_allocated - gs.gpus, 0)
+      FROM gs
+     WHERE h.id = gs.host_id
+    RETURNING gs.n
+  `;
+}
+
+// One fold in flight per host in this process; the reports that land meanwhile are taken by one more fold after it.
+const folding = new Map<string, { again: boolean }>();
+/** Counters for /metrics and tests: folds sent, the given-back rows they took, and the folds that failed (their rows
+ *  stay for the next fold or recompute). */
+export const capacityFoldStats = { folds: 0, rows: 0, failed: 0 };
+/** Tests: the folds of this process in flight (hosts with one). */
+export const capacityFoldsInFlight = (): number => folding.size;
+/** Tests only. hold: no fold is sent, as when the process that committed the reports died before folding them. */
+export const capacityFoldTestSeams = { hold: false };
+
+/**
+ * Fold host `hostId`'s given-back rows soon (foldCapacityGivebacksSql): at once when no fold of it is in flight in this
+ * process, else once more right after that one, which then takes every row committed meanwhile. A burst of N reports
+ * for one host thus costs about two statements on its row instead of N. Sent outside any request's scope, on the
+ * background lane where the process has one (db/client.ts), so it holds none of the request pool. Never throws; a
+ * failed fold leaves its rows for the next fold of the host or the capacity recompute (reconcileHostCapacity,
+ * reconciler.ts), which takes them in the statement that recomputes the counters.
+ */
+export function scheduleCapacityFold(hostId: string): void {
+  if (capacityFoldTestSeams.hold) return;
+  const f = folding.get(hostId);
+  if (f) { f.again = true; return; }
+  const state = { again: false };
+  folding.set(hostId, state);
+  requestScope.exit(() => void (async () => {
+    try {
+      do {
+        state.again = false;
+        capacityFoldStats.folds++;
+        try {
+          const r: any = await db.execute(foldCapacityGivebacksSql(hostId));
+          capacityFoldStats.rows += Number((r as any[])?.[0]?.n ?? 0);
+        } catch (e: any) {
+          capacityFoldStats.failed++;
+          console.warn(`[capacity] fold of ${hostId}'s given-back room failed (the next fold or recompute takes it): ${e?.message ?? e}`);
+        }
+      } while (state.again);
+    } finally {
+      folding.delete(hostId);
+    }
+  })());
 }
 
 /** The recent reservations older than the grace: nothing reads them any more. */
@@ -216,28 +303,36 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
          AND ${excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`}
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT host_id FROM live`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
   `);
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+            AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-          AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
 }
 
