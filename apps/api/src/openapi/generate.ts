@@ -163,6 +163,7 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/apps/projects':                'List the organization\'s projects',
   'GET /v1/apps/projects/{id}':           'Get a project',
   'PATCH /v1/apps/projects/{id}':         'Rename a project',
+  'POST /v1/apps/projects/{id}/deploy':  'Deploy the apps of a project that an edit waits for',
   'DELETE /v1/apps/projects/{id}':        'Delete a project; no app is deleted with it',
   'GET /v1/apps/{id}/alerts':              'Get an app\'s alerts, how each stands, and the last that fired',
   'PUT /v1/apps/{id}/alerts/{kind}':       'Change one alert of an app',

@@ -178,3 +178,49 @@ dbTest('a preview is given none of them, and its app says so', async () => {
   expect((await rig.call('GET', `/${id}/previews`)).body.missing).toEqual({ runtime_env: ['OWN', 'SHARED'], build_env: ['ARG'] });
   await done(id);
 });
+
+dbTest('the project deploys the apps that an edit waits for, with the code they have, and no other', async () => {
+  const p = await project();
+  await share(p, { K: { value: '1' } });
+  const make = (extra = {}) => rig.create('web:1', 'one', { project_id: p, ...extra });
+  const [a, b, own, stopped] = [await make(), await make(), await make({ runtime_env: { RELEASE: { value: 'one' }, K: { value: 'mine' } } }), await make()];
+  const never = (await rig.call('POST', '/', { slug: rig.slug(), port: 80, project_id: p })).body;
+  for (const x of [a, b, own, stopped]) await live(x.d);
+  const deploy = () => rig.call('POST', `/projects/${p}/deploy`);
+  expect(await deploy()).toEqual({ status: 200, body: { deployments: [], refused: [] } });
+
+  await rig.call('POST', `/${stopped.id}/stop`);
+  await share(p, { K: { value: '2' } });
+  // One of them may not deploy: it says why, and the others do.
+  await pg`UPDATE apps SET volumes = ${pg.json({ '/data': { volume: 'vol_gone' } })} WHERE id = ${b.id}`;
+  const r = await deploy();
+  expect(r.status).toBe(202);
+  expect(r.body.deployments.map((d: any) => d.app_id)).toEqual([a.id]);
+  expect(r.body.refused).toEqual([{ app_id: b.id, slug: b.slug, error: expect.any(String), code: expect.any(String) }]);
+  const d = await live(r.body.deployments[0].deployment.id);
+  expect([await inVm(d), d.trigger, d.source]).toEqual([{ RELEASE: 'one', K: '2' }, 'env', { kind: 'image', image: 'web:1' }]);
+  expect(await inVm(await rig.release((await rig.app(own.id)).current_deployment_id))).toEqual({ RELEASE: 'one', K: 'mine' });
+
+  await pg`UPDATE apps SET volumes = '{}' WHERE id = ${b.id}`;
+  // Asked for twice at once, one release is made.
+  const two = await Promise.all([deploy(), deploy()]);
+  expect(two.flatMap((x) => x.body.deployments).map((x: any) => x.app_id)).toEqual([b.id]);
+  await live(two.flatMap((x) => x.body.deployments)[0].deployment.id);
+  expect(await deploy()).toEqual({ status: 200, body: { deployments: [], refused: [] } });
+  const counts = await pg`SELECT app_id, count(*)::int AS n FROM app_deployments WHERE org_id = ${rig.org} AND app_id = ANY(${[a.id, b.id, own.id, stopped.id, never.id]}) GROUP BY 1`;
+  expect(Object.fromEntries(counts.map((x: any) => [x.app_id, x.n]))).toEqual({ [a.id]: 2, [b.id]: 2, [own.id]: 1, [stopped.id]: 1 });
+  expect((await rig.call('POST', '/projects/prj_nope/deploy')).status).toBe(404);
+  for (const x of [a, b, own, stopped, never]) await done(x.id);
+});
+
+dbTest('an organization out of credits deploys none of them', async () => {
+  const p = await project();
+  const a = await rig.create('web:1', 'one', { project_id: p });
+  await live(a.d);
+  await share(p, { K: { value: '1' } });
+  await pg`UPDATE credit_accounts SET balance_micros = 0 WHERE org_id = ${rig.org}`;
+  try { expect(await rig.call('POST', `/projects/${p}/deploy`)).toMatchObject({ status: 402, body: { code: 'insufficient_credits' } }); }
+  finally { await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`; }
+  expect((await rig.call('GET', `/${a.id}/deployments`)).body.length).toBe(1);
+  await done(a.id);
+});

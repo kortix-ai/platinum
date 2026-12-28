@@ -3,13 +3,14 @@
 // access rules of apps, with the same grant, scopes and spend gate.
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { appsBehind } from '../apps/deploys';
+import { act, appsBehind, catchUp, deploymentRef } from '../apps/deploys';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
+import { spendRefusal } from '../apps/spend';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { isUniqueViolation } from '../db/pgErrors';
-import { gate } from './apps';
+import { gate, refusals } from './apps';
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
 const CreateBody = z.object({ name: NameZ, runtime_env: EnvInZ.optional(), build_env: EnvInZ.optional() }).strict();
@@ -68,6 +69,26 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }));
     await audit(c, 'app_project.update', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p));
+  }))
+  // Deploys the apps that an edit of the project waits for, each with the code it has. One that is refused keeps none of
+  // the others from it.
+  .post('/:id/deploy', (c) => answered(c, async (auth) => {
+    const p = await projectOf(auth.orgId, c.req.param('id'));
+    if (!p) throw new ProjectGone();
+    const no = await spendRefusal(auth.orgId, auth.userId ?? null);
+    if (no) return c.json(no.body, no.status);
+    const behind = await appsBehind(p), deployments: object[] = [], refused: object[] = [];
+    for (const { id, slug } of (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id))) {
+      const r = await refusals(c, async () => {
+        const d = await act(id, (x) => catchUp(x, p.id, auth));
+        if (d) await audit(c, 'app.deploy', { resourceType: 'app', resourceId: id, metadata: { project: p.id }, sync: true });
+        return Response.json(d && { deployment: deploymentRef(d) });
+      });
+      const said = await r.json() as { deployment: object } | null;
+      if (!r.ok) refused.push({ app_id: id, slug, ...said });
+      else if (said) deployments.push({ app_id: id, slug, ...said });
+    }
+    return c.json({ deployments, refused }, deployments.length ? 202 : refused.length ? 409 : 200);
   }))
   .delete('/:id', (c) => answered(c, async (auth) => {
     const id = c.req.param('id');

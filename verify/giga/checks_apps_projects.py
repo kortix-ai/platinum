@@ -83,3 +83,24 @@ def project_env(ctx):
         shown = str([apps.call("GET", path), apps.call("GET", "/projects"), apps.call("GET", f"/{a['id']}")])
         step("the secret is in no answer", secret not in shown, "an answer has the secret's value")
         apps.call("PATCH", f"/{a['id']}", {"project_id": None})
+
+
+@check("apps.project_deploy", "lifecycle", kind="correctness", cost="light", serial=True)
+def project_deploy(ctx):
+    """Deploying a project deploys the apps that an edit waits for: none in an empty project, and none that was never deployed."""
+    with apps_on(ctx) as apps, _projects(apps) as make:
+        name, none = _name(ctx), {"deployments": [], "refused": []}
+        p = make(name)
+        path = f"/projects/{p['id']}"
+        got = [apps.call("POST", f"{path}/deploy")]
+        a = apps.call("POST", "", {"slug": name, "port": 80, "project_id": p["id"]})
+        apps.made.append(a["id"])
+        apps.call("PATCH", path, {"runtime_env": {"K": {"value": "v"}}})
+        got.append(apps.call("POST", f"{path}/deploy"))
+        ctx.metric("apps_project_deploys_answered", len(got))
+        if got != [none, none] or apps.call("GET", f"/{a['id']}/deployments"):
+            raise Fail(f"nothing waits for a deploy, but: {str(got)[:300]}")
+        apps.call("PATCH", f"/{a['id']}", {"project_id": None})
+        code, b, _ = ctx.req("POST", "/v1/apps/projects/prj_nope/deploy", retry_503=False)
+        if code != 404 or b.get("code") != "project_not_found":
+            raise Fail(f"a project that is not there -> HTTP {code}: {str(b)[:300]}")
