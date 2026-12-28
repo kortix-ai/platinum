@@ -15,9 +15,9 @@ TREE = "cd /data/%s 2>/dev/null && md5sum * | md5sum"
 
 @check("volume.drive_log_pages", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def drive_log_pages(ctx):
-    """Two sandboxes mount one drive, and each writes 13.5 MiB of 48 KiB files at the same moment: more than three pages of
-    the drive's change log each way, with a host's own rows between the other's. Each sandbox then has the other's files, byte
-    for byte, within 90 s and with no pull."""
+    """Two sandboxes mount one drive, and each writes 13.5 MiB of 48 KiB files at the same moment. The bytes that travel in the
+    drive's change log (at most 4 MiB a commit) are more than one page, with each mount's own rows between the other's; the
+    rest comes from the commits. Each sandbox then has the other's files, byte for byte, within 90 s and with no pull."""
     _, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
