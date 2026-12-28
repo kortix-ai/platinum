@@ -89,6 +89,11 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   volume_not_shared: 'an app can write only to a shared volume (a Drive): name one, or mount this one with read_only',
   volume_out_of_scope: 'a volume named in volumes is outside what this key may use',
   volumes_changed: "the app's volumes were changed while this waited: look at it with app_get, then try again",
+  project_not_found: 'not found: the project was deleted, or its id is wrong (app_projects_list)',
+  project_name_taken: 'another project of the organization has that name',
+  project_limit_exceeded: 'the organization has the most projects it may have: delete one first',
+  project_has_apps: 'the project still has apps: take each out with app_deploy and project_id null, or delete it, first',
+  project_env_too_large: 'the variables a project shares are too large together: at most 64 KiB',
   invalid_hostname: 'that is not a hostname an app can have',
   domain_taken: 'that hostname is verified for another app',
   domain_exists: 'that hostname is already added to this app',
@@ -422,7 +427,7 @@ export const appIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid app 
 const deploymentIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid deployment id').describe('Release id (dpl_…).');
 /** Names that reach an object's prototype instead of naming a variable. */
 const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'];
-const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
+export const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
   .refine((k) => !RESERVED_KEYS.includes(k), 'this name is reserved');
 const envValue = z.union([
   z.string().max(64 * 1024),
@@ -442,7 +447,7 @@ export const firstIssue = <T extends z.ZodType>(schema: T) => z.preprocess((v, c
   }
   return v;
 }, schema);
-const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
+export const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
 const repoSchema = z.string().min(1).max(512).superRefine((v, ctx) => {
   const problem = repoUrlProblem(v);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -467,38 +472,46 @@ const volumesSchema = firstIssue(z.record(
 const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"').nullable());
-/** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
-const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
-const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+/** Only an API that can set these shows them in an app. One from before either refuses them or drops them without a word. */
+const NOT_YET = {
+  start_cmd: "start_cmd is not available yet on this API: the app starts with its image's own command",
+  project_id: 'project_id is not available yet on this API: the app is in no project',
+} as const;
+type NotYet = keyof typeof NOT_YET;
+const refusedYet = (e: unknown): NotYet | undefined => {
+  const field = e instanceof PlatinumError && e.status === 400 ? /^(\w+): not available yet/.exec(String((e.body as { error?: unknown } | null)?.error))?.[1] : undefined;
+  return field && Object.hasOwn(NOT_YET, field) ? field as NotYet : undefined;
+};
+export const projectIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid project id').describe('Project id (prj_…), from app_projects_list.');
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'project_id',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'project_id', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
-const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
+export const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
   app_id: z.string(), slug: z.string(), name: z.string().nullable(), state: z.string(), health: z.string(), url: z.string(),
 };
-type EnvKeys = Record<string, 'secret' | 'plain'>;
+export type EnvKeys = Record<string, 'secret' | 'plain'>;
 
 /** Key → 'secret' | 'plain': what an app holds, never a value. */
 export function envKeys(env: Record<string, AppEnvView> | undefined): EnvKeys {
   return Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, v?.secret ? 'secret' : 'plain'] as const));
 }
 /** Names on one line, at most `max` bytes of them, the rest counted. */
-function namesLine(names: string[], max = 10_000): string {
+export function namesLine(names: string[], max = 10_000): string {
   let used = 0, n = 0;
   while (n < names.length && (used += utf8(names[n]!) + 2) <= max) n++;
   const shown = names.slice(0, n).join(', ');
   return n < names.length ? `${shown}${n ? ', ' : ''}… (${names.length - n} more not shown)` : shown || 'none';
 }
-const keysLine = (e: EnvKeys) => namesLine(Object.entries(e).map(([k, t]) => `${k}${t === 'secret' ? ' (secret)' : ''}`));
+export const keysLine = (e: EnvKeys) => namesLine(Object.entries(e).map(([k, t]) => `${k}${t === 'secret' ? ' (secret)' : ''}`));
 
 /** The env edit for env_mode 'merge': only the keys named, `null` for each removed. */
 export function envDelta(set: Record<string, AppEnvEdit> = {}, unset: string[] = []): Record<string, AppEnvEdit> {
@@ -520,8 +533,8 @@ const appSummary = (a: AppInfo) => ({
 });
 
 /** A release reference: id, number and status, never its error text. */
-const refOf = (d: AppDeploymentRef | undefined | null) => (d ? { id: d.id, seq: d.seq, status: String(d.status) } : null);
-const refLine = (d: ReturnType<typeof refOf>) => (d ? `release ${d.seq} (${d.id}): ${d.status}` : 'no release queued');
+export const refOf = (d: AppDeploymentRef | undefined | null) => (d ? { id: d.id, seq: d.seq, status: String(d.status) } : null);
+export const refLine = (d: ReturnType<typeof refOf>) => (d ? `release ${d.seq} (${d.id}): ${d.status}` : 'no release queued');
 
 /** A waited release that is not live: the SDK throws for it, and this catches any answer that still carries one. */
 function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean): AppDeploymentNotLiveError | null {
@@ -543,6 +556,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`volumes: ${namesLine(mountNames(a))}`);
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
+  if (a.project_id) lines.push(`project: ${a.project_id} (its shared variables are in app_project_get)`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -582,7 +596,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release and start command, project and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -601,7 +615,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, project_id: a.project_id ?? null, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -819,7 +833,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, "
-      + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
+      + 'project_id, sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
@@ -854,6 +868,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       start_cmd: startCmdSchema.optional().describe("What the app starts with in place of its image's command: the program and its arguments, "
         + 'word for word, not a shell line. Left out, an app keeps the one it has: app_get masks credentials in it, so do not send that back. '
         + "null: the image's own."),
+      project_id: projectIdSchema.nullable().optional().describe('The project to put the app in, from app_projects_list. Its releases from then on also get the variables '
+        + 'the project shares. null takes it out.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
@@ -868,17 +884,23 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }
         if (a.env) spec.runtime_env = a.env;
-        const r = await client.apps.create(spec, wait).catch((e) => { throw refusesStartCmd(e) ? refuse(`${NO_START_CMD}. Nothing was created: leave start_cmd out`) : e; });
+        const r = await client.apps.create(spec, wait).catch((e) => {
+          const no = refusedYet(e);
+          throw no ? refuse(`${NOT_YET[no]}. Nothing was created: leave ${no} out`) : e;
+        });
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
-          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
+        const ignored = (Object.keys(NOT_YET) as NotYet[]).filter((k) => a[k] && r[k] === undefined).map((k) => NOT_YET[k]);
+        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((t) => `[${t}]`)],
+          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
-      if (a.start_cmd !== undefined && (await client.apps.get(app_id)).start_cmd === undefined) throw refuse(`${NO_START_CMD}. Nothing was changed: leave start_cmd out`);
+      const asked = (Object.keys(NOT_YET) as NotYet[]).filter((k) => a[k] !== undefined);
+      const now = asked.length ? await client.apps.get(app_id) : null;
+      const no = now && asked.find((k) => now[k] === undefined);
+      if (no) throw refuse(`${NOT_YET[no]}. Nothing was changed: leave ${no} out`);
       const patch: AppUpdateOptions = {};
       for (const k of ['port', ...SETTINGS] as const) {
         if (a[k] !== undefined) (patch as Record<string, unknown>)[k] = a[k];
