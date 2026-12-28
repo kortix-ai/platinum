@@ -61,9 +61,8 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
       <div className="ap-stack">
         {e && d.status === 'failed' && (
           <Alert variant="destructive" title={(e.code && ERROR_TITLE[e.code]) || 'This deployment failed'}
-            actions={(e.code === 'health_failed' || e.code === 'release_failed') && <>
-              {fix && <Button size="sm" loading={actions.busy === 'port'} disabled={!!actions.busy} onClick={() => actions.usePort(fix)}>Use port {fix}</Button>}
-              <LinkButton size="sm" href={appsHref({ page: 'app', id: app.preview_of?.app_id ?? app.id, tab: 'settings' })}>Settings</LinkButton></>}>
+            actions={fix ? <Button size="sm" loading={actions.busy === 'port'} disabled={!!actions.busy} onClick={() => actions.usePort(fix)}>Use port {fix}</Button>
+              : (e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.preview_of?.app_id ?? app.id, tab: 'settings' })}>Settings</LinkButton>}>
             <span className="block whitespace-pre-wrap break-words">{sentence(e.message)}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
           </Alert>
         )}

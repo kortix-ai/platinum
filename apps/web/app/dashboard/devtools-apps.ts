@@ -324,7 +324,8 @@ function dplLog(a: MockApp, d: Dpl, now: number): string {
   say(p.at.boot?.from, '==> Starting the app');
   if (d.outcome === 'boot') say(p.end, d.quota ? '==> Start failed: vCPU limit reached' : '/bin/sh: pnpm: not found', ...(d.quota ? [] : ['==> The app exited with code 127']));
   say(p.at.health?.from, `==> Checking GET ${a.healthPath} on port ${a.port}`);
-  if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
+  if (d.outcome === 'health' && d.listens) say(p.end, '==> Health check failed: nothing answers', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${d.listens}`);
+  else if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
   say(p.at.switch?.from, 'Answered 200', '==> Switching traffic');
   if (d.outcome === 'live') say(p.end, `==> Live at https://${a.slug}.${DOMAIN}/`);
   if (d.cancelled != null) out.push('==> Cancelled');
