@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-projects-mcp",
+  "pr": 5289,
+  "commit": "7f46980bc2c5a4bd0b77969af1773f94d5b134ee",
+  "claim": "Over MCP an agent makes, reads, deploys and deletes projects, sets their shared variables and puts an app in one. No tool shows a shared value.",
+  "metrics": [
+    {
+      "name": "steps of the live check of projects over MCP that pass",
+      "unit": "steps",
+      "before": 0,
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "apps_mcp_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects: a project made and given variables, an app made inside and taken out, a deploy with nothing to do, a delete that is refused and one that is not. Before: the same check with the code of #5285"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects_mcp.py::apps.mcp_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5285: the first tool, app_project_save, is not found"
+    },
+    {
+      "id": "packages/mcp/test/appProjectTools.test.ts",
+      "kind": "integration",
+      "command": "cd packages/mcp && bun test test/appProjectTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5285: 0 pass, 6 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7f46980bc2c5a4bd0b77969af1773f94d5b134ee",
+      "result": "pass",
+      "detail": "apps.mcp_projects passed once, 8 of 8 steps.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "deploying a project with an app that waits, against a real API",
+      "why": "it needs a release that is live, and the build machine has no VM host. The API's own tests cover the answer, and the tests here what the tool makes of it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Projects stay as they are."
+}
