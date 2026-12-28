@@ -16,7 +16,7 @@ import { DeployError, deploy, type DeployPlan, type Started, type Step } from '.
 
 type View =
   | { kind: 'loading' } | { kind: 'signed-out' } | { kind: 'form'; error?: string; sandboxId?: string }
-  | { kind: 'running'; step: Step } | { kind: 'done'; started: Started; org: string };
+  | { kind: 'running'; step: Step | 'check'; org: string } | { kind: 'done'; started: Started; org: string };
 
 const STEPS: [Step, string][] = [
   ['keys', 'Storing your keys as secrets'],
@@ -44,9 +44,12 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
   const [acct, setAcct] = useState<Account | null>(null);
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [switching, setSwitching] = useState(false);
+  const [pending, setPending] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [copied, setCopied] = useState(false);
   const picks = useRef(0);
+  // Set before the first await of a deploy, so a second click, Enter or pick in that gap does nothing.
+  const busy = useRef(false);
 
   useEffect(() => {
     void readMe().then(({ me }) => {
@@ -60,11 +63,12 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
 
   // Only the latest pick's answer is shown; Deploy checks the session's organization again in any case.
   const pickOrg = async (orgId: string) => {
-    if (!acct || orgId === acct.orgId) return;
+    if (busy.current || !acct || orgId === (pending ?? acct.orgId)) return;
     const mine = ++picks.current;
-    setSwitching(true); setNotice(''); setView({ kind: 'form' });
+    setSwitching(true); setPending(orgId); setNotice(''); setView({ kind: 'form' });
     const r = await switchOrg(fetch, orgId);
     if (mine !== picks.current) return;
+    setPending(null);
     const a = accountOf(r.me);
     if (a) setAcct(a);
     else if (r.me || r.ok) { setAcct(null); setView({ kind: 'signed-out' }); }
@@ -79,20 +83,23 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
   };
 
   const start = async () => {
+    if (busy.current || switching || !acct) return;
+    busy.current = true;
+    setNotice('');
+    setView({ kind: 'running', step: 'check', org: acct.orgName });
     // The session's organization now, not when the page loaded: another tab may have switched it.
-    const check = beforeDeploy(await readMe(), acct?.orgId ?? null);
-    if (check.kind === 'signed-out') { setAcct(null); setView({ kind: 'signed-out' }); return; }
-    if (check.kind === 'unreachable') { setView({ kind: 'form', error: 'Platinum could not be reached. Nothing was created; try again in a moment.' }); return; }
-    if (check.kind === 'changed') {
+    const check = beforeDeploy(await readMe(), acct.orgId);
+    if (check.kind !== 'go') {
+      busy.current = false;
+      if (check.kind === 'signed-out') { setAcct(null); setView({ kind: 'signed-out' }); return; }
+      if (check.kind === 'unreachable') { setView({ kind: 'form', error: 'Platinum could not be reached. Nothing was created; try again in a moment.' }); return; }
       setAcct(check.acct);
       setView({ kind: 'form', error: `Your session is now in ${check.acct.orgName}, not the organization shown before. Nothing was created. Check where it goes, then deploy again.` });
       return;
     }
     const org = check.acct.orgName;
-    setNotice('');
-    setView({ kind: 'running', step: 'keys' });
     try {
-      const started = await deploy(plan, keys, api, (step) => setView({ kind: 'running', step }));
+      const started = await deploy(plan, keys, api, (step) => setView({ kind: 'running', step, org }));
       setKeys({});
       setView({ kind: 'done', started, org });
     } catch (e) {
@@ -103,6 +110,8 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
           : d?.code === 'org_template_quota_exceeded' ? `${org} has as many templates as it may keep. Delete one in the dashboard, then deploy again.`
           : (e as Error).message,
       });
+    } finally {
+      busy.current = false;
     }
   };
 
@@ -126,7 +135,7 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
     const at = STEPS.findIndex(([s]) => s === view.step);
     return (
       <div className="pt-dp-act">
-        <p className="pt-dp-title">Deploying {plan.name} to {acct?.orgName}</p>
+        <p className="pt-dp-title">Deploying {plan.name} to {view.org}</p>
         <ol className="pt-dp-steps" aria-live="polite">
           {STEPS.map(([s, label], i) => (
             <li key={s} data-state={i < at ? 'done' : i === at ? 'now' : 'next'}><span className="pt-dp-sq" aria-hidden />{label}</li>
@@ -157,13 +166,13 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
 
   const a = acct!;
   return (
-    <form className="pt-dp-act" onSubmit={(e) => { e.preventDefault(); if (!missing.length && !switching) void start(); }}>
+    <form className="pt-dp-act" onSubmit={(e) => { e.preventDefault(); if (!missing.length) void start(); }}>
       <div className="pt-dp-account">
         <div className="pt-dp-to">
           <label htmlFor="pt-dp-org">Deploy to</label>
           {a.orgs.length > 1 ? (
             <span className="pt-dp-select">
-              <select id="pt-dp-org" value={a.orgId ?? ''} onChange={(e) => void pickOrg(e.target.value)}>
+              <select id="pt-dp-org" value={pending ?? a.orgId ?? ''} onChange={(e) => void pickOrg(e.target.value)}>
                 {a.orgs.map((o) => <option key={o.id} value={o.id}>{orgLabel(o)}</option>)}
               </select>
               <CaretDown aria-hidden size={14} />
@@ -183,12 +192,11 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
           <div key={s.env} className="pt-dp-field">
             <label htmlFor={id}><code>{s.env}</code>{s.optional ? <span className="pt-dp-opt">optional</span> : null}</label>
             <input id={id} className="pt-dp-input" type="password" autoComplete="off" spellCheck={false} placeholder={s.optional ? 'Leave empty to skip' : 'Paste your key'}
-              aria-describedby={`${id}-safe${s.description ? ` ${id}-note` : ''}`} value={keys[s.env] ?? ''} onChange={(e) => setKeys((k) => ({ ...k, [s.env]: e.target.value }))} />
+              aria-describedby={`${id}-safe`} value={keys[s.env] ?? ''} onChange={(e) => setKeys((k) => ({ ...k, [s.env]: e.target.value }))} />
             <p className="pt-dp-safe" id={`${id}-safe`}>
               <LockSimple aria-hidden size={14} weight="bold" />
               <span>Encrypted and kept in {a.orgName}. {plan.name} never holds it: Platinum adds it only to requests to {s.hosts.join(', ')}, the {s.hosts.length > 1 ? 'hosts' : 'host'} the repository named.</span>
             </p>
-            {s.description ? <p className="pt-dp-note" id={`${id}-note`}>{plan.repo} says: <q>{s.description}</q></p> : null}
           </div>
         );
       })}

@@ -80,8 +80,6 @@
 .landing-root.pt-dp .pt-dp-safe { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 13px; line-height: 1.55; color: var(--pt-400); overflow-wrap: anywhere; }
 .landing-root.pt-dp .pt-dp-safe > span { min-width: 0; }
 .landing-root.pt-dp .pt-dp-safe svg { flex: none; margin-top: 3px; color: var(--ui-ok); }
-.landing-root.pt-dp .pt-dp-note { margin: 0; font-size: 13px; line-height: 1.55; color: var(--pt-500); overflow-wrap: anywhere; }
-.landing-root.pt-dp .pt-dp-note q { color: var(--pt-400); }
 
 /* status: a square and a word */
 .landing-root.pt-dp .pt-dp-error {
