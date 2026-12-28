@@ -1415,11 +1415,13 @@ const liveProxySockets = new Map<string, Set<ProxySocket>>();
 /** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute, rejudgeAppSockets). */
 const liveAppSockets = new Map<string, Set<ProxySocket>>();
 const DOMAIN_GONE = 'this domain no longer serves this app';
+/** Its VM was given up. On a host that is cut off from here it can run on, with nobody but this visitor. */
+const VM_GONE = 'the app runs elsewhere now';
 const socketsOn = (hostname: string): ProxySocket[] => [...liveAppSockets.values()].flatMap((set) => [...set].filter((ws) => ws.data.customHost === hostname));
 
 /**
  * How often this process judges its open app sockets again, so a change made by
- * another control plane closes them even when nothing told this one. One query
+ * another control plane closes them even when nothing told this one. Two queries
  * by primary key for all of them, and none while no app socket is open.
  */
 export const APP_ACCESS_SWEEP = { everyMs: 5_000 };
@@ -1441,26 +1443,29 @@ function scheduleAppSweep(): void {
   appSweep.unref?.();
 }
 
-/** Close this process's open sockets to these apps whose rule is no longer the app's, or whose custom domain is not. How many were closed. */
+/** Close this process's open sockets to these apps whose rule is no longer the app's, whose custom domain is not, or whose VM was deleted. How many were closed. */
 async function rejudgeAppSockets(appIds: string[]): Promise<number> {
   // Those open now: one that opens while the apps are read may know a newer rule than the read.
   const sockets = appIds.flatMap((id) => [...liveAppSockets.get(id) ?? []]);
   if (sockets.length === 0) return 0;
   // The control pool, which a request flood cannot starve. Some suites stub db/client without it.
   const q = (dbClient as { sqlControl?: typeof sql }).sqlControl ?? sql;
-  const rows = await q`
+  const [rows, vms] = await Promise.all([q`
     SELECT a.id AS app_id, a.access_mode, a.access_secret_enc,
            ARRAY(SELECT cd.hostname FROM app_custom_domains cd WHERE cd.app_id = a.id AND cd.status IN ('verified', 'active')) AS domains
-      FROM apps a WHERE a.id = ANY(${appIds}::text[]) AND a.deleted_at IS NULL` as any[];
+      FROM apps a WHERE a.id = ANY(${appIds}::text[]) AND a.deleted_at IS NULL`,
+  q`SELECT id FROM sandboxes WHERE id = ANY(${[...new Set(sockets.map((ws) => ws.data.sbxId))]}::text[]) AND deleted_at IS NULL`]) as [any[], any[]];
+  const there = new Set(vms.map((r) => r.id as string));
   const now = new Map(rows.map((r) => [r.app_id as string, { rule: accessRule(appAccessOf(r)), domains: r.domains as string[] }]));
   let n = 0;
   for (const ws of sockets) {
     const { appId, appRule, customHost } = ws.data;
     if (!liveAppSockets.get(appId!)?.has(ws)) continue;
     const app = now.get(appId!);
-    const gone = !app ? APP_DELETED : app.rule !== appRule ? APP_ACCESS_CHANGED : customHost !== undefined && (!app.domains.includes(customHost) || !customDomainOf(customHost)) ? DOMAIN_GONE : null; // or it became a name of ours
+    const gone = !app ? APP_DELETED : app.rule !== appRule ? APP_ACCESS_CHANGED : customHost !== undefined && (!app.domains.includes(customHost) || !customDomainOf(customHost)) ? DOMAIN_GONE // or it became a name of ours
+      : !there.has(ws.data.sbxId) ? VM_GONE : null;
     if (gone === null) continue;
-    closeForGrant(ws, gone);
+    closeForGrant(ws, gone, gone === VM_GONE ? 1001 : undefined);
     n++;
   }
   return n;
