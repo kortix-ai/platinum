@@ -7,7 +7,7 @@
 // Which key a row is under is always read from the row, never remembered from what a run did. The numbers are what was
 // there when it was read. They cannot say that nobody writes with the previous key any more: the runbook has how that is
 // known, and only then what the numbers are good for.
-import { type SQL, and, asc, getTableColumns, gt, isNotNull, or, sql } from 'drizzle-orm';
+import { type SQL, and, asc, getTableColumns, isNotNull, or, sql } from 'drizzle-orm';
 import type { PgColumn, PgTable } from 'drizzle-orm/pg-core';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
@@ -81,7 +81,7 @@ async function walk(k: Kind, write: boolean, say: (line: string) => void, page: 
   const select = Object.fromEntries(columns.map(([c, col]) => [c, json(col) ? sql<string | null>`${col}::text` : col]));
   let rows: Record<string, any>[], after: string | null = null;
   do {
-    rows = await on.select({ __id: k.id, ...select }).from(k.table as any).where(and(some, after === null ? undefined : gt(k.id, after))).orderBy(asc(k.id)).limit(page) as Record<string, any>[];
+    rows = await on.select({ __id: k.id, ...select }).from(k.table as any).where(and(some, after === null ? undefined : sql`${k.id} > ${after}`)).orderBy(asc(k.id)).limit(page) as Record<string, any>[];
     for (const { __id: id, ...was } of rows) {
       after = id;
       const keys = new Set<string | null>();
