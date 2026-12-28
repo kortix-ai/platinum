@@ -44,6 +44,7 @@ const PULLS = [
   pull(9, { waits: FULL }), pull(10, { waits: FULL }), pull(11, { title: null, sha: null, held: true }),
 ];
 let previews: Record<string, unknown> = {};
+let ranged: unknown = null; // the range of VMs the app has
 let notYet = false; // the API knows the start command and does not take it
 let sentCmd = false; // the API says the release command of what was ended may have run
 
@@ -96,17 +97,18 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
+    if (req.method === 'PATCH' && body && ('replicas' in body || 'autoscale' in body)) return Response.json({ id: 'app_1', redeploy_queued: false });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null }) });
-    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd)) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, replicas: 2, autoscale: ranged }) });
+    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.autoscale)) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, autoscale: body.autoscale ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; traced = {}; previews = {}; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; ranged = null; traced = {}; previews = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -565,6 +567,31 @@ describe('pt app', () => {
     expect([no.code, no.err.includes('start_cmd: not available yet')]).toEqual([1, true]);
   }, 30_000);
 
+  test('set --replicas is a number of VMs, or a range that says which CPU load to stay under; neither deploys', async () => {
+    const had = { min: 1, max: 3, cpu: 50 };
+    for (const [flags, has, body] of [
+      [['--replicas', '3'], null, { replicas: 3 }], [['--replicas', '3'], had, { replicas: 3, autoscale: null }],
+      [['--replicas', '1-5'], null, { autoscale: { min: 1, max: 5, cpu: 70 } }], [['--replicas', '1-5'], had, { autoscale: { min: 1, max: 5, cpu: 50 } }],
+      [['--replicas', ' 2 - 10 ', '--replicas-cpu', '60'], had, { autoscale: { min: 2, max: 10, cpu: 60 } }],
+    ] as const) {
+      ranged = has;
+      const r = await pt('set', 'app_1', ...flags);
+      expect([flags, last('PATCH').body, r.code, r.err.includes('no redeploy needed')]).toEqual([flags, body as any, 0, true]);
+    }
+    calls = [];
+    for (const [flags, says] of [
+      [['--replicas', '0'], '--replicas must be a whole number from 1 to 10'], [['--replicas', '11'], '--replicas must be a whole number from 1 to 10'], [['--replicas', 'many'], '--replicas must be a whole number from 1 to 10'], [['--replicas', '1-11'], 'a range from 1 to 10'],
+      [['--replicas', '5-1'], 'the smaller number first'], [['--replicas', '1-5', '--replicas-cpu', '95'], '--replicas-cpu must be a whole number from 10 to 90'], [['--replicas', '3', '--replicas-cpu', '70'], 'needs a range'], [['--replicas-cpu', '70'], 'needs a range'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    old = true;
+    const no = await pt('set', 'app_1', '--replicas', '1-5', '--port', '90');
+    expect([no.code, no.err.includes('does not support a range of --replicas, so nothing was changed')]).toEqual([1, true]);
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 60_000);
+
   test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
     const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };
     await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--volume', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
@@ -719,6 +746,21 @@ describe('pt app deploy <folder>', () => {
       const r = await pt('deploy', dir, '--start-cmd', 'node worker.js');
       expect([api, r.code, calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')]).toEqual([api, api === 'new' ? 0 : 1, wrote as any]);
       expect([api, r.err.includes(says), uploaded === null]).toEqual([api, true, api !== 'new']);
+    }
+  }, 30_000);
+
+  test('a first deploy with a range of VMs sends its source only once the answer shows it; a number goes with the create', async () => {
+    const image = { kind: 'image', image: 'nginx:1.27' }, app = { slug: 'shop', port: 80 }, autoscale = { min: 1, max: 5, cpu: 70 };
+    const made = { method: 'POST', path: '/v1/apps', body: { ...app, autoscale } };
+    for (const [api, vms, wrote] of [
+      ['new', '1-5', [made, { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source: image } }]],
+      ['old', '1-5', [made, { method: 'DELETE', path: '/v1/apps/app_1', body: null }]],
+      ['new', '3', [{ method: 'POST', path: '/v1/apps', body: { ...app, replicas: 3, source: image } }]],
+    ] as const) {
+      old = api === 'old'; calls = [];
+      const r = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--replicas', vms);
+      expect([api, r.code, calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')]).toEqual([api, old ? 1 : 0, wrote as any]);
+      expect(r.err.includes('does not support a range of --replicas, so nothing was deployed')).toBe(old);
     }
   }, 30_000);
 

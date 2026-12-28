@@ -20,6 +20,9 @@
   told apart, and nothing is deployed there.
 - `--replicas 3` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `replicas = 3` in `platinum.toml`: how many
   VMs run an app. `pt app set` changes it without a redeploy.
+- `--replicas 1-5 --replicas-cpu 70`, and `replicas = "1-5"` with `replicas_cpu = 70` in `platinum.toml`: the platform chooses the
+  number within the range, to keep the app's CPU under that percent. A server that cannot do it yet is told apart, and
+  nothing is deployed there.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
