@@ -6,7 +6,7 @@ import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); }, 30_000);
 const env = (secret: string) => sealEnv({ TOKEN: { value: secret, secret: true }, constructor: { value: `${secret}-2`, secret: true }, MODE: { value: 'prod' } });
 /** As a control plane that has only this key reads it: what does not open is null. */
 const read = (e: any, keys = KEYS.settled) => e && Object.fromEntries(Object.entries(e).map(([k, v]: any) => [k, v.secret ? { secret: opens(v.secret, null, keys) } : v]));
