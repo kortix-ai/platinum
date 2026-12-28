@@ -130,34 +130,38 @@ export class ExportQueue {
     const last = this.of(target).files.at(-1);
     let into = last && !last.busy && this.now() - last.at < EXPORT_JOIN_MS ? last : null, body: Chunk[] = [], room = this.limits.body - (into?.bytes ?? 0);
     const end = async () => {
-      if (body.length) {
-        await this.save(target, into, p.at, body);
-        this.memory -= sum(body, 'bytes');
-      }
+      if (body.length) await this.save(target, into, p.at, body);
       into = null; body = []; room = this.limits.body;
     };
     // Nobody takes it while the lines for it are gathered.
     if (into) into.busy = true;
-    for (const c of p.chunks) {
-      if (c.bytes.length > room && (body.length || into)) { if (!body.length) into!.busy = false; await end(); }
-      body.push(c); room -= c.bytes.length;
-    }
-    await end();
+    try {
+      for (const c of p.chunks) {
+        if (c.bytes.length > room && (body.length || into)) { if (!body.length) into!.busy = false; await end(); }
+        body.push(c); room -= c.bytes.length;
+      }
+      await end();
+    } finally { this.memory -= p.bytes; }
   }
 
+  /** Writes them, or counts them as lost. Whatever fails, the file is free again and the sizes are right. */
   private async save(target: string, into: Waiting | null, at: number, chunks: Chunk[]): Promise<void> {
-    const t = this.of(target), before = into && await this.read(into), lines = sum(chunks, 'lines');
-    if (!before) into = null;
-    const raw = Buffer.concat([...before ? [await gunzip(before.gz)] : [], ...chunks.map((c) => c.bytes)]);
-    const h: Head = { at: into?.at ?? at, lines: (into?.lines ?? 0) + lines, bytes: raw.length, sizes: [...before?.sizes ?? [], ...chunks.map((c): [number, number] => [c.bytes.length, c.lines])] };
-    const gz = await gzip(raw, { level: 3 }), { front } = headed(h, gz), size = front.length + gz.length, more = size - (into?.size ?? 0);
-    if (!this.makeRoom(t, more, into ? 0 : 1)) { if (into) into.busy = false; this.o.dropped(target, lines, 'full'); return; }
-    this.lastId = Math.max(this.lastId + 1, Date.now());
-    const w: Waiting = into ?? { id: String(this.lastId).padStart(14, '0'), target, at, lines: 0, bytes: 0, size: 0, busy: true };
-    // It has its place, and counts, before it is there: others are written meanwhile.
-    if (!into) t.files.push(w);
-    t.size += more; this.size += more;
+    const t = this.of(target), lines = sum(chunks, 'lines');
+    /** The file they go to, once it has its place, and what they add to the sizes. */
+    let w = into, more = 0;
     try {
+      const before = into && await this.read(into);
+      if (!before) w = into = null;
+      const raw = Buffer.concat([...before ? [await gunzip(before.gz)] : [], ...chunks.map((c) => c.bytes)]);
+      const h: Head = { at: into?.at ?? at, lines: (into?.lines ?? 0) + lines, bytes: raw.length, sizes: [...before?.sizes ?? [], ...chunks.map((c): [number, number] => [c.bytes.length, c.lines])] };
+      const gz = await gzip(raw, { level: 3 }), { front } = headed(h, gz), size = front.length + gz.length, adds = size - (into?.size ?? 0);
+      if (!this.makeRoom(t, adds, into ? 0 : 1)) { if (into) into.busy = false; this.o.dropped(target, lines, 'full'); return; }
+      // It has its place, and counts, before it is there: others are written meanwhile.
+      if (!w) {
+        this.lastId = Math.max(this.lastId + 1, Date.now());
+        t.files.push(w = { id: String(this.lastId).padStart(14, '0'), target, at, lines: 0, bytes: 0, size: 0, busy: true });
+      }
+      more = adds; t.size += more; this.size += more;
       if (!t.made) { mkdirSync(join(this.o.dir, target), { recursive: true, mode: 0o700 }); t.made = true; }
       await writeWhole(this.path(w), [front, gz]);
       Object.assign(w, { at: h.at, lines: h.lines, bytes: h.bytes, size });
@@ -166,9 +170,9 @@ export class ExportQueue {
       t.size -= more; this.size -= more;
       console.warn(`[telemetry] lines for a target could not be written to the disk: ${e?.code ?? e?.name}`);
       t.made = false;
-      w.busy = false;
+      if (w) w.busy = false;
       // Of a file that was added to there is what was there before, or all of it.
-      if (!into) this.forget(w); else { const was = w.size; if (this.look(w)) { t.size += w.size - was; this.size += w.size - was; } }
+      if (w && !into) this.forget(w); else if (w) { const was = w.size; if (this.look(w)) { t.size += w.size - was; this.size += w.size - was; } }
       this.o.dropped(target, lines, 'disk');
     }
     this.o.ready?.(target);
