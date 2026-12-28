@@ -496,6 +496,27 @@ func adoptPending(id string, v *vmEntry) bool {
 	return true
 }
 
+// adoptHeldNow is for a command that needs a held VM now: one probe with a
+// generous budget, then the adoption the retry loop would have done. After nil
+// it is in vms[], unless something ended it meanwhile. ghost: it was the
+// leftover of an earlier stop, and err says whether it outlived its kill.
+func adoptHeldNow(sandboxID, op string) (ghost bool, err error) {
+	v, err := entryFromDiskT(sandboxID, 10*time.Second)
+	if err != nil {
+		return false, err
+	}
+	if ghost, err := killIfGhost(sandboxID, v); ghost {
+		return true, err
+	}
+	if adoptPending(sandboxID, v) {
+		if pid := findCHPidForSock(v.apiSock); pid > 0 {
+			go watchCHByPid(sandboxID, pid, v.epoch)
+		}
+		log.Printf("[host-agent] sandbox %s: %s arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, op, v.chState)
+	}
+	return false, nil
+}
+
 // --- background re-adoption ----------------------------------------------
 
 // pendingRetryLoop re-probes held VMs off the startup path, on the backoff in

@@ -1107,23 +1107,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
 	// that still does not answer gets the refusal.
 	if !ok && isPendingRecovery(sandboxID) {
-		pv, perr := entryFromDiskT(sandboxID, 10*time.Second)
-		if perr != nil {
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
-				"refusing the wedged verdict and letting adoption finish", sandboxID, perr)
-			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
-		}
-		if ghost, kerr := killIfGhost(sandboxID, pv); ghost {
-			if kerr != nil {
-				return kerr
+		ghost, aerr := adoptHeldNow(sandboxID, "stop")
+		if ghost {
+			if aerr != nil {
+				return aerr
 			}
 			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
 		}
-		if adoptPending(sandboxID, pv) {
-			if pid := findCHPidForSock(pv.apiSock); pid > 0 {
-				go watchCHByPid(sandboxID, pid, pv.epoch)
-			}
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, pv.chState)
+		if aerr != nil {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
+				"refusing the wedged verdict and letting adoption finish", sandboxID, aerr)
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
 		}
 		// Adopted here or, concurrently, by the retry loop.
 		vmsMu.Lock()

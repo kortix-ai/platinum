@@ -8,6 +8,7 @@ package main
 // serving for 9 s, and the last writes a volume had confirmed were lost.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -273,5 +274,85 @@ func TestStaleReapOfAHeldVMFreezesItsVolumes(t *testing.T) {
 	waitReaped(t, id)
 	if got := strings.Join(calls(), ","); got != "commit,hold,close" {
 		t.Fatalf("volume calls %q; want the commit with a freeze: its guest answers", got)
+	}
+}
+
+func detachAnswer(v untrackedVM) (code any, errorMessage string) {
+	res, errorMessage, _ := handleVolCommand(context.Background(), hostCommand{ID: "cmd_untrackeddetach", Op: "volume.unmount",
+		Payload: json.RawMessage(`{"sandboxId":"` + v.id + `","mountId":"vm_` + v.id + `"}`)})
+	r, _ := res.(map[string]any)
+	return r["code"], errorMessage
+}
+
+// The disk of a VM that cannot be adopted yet cannot be taken out either: the
+// detach changes nothing until the VM is adopted or gone.
+func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
+	for name, held := range map[string]bool{"held for recovery": true, "not known at all": false} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackeddetach", held)
+			// volume_unavailable is what the control plane sends again (vol/hostApi.ts).
+			if code, _ := detachAnswer(v); code != "volume_unavailable" || len(v.calls()) != 0 {
+				t.Fatalf("answer %v, volume calls %v", code, v.calls())
+			}
+			_ = killPid(v.pid)
+			for end := time.Now().Add(5 * time.Second); !v.ended() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			}
+			if _, errorMessage := detachAnswer(v); errorMessage != "" || !strings.HasSuffix(strings.Join(v.calls(), ","), "close") {
+				t.Fatalf("after the VM ended: %q, volume calls %v", errorMessage, v.calls())
+			}
+		})
+	}
+}
+
+// Its hypervisor answers by now: the VM is adopted on the spot and the detach
+// goes to its guest, which is not there in this test.
+func TestDetachAdoptsAHeldVMThatAnswers(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedanswers", true)
+	handlerTestCP(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ch-remote"), []byte(`#!/bin/sh
+echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:01:07"}],"cpus":{"boot_vcpus":1},"memory":{"size":536870912}}}'
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	egressRehydrateRetrying.Store(true) // an adoption starts this loop; it would outlive the test
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, v.id)
+		vmsMu.Unlock()
+		markPolicyHydrated(v.id)
+		markLeaseHydrated(v.id)
+		egressRehydrateRetrying.Store(false)
+	})
+	code, _ := detachAnswer(v)
+	if _, ok := tracked(v.id); !ok || isPendingRecovery(v.id) || code != errGuestUnavailable || len(v.calls()) != 0 {
+		t.Fatalf("adopted=%v held=%v, answer %v, volume calls %v", ok, isPendingRecovery(v.id), code, v.calls())
+	}
+}
+
+// Its guest answers, so a share is taken out of it as out of any other.
+func TestShareDetachFromAVMThatIsNotTrackedAsksItsGuest(t *testing.T) {
+	volShareTestEnv(t)
+	v := newUntrackedVM(t, "sbx_untrackedshare", true)
+	asked, busy := 0, true
+	volShareGuestFn = func(_ context.Context, sandboxID string, r volGuestReq, _ time.Duration) (volGuestResp, error) {
+		if sandboxID != v.id || r.Op != "vol_share_unmount" || r.MountPath != "/shared" {
+			t.Errorf("guest call %s %+v", sandboxID, r)
+		}
+		asked++
+		return volGuestResp{OK: !busy, Error: "busy"}, nil
+	}
+	volShareRegister(v.id, volShareAtt{AttachmentID: "vm_share", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/shared"})
+	detach := func() error {
+		_, err := volCmdShareDetach(context.Background(), json.RawMessage(`{"sandboxId":"`+v.id+`","attachmentId":"vm_share"}`))
+		return err
+	}
+	if err := detach(); err == nil || asked != 1 || len(volSharesOf(v.id)) != 1 {
+		t.Fatalf("detach %v, guest asked %d times, still served: %d; its guest refused", err, asked, len(volSharesOf(v.id)))
+	}
+	busy = false
+	if err := detach(); err != nil || asked != 2 || len(volSharesOf(v.id)) != 0 {
+		t.Fatalf("detach %v, guest asked %d times, still served: %d", err, asked, len(volSharesOf(v.id)))
 	}
 }

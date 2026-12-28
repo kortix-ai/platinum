@@ -751,10 +751,7 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 			mountPath = a.MountPath
 		}
 	}
-	vmsMu.Lock()
-	_, running := vms[p.SandboxID]
-	vmsMu.Unlock()
-	if running && volGuestDataMount(mountPath) {
+	if vmMayRun(p.SandboxID) && volGuestDataMount(mountPath) {
 		r, err := volShareGuestFn(ctx, p.SandboxID, volGuestReq{Op: "vol_share_unmount", AttachmentID: p.AttachmentID, MountPath: mountPath}, 30*time.Second)
 		if err != nil {
 			return nil, err
