@@ -25,11 +25,9 @@ import (
 // unlinked while its connection goes on writing the -wal, or a -wal goes with
 // rows that were never checkpointed. Such a job is dropped, the volume keeps
 // the whole version, and a later job meets that one as someone else's. So the
-// chain ends there, and nothing more of that database is folded into it.
-//
-// One job of that kind folds, as the last: one that only removes (or empties)
-// the -journal. That is how SQLite commits what the job before it brought.
-// Dropped, the volume would not have the transaction.
+// chain ends there, and nothing more of that database is folded into it. (One
+// that only removes the -journal is a commit, and is planned as that by
+// itself.)
 
 // foldVolume is the volume a chain is folded for, as the batch finds it.
 type foldVolume struct {
@@ -41,10 +39,9 @@ type foldVolume struct {
 
 // dbChange is what one job of a chain did to one database.
 type dbChange struct {
-	file    *volimg.Change // to the database file; nil: none
-	log     bool           // it changed the -wal or the -journal
-	wrote   bool           // it wrote one of the files, not only a copy or an empty log
-	commits bool           // it only removed or emptied the -journal
+	file  *volimg.Change // to the database file; nil: none
+	log   bool           // it changed the -wal or the -journal
+	wrote bool           // it wrote one of the files, not only a copy or an empty log
 }
 
 // dbChanges are a job's changes by database (databaseOf). A -shm holds
@@ -57,8 +54,8 @@ func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 			continue
 		}
 		db := databaseOf(c.Path)
-		d, more := out[db]
-		if !more {
+		d := out[db]
+		if d == nil {
 			d = &dbChange{}
 			out[db] = d
 		}
@@ -69,7 +66,6 @@ func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 			d.file = &in.changes[i]
 		}
 		d.wrote = d.wrote || c.M != nil && c.M.Vid == vid && !(log && noLog(c.M))
-		d.commits = !more && c.Path == volimg.SQLiteMembers(db)[2] && noLog(c.M)
 	}
 	for _, r := range removedCopies(job.Removed) {
 		out[databaseOf(r.Path)] = &dbChange{} // no write
@@ -100,12 +96,12 @@ func (f *foldInput) keepsDatabases(ctx context.Context, changes map[string]*dbCh
 		}
 		log := head[1] != nil || head[2] != nil || base[1] != nil || base[2] != nil
 		folds, inPlace := true, base[0] != nil
-		for i, d := range append(slices.Clip(f.dbs[db]), c) {
+		for _, d := range append(slices.Clip(f.dbs[db]), c) {
 			log = log || d.log
 			if d.file != nil {
 				inPlace = d.file.M != nil
 			}
-			folds = folds && inPlace && (d.wrote || d.commits && i == len(f.dbs[db]))
+			folds = folds && inPlace && d.wrote
 		}
 		for i, b := range base {
 			h := head[i]
