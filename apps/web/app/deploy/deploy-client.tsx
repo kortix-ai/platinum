@@ -35,7 +35,7 @@ async function api(method: string, path: string, body?: unknown, headers: Record
 }
 
 /** GET /v1/auth/me: `me` is null unless it answered 200; `status` 0 means it was not reached. */
-const readMe = () => fetch('/v1/auth/me', { credentials: 'include' })
+const readMe = () => fetch('/v1/auth/me', { credentials: 'include', signal: AbortSignal.timeout(10_000) })
   .then(async (r) => ({ status: r.status, me: r.ok ? await r.json().catch(() => null) : null }))
   .catch(() => ({ status: 0, me: null }));
 
@@ -91,7 +91,7 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
     const check = beforeDeploy(await readMe(), acct.orgId);
     if (check.kind !== 'go') {
       busy.current = false;
-      if (check.kind === 'signed-out') { setAcct(null); setView({ kind: 'signed-out' }); return; }
+      if (check.kind === 'signed-out') { setKeys({}); setAcct(null); setView({ kind: 'signed-out' }); return; }
       if (check.kind === 'unreachable') { setView({ kind: 'form', error: 'Platinum could not be reached. Nothing was created; try again in a moment.' }); return; }
       setAcct(check.acct);
       setView({ kind: 'form', error: `Your session is now in ${check.acct.orgName}, not the organization shown before. Nothing was created. Check where it goes, then deploy again.` });
