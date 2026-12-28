@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-wake-button",
+  "pr": 5268,
+  "commit": "1365a274ffd916055ceb17782ef2b200e0891a70",
+  "claim": "An app that is asleep has a button Wake on its page and in its logs: 1 press, where main leaves its owner to open the app's address.",
+  "metrics": [
+    {
+      "name": "places on an app's pages that wake it while it is asleep",
+      "unit": "places",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx, which presses it on the overview and in the logs. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks '\"Wake\"'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: 87 pass, 1 fail. There is no such button"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1365a274ffd916055ceb17782ef2b200e0891a70",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 74.3 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "waking a real VM from the browser",
+      "why": "the build machine has no VM host. An integration test wakes a sleeping app with the same request, on a real Postgres with a stand-in for the host"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. A request to the app's address wakes it, as before."
+}
