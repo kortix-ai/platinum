@@ -272,6 +272,19 @@ test('where a target is is asked for once, and one that cannot be read is failin
   expect(a.lines().filter((l) => l === 'two').length).toBe(0);
 });
 
+test('a target that cannot be read here is not switched off for it, however long that lasts', async () => {
+  const a = receiver(() => 503), r = rig(), bad = list(target('alt_1', a.url, { to: null }));
+  await r.feed(bad);
+  await r.pass(4 * DAY, bad, 2 * HOUR);
+  expect(r.state()).toMatchObject({ status: 'failing', error: 'key' });
+  // The key is there, and now the target itself fails: its three days begin here.
+  await r.feed(list(target('alt_1', a.url)));
+  await r.pass(HOUR, list(target('alt_1', a.url)), 10 * MIN);
+  await r.put('one');
+  await r.until(() => r.state()!.error === null);
+  expect(r.state()).toMatchObject({ status: 'failing', http_status: 503 });
+});
+
 test('a test says what came back and does not wait in the queue', async () => {
   let status = 200;
   const a = receiver(() => status), r = rig();

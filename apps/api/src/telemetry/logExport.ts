@@ -249,10 +249,11 @@ export class LogExport {
 
   private failed(l: Live, a: Answered): void {
     const now = this.now();
-    if (l.status !== 'failing') { l.status = 'failing'; l.since = now; }
+    // A key that is missing here is our fault and not the target's: that alone never switches it off.
+    if (l.status !== 'failing' || (l.error === 'key') !== (a.error === 'key')) { l.status = 'failing'; l.since = now; }
     l.http = a.status; l.error = a.error; l.failures++;
     l.nextAt = now + Math.max(a.retryMs, waitFor(a, l.failures));
-    if (now - l.since < EXPORT_OFF_MS) return;
+    if (l.error === 'key' || now - l.since < EXPORT_OFF_MS) return;
     l.status = 'off'; l.since = now;
     this.sort();
     void this.keep();
