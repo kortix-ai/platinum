@@ -103,6 +103,11 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.connections.repos("gc_4", q="api", cursor="2"), "GET", "/v1/apps/connections/gc_4/repos", {"q": "api", "cursor": "2"}, None),
     (lambda a: a.previews.list("app_1"), "GET", "/v1/apps/app_1/previews", {}, None),
     (lambda a: a.previews.deploy("app_1", 7), "POST", "/v1/apps/app_1/previews/7/deploy", {}, {}),
+    (lambda a: a.alerts.list("app_1"), "GET", "/v1/apps/app_1/alerts", {}, None),
+    (lambda a: a.alerts.set("app_1", "app_down", on=False), "PUT", "/v1/apps/app_1/alerts/app_down", {}, {"on": False}),
+    (lambda a: a.alerts.set("app_1", "cpu", on=True, threshold=80, for_minutes=5, email=False, webhook=True), "PUT", "/v1/apps/app_1/alerts/cpu", {},
+     {"on": True, "threshold": 80, "for_minutes": 5, "email": False, "webhook": True}),
+    (lambda a: a.alerts.reset("app_1", "cpu"), "DELETE", "/v1/apps/app_1/alerts/cpu", {}, None),
 ]
 
 
@@ -178,6 +183,9 @@ REFUSED: List[Call] = [
     lambda a: a.previews.deploy("app_1", "7"),
     lambda a: a.previews.deploy("app_1", True),
     lambda a: a.previews.deploy("a/b", 7),
+    lambda a: a.alerts.set("app_1", "cpu"),
+    lambda a: a.alerts.set("app_1", "../cpu", on=True),
+    lambda a: a.alerts.reset("app_1", ""),
 ]
 
 

@@ -38,6 +38,8 @@ AppVolumes = Dict[str, Union[str, Dict[str, Any]]]
 AppAccessMode = Literal["public", "password", "token"]
 #: How far back ``metrics`` looks. An installation that keeps no telemetry has only ``1h`` and ``24h``.
 AppMetricsRange = Literal["1h", "6h", "24h", "7d", "30d"]
+#: What an app's owner can be alerted about.
+AppAlertKind = Literal["app_down", "deploy_failed", "cpu", "disk"]
 
 
 class _Omitted:
@@ -105,6 +107,17 @@ def _preview(app_id: str, number: Any) -> str:
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise _refused("number", "previews.deploy needs the number of a pull request")
     return f"{path}/{number}/deploy"
+
+
+def _alert(app_id: str, kind: str) -> str:
+    return _app(app_id, "alerts", _resource_id_segment(kind, "alert kind"))
+
+
+def _alert_body(fields: Dict[str, Any]) -> Dict[str, Any]:
+    body = _compact(fields)
+    if not body:
+        raise _refused("options", "alerts.set needs at least one of on, threshold, for_minutes, email and webhook")
+    return body
 
 
 def _send(c: Any, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
@@ -266,6 +279,31 @@ class _AppPreviews:
         return cast("Dict[str, Any]", _send(self._c, "POST", _preview(app_id, number), {}))
 
 
+class _AppAlerts:
+    """``client.apps.alerts``: what the app's owner is alerted about, and what set an alert off."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self, app_id: str) -> Dict[str, Any]:
+        """The app's ``alerts`` and how each stands (``state``: ``ok``, ``firing``, ``no_data`` or ``off``), the latest 50
+        times one went off (``events``) and which ``channels`` are set up. A preview has no alerts, and a static site only
+        ``deploy_failed``."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "alerts")))
+
+    def set(self, app_id: str, kind: AppAlertKind, *, on: Optional[bool] = None, threshold: Optional[float] = None,
+            for_minutes: Optional[int] = None, email: Optional[bool] = None, webhook: Optional[bool] = None) -> Dict[str, Any]:
+        """Change one alert and get it back as it is now; what is left out stays. ``threshold`` (percent, 1 to 100) is for
+        ``cpu`` and ``disk``. ``for_minutes`` (1, 2, 5, 10, 15 or 30) is how long it must last, not for ``deploy_failed``.
+        ``email`` tells the organization's owners and admins, ``webhook`` its webhooks."""
+        return cast("Dict[str, Any]", _send(self._c, "PUT", _alert(app_id, kind), _alert_body(
+            {"on": on, "threshold": threshold, "for_minutes": for_minutes, "email": email, "webhook": webhook})))
+
+    def reset(self, app_id: str, kind: AppAlertKind) -> Dict[str, Any]:
+        """Put one alert back to its default, and get it back as it is now."""
+        return cast("Dict[str, Any]", _send(self._c, "DELETE", _alert(app_id, kind)))
+
+
 class _Apps:
     """``client.apps``. Each create, edit, deploy or rollback queues a release: the API builds it, boots it, checks its
     health path and switches the URL to it. With ``wait_for_live=True`` the call answers once that release has ended, and
@@ -279,6 +317,7 @@ class _Apps:
         self.domains = _AppDomains(c)
         self.connections = _AppConnections(c)
         self.previews = _AppPreviews(c)
+        self.alerts = _AppAlerts(c)
 
     def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -485,6 +524,24 @@ class _AsyncAppPreviews:
         return cast("Dict[str, Any]", await _send(self._c, "POST", _preview(app_id, number), {}))
 
 
+class _AsyncAppAlerts:
+    """``client.apps.alerts``: the async mirror of :class:`_AppAlerts`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "alerts")))
+
+    async def set(self, app_id: str, kind: AppAlertKind, *, on: Optional[bool] = None, threshold: Optional[float] = None,
+                  for_minutes: Optional[int] = None, email: Optional[bool] = None, webhook: Optional[bool] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "PUT", _alert(app_id, kind), _alert_body(
+            {"on": on, "threshold": threshold, "for_minutes": for_minutes, "email": email, "webhook": webhook})))
+
+    async def reset(self, app_id: str, kind: AppAlertKind) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "DELETE", _alert(app_id, kind)))
+
+
 class _AsyncApps:
     """``client.apps``: the async mirror of :class:`_Apps`."""
 
@@ -493,6 +550,7 @@ class _AsyncApps:
         self.domains = _AsyncAppDomains(c)
         self.connections = _AsyncAppConnections(c)
         self.previews = _AsyncAppPreviews(c)
+        self.alerts = _AsyncAppAlerts(c)
 
     async def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:

@@ -170,3 +170,35 @@ def sdk_py_previews(ctx):
     """This revision's Python SDK, sync and async, reads the previews of an app that has none turned on, with what one would
     cost, and is told why a pull request of it is not deployed; where previews are not available yet it is told that."""
     _both(ctx, "apps_sdk_py_previews", _previews, OFF)
+
+
+async def _alerts(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM, and nothing is measured that could go off."""
+    from platinum import NotFoundError, ValidationError
+
+    def rule(x):
+        return (x["on"], x["threshold"], x["for_minutes"], x["is_default"])
+    a = await do(pt.apps.create(slug=slug, port=80))
+    before = {x["kind"]: x for x in (await do(pt.apps.alerts.list(a["id"])))["alerts"]}
+    saw["list"] = (sorted(before), {x["is_default"] for x in before.values()})
+    saw["set"] = rule(await do(pt.apps.alerts.set(a["id"], "cpu", on=True, threshold=80, for_minutes=5)))
+    off = await do(pt.apps.alerts.set(a["id"], "cpu", on=False))
+    saw["off, and the rest kept"] = (off["state"], rule(off))
+    saw["reset"] = rule(await do(pt.apps.alerts.reset(a["id"], "cpu"))) == rule(before["cpu"])
+    try:
+        await do(pt.apps.alerts.set(a["id"], "deploy_failed", threshold=5))
+    except ValidationError as e:
+        saw["a threshold where there is none"] = e.status
+    try:
+        await do(pt.apps.alerts.reset(a["id"], "no_such_alert"))
+    except NotFoundError as e:
+        saw["no such alert"] = e.status
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_alerts", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_alerts(ctx):
+    """This revision's Python SDK, sync and async, lists an app's alerts, changes one a field at a time, turns it off and puts
+    it back to its default, and is told about a field or an alert that is not there."""
+    _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (["app_down", "cpu", "deploy_failed", "disk"], {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
+                                               "reset": True, "a threshold where there is none": 400, "no such alert": 404})
