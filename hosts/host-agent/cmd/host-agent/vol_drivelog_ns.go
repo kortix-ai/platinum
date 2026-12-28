@@ -616,12 +616,21 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 	defer release()
 	now := time.Now()
 	recs := volNSRecords(steps, now.UnixMilli())
-	if len(recs) > 0 {
-		if err := c.Adopt(ctx, mountID, gen, recs); err != nil {
-			return fmt.Errorf("logapply: record moves: %w", err)
+	record := func(ctx context.Context, take func(context.Context, string, int, []vold.AdoptEntry) error, recs []vold.AdoptEntry, d time.Duration) error {
+		if len(recs) == 0 {
+			return nil
 		}
+		ctx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return take(ctx, mountID, gen, recs)
 	}
-	lines, stepErr := g.runNSSteps(ctx, steps, dirs)
+	var lines []string
+	stepErr := record(ctx, c.Adopt, recs, a.held.left())
+	if stepErr != nil {
+		stepErr = fmt.Errorf("%w: record moves: %w", errVolNotAsked, stepErr)
+	} else {
+		lines, stepErr = g.runNSSteps(ctx, steps, dirs)
+	}
 	vid := func(s string) [16]byte { v, _ := volimg.ParseULID(s); return v }
 	for i, l := range lines {
 		s := steps[i]
@@ -646,12 +655,10 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 			notes[s.e.Path] = volLogRec{op: "del", vid: vid(s.e.BaseVid), at: now}
 		}
 	}
-	// Also when the run was given up meanwhile, but only under the hold: after
-	// it, a commit may have settled the records, and newer ones be there. If
-	// they cannot be recorded, the steps are planned again.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.held.lasts()-time.Second)
-	defer cancel()
-	var again, placed []vold.AdoptEntry
+	for errors.Is(stepErr, errVolNotAsked) && len(lines) < len(steps) {
+		lines = append(lines, "KEPT") // nor made
+	}
+	var again, placed, unlike []vold.AdoptEntry
 	for _, r := range volNSMadeRecords(steps, lines, now, left) {
 		left[r.Path] = r
 		ahead := r
@@ -661,25 +668,35 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		}
 		if !r.Gone && !r.Dir && r.Size >= 0 {
 			placed = append(placed, r)
+			unlike = append(unlike, vold.AdoptEntry{Path: r.Path, Size: -1})
 		}
 	}
-	if len(again) > 0 {
-		if err := c.Adopt(ctx, mountID, gen, again); err != nil {
-			return errors.Join(stepErr, fmt.Errorf("logapply: record what was moved: %w", err))
-		}
+	// Also when the run was given up meanwhile, but only under the hold, of
+	// which each call gets its part: after it, a commit may have settled the
+	// records, and newer ones be there. Placed can come later too, as it marks
+	// no other copy than these. Without it, a program's edit that keeps size
+	// and mtime would read as the writer's file, so then the records are to be
+	// like no file. If a call fails, the steps are planned again.
+	ctx = context.WithoutCancel(ctx)
+	part := func() time.Duration { return a.held.within(volLogHoldLease, time.Second) }
+	err = record(ctx, c.Adopt, again, part()/3)
+	if e := record(ctx, c.Placed, placed, max(part()/2, time.Second)); e != nil {
+		err = errors.Join(err, e, record(ctx, c.Adopt, unlike, part()))
 	}
-	volPlaced(ctx, c, mountID, gen, placed)
-	return stepErr
+	if err != nil {
+		err = fmt.Errorf("logapply: record what was moved: %w", err)
+	}
+	return errors.Join(stepErr, err)
 }
 
 // runNSSteps has the guest run steps, in order, and gives a line for each as
 // volNSScript does ("OK <ctime>" for a move of swap_files). On an error, for
-// those before it. No call but the first starts late in the hold of the
-// commits: it could outlast it.
+// those before it. No call starts late in the hold of the commits: it could
+// outlast it, or leave no time to correct the records.
 func (g volGuestFS) runNSSteps(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
 	var lines []string
 	for len(steps) > 0 {
-		if left := g.held.left(); len(lines) > 0 && left < volSwapTimeout {
+		if left := g.held.left(); left < volSwapTimeout {
 			return lines, fmt.Errorf("%w: %d steps left, and %s for them", errVolNotAsked, len(steps), left)
 		}
 		swaps := func(s volNSStep) bool { return g.move && s.kind == 'M' }
@@ -703,7 +720,8 @@ func (g volGuestFS) runNSSteps(ctx context.Context, steps []volNSStep, dirs map[
 }
 
 func (g volGuestFS) nsScript(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
-	res, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: volNSArgs(g.abs, steps, dirs), TimeoutMs: 10_000}, nil, 12*time.Second)
+	d := g.held.within(10*time.Second, volSwapAfter)
+	res, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: volNSArgs(g.abs, steps, dirs), TimeoutMs: int(d.Milliseconds())}, nil, d+2*time.Second)
 	if err != nil {
 		return nil, err
 	}

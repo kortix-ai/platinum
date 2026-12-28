@@ -463,7 +463,7 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}, "b": {2, was}, "d": {4, was}}, 0},
 		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}, "d": {4, was}}, 0},
 		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
-		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 8 * time.Second},
+		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{"a": {1, was}, "b": {2, was}}, 8 * time.Second},
 		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
 		{"an older agent", nil, nil, false, all, counts{"applied": 5}, placed{"n/a": {11, 0}, "c": {13, 0}}, 0},
 	} {

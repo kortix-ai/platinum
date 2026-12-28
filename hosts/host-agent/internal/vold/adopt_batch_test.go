@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A big tree's adoption records reach the daemon whole: in one request they
@@ -55,17 +56,27 @@ func TestAdoptSendsABigTreeInBatches(t *testing.T) {
 func TestAdoptOfASenderThatGaveUpIsNotTaken(t *testing.T) {
 	m, _, _ := newFastMount(t, 4*BlockSize, false)
 	m.d.mounts[m.key()] = m
-	for _, gaveUp := range []bool{true, false} {
+	for _, gaveUp := range []string{"before", "while it waited", "never"} {
 		ctx, cancel := context.WithCancel(context.Background())
-		if gaveUp {
+		if gaveUp == "before" {
 			cancel()
 		}
 		b, _ := json.Marshal(genReq{Gen: m.st.Generation, Adopt: []AdoptEntry{{Path: "a", Vid: "01J0000000000000000000000A", Size: 1}}})
-		w := httptest.NewRecorder()
-		NewServer(m.d, ServerHooks{}).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mounts/"+m.st.MountID+"/adopt", bytes.NewReader(b)).WithContext(ctx))
+		w, served := httptest.NewRecorder(), make(chan struct{})
+		m.adoptMu.Lock() // another call is at the records
+		go func() {
+			defer close(served)
+			NewServer(m.d, ServerHooks{}).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mounts/"+m.st.MountID+"/adopt", bytes.NewReader(b)).WithContext(ctx))
+		}()
+		if gaveUp == "while it waited" {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}
+		m.adoptMu.Unlock()
+		<-served
 		cancel()
-		if took := len(m.adoptSnapshot()) == 1; took == gaveUp || (w.Code == http.StatusOK) == gaveUp {
-			t.Errorf("given up: %v; taken: %v, answer %d %s", gaveUp, took, w.Code, w.Body)
+		if took := len(m.adoptSnapshot()) == 1; took == (gaveUp != "never") || (w.Code == http.StatusOK) != took {
+			t.Errorf("given up %s; taken: %v, answer %d %s", gaveUp, took, w.Code, w.Body)
 		}
 	}
 }

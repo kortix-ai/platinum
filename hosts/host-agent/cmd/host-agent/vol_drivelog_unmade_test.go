@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -262,7 +263,7 @@ func TestVolLogCorrectsRecordsOnlyUnderTheHold(t *testing.T) {
 		left     time.Duration // of the hold, once the agent has answered
 		corrects bool
 	}{
-		{"in time", 1200 * time.Millisecond, true},
+		{"in time", 2500 * time.Millisecond, true},
 		{"too late", 500 * time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,5 +309,214 @@ func TestVolLogCorrectsRecordsOnlyUnderTheHold(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A program that writes to a file the log has moved, and sets its mtime back,
+// leaves its size and mtime as they were: only the ctime the file got with the
+// move tells its version from the writer's. So the record of the move gets it
+// however late the answers are, and if it cannot, it is like no file.
+func TestVolLogRecordOfAMoveHasItsCtime(t *testing.T) {
+	const sbx, mount = "sbx_ctime", "vm_ctime"
+	for _, tc := range []struct {
+		name          string
+		left          time.Duration // of the hold, after the step behind the move
+		lost, refused bool          // the report of the ctime
+		writers       bool          // the moved file as it is reads as the writer's
+	}{
+		{"in time", volLogHoldLease, false, false, true},
+		{"late", 500 * time.Millisecond, false, false, true},
+		{"after the hold", -time.Second, false, false, true},
+		{"no answer to the report", volLogHoldLease, true, false, true},
+		{"the report is refused", volLogHoldLease, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := newSwapDrive(t, sbx, mount)
+			info := dr.rig.info
+			dr.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
+			a, c := dr.root+"/a", dr.root+"/c"
+			if err := os.WriteFile(a, []byte("the writer's"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(dr.root+"/gone", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			at := func(p string) *volimg.Entry {
+				s := swapStamp(t, p)
+				return &volimg.Entry{Path: filepath.Base(p), Type: volimg.TypeFile, Mode: 0o100644, Vid: [16]byte{1}, Size: uint64(s.Size), Ino: s.Ino, MtimeNs: s.MtimeNs, CtimeNs: s.CtimeNs}
+			}
+			src, dir := at(a), at(dr.root+"/gone")
+			dir.Type, dir.Mode, dir.Size = volimg.TypeDir, 0o40755, 0
+			dr.base = dr.commit("vc_base", src, dir)
+			head := *src
+			head.Path, head.Vid = "c", [16]byte{2}
+			was := volimg.VidString([16]byte{1})
+			entries := []volLogEntry{
+				{Seq: 1, Path: "c", Op: "mv", Vid: volimg.VidString(head.Vid), SrcPath: "a", SrcBaseVid: was, Commit: dr.commit("vc_head", &head)},
+				{Seq: 2, Path: "gone", Op: "rmdir", BaseVid: was},
+			}
+			var mu sync.Mutex
+			var daemon vold.Mount // the records of a real one
+			dr.rig.adopt = func(r *http.Request) {
+				var b struct{ Adopt, Placed []vold.AdoptEntry }
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				mu.Lock()
+				defer mu.Unlock()
+				if len(b.Placed) > 0 && tc.refused {
+					panic(http.ErrAbortHandler)
+				}
+				daemon.Adopt(b.Adopt)
+				if daemon.Placed(b.Placed); len(b.Placed) > 0 && tc.lost {
+					panic(http.ErrAbortHandler)
+				}
+			}
+			volStageGuest(t, sbx, []string{volGuestStageCap, volGuestSwapCap, volGuestMoveCap}, func([]volSwapReq) ([]string, string) {
+				if err := os.Rename(a, c); err != nil {
+					t.Error(err)
+				}
+				return []string{fmt.Sprintf("OK %d", swapStamp(t, c).CtimeNs)}, ""
+			}, func(cmd []string) {
+				if cmd[2] == volNSScript {
+					t.Cleanup(monoclock.Advance(volLogHoldLease - tc.left))
+				}
+			})
+			st := &volLogRunState{gate: volLogGate{mountID: mount}}
+			_, n, err := volLogApply(context.Background(), st, sbx, mount, volLogFold(nil, entries), 0, func() bool { return false })
+			st.gate.drop()
+			if n["applied"] != 2 || (err != nil) != (tc.lost || tc.refused) {
+				t.Fatalf("%v: %v", n, err)
+			}
+
+			matches := func(e *volimg.Entry) (is bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, name := range []string{"adopt", "adoptNext"} { // nothing gives them
+					f := reflect.ValueOf(&daemon).Elem().FieldByName(name)
+					if r, ok := (*(*map[string]vold.AdoptEntry)(f.Addr().UnsafePointer()))["c"]; ok && volAdoptMatches(e, r) {
+						is = true
+					}
+				}
+				return is
+			}
+			moved := at(c)
+			if matches(moved) != tc.writers {
+				t.Errorf("the moved file reads as the writer's: %v, want %v", !tc.writers, tc.writers)
+			}
+			f, err := os.OpenFile(c, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = f.WriteString("the program's"[:moved.Size])
+			f.Close()
+			if err := os.Chtimes(c, time.Now(), time.Unix(0, moved.MtimeNs)); err != nil {
+				t.Fatal(err)
+			}
+			edited := at(c)
+			if edited.Ino != moved.Ino || edited.Size != moved.Size || edited.MtimeNs != moved.MtimeNs || edited.CtimeNs == moved.CtimeNs {
+				t.Fatalf("%+v, was %+v", edited, moved)
+			}
+			if matches(edited) {
+				t.Error("what the program wrote reads as the writer's")
+			}
+		})
+	}
+}
+
+// Moves are only begun while the hold of the commits is sure to outlast them
+// and the correction of their records. What was recorded ahead of moves that
+// were not begun is taken back.
+func TestVolLogMovesNotBegun(t *testing.T) {
+	const sbx, mount = "sbx_begin", "vm_begin"
+	for _, tc := range []struct {
+		name            string
+		hold, record    time.Duration // what each takes
+		refused, capped bool          // the records ahead; the agent has swap_files
+	}{
+		{"the hold comes late", volLogHoldLease - volSwapAfter + 2*time.Second, 0, false, true},
+		{"the records take long", 0, volLogHoldLease - volSwapAfter - 4*time.Second, false, true},
+		{"the records take long, an older agent", 0, volLogHoldLease - volSwapAfter - 4*time.Second, false, false},
+		{"no answer to the records", 0, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := newSwapDrive(t, sbx, mount)
+			info := dr.rig.info
+			dr.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
+			d := dr.has("d")
+			dr.base = dr.commit("vc_base", d)
+			e := volLogEntry{Seq: 1, Path: "c", Op: "mv", Vid: volimg.VidString([16]byte{2}), SrcPath: "d", SrcBaseVid: volimg.VidString(d.Vid), Commit: dr.commit("vc_head", dr.file("c", 2, 3))}
+			dr.rig.hold = func(_ http.ResponseWriter, _ *http.Request, ms int64) bool {
+				if ms > 0 {
+					t.Cleanup(monoclock.Advance(tc.hold))
+				}
+				return false
+			}
+			var mu sync.Mutex
+			var daemon vold.Mount // the records of a real one
+			ahead := 0
+			dr.rig.adopt = func(r *http.Request) {
+				var b struct{ Adopt []vold.AdoptEntry }
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				mu.Lock()
+				defer mu.Unlock()
+				daemon.Adopt(b.Adopt)
+				if len(b.Adopt) > 0 && b.Adopt[0].Size >= 0 {
+					ahead++
+					t.Cleanup(monoclock.Advance(tc.record))
+					if tc.refused {
+						panic(http.ErrAbortHandler)
+					}
+				}
+			}
+			caps := []string{volGuestStageCap, volGuestSwapCap, volGuestMoveCap}
+			if !tc.capped {
+				caps = nil
+			}
+			volStageGuest(t, sbx, caps, func([]volSwapReq) ([]string, string) {
+				t.Error("the agent was asked to move")
+				return []string{"KEPT"}, ""
+			}, func(cmd []string) {
+				if cmd[2] == volNSScript {
+					t.Error("the script was run")
+				}
+			})
+			st := &volLogRunState{gate: volLogGate{mountID: mount}}
+			left, _, err := volLogApply(context.Background(), st, sbx, mount, volLogFold(nil, []volLogEntry{e}), 0, func() bool { return false })
+			st.gate.drop()
+			if err == nil || len(left) != 1 {
+				t.Errorf("%v, %d left: want the move planned again", err, len(left))
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if (ahead == 0) != (tc.hold > 0) {
+				t.Errorf("recorded ahead %d times", ahead)
+			}
+			f := reflect.ValueOf(&daemon).Elem().FieldByName("adopt") // nothing gives them
+			for p, r := range *(*map[string]vold.AdoptEntry)(f.Addr().UnsafePointer()) {
+				if r.Gone || p == "c" && r.Size >= 0 {
+					t.Errorf("%s is still recorded as moved: %+v", p, r)
+				}
+			}
+		})
+	}
+}
+
+// The script of an older agent ends while there is time to correct the records.
+func TestVolLogScriptEndsInTheHold(t *testing.T) {
+	const sbx = "sbx_script"
+	var ms int
+	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+		_ = json.Unmarshal(req["timeout_ms"], &ms)
+		_ = writeJSON(c, volGuestFileResp{OK: true, Stdout: "KEPT\n"})
+	})
+	for _, tc := range []struct{ hold, least, most time.Duration }{
+		{volLogHoldLease, 9 * time.Second, 10 * time.Second},
+		{volSwapAfter + volSwapTimeout, 4 * time.Second, volSwapTimeout},
+	} {
+		g := volGuestFS{sandboxID: sbx, root: t.TempDir(), held: &volHeld{}}
+		g.held.extend(monoclock.Now(), tc.hold)
+		_, err := g.nsScript(context.Background(), []volNSStep{{kind: 'R', e: volLogEntry{Path: "x"}}}, nil)
+		if got := time.Duration(ms) * time.Millisecond; err != nil || got < tc.least || got > tc.most {
+			t.Errorf("%s of the hold left: the script may take %s, %v", tc.hold, got, err)
+		}
 	}
 }

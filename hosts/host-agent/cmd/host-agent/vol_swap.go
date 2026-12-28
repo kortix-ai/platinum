@@ -68,14 +68,16 @@ func (h *volHeld) extend(at int64, d time.Duration) { h.until.Store(at + int64(d
 
 // left is how long a call that starts now may take. nil: under no hold.
 func (h *volHeld) left() time.Duration {
-	if h == nil {
-		return volSwapTimeout
-	}
-	return shorter(volSwapTimeout, h.lasts()-volSwapAfter)
+	return h.within(volSwapTimeout, volSwapAfter)
 }
 
-// lasts is how long the hold is there for at least.
-func (h *volHeld) lasts() time.Duration { return time.Duration(h.until.Load() - monoclock.Now()) }
+// within is d, or less if the hold may lapse sooner than after it.
+func (h *volHeld) within(d, after time.Duration) time.Duration {
+	if h == nil {
+		return d
+	}
+	return shorter(d, time.Duration(h.until.Load()-monoclock.Now())-after)
+}
 
 type volSwapStamp struct {
 	Size    int64  `json:"size"`

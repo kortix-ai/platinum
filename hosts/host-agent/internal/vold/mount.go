@@ -1556,9 +1556,17 @@ func (m *Mount) noteBaseRead(blk int64) {
 }
 
 // Adopt records files a drive-mode sync copied in from head.
-func (m *Mount) Adopt(entries []AdoptEntry) {
+func (m *Mount) Adopt(entries []AdoptEntry) { _ = m.AdoptFor(context.Background(), entries) }
+
+// AdoptFor is Adopt for a sender that may have given up (ctx), also while this
+// waited for its turn. Then nothing is recorded: the hold the sender counted on
+// may be over, and newer records be here.
+func (m *Mount) AdoptFor(ctx context.Context, entries []AdoptEntry) error {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.adopt == nil {
 		m.adopt = map[string]AdoptEntry{}
 	}
@@ -1578,6 +1586,7 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 		m.pruneLogRecsLocked(time.Now())
 		m.saveLogRecsLocked()
 	}
+	return nil
 }
 
 // adoptLocked records e for its path. A copy record not yet in place never
