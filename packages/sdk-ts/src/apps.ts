@@ -198,8 +198,9 @@ export interface AppCreateOptions {
   name?: string;
   /** Without a source the app is created but nothing is deployed. */
   source?: AppSource;
-  /** The port the app serves HTTP on. */
-  port: number;
+  /** The port the app serves HTTP on. Only an app from a git repository can leave it out: it takes the one its Dockerfile
+   *  exposes, else 3000. */
+  port?: number;
   /** Default `/`. */
   health_path?: string;
   /** Let the health path answer 401 or 403 and still pass. */

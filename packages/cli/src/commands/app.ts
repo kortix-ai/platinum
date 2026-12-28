@@ -112,9 +112,11 @@ const COMMANDS = [['release_cmd', 'release commands'], ['start_cmd', 'start comm
  * ignores it, and would put the app online for anyone, without its migration, or
  * running something else. An app whose first release could not be queued is deleted
  * again; it never ran.
+ *
+ * One with no port is made in one request: only a server that knows all of these takes it.
  */
 async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.access_secret === undefined && COMMANDS.every(([k]) => settings[k] === undefined)) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  if (settings.port === undefined || (settings.access_secret === undefined && COMMANDS.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
@@ -139,13 +141,14 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
-    port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
+    port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000' },
     ...RUNTIME_ARGS, region: { type: 'string' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
+    if (args.port === undefined && source.kind !== 'git') throw new CliError('which port does the app listen on?', 'give --port 80; only an app from a repository can leave it out');
     const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);

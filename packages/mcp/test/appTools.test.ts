@@ -413,6 +413,15 @@ describe('app tools: deploy', () => {
     await close();
   });
 
+  it('a new app from a git repository needs no port, and none is sent; one from an image does', async () => {
+    const { m, client, close } = await connect([{ method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ deployment: ref }) }) }]);
+    const made = { slug: 'web', source: { kind: 'git', repo: 'https://github.com/me/shop' } };
+    expect((await callTool(client, 'app_deploy', made)).isError).toBeFalsy();
+    expect((await callTool(client, 'app_deploy', { slug: 'web', source: { kind: 'image', image: 'nginx:1.27' } })).text).toContain('needs slug and port');
+    expect(m.calls.map((c) => c.body)).toEqual([made]);
+    await close();
+  });
+
   it('app_deploy with app_id and env sends only those keys with env_mode merge, and deploys again when the edit queued nothing', async () => {
     const { m, client, close } = await connect([
       { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: false }) }) },
