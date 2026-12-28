@@ -130,3 +130,28 @@ dbTest('stopped, started and restarted: a static site, and an app whose VM is go
   expect((await ask('POST /v1/apps/{id}/start', `${at}/start`, undefined, 202)).deployment.seq).toBe(3);
   await ask('POST /v1/apps/{id}/start', '/v1/apps/app_none/start', undefined, 404);
 });
+
+dbTest('a hostname of its own: added, refused, verified and taken away', async () => {
+  const { __setDomainsDnsResolverForTests: resolver } = await import('../apps/domains');
+  const app = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80 }, 201), at = `/v1/apps/${app.id}/domains`, hostname = `${uniq()}.example.com`;
+  const none = () => Promise.reject(Object.assign(new Error('none'), { code: 'ENOTFOUND' }));
+  try {
+    const d = await ask('POST /v1/apps/{id}/domains', at, { hostname }, 201);
+    expect((await ask('POST /v1/apps/{id}/domains', at, { hostname }, 409)).code).toBe('domain_exists');
+    expect((await ask('POST /v1/apps/{id}/domains', at, { hostname: 'no' }, 400)).code).toBe('invalid_hostname');
+    resolver({ resolveTxt: none, resolveCname: none, resolve4: none, resolve6: none });
+    expect((await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`, undefined, 422)).code).toBe('txt_missing');
+    const { txt, cname } = d.dns_instructions;
+    const slow = () => Promise.reject(Object.assign(new Error('slow'), { code: 'ETIMEOUT' }));
+    resolver({ resolveTxt: slow, resolveCname: slow, resolve4: slow, resolve6: slow });
+    expect((await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`, undefined, 503)).code).toBe('dns_timeout');
+    resolver({ resolveTxt: async () => [[txt.value]], resolveCname: async () => [cname.target], resolve4: none, resolve6: none });
+    expect((await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`)).status).toBe('verified');
+    // Once it serves, what is wrong with it is told in the list too.
+    resolver({ resolveTxt: none, resolveCname: none, resolve4: none, resolve6: none });
+    await ask('POST /v1/apps/{id}/domains/{did}/verify', `${at}/${d.id}/verify`, undefined, 422);
+    expect((await ask('GET /v1/apps/{id}/domains', at)).map((x: any) => [x.id, x.reason?.code])).toEqual([[d.id, 'txt_missing']]);
+    await ask('DELETE /v1/apps/{id}/domains/{did}', `${at}/${d.id}`);
+    await ask('DELETE /v1/apps/{id}/domains/{did}', `${at}/${d.id}`, undefined, 404);
+  } finally { resolver(null); }
+});

@@ -2816,6 +2816,83 @@ class AppMutation(AppInfo):
     redeployed: Redeployed | None = Field(None, description='Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.')
 
 
+class Status10(Enum):
+    """
+    `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
+    """
+    pending = 'pending'
+    verified = 'verified'
+    active = 'active'
+    suspended = 'suspended'
+
+
+class Code1(Enum):
+    txt_missing = 'txt_missing'
+    dns_not_pointed = 'dns_not_pointed'
+    dns_timeout = 'dns_timeout'
+    claimed = 'claimed'
+
+
+class Reason(BaseModel):
+    """
+    What was wrong with it last.
+    """
+    code: Code1
+    message: str | None
+
+
+class Type11(Enum):
+    TXT = 'TXT'
+
+
+class Txt(BaseModel):
+    """
+    It proves that the hostname is yours.
+    """
+    type: Type11
+    host: str
+    value: str
+
+
+class Type12(Enum):
+    CNAME = 'CNAME'
+
+
+class Cname(BaseModel):
+    """
+    It sends visitors to the app.
+    """
+    type: Type12
+    host: str
+    target: str
+
+
+class DnsInstructions(BaseModel):
+    """
+    The records to set.
+    """
+    txt: Txt = Field(..., description='It proves that the hostname is yours.')
+    cname: Cname = Field(..., description='It sends visitors to the app.')
+    is_apex: bool = Field(..., description='It is a domain itself, such as example.com. Most DNS providers let that have no CNAME.')
+    apex_note: str | None = Field(..., description='What to do in place of that.')
+
+
+class AppCustomDomain(BaseModel):
+    """
+    A hostname of yours that serves an app once it is verified.
+    """
+    id: str
+    app_id: str
+    hostname: str
+    status: Status10 = Field(..., description='`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.')
+    verified_at: AwareDatetime | None
+    created_at: AwareDatetime
+    checked_at: AwareDatetime | None = Field(..., description='When its DNS was looked at last.')
+    failing_since: AwareDatetime | None = Field(..., description='Since when its DNS is wrong; null while it is right.')
+    reason: Reason | None = Field(..., description='What was wrong with it last.')
+    dns_instructions: DnsInstructions = Field(..., description='The records to set.')
+
+
 class GithubAllowed(Enum):
     yes = 'yes'
     no = 'no'

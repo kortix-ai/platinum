@@ -2382,6 +2382,28 @@ export const COMPONENTS: Record<string, JSON> = {
       redeployed: { type: 'boolean', enum: [true], description: 'Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.' },
     } }],
   },
+  // api/apps.ts domainView.
+  AppCustomDomain: {
+    type: 'object',
+    description: 'A hostname of yours that serves an app once it is verified.',
+    properties: {
+      id: { type: 'string' }, app_id: { type: 'string' }, hostname: { type: 'string' },
+      status: { type: 'string', enum: ['pending', 'verified', 'active', 'suspended'], description: '`pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.' },
+      verified_at: { type: ['string', 'null'], format: 'date-time' }, created_at: { type: 'string', format: 'date-time' },
+      checked_at: { type: ['string', 'null'], format: 'date-time', description: 'When its DNS was looked at last.' },
+      failing_since: { type: ['string', 'null'], format: 'date-time', description: 'Since when its DNS is wrong; null while it is right.' },
+      reason: { type: ['object', 'null'], description: 'What was wrong with it last.', properties: {
+        code: { type: 'string', enum: ['txt_missing', 'dns_not_pointed', 'dns_timeout', 'claimed'] }, message: { type: ['string', 'null'] },
+      }, required: ['code', 'message'] },
+      dns_instructions: { type: 'object', description: 'The records to set.', properties: {
+        txt: { type: 'object', description: 'It proves that the hostname is yours.', properties: { type: { type: 'string', enum: ['TXT'] }, host: { type: 'string' }, value: { type: 'string' } }, required: ['type', 'host', 'value'] },
+        cname: { type: 'object', description: 'It sends visitors to the app.', properties: { type: { type: 'string', enum: ['CNAME'] }, host: { type: 'string' }, target: { type: 'string' } }, required: ['type', 'host', 'target'] },
+        is_apex: { type: 'boolean', description: 'It is a domain itself, such as example.com. Most DNS providers let that have no CNAME.' },
+        apex_note: { type: ['string', 'null'], description: 'What to do in place of that.' },
+      }, required: ['txt', 'cname', 'is_apex', 'apex_note'] },
+    },
+    required: ['id', 'app_id', 'hostname', 'status', 'verified_at', 'created_at', 'checked_at', 'failing_since', 'reason', 'dns_instructions'],
+  },
   AppGithubAccess: {
     type: 'object',
     description: 'What the app\'s connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.',
@@ -3117,6 +3139,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'The code, the variables and the size of that release become the app\'s. Without either field: the release that served before this one. Pushes deploy nothing after it, until the next deploy by hand.',
     properties: { to_release: { type: 'integer', description: 'By its number.' }, to_deployment_id: { type: 'string', description: 'By its id.' } },
   },
+  'POST /v1/apps/{id}/domains': {
+    type: 'object',
+    properties: { hostname: { type: 'string', description: 'Such as app.example.com: no scheme, port, path or wildcard.' } },
+    required: ['hostname'],
+  },
   'PUT /v1/apps/{id}/alerts/{kind}': {
     type: 'object',
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
@@ -3670,6 +3697,14 @@ const APP_OP_VM: Record<string, JSON> = { sandbox: { type: ['object', 'null'], a
 const appOp = (op: string, more: Record<string, JSON>, required: string[]): JSON => ({ type: 'object', properties: {
   id: { type: 'string' }, op: { type: 'string', enum: [op] }, state: { type: ['string', 'null'], description: 'The app\'s, now.' }, ...more,
 }, required: ['id', 'op', 'state', ...required] });
+const DOMAIN_FIELDS = (COMPONENTS.AppCustomDomain as { properties: Record<string, JSON> }).properties;
+const DNS_REFUSAL: JSON = { type: 'object', properties: {
+  error: { type: 'string' }, code: { type: 'string', enum: ['txt_missing', 'dns_not_pointed', 'dns_timeout'] },
+  details: { type: 'object', description: 'What was found, at most 10 of each.', properties: {
+    txt_found: { type: 'array', items: { type: 'string' } }, cname_found: { type: 'array', items: { type: 'string' } }, addresses_found: { type: 'array', items: { type: 'string' } },
+  }, required: ['txt_found', 'cname_found', 'addresses_found'] },
+  status: DOMAIN_FIELDS.status!, failing_since: DOMAIN_FIELDS.failing_since!, dns_instructions: DOMAIN_FIELDS.dns_instructions!,
+}, required: ['error', 'code', 'details', 'status', 'failing_since', 'dns_instructions'] };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -4049,6 +4084,27 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '404': noSuch('app'),
     '409': { ...ref('ApiError'), description: '`app_stopped`: start it. The others are as for a start.' },
     default: { ...ref('ApiError'), description: 'Its VM could not be restarted, which is told as the routes of a sandbox tell it.' },
+  },
+  'POST /v1/apps/{id}/domains': {
+    '201': { ...ref('AppCustomDomain'), description: 'It is `pending`: `dns_instructions` says what to set before it is verified.' },
+    '400': { ...ref('ApiError'), description: '`invalid_hostname`' },
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`domain_exists`: this app has it already. `domain_taken`: another app has it, and its DNS still says so. `app_is_preview`: a preview has no domains of its own.' },
+    '429': { ...ref('ApiError'), description: '`domain_limit_exceeded`: an app can have 10.' },
+    '503': { ...ref('ApiError'), description: '`dns_timeout`: another app has it, and DNS did not say whether that is still so. Try again in a moment.' },
+  },
+  'GET /v1/apps/{id}/domains': { '200': { type: 'array', items: ref('AppCustomDomain'), description: 'The oldest first.' }, '404': noSuch('app') },
+  'POST /v1/apps/{id}/domains/{did}/verify': {
+    '200': { ...ref('AppCustomDomain'), description: 'Its DNS is right: it serves.' },
+    '400': { ...ref('ApiError'), description: '`invalid_hostname`: it became a name that no app can have.' },
+    '404': noSuch('app or domain'),
+    '409': { ...ref('ApiError'), description: '`domain_taken`: another app has it, and its DNS still says so.' },
+    '422': { ...DNS_REFUSAL, description: 'Its DNS is wrong: `txt_missing` or `dns_not_pointed`. A domain that serves goes on for some days all the same.' },
+    '503': { oneOf: [DNS_REFUSAL, ref('ApiError')], description: '`dns_timeout`: DNS did not answer, and nothing was decided. Try again in a moment.' },
+  },
+  'DELETE /v1/apps/{id}/domains/{did}': {
+    '200': { type: 'object', description: 'It serves the app no more.', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': noSuch('app or domain'),
   },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
     alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },

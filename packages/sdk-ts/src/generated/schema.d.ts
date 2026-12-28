@@ -36,6 +36,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/domains/{did}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AppsIdDomainsDid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts/{id}": {
         parameters: {
             query?: never;
@@ -618,6 +634,22 @@ export interface paths {
         get: operations["getV1AppsIdDeploymentsDLogs"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/domains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdDomains"];
+        put?: never;
+        post: operations["postV1AppsIdDomains"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1930,6 +1962,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1AppsIdDeploymentsDCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/domains/{did}/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdDomainsDidVerify"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5768,6 +5816,58 @@ export interface components {
              */
             redeployed?: true;
         };
+        /** @description A hostname of yours that serves an app once it is verified. */
+        AppCustomDomain: {
+            id: string;
+            app_id: string;
+            hostname: string;
+            /**
+             * @description `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
+             * @enum {string}
+             */
+            status: "pending" | "verified" | "active" | "suspended";
+            /** Format: date-time */
+            verified_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When its DNS was looked at last.
+             */
+            checked_at: string | null;
+            /**
+             * Format: date-time
+             * @description Since when its DNS is wrong; null while it is right.
+             */
+            failing_since: string | null;
+            /** @description What was wrong with it last. */
+            reason: {
+                /** @enum {string} */
+                code: "txt_missing" | "dns_not_pointed" | "dns_timeout" | "claimed";
+                message: string | null;
+            } | null;
+            /** @description The records to set. */
+            dns_instructions: {
+                /** @description It proves that the hostname is yours. */
+                txt: {
+                    /** @enum {string} */
+                    type: "TXT";
+                    host: string;
+                    value: string;
+                };
+                /** @description It sends visitors to the app. */
+                cname: {
+                    /** @enum {string} */
+                    type: "CNAME";
+                    host: string;
+                    target: string;
+                };
+                /** @description It is a domain itself, such as example.com. Most DNS providers let that have no CNAME. */
+                is_apex: boolean;
+                /** @description What to do in place of that. */
+                apex_note: string | null;
+            };
+        };
         /** @description What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute. */
         AppGithubAccess: {
             /** @description The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say. */
@@ -6301,6 +6401,52 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    deleteV1AppsIdDomainsDid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                did: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
             };
         };
     };
@@ -8912,6 +9058,131 @@ export interface operations {
                         error: string;
                         code?: string;
                     };
+                };
+            };
+        };
+    };
+    getV1AppsIdDomains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCustomDomain"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+        };
+    };
+    postV1AppsIdDomains: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Such as app.example.com: no scheme, port, path or wildcard. */
+                    hostname: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCustomDomain"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -13979,6 +14250,166 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1AppsIdDomainsDidVerify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                did: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCustomDomain"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        /** @enum {string} */
+                        code: "txt_missing" | "dns_not_pointed" | "dns_timeout";
+                        /** @description What was found, at most 10 of each. */
+                        details: {
+                            txt_found: string[];
+                            cname_found: string[];
+                            addresses_found: string[];
+                        };
+                        /**
+                         * @description `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
+                         * @enum {string}
+                         */
+                        status: "pending" | "verified" | "active" | "suspended";
+                        /**
+                         * Format: date-time
+                         * @description Since when its DNS is wrong; null while it is right.
+                         */
+                        failing_since: string | null;
+                        /** @description The records to set. */
+                        dns_instructions: {
+                            /** @description It proves that the hostname is yours. */
+                            txt: {
+                                /** @enum {string} */
+                                type: "TXT";
+                                host: string;
+                                value: string;
+                            };
+                            /** @description It sends visitors to the app. */
+                            cname: {
+                                /** @enum {string} */
+                                type: "CNAME";
+                                host: string;
+                                target: string;
+                            };
+                            /** @description It is a domain itself, such as example.com. Most DNS providers let that have no CNAME. */
+                            is_apex: boolean;
+                            /** @description What to do in place of that. */
+                            apex_note: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        /** @enum {string} */
+                        code: "txt_missing" | "dns_not_pointed" | "dns_timeout";
+                        /** @description What was found, at most 10 of each. */
+                        details: {
+                            txt_found: string[];
+                            cname_found: string[];
+                            addresses_found: string[];
+                        };
+                        /**
+                         * @description `pending`: set its DNS records, then verify it. `verified` and `active`: it serves. `suspended`: it serves no more, as its DNS was wrong for days, or another app proved to have it.
+                         * @enum {string}
+                         */
+                        status: "pending" | "verified" | "active" | "suspended";
+                        /**
+                         * Format: date-time
+                         * @description Since when its DNS is wrong; null while it is right.
+                         */
+                        failing_since: string | null;
+                        /** @description The records to set. */
+                        dns_instructions: {
+                            /** @description It proves that the hostname is yours. */
+                            txt: {
+                                /** @enum {string} */
+                                type: "TXT";
+                                host: string;
+                                value: string;
+                            };
+                            /** @description It sends visitors to the app. */
+                            cname: {
+                                /** @enum {string} */
+                                type: "CNAME";
+                                host: string;
+                                target: string;
+                            };
+                            /** @description It is a domain itself, such as example.com. Most DNS providers let that have no CNAME. */
+                            is_apex: boolean;
+                            /** @description What to do in place of that. */
+                            apex_note: string | null;
+                        };
+                    } | components["schemas"]["ApiError"];
                 };
             };
         };
