@@ -23,29 +23,36 @@ package main
 // against a program that has the database open, however long it has it open.
 //
 // No lease keeps a program from renaming a file of its own to a path. So what
-// a rename here took from one is compared with what is held, and one of a
-// program's goes back (giveBack). Nothing is deleted, or taken from a path to
-// go back, that is not a file this call holds.
+// a rename here takes from one is compared with what is held (swapAt), and one
+// of a program's goes back (giveBack). Until then it has a name that no search
+// removes, as in swapfiles.go. Nothing is deleted, or taken from a path to go
+// back, that is not a file this call holds. A file that a program puts over
+// one of ours came later, and stands.
+//
+// When it cannot go on, the steps are taken back in the opposite order (undo):
+// so it only passes through what the steps passed through.
 //
 // Left:
 //   - A program that looked the path up and is stopped for more than openWait
 //     before it opens the file. It would write to a file without a name, and to
 //     the -wal of the database that has one. So a file that is off its path
-//     stays locked the way SQLite locks a database, until no program has it
-//     open (lockOut): that program finds its database locked. The kernel takes
-//     a lease away after lease-break-time (45 s), which a call ends long
-//     before; if it is stopped that long, the locks hold still. They end with
-//     the agent.
-//   - An agent that is killed between two renames. If a program renamed its
-//     file to the path right before the first of them, that file is under a
-//     name the host removes. And files that do not read as SQLite, an encrypted
-//     database, can only change with no database at the path in between (apart):
-//     one that a program puts there at that moment has sidecars of another
-//     beside it. SQLite deletes those when it makes a new database.
+//     stays locked the way SQLite locks a database, for lockOutFor and then
+//     until no program has it open (lockOut): that program finds its database
+//     locked. One that is stopped for longer than lockOutFor, inside its open,
+//     is not locked out. The kernel takes a lease away after lease-break-time
+//     (45 s), which a call ends long before; if it is stopped that long, the
+//     locks hold still. They end with the agent.
+//   - Files that do not read as SQLite, an encrypted database, can only change
+//     with no database at the path in between (apart). One that a program puts
+//     there then has sidecars of another beside it until the next step sees
+//     it, or for good if the agent is killed before. SQLite deletes those when
+//     it makes a new database.
+//   - A disk that does not write the folder in swapFor (sync).
 //
 // An agent that ends half way leaves staged copies and files it took from
-// their path, all under names the host removes (disposable): each is a version
-// that a commit has.
+// their path, under names the host removes (disposable): each is a version
+// that a commit has. Between a rename and its check one can have a kept name:
+// the host gives that its conflict copy name.
 
 import (
 	"crypto/rand"
@@ -55,7 +62,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -162,9 +168,14 @@ type database struct {
 	held  []*heldFile
 	at    map[string]*heldFile // where each of held is, as far as this call knows
 	since time.Time            // of the first lease
+	did   []sqliteName         // the acts done so far
 	apart bool                 // the database goes before its sidecars change
 	moved bool                 // a file has another name than before the call
 }
+
+// sqliteName is where an act took a file from, or put it, and the name that
+// has what is not at the path.
+type sqliteName struct{ path, off string }
 
 type heldFile struct {
 	f    *os.File
@@ -172,10 +183,15 @@ type heldFile struct {
 	path string // where it was when it was held
 }
 
-var (
-	errHeld  = errors.New("HELD")
-	errKept  = errors.New("KEPT")
-	errAgain = errors.New("AGAIN")
+// saidErr is an answer of doSwapSQLite.
+type saidErr string
+
+func (e saidErr) Error() string { return string(e) }
+
+const (
+	errHeld  = saidErr("HELD")
+	errKept  = saidErr("KEPT")
+	errAgain = saidErr("AGAIN")
 )
 
 // swap does the acts, and says how many are done and why not the next one.
@@ -186,6 +202,11 @@ func (x *database) swap() (done int, why string) {
 	} else if !slices.Contains(swapOn, int64(fs.Type)) {
 		return 0, "ERR unsupported filesystem"
 	}
+	folder, err := openFolder(x.d) // for sync: when it fails, nothing is done
+	if err != nil {
+		return 0, saidOf(err)
+	}
+	defer folder.Close()
 	x.since = time.Now()
 	files := slices.Clone(x.Files)
 	for i, a := range x.Acts {
@@ -200,22 +221,29 @@ func (x *database) swap() (done int, why string) {
 			return 0, saidOf(err)
 		}
 	}
-	for i := range x.Acts {
+	for i := 0; i < len(x.Acts) && err == nil; i++ {
 		between("act", "")
-		if err := x.act(i); err != nil {
-			if x.at[x.db] == nil {
-				x.undo()
-				i = 0
-			}
-			return i, saidOf(err)
+		if err = x.act(x.Acts[i]); err == nil {
+			done++
 		}
 	}
-	if x.missed() {
-		x.undo()
-		return 0, saidOf(errHeld)
+	if err == nil && x.missed() {
+		err = errHeld
+	}
+	if err != nil && x.at[x.db] == nil {
+		done, err = 0, x.undo(err)
+	}
+	if e := x.sync(folder); e != nil { // the disk has the old names
+		if done = 0; err == nil {
+			err = e
+		}
+		err = x.undo(err)
 	}
 	between("acted", "")
-	return len(x.Acts), ""
+	if err != nil {
+		return done, saidOf(err)
+	}
+	return done, ""
 }
 
 // missed: a program waits for the database that was at the path, and none is
@@ -225,11 +253,12 @@ func (x *database) missed() bool {
 }
 
 func saidOf(err error) string {
+	var said saidErr
 	switch {
-	case err == errHeld || err == errKept || err == errAgain:
-		return err.Error()
+	case errors.As(err, &said):
+		return string(said)
 	case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EEXIST):
-		return errKept.Error() // the guest removed it, or made another
+		return string(errKept) // the guest removed it, or made another
 	}
 	return "ERR " + err.Error()
 }
@@ -299,46 +328,39 @@ func (x *database) is(name string, h *heldFile) bool {
 	return err == nil && st.Ino == h.ino // h is open: no other gets its number
 }
 
-// act does one step, or puts back what it did of it.
-func (x *database) act(i int) error {
-	a, db := x.Acts[i], x.at[x.db]
-	if db != nil && db.awaited() {
+// act does one step, or takes it back.
+func (x *database) act(a sqliteAct) error {
+	db := x.at[x.db]
+	switch {
+	case db != nil && db.awaited() || x.missed():
 		return errHeld
-	} else if db != nil && time.Since(x.since) > swapFor {
+	case db != nil && time.Since(x.since) > swapFor:
 		return errAgain // stopped in between: what waits, waited enough
-	} else if x.overtaken() {
+	case x.overtaken():
 		return errKept
 	}
-	cur, staged := x.at[a.Path], x.at[a.Tmp]
-	if cur == nil && staged == nil {
+	cur, off := x.at[a.Path], a.Tmp
+	if cur == nil && x.at[off] == nil {
 		return nil
-	} else if cur == nil {
-		if a.Path == x.db && x.missed() {
-			return errHeld
-		}
-		err := x.move(a.Tmp, a.Path)
-		between("put", "")
-		return err
-	}
-	off := a.Tmp
-	if staged == nil {
+	} else if off == "" {
 		off = newOffName(a.Path)
 	}
-	if err := x.swapAt(a.Path, off); err != nil {
+	off, err := x.swapAt(a.Path, off)
+	if err != nil {
 		return err
 	}
+	x.did = append(x.did, sqliteName{a.Path, off})
 	between("off", off)
 	// Files that do not read as SQLite: there is no order of the steps that
 	// keeps them whole but the one with no database meanwhile. That is over at
 	// once, not after a wait, for a program would make a new one.
-	if a.Path != x.db || x.apart || !cur.opened() {
+	if cur == nil || a.Path != x.db || x.apart || !cur.opened() {
 		return nil
 	}
 	between("opened", off)
 	if x.overtaken() {
 		return errKept // the program that waits finds its database locked
-	}
-	if err := x.swapAt(a.Path, off); err != nil {
+	} else if err := x.back(); err != nil {
 		return err
 	}
 	return errHeld
@@ -357,59 +379,79 @@ func (x *database) overtaken() bool {
 }
 
 // swapAt exchanges the files at path and at off, a name of this call's own, or
-// moves the one that there is to the other name.
-func (x *database) swapAt(path, off string) error {
-	switch {
-	case x.at[off] == nil:
-		return x.move(path, off)
-	case x.at[path] == nil:
-		return x.move(off, path)
+// moves the one that there is to the other name. Done twice it changes nothing.
+// It returns the name that what was at the path has now.
+func (x *database) swapAt(path, off string) (string, error) {
+	cur, in := x.at[path], x.at[off]
+	if cur == nil {
+		between("rename", path)
+		err := x.rename(off, path)
+		x.moved = x.moved || err == nil
+		between("renamed", path)
+		return off, err // a program that puts another there from now on stands
 	}
-	between("rename", off)
-	if err := x.d.renameFlags(path, off, unix.RENAME_EXCHANGE); err != nil {
-		return err
+	kept, how := newKeptName(path, x.label), uint(unix.RENAME_NOREPLACE)
+	if in != nil {
+		if err := x.rename(off, kept); err != nil {
+			return off, err
+		}
+		how = unix.RENAME_EXCHANGE
+	}
+	between("rename", kept)
+	if err := x.d.renameFlags(path, kept, how); err != nil {
+		if in != nil {
+			_ = x.rename(kept, off)
+		}
+		return off, err
 	}
 	x.moved = true
-	was := x.at[path]
-	x.at[path], x.at[off] = x.at[off], was
-	if !x.is(off, was) {
-		x.giveBack(off, path)
-		return errKept
+	between("renamed", kept)
+	delete(x.at, kept)
+	delete(x.at, path)
+	if in != nil {
+		x.at[path] = in
 	}
-	return nil
+	if !x.is(kept, cur) {
+		return off, x.giveBack(kept, path)
+	}
+	x.at[kept] = cur
+	if x.rename(kept, off) != nil {
+		return kept, nil
+	}
+	return off, nil
 }
 
-// move renames a held file to a name that is free.
-func (x *database) move(from, to string) error {
-	between("rename", to)
-	if err := x.d.renameFlags(from, to, unix.RENAME_NOREPLACE); err != nil {
-		return err
+// rename gives a held file a name that is free.
+func (x *database) rename(from, to string) error {
+	err := x.d.renameFlags(from, to, unix.RENAME_NOREPLACE)
+	if err == nil {
+		x.at[to] = x.at[from]
+		delete(x.at, from)
 	}
-	x.moved = true
-	x.at[to] = x.at[from]
-	delete(x.at, from)
-	if !x.is(to, x.at[to]) {
-		x.giveBack(to, from)
-		return errKept
-	}
-	return nil
+	return err
 }
 
 // giveBack returns a program's file to its path. It had put it there right
-// before a rename here took what was at the path to off. If it has put yet
-// another there by now, the first gets the name of a conflict copy.
-func (x *database) giveBack(off, path string) {
+// before a rename here took what was at the path to kept. If it has put yet
+// another there by now, one of the two gets the name of a conflict copy, or
+// stays at the one it has, for the host to try again.
+func (x *database) giveBack(kept, path string) error {
 	ours := x.at[path]
-	delete(x.at, off)
 	delete(x.at, path)
-	if ours == nil && x.d.renameFlags(off, path, unix.RENAME_NOREPLACE) == nil {
-		return
+	if ours != nil && x.is(path, ours) {
+		if x.d.renameFlags(kept, path, unix.RENAME_EXCHANGE) == nil && x.is(kept, ours) {
+			x.at[kept] = ours
+			_ = x.rename(kept, newOffName(path))
+			return errKept
+		}
+	} else if x.d.renameFlags(kept, path, unix.RENAME_NOREPLACE) == nil {
+		return errKept
 	}
-	if ours != nil && x.is(path, ours) && x.d.renameFlags(off, path, unix.RENAME_EXCHANGE) == nil && x.is(off, ours) {
-		x.at[off] = ours
-		return
+	to, err := x.d.conflictCopy(kept, path, x.label)
+	if err != nil {
+		return saidErr("ERR a program's file is at " + kept + ": " + err.Error())
 	}
-	_, _ = x.d.conflictCopy(off, path, x.label)
+	return saidErr("KEPT COPY " + to)
 }
 
 // opened reports whether a program that had looked the file up before it was
@@ -425,28 +467,37 @@ func (h *heldFile) opened() bool {
 	}
 }
 
-// undo puts back what was there, the database last, when it is off its path
-// and head's is not there. If a program has made one meanwhile, that one stays,
-// by itself.
-func (x *database) undo() {
-	var off []string
-	for p, h := range x.at {
-		if disposable(p) && !disposable(h.path) {
-			off = append(off, p)
+// back takes the last act back.
+func (x *database) back() error {
+	last := len(x.did) - 1
+	_, err := x.swapAt(x.did[last].path, x.did[last].off)
+	if err == nil {
+		x.did = x.did[:last]
+	}
+	return err
+}
+
+// undo takes the acts back, the last one first, and returns why: or what went
+// wrong. It stops there, so no database comes back beside a sidecar that could
+// not go. If a program has made one meanwhile, that one stays, by itself.
+func (x *database) undo(why error) error {
+	for !x.overtaken() && len(x.did) > 0 {
+		if err := x.back(); err != nil {
+			why = err
+			break
 		}
 	}
-	slices.SortFunc(off, func(p, q string) int { return strings.Compare(x.at[q].path, x.at[p].path) }) // the database last
-	for _, p := range off {
-		if x.is(x.db, nil) {
-			_ = x.swapAt(x.at[p].path, p)
-		}
+	if x.at[x.db] != nil || x.is(x.db, nil) {
+		return why
 	}
-	made := x.at[x.db] == nil && !x.is(x.db, nil)
 	for _, f := range x.Files[1:] {
-		if h := x.at[f.Path]; h != nil && (made || h.path != f.Path) {
-			_ = x.move(f.Path, newOffName(f.Path))
+		if x.at[f.Path] != nil {
+			if _, err := x.swapAt(f.Path, newOffName(f.Path)); err != nil {
+				why = err
+			}
 		}
 	}
+	return why
 }
 
 // newOffName is a name for a file taken from path, one the host removes.
@@ -456,38 +507,40 @@ func newOffName(path string) string {
 	return filepath.Join(filepathDir(path), ".pt-repl.sync"+hex.EncodeToString(id)+".tmp")
 }
 
-var syncFolder = unix.Fsync
+var ( // tests
+	openFolder = func(d leafDir) (*os.File, error) { return d.open(".", unix.O_RDONLY|unix.O_DIRECTORY, 0) }
+	syncFolder = (*os.File).Sync
+)
 
 // sync has the names outlast a power cut before a program can have the
 // database. What it then commits, and is told is safe, can be in the database
 // file alone (journal_mode MEMORY and OFF, fdatasync): that does not write the
 // folder, and the cut would bring back the file that was there before. A disk
-// that takes longer than swapFor is not waited for.
-func (x *database) sync() {
+// that takes longer than swapFor is not waited for: then only such a commit
+// made before it is done can go that way.
+func (x *database) sync(folder *os.File) error {
 	if !x.moved {
-		return
+		return nil
 	}
-	fd, err := unix.Openat(x.d.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer unix.Close(fd)
-		_ = syncFolder(fd)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- syncFolder(folder) }()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			return saidErr("ERR the folder is not written: " + err.Error())
+		}
 	case <-time.After(swapFor):
 	}
+	return nil
 }
 
 // letGo ends the call: who waits for a file at its path has it from here on.
 func (x *database) letGo() {
-	x.sync()
+	live := func(p string) bool {
+		return slices.ContainsFunc(x.Files, func(f sqliteFile) bool { return f.Path == p })
+	}
 	for p, h := range x.at {
-		if !disposable(p) {
+		if live(p) {
 			h.release()
 			delete(x.at, p)
 		}

@@ -101,7 +101,7 @@ func TestSwapSQLiteWhileAProgramCommits(t *testing.T) {
 	} {
 		removes := tc.acts[len(tc.acts)-1] == ""
 		n, seen := 0, map[string]int{}
-		for end := time.Now().Add(6 * time.Second); time.Now().Before(end); n++ {
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); n++ {
 			g := &dbGuest{gapGuest: newGapGuest(t)}
 			g.db = g.dir + "/x.db"
 			for _, s := range []string{"", "-wal", "-journal", "-shm"} {

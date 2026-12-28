@@ -400,8 +400,10 @@ func (d leafDir) lstat(path string) (st unix.Stat_t, err error) {
 }
 
 func (d leafDir) renameFlags(from, to string, flags uint) error {
-	return unix.Renameat2(d.fd, filepath.Base(from), d.fd, filepath.Base(to), flags)
+	return renameat2(d.fd, filepath.Base(from), d.fd, filepath.Base(to), flags)
 }
+
+var renameat2 = unix.Renameat2 // tests
 
 // openForWriting reports whether a program has the file at path open for
 // writing, or waits to (lease), or whether that cannot be told: with leases
