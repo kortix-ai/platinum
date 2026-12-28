@@ -1017,7 +1017,7 @@ t('the file API client stops a put in flight when its caller aborts: metad keeps
 
 // ── mounts that meet a change of the volume's type ──────────────────────────
 
-type Box = { id: string; attach(vol: string, path: string): Promise<Response>; mount(vol: string, m: { state: string; retry_at?: Date }): Promise<string> };
+type Box = { id: string; attach(vol: string, path: string): Promise<Response>; mount(vol: string, m: { state: string; retry_at?: Date; path?: string; required?: boolean }): Promise<string> };
 /** Runs `f` with a maker of sandboxes (running ones) whose guests mount shared volumes, on a host that does what it is asked. */
 async function withBoxes(f: (box: (state?: string) => Promise<Box>) => Promise<void>) {
   const { newMountId } = await import('./paths');
@@ -1046,7 +1046,7 @@ async function withBoxes(f: (box: (state?: string) => Promise<Box>) => Promise<v
           const mountId = newMountId();
           const waits = m.retry_at !== undefined;
           await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state, required, retry_at, error_detail, share_requested, share_effective, base_commit_id, mounted_commit_id)
-                   SELECT ${mountId}, v.id, v.org_id, ${id}, ${hostId}, '/data', 1, ${m.state}, ${!waits}, ${m.retry_at ?? null}, '{"request":{}}'::jsonb,
+                   SELECT ${mountId}, v.id, v.org_id, ${id}, ${hostId}, ${m.path ?? '/data'}, 1, ${m.state}, ${m.required ?? !waits}, ${m.retry_at ?? null}, '{"request":{}}'::jsonb,
                      s.share, s.share, CASE WHEN s.share IS NULL THEN v.head_commit_id END, CASE WHEN s.share IS NULL THEN v.head_commit_id END
                      FROM volumes v, LATERAL (SELECT CASE WHEN v.fs_type = 'sharedfs' THEN 'node' END AS share) s WHERE v.id = ${vol}`;
           return mountId;
@@ -1273,5 +1273,60 @@ t('a volume keeps its type while a guest has a share its host has not reported, 
     await held;
     expect([o.result, o.detail]).toEqual(['failed', expect.stringMatching(/^a mount came up meanwhile: vm_\w+=parked \(sandbox stopped\)$/)]);
     expect(await typeAndMounts(vol)).toEqual(['block', 'private', 'private']);
+  });
+}, 180_000);
+
+/** Starts a stopped sandbox by the API, and answers the volumes its host was given for it. */
+async function startOf(id: string): Promise<string[]> {
+  expect((await (await app()).request(`/v1/sandboxes/${id}/start?wait=0`, { method: 'POST' })).status).toBe(200);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+  const [sent] = await pg`SELECT payload->'volMounts' AS mounts FROM host_commands WHERE sandbox_id = ${id} AND payload ? 'volMounts' ORDER BY created_at DESC LIMIT 1`;
+  return sent!.mounts.map((m: { volumeId: string }) => m.volumeId);
+}
+
+t('a disk its sandbox had no room for does not keep the volume shared: it can go back, and a move that fails does', async () => {
+  const { convertDrive, rollbackDrive } = await import('./driveToShared');
+  const { patchOrgOverride } = await import('../config');
+  await withBoxes(async (box) => {
+    const [first, vol] = [await emptyDrive('has-room'), await emptyDrive('no-room')];
+    const [full, stopped] = [await box('stopped'), await box('stopped')];
+    await full.mount(first, { state: 'parked', path: '/a' }); // its boot takes it first: older, or before the other's /data
+    const [left, rests] = [await full.mount(vol, { state: 'parked' }), await stopped.mount(vol, { state: 'parked' })];
+    await patchOrgOverride(orgId, { set: { volMaxMountsPerSandbox: 1 } }, 'test');
+    try { expect(await startOf(full.id)).toEqual([first]); } finally { await patchOrgOverride(orgId, { unset: ['volMaxMountsPerSandbox'] }, 'test'); }
+
+    expect((await convertDrive(vol, quiet)).result).toBe('converted');
+    // The stopped sandbox's host may still have a word to say about its last run.
+    expect(Object.fromEntries((await pg`SELECT id, host_id FROM volume_mounts WHERE volume_id = ${vol}`).map((r) => [r.id, r.host_id]))).toEqual({ [left]: null, [rests]: hostId });
+    const back = await rollbackDrive(vol, quiet);
+    expect([back.result, back.detail]).toEqual(['rolled_back', undefined]);
+    // Another sandbox's shared mount does not come up: the move goes back by itself.
+    await (await box()).mount(vol, { state: 'mounted' });
+    expect((await convertDrive(vol, { ...quiet, failAt: 'attach' })).result).toBe('rolled_back');
+    expect(await typeAndMounts(vol)).toEqual(['block', 'private', 'private', 'private']);
+  });
+}, 180_000);
+
+t('an optional shared mount its start left out does not keep the volume shared, until a start hands it over', async () => {
+  const { convertDrive, rollbackDrive } = await import('./driveToShared');
+  await withBoxes(async (box) => {
+    const vol = await emptyDrive('left-out');
+    for (const state of ['parked', 'pending', 'lost']) { // a start's, a create's, and one whose last host was lost
+      expect((await convertDrive(vol, quiet)).result).toBe('converted');
+      const s = await box('stopped');
+      const m = await s.mount(vol, { state, required: false });
+      await pg`UPDATE hosts SET metadata = metadata - 'sharedfsV' WHERE id = ${hostId}`;
+      try { expect(await startOf(s.id), state).toEqual([]); } finally { await pg`UPDATE hosts SET metadata = metadata || '{"sharedfsV":1}'::jsonb WHERE id = ${hostId}`; }
+      const back = await rollbackDrive(vol, quiet);
+      expect([back.result, back.detail], state).toEqual(['rolled_back', undefined]);
+
+      expect((await convertDrive(vol, quiet)).result).toBe('converted');
+      await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${s.id}`;
+      expect(await startOf(s.id), state).toEqual([vol]);
+      expect(await rollbackDrive(vol, quiet), state).toMatchObject({ result: 'busy', detail: `mounts not settled: ${m}=parked (sandbox running)` });
+      await pg`UPDATE volume_mounts SET state = 'mounted' WHERE id = ${m}`;
+      expect((await rollbackDrive(vol, quiet)).result).toBe('rolled_back');
+      await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${vol} AND unmounted_at IS NULL`;
+    }
   });
 }, 180_000);

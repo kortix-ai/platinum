@@ -673,17 +673,20 @@ const BOOTING_SANDBOX_STATES = new Set<string>(['provisioning', 'starting', 'una
  * A row with no device anywhere, and none on its way: a held optional one, a
  * stopped sandbox's (parked), or one lost under a sandbox that no longer runs
  * (as convert.ts's writer rule: such a row has no writer and is never revived).
- * A sandbox that is coming up may have been given the mount already, and a
- * share still parked under a running one is in its guest, not reported yet
- * (api/volumes.ts parkedShareInGuest).
+ * A sandbox that is coming up may have been given the mount already. A share
+ * parked under a running one is in its guest, and its host has yet to report
+ * it (a report that is lost never comes), if the row names that host: the
+ * start that hands it over sees to that, and one that leaves it out names none
+ * (mounts.ts volMountsForCommand).
  */
-export const deviceless = (r: Pick<LiveRow, 'state' | 'retry_at' | 'share_effective' | 'sandbox_state'>): boolean => {
+export const deviceless = (r: Pick<LiveRow, 'state' | 'retry_at' | 'share_effective' | 'host_id' | 'sandbox_state' | 'sandbox_host'>): boolean => {
   const sandbox = r.sandbox_state ?? '';
   const held = r.retry_at != null;
   const booting = BOOTING_SANDBOX_STATES.has(sandbox);
+  const inGuest = sandbox === 'running' && r.share_effective === 'node' && r.host_id === r.sandbox_host;
   switch (r.state) {
     case 'pending': return held;
-    case 'parked': return held || !(booting || (sandbox === 'running' && r.share_effective === 'node'));
+    case 'parked': return held || !(booting || inGuest);
     case 'failed': return held || !booting;
     case 'lost': return !booting && !REVIVABLE_SANDBOX_STATES.has(sandbox);
     default: return false;
@@ -1272,7 +1275,9 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       const gib = volLimits(vol.orgId).volMaxGiB;
       await tx.execute(sql`UPDATE volumes SET fs_type = 'sharedfs', size_gb = GREATEST(size_gb, ${gib}),
         max_bytes = GREATEST(COALESCE(max_bytes, size_gb::bigint * ${GIB}), ${gib}::bigint * ${GIB}), updated_at = now() WHERE id = ${volumeId}`);
-      await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, updatedAt: new Date() })
+      // Parked under a running sandbox: a disk its start had no room for, so no host has the share it becomes (deviceless).
+      const noRoom = sql`${volumeMounts.state} = 'parked' AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = ${volumeMounts.sandboxId} AND s.state = 'running')`;
+      await tx.update(volumeMounts).set({ ...SHAREDFS_SHARE_COLUMNS, hostId: sql`CASE WHEN ${noRoom} THEN NULL ELSE ${volumeMounts.hostId} END`, updatedAt: new Date() })
         .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
       const fresh = (await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1))[0];
       const sent: Array<{ cmd: string; slot: Slot }> = [];

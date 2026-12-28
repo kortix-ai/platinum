@@ -77,9 +77,9 @@ describe('deviceless', () => {
     }
     for (const s of ['stopping', 'stopped', 'migrating', 'archiving', 'archived', 'failed-start', 'deleted', null]) expect(deviceless(row('parked', s))).toBe(true);
   });
-  test('parked in a running sandbox: a share is in the guest and not reported yet, a disk is not there', () => {
-    expect(deviceless(row('parked', 'running', null, 'node'))).toBe(false);
-    expect(deviceless(row('parked', 'running'))).toBe(true);
+  test('parked in a running sandbox: a share its row places on the sandbox\'s host is in the guest, one on no host is not, and a disk never is', () => {
+    const at = (host_id: string | null, share: string | null) => ({ ...row('parked', 'running', null, share), host_id, sandbox_host: 'host_a' });
+    expect([at('host_a', 'node'), at(null, 'node'), at('host_a', null)].map(deviceless)).toEqual([false, true, true]);
   });
 });
 
