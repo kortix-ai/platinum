@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cron-sdk-mcp",
+  "pr": 5318,
+  "commit": "77c73905f1ba9cde2a889fb1208133f04e91fb7c",
+  "claim": "The TypeScript SDK and MCP can make, change, run and read an app's cron jobs. Before, neither could.",
+  "metrics": [
+    {
+      "name": "clients with cron jobs, of the SDK and MCP",
+      "unit": "clients",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "packages/sdk-ts/test/apps-crons.test.ts and packages/mcp/test/appCronTools.test.ts. Before: the code of the API PR, where they fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_cron_clients.py::apps.sdk_ts_crons",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_crons",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the SDK before it has no crons on an app"
+    },
+    {
+      "id": "verify/giga/checks_apps_cron_clients.py::apps.mcp_crons",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_crons",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the MCP server before it has no tool app_crons"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-crons.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-crons.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code before it: 0 pass, 2 fail"
+    },
+    {
+      "id": "packages/mcp/test/appCronTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appCronTools.test.ts test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code before it: 45 pass, 4 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "77c73905f1ba9cde2a889fb1208133f04e91fb7c",
+      "result": "pass",
+      "detail": "apps.sdk_ts_crons passed in 45.3 s, on a control plane of #5316 with Postgres and a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_crons"
+    },
+    {
+      "kind": "giga",
+      "commit": "77c73905f1ba9cde2a889fb1208133f04e91fb7c",
+      "result": "pass",
+      "detail": "apps.mcp_crons passed in 45.3 s, on the same control plane.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_crons"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The jobs stay as they are and the API still changes them."
+}
