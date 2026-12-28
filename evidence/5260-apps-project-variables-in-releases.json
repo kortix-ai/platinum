@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-project-variables-in-releases",
+  "pr": 5260,
+  "commit": "dcbc0778fd78d8a4efc5955a9dbd45fe850c44aa",
+  "claim": "A release of an app has the variables its project shares, under the app's own. A rollback runs what that release was made with, and gives the app back none of the project's as its own. No API can share one yet.",
+  "metrics": [
+    {
+      "name": "variables the project still shares that a rollback turns into the app's own, of 2",
+      "unit": "variables",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "KEPT and ARG in the test of rollbacks in apps/api/src/apps/projectEnv.int.test.ts, on a real Postgres. Before: this code with the rollback of main, which copies all that the release ran with onto the app"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apps/projectEnv.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5252: 1 pass, 3 fail, the VMs have none of the project's variables. With only the rollback of main put back: 3 pass, 1 fails, the one of rollbacks"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dcbc0778fd78d8a4efc5955a9dbd45fe850c44aa",
+      "result": "pass",
+      "detail": "apps.projects, the live check of projects, passed once on this commit. It shows that projects still work; it cannot share a variable.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a shared variable in a release, against a live API",
+      "why": "no API takes a shared variable until the next change, which adds that check"
+    },
+    {
+      "what": "a shared variable in a real VM",
+      "why": "for the same reason, and the build machine has no VM host. The stand-in host is given the variables as a real one is"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. No project has a variable until the API takes one, so no release is changed by it."
+}
