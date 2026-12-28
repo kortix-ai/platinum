@@ -91,6 +91,7 @@ import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, ho
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled } from '../config';
+import { takeGatedDelete, withDeleteSlot } from '../deletePoolShare';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -5054,6 +5055,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
     let countWriteOff: (() => void) | undefined;
+    // flags.delete_pool_share: the report of a delete this process sent for an org with the setting holds one of the
+    // deletes' slots with its transaction (it waits on its host's row to give the capacity back, deletePoolShare.ts).
+    const deleteSlot = origCmd?.op === 'sandbox.delete' && origCmd.sandboxId && takeGatedDelete(origCmd.sandboxId);
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5065,7 +5069,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const finalized = await finalize(db);
       if (finalized.length) finalizedRow = finalized[0];
       else duplicateRace = true;
-    } else await db.transaction(async (tx) => {
+    } else await withDeleteSlot(!!deleteSlot, () => db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
@@ -5711,7 +5715,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Committed: the prime may store, what the stop wrote off counts. Rolled back: neither.
       (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
-    );
+    ));
     // A branch above that never ran the transaction settles with nothing.
     settlePrime?.(undefined);
     if (duplicateRace) return c.json({ ok: true, duplicate: true, ...carryAck });

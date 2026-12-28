@@ -66,8 +66,44 @@ export async function acquireDeleteSlot(): Promise<() => void> {
   };
 }
 
+/** Run `fn` holding a slot when `gated` (the slot given back when it settles), else as it is. */
+export async function withDeleteSlot<T>(gated: boolean, fn: () => Promise<T>): Promise<T> {
+  if (!gated) return fn();
+  const release = await acquireDeleteSlot();
+  try { return await fn(); } finally { release(); }
+}
+
+// THE HOST'S REPORT OF THOSE DELETES. A host reports each delete it ran (POST /internal/hosts/:id/commands/complete),
+// and that report gives the sandbox's room back to its host: an UPDATE of the host's row, one at a time per host, inside
+// its transaction. Prod us-east 2026-12-28, the board's c100 through NYC: of NYC's request connections busy during the
+// burst, 37% were such reports waiting for their host's row (pg_stat_activity every 25 ms, runs/np1.activity.jsonl),
+// 27% the deletes' own transactions. So a delete this process sent for an org with the setting is noted here, and its
+// report, when it reaches this process, holds one of the same slots with its transaction. A hint, never an authority:
+// a report with no note (another process sent it, or it is a duplicate) takes no slot.
+const GATED_DELETE_TTL_MS = 10 * 60_000;
+const GATED_DELETE_MAX = 50_000;
+const gatedDeletes = new Map<string, number>();
+/** A delete of `sandboxId` this process sent for an org with the setting. */
+export function noteGatedDelete(sandboxId: string, now = Date.now()): void {
+  gatedDeletes.delete(sandboxId);
+  gatedDeletes.set(sandboxId, now);
+  while (gatedDeletes.size > GATED_DELETE_MAX) {
+    const oldest = gatedDeletes.keys().next().value;
+    if (oldest === undefined) break;
+    gatedDeletes.delete(oldest);
+  }
+}
+/** Whether the report of `sandboxId`'s delete holds a slot: once, for a delete noted here within its TTL. */
+export function takeGatedDelete(sandboxId: string, now = Date.now()): boolean {
+  const at = gatedDeletes.get(sandboxId);
+  if (at === undefined) return false;
+  gatedDeletes.delete(sandboxId);
+  return now - at <= GATED_DELETE_TTL_MS;
+}
+
 /** Test seam. */
 export function __resetDeletePoolShare(): void {
+  gatedDeletes.clear();
   for (const w of waiting) if (w.timer) clearTimeout(w.timer);
   held = 0; waiting.length = 0;
   deletePoolShareStats.waited = 0; deletePoolShareStats.waitedMs = 0; deletePoolShareStats.timedOut = 0;

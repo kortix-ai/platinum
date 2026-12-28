@@ -13,6 +13,7 @@ import postgres from 'postgres';
 import { Hono } from 'hono';
 import { url } from '../db/client';
 import { sandboxesRoute } from './sandboxes';
+import { hostsRoute } from './hosts';
 import { dbTest, DB_READY, intPg, isDisposableTestDatabaseUrl } from '../test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { flushAudit } from '../audit';
@@ -33,6 +34,12 @@ app.use('*', (_c, next) => requestScope.run(true, () => next()));
 app.use('*', async (c: any, next) => { c.set('auth', { role: 'org', orgId: c.req.header('x-test-org') || org, apiKeyId: null, userId: null, scopes: ['*'] }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
+// The host's side: its reports, inside requestScope as server.ts serves them.
+const hostApp = new Hono();
+hostApp.use('*', (_c, next) => requestScope.run(true, () => next()));
+hostApp.use('*', async (c: any, next) => { c.set('auth', { role: 'host', hostId: host, apiKeyId: 'key_test', orgId: 'org_admin' }); await next(); });
+hostApp.route('/h', hostsRoute);
+hostApp.onError((e, c) => c.json({ error: String(e) }, 500));
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -180,3 +187,40 @@ dbTest('a transaction holding a slot gives it back when its body throws', async 
     expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 1 });
   } finally { publishRequestPoolMax(pool); }
 });
+
+dbTest('the host\'s reports of those deletes hold the same slots while they wait for the host\'s row; each gives its room back once', async () => {
+  const pool = requestPoolMax();
+  publishRequestPoolMax(4);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { createGateBatch: true, deletePoolShare: true } });
+    const boxes = await Promise.all(Array.from({ length: 5 }, () => runningBox()));
+    for (const id of boxes) {
+      const r = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+      expect(r.status, await r.clone().text()).toBe(200);
+    }
+    expect(deletePoolShareNow().held).toBe(0);
+    const cmds = await pg`SELECT id, sandbox_id FROM host_commands WHERE sandbox_id = ANY(${boxes}) AND op = 'sandbox.delete'`;
+    expect(cmds.length).toBe(5);
+    await pg`UPDATE hosts SET cpu_allocated = 100, ram_allocated_mb = 100000, disk_allocated_gb = 1000 WHERE id = ${host}`;
+    // Another session holds the host's row: every report waits for it to give its room back.
+    const blocker = postgres(url, { max: 1, onnotice() {} });
+    let release!: () => void, taken!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    const ready = new Promise<void>((r) => { taken = r; });
+    const tx = blocker.begin(async (t) => { await t`SELECT id FROM hosts WHERE id = ${host} FOR UPDATE`; taken(); await held; });
+    await ready;
+    const reports = cmds.map((c: any) => Promise.resolve(hostApp.request(`/h/${host}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commandId: c.id, status: 'done', result: {}, sandboxStateUpdate: { sandboxId: c.sandbox_id, state: 'deleted' } }),
+    })));
+    await Bun.sleep(1_200);
+    const during = deletePoolShareNow();
+    release(); await tx; await blocker.end({ timeout: 2 });
+    const statuses = await Promise.all(reports.map(async (r) => (await r).status));
+    expect(during).toEqual({ held: 2, waiting: 3, cap: 2 });
+    expect(statuses).toEqual([200, 200, 200, 200, 200]);
+    const [h] = await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`;
+    expect(h.cpu).toBe(95);
+    expect(deletePoolShareNow()).toEqual({ held: 0, waiting: 0, cap: 2 });
+  } finally { publishRequestPoolMax(pool); }
+}, 20_000);

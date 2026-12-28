@@ -31,7 +31,7 @@ import { checkResidentialExit, type SandboxExit } from '../residentialExit';
 import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
-import { acquireDeleteSlot } from '../deletePoolShare';
+import { acquireDeleteSlot, noteGatedDelete } from '../deletePoolShare';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { hotResumeClaimSql, prepareHotResidentTerminal, prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
@@ -15487,6 +15487,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
     // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
     const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
+    // flags.delete_pool_share (deletePoolShare.ts): this delete's transaction, and its host's report of it, hold slots.
+    const deletePoolShare = deletePoolShareEnabled(auth.orgId);
+    if (deletePoolShare) noteGatedDelete(id);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -15551,7 +15554,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      }, { answerAtCommit: settleLater, ...(deletePoolShareEnabled(auth.orgId) ? { slot: acquireDeleteSlot } : {}) });
+      }, { answerAtCommit: settleLater, ...(deletePoolShare ? { slot: acquireDeleteSlot } : {}) });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
