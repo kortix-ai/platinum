@@ -3015,6 +3015,8 @@ app.get('/metrics', async (c) => {
     // flags.sandbox_pool_batch_claim (sandboxPool.ts claimBatch): the warm pool's claims, same families.
     pool_claim: (await import('./sandboxPool')).claimBatchCounters(),
   };
+  // flags.create_reserve_setwise (scheduler.ts reservationSetwise): the reservation batches applied as one statement.
+  const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
@@ -3376,6 +3378,11 @@ app.get('/metrics', async (c) => {
     `platinum_create_gate_batched_total{gate="admit"} ${gateBatches.admit.items}`,
     `platinum_create_gate_batched_total{gate="reserve"} ${gateBatches.reserve.items}`,
     `platinum_create_gate_batched_total{gate="pool_claim"} ${gateBatches.pool_claim.items}`,
+    `# HELP platinum_create_reserve_setwise_batches_total Reservation batches applied as one statement (flags.create_reserve_setwise), and the reservations they carried.`,
+    `# TYPE platinum_create_reserve_setwise_batches_total counter`,
+    `platinum_create_reserve_setwise_batches_total ${reserveSetwise.batches}`,
+    `# TYPE platinum_create_reserve_setwise_batched_total counter`,
+    `platinum_create_reserve_setwise_batched_total ${reserveSetwise.items}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,

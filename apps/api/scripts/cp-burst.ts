@@ -32,6 +32,8 @@ const API_DIR = join(import.meta.dir, '..');
 const N = Math.max(1, Number(process.env.CPB_N ?? 100));
 const ARMS = (process.env.CPB_ARMS ?? 'off,on,off,on').split(',').map((s) => s.trim()).filter(Boolean);
 const IDLE_S = Math.max(0, Number(process.env.CPB_IDLE_S ?? 35));
+// CPB_IDLE_LIST ('35,35,1800'): the pause before each arm in turn (CPB_IDLE_S for the rest).
+const IDLE_LIST = (process.env.CPB_IDLE_LIST ?? '').split(',').filter(Boolean).map((x) => Math.max(0, Number(x)));
 const ARM_CONFIG: Record<string, Record<string, unknown>> = JSON.parse(process.env.CPB_ARM_CONFIG ?? '{}');
 const LINES = process.env.CPB_LINES ?? '';
 const log = (...a: unknown[]) => console.error('[cpb]', ...a);
@@ -82,7 +84,7 @@ const postgres = (await import('postgres')).default;
 //              (pipelined head-of-line);
 //   own        the rest: its own round trip and server time.
 // A gate is a lone statement, or a transaction from its BEGIN to its last statement.
-type TraceQ = { text: string; kind: string; handle: number; written: number; done: number; conn: number; pid: number };
+type TraceQ = { text: string; kind: string; handle: number; written: number; done: number; conn: number; pid: number; df?: boolean; prep?: boolean };
 const TRACE = process.env.CPB_TRACE === '1';
 const traced: TraceQ[] = [];
 /** Each database backend (pid) and when this process first wrote a statement to it: a connection opened then. */
@@ -121,6 +123,9 @@ if (TRACE) {
         r.conn = typeof v === 'object' ? conns.get(v)! : -1;
         r.pid = Number((v as any)?.pid) || 0;
         if (r.pid && !pidFirstUsed.has(r.pid)) pidFirstUsed.set(r.pid, r.written);
+        // After the connection built it (synchronously after this setter): described first (a round trip of its
+        // own), and already prepared on this connection.
+        queueMicrotask(() => { r.df = !!this.describeFirst; r.prep = !!this.prepared; });
       }
     },
   });
@@ -163,7 +168,7 @@ function gateReport(from: number, to: number): string[] {
       + ` | pool wait ${f(g.map((x) => x.wait))} behind ${f(g.map((x) => x.behind))} own ${f(g.map((x) => x.own))} total ${f(g.map((x) => x.total))} (p50/p90 ms)`);
   }
   const opened = [...pidFirstUsed.values()].filter((t) => t >= from && t <= to).length;
-  out.push(`     statements ${qs.length} on ${byConn.size} connections, ${opened} of them opened during the burst`);
+  out.push(`     statements ${qs.length} on ${byConn.size} connections, ${opened} of them opened during the burst; described first ${qs.filter((x) => x.df).length}, already prepared on their connection ${qs.filter((x) => x.prep).length}`);
   return out;
 }
 await import('../src/db/client');
@@ -177,7 +182,8 @@ const { makeOrg, makeCreditAccount } = await import('../src/test/factories');
 const gateMods = [await import('../src/spawnInflightGate'), await import('../src/scheduler')] as any[];
 const batchCounts = (): string => {
   const a = gateMods[0].admitBatchCounters?.(), r = gateMods[1].reservationBatchCounters?.();
-  return a && r ? `${a.batches}/${a.items}/${a.largest} ${r.batches}/${r.items}/${r.largest}` : '';
+  const sw = gateMods[1].reservationSetwiseCounters?.();
+  return a && r ? `${a.batches}/${a.items}/${a.largest} ${r.batches}/${r.items}/${r.largest}${sw ? ` setwise ${sw.batches}/${sw.items}` : ''}` : '';
 };
 
 // server.ts's /v1 chain as far as a create from a '*' key needs it (see cp-roundtrips.ts).
@@ -278,6 +284,11 @@ const OVERRIDE = {
   spawnBurstQueue: true, spawnFewerRoundTrips: true,
 };
 await setConfig({ ...US_EAST, 'limits.org_overrides': { [orgId]: OVERRIDE } });
+// Warm-on-open as the server applies it on every config refresh (server.ts): a pool only warms once a cap is applied.
+if (process.env.CPB_WARM_ON_OPEN !== '0') {
+  const { applyWarmCap } = await import('../src/db/warmOnOpen');
+  applyWarmCap(Number(US_EAST['limits.db_warm_on_open'] ?? 0));
+}
 log(`fixtures: org ${orgId}, hosts ${HOSTS.join(' ')}, template ${TPL}`);
 
 const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
@@ -316,8 +327,9 @@ const summary: string[] = [];
 for (const [i, arm] of ARMS.entries()) {
   await setConfig(ARM_CONFIG[arm] ?? {});
   await resetHosts(); // the presence where this arm's heartbeats would put it
-  log(`arm ${i + 1}/${ARMS.length} ${arm}: idle ${IDLE_S}s`);
-  await Bun.sleep(IDLE_S * 1000);
+  const idle = IDLE_LIST[i] ?? IDLE_S;
+  log(`arm ${i + 1}/${ARMS.length} ${arm}: idle ${idle}s`);
+  await Bun.sleep(idle * 1000);
   await pg`UPDATE hosts SET last_heartbeat = now() WHERE id IN ${pg(HOSTS)}`;
   lines.length = 0;
   await pg`SELECT pg_stat_statements_reset()`.catch(() => {});
