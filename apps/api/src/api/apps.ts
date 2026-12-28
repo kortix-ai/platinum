@@ -1682,14 +1682,15 @@ async function stopApp(c: any): Promise<Response> {
     // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
     const down = await wanted(app.id, d) === 'down';
     if (down) await takeBackVisit(vm);
-    return down ? platform.stopVm(d, vm) : null;
+    if (!down) return null;
+    return await platform.askToEnd(vm) ? platform.stopVm(d, vm) : 'asked' as const;
   }));
   const state = await refreshAppState(app.id);
-  // Already down; or on its way up, woken just before: stopped as soon as it is.
-  if (stops.some((r) => r && r.status >= 400)) await carryOut(app.id);
+  // Already down; or on its way up, woken just before: stopped as soon as it is. Or its program is still ending.
+  if (stops.some((r) => r === 'asked' || (r && r.status >= 400))) await carryOut(app.id);
   // One it was being given beside those is deleted.
   await makeDue(d.id);
-  return c.json({ id: app.id, op: 'stop', state, sandbox: stops.find((r) => r && r.status < 400)?.body ?? null, ...await mayHaveRun(out) });
+  return c.json({ id: app.id, op: 'stop', state, sandbox: stops.flatMap((r) => (r && r !== 'asked' && r.status < 400 ? [r.body] : []))[0] ?? null, ...await mayHaveRun(out) });
 }
 
 /** What the monitor is told of an app its owner wants up. A static site is up already: there is no VM to wait for. */

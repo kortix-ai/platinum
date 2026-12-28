@@ -61,7 +61,13 @@ export class Rig {
   answer: (sandboxId: string, req: Request) => number = () => 200;
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
-  private askGuest: import('./platform').Platform['guestCaps'] | null = null;
+  private guest: Partial<import('./platform').Platform> | null = null;
+  /** Whether a program asked to end has. */
+  ends: (sandboxId: string) => boolean = () => true;
+  /** The VMs whose program was asked, each time it was. */
+  readonly asked: string[] = [];
+  /** Those asked since they were last stopped. */
+  private readonly ending = new Set<string>();
   private agent: ReturnType<typeof setInterval> | null = null;
   private working: Promise<void> | null = null;
   private buildsStarted = new Map<string, number>();
@@ -115,7 +121,9 @@ export class Rig {
     const { __setAppsPlatformForTests } = await import('./worker');
     // On the platform itself, so that a test which stands in for more of it keeps this.
     const { platform } = await import('./platform');
-    this.askGuest = platform.guestCaps;
+    this.guest = { guestCaps: platform.guestCaps, askToEnd: platform.askToEnd, wasAskedToEnd: platform.wasAskedToEnd };
+    platform.askToEnd = async (id) => (await platform.vmState(id)).state !== 'running' || (this.asked.push(id), this.ending.add(id), this.ends(id));
+    platform.wasAskedToEnd = async (id) => this.ending.has(id);
     platform.guestCaps = async () => { if (this.caps instanceof Error) throw this.caps; return this.caps; };
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
   }
@@ -123,7 +131,7 @@ export class Rig {
   async down(): Promise<void> {
     if (this.agent) clearInterval(this.agent);
     await this.working;
-    if (this.askGuest) (await import('./platform')).platform.guestCaps = this.askGuest;
+    if (this.guest) Object.assign((await import('./platform')).platform, this.guest);
     (await import('./worker')).__setAppsPlatformForTests(null);
     await this.edge?.stop(true);
     const { K, resetConfig } = await import('../config');
@@ -185,6 +193,7 @@ export class Rig {
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {
+        this.ending.delete(c.sandbox_id);
         await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${c.sandbox_id} AND state = 'stopping'`;
         await done();
       } else if (c.op === 'sandbox.start') {

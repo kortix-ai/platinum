@@ -21,6 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
+import { askToEnd, wasAskedToEnd } from './askToEnd';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
@@ -455,6 +456,13 @@ export const platform = {
       .where(and(eq(sandboxIdempotencyKeys.orgId, d.orgId), eq(sandboxIdempotencyKeys.key, createKey(d)))).limit(1);
     return k?.id ?? null;
   },
+
+  /** Before a VM that served is deleted, or stopped without its memory: ask its program to end (askToEnd.ts). True: the VM can go now, also one that does not run. */
+  async askToEnd(sandboxId: string): Promise<boolean> {
+    const vm = await platform.vmState(sandboxId);
+    return vm.state !== 'running' || !!vm.hostLost || askToEnd(sandboxId);
+  },
+  wasAskedToEnd,
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
   async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {

@@ -27,6 +27,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { SANDBOX_STATES } from '../sandboxState';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
+import { ASK } from './askToEnd';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
@@ -186,7 +187,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
 
   if (app.stoppedAt) {
     // Asked to stop, and the stop never reached the VM.
-    if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, id);
+    if (vm.state === 'running') await stopCold(app, d, id, 'down');
     return;
   }
   // Setting its timer, or starting it, goes by the app as its owner last wrote it: a region's copy may be behind.
@@ -228,8 +229,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
     if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
     if (sick) await recover(seen, d, now, async () => {
-      if (await wanted(app.id, d) !== 'up') return NOT_OURS;
-      const r = await on.stopVm(d, id);
+      let r = await meanwhile(() => stopCold(app, d, id, 'up'));
+      while (r === 'asked') r = await meanwhile(() => Bun.sleep(ASK.againMs).then(() => stopCold(app, d, id, 'up')));
+      if (r === NOT_OURS) return r;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress' ? NOT_OURS : r;
     }, 'restart', answer.kind === 'answered' ? answer.status : silent ? 'silent' : 'no_answer', detail);
@@ -309,6 +311,16 @@ const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<
     throw e;
   });
 
+/**
+ * Stop this VM of the live release without its memory, once its program was asked to end (askToEnd.ts). 'asked' = it is
+ * still at it: call again. NOT_OURS = the app is no longer to be `want`, also if that changed meanwhile.
+ */
+async function stopCold(app: AppRow, d: DeploymentRow, vm: string, want: 'up' | 'down'): Promise<LoopbackResult | 'asked' | typeof NOT_OURS> {
+  if (await wanted(app.id, d) !== want) return NOT_OURS;
+  if (!await on.askToEnd(vm)) return 'asked';
+  return await wanted(app.id, d) === want ? on.stopVm(d, vm) : NOT_OURS;
+}
+
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<LoopbackResult | null | typeof NOT_OURS> {
   if (await wanted(app.id, d) !== 'up') return NOT_OURS;
@@ -331,10 +343,15 @@ async function startLive(app: AppRow, d: DeploymentRow, v: Vm): Promise<Loopback
  */
 async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmRow[]): Promise<{ took: boolean; waits?: boolean; refused?: LoopbackResult }> {
   if (vm.state === 'running') {
+    if (v.restart === 'start' && await on.wasAskedToEnd(v.sandboxId)) {
+      // Started again before the stop it was asked to end for: what runs there is no longer the app.
+      await write(v, { restart: 'cold' });
+      return { took: true };
+    }
     if (v.restart !== 'cold') return { took: false };
     if (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId))) return { took: false, waits: true };
-    if (await wanted(app.id, d) !== 'up') return { took: true };
-    const r = await on.stopVm(d, v.sandboxId);
+    const r = await stopCold(app, d, v.sandboxId, 'up');
+    if (r === 'asked' || r === NOT_OURS) return { took: true };
     // Or it is going down by itself, with its memory: then it is woken to be stopped without.
     if (r.status < 400 || r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return { took: true };
     await write(v, { detail: refusal(r, d), restart: null });
@@ -381,8 +398,8 @@ export async function carryOut(appId: string): Promise<LoopbackResult | null> {
     const settling = MOVING.includes(vm.state) && !leftBehind(app, d, vm);
     if (app.stoppedAt) {
       // Woken just before it was stopped: down as soon as it is up.
-      if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, v.sandboxId);
-      return { again: settling };
+      const asked = vm.state === 'running' && await stopCold(app, d, v.sandboxId, 'down') === 'asked';
+      return { again: settling || asked };
     }
     if (offPolicy(app, vm)) await setSleepPolicy(app, d, v.sandboxId);
     if (!isRestarting(v.restart)) return { again: false };
