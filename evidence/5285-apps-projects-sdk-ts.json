@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects-sdk-ts",
   "pr": 5285,
-  "commit": "1f76de5b379faf92d9f015a70bc74902f3ad1289",
+  "commit": "fcb1256ad5448126bb0f7370a5ae786ce0f05403",
   "claim": "The TypeScript SDK makes, reads, edits, deploys and deletes projects, and puts an app in one or takes it out by project_id.",
   "metrics": [
     {
@@ -36,7 +36,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "1f76de5b379faf92d9f015a70bc74902f3ad1289",
+      "commit": "fcb1256ad5448126bb0f7370a5ae786ce0f05403",
       "result": "pass",
       "detail": "apps.sdk_ts_projects passed once, 7 of 7 steps.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects, on a control plane of this commit on a build machine, with Postgres and no VM host"

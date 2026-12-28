@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-project-variables",
   "pr": 5281,
-  "commit": "3818574558a7eb6ea708ce2e91f3f012e7ddd1e6",
+  "commit": "37274a20d1ae48b7e767e3c88e85169d7834647a",
   "claim": "A project shares plain and secret variables with its apps, up to 64 KiB. An edit deploys nothing, and the project says which of its apps wait for it.",
   "metrics": [
     {
@@ -30,15 +30,15 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the code of #5260: 0 pass, 6 fail, as no variable can be shared"
+      "without_change": "with the code of #5260: 0 pass, 7 fail, as no variable can be shared"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "3818574558a7eb6ea708ce2e91f3f012e7ddd1e6",
+      "commit": "37274a20d1ae48b7e767e3c88e85169d7834647a",
       "result": "pass",
-      "detail": "apps.project_env passed once, 6 of 6 steps, in 0.1 s, with Apps switched on by the check before it.",
+      "detail": "apps.project_env passed once, all 6 steps, in 45.2 s, most of it the switching on of Apps.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env, on a control plane of this commit on a build machine, with Postgres and no VM host"
     }
   ],
