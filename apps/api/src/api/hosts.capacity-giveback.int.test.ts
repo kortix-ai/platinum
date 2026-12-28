@@ -12,12 +12,14 @@
 // With the setting off the third term is always 0 and each report's UPDATE keeps the identity in the same commit. A
 // double give-back leaves the counter below the right side, a lost one above it. "Holds room": a state the recomputes
 // count (not failed-start, archived, archiving, stopped or deleted); a sandbox DELETE has tombstoned holds its room
-// until its host reports the delete, as before.
+// until its host reports the delete, as before. (In the cases whose reservations are running sandboxes, the
+// reservation rows are not a term of their own: the sandbox is.)
 //
-// Not covered, because the setting does not change it: a capacity recompute that runs between a DELETE and its host's
-// report drops the tombstoned sandbox from the live sum before the report gives its room back, with or without the
-// setting (the recomputes count deleted_at IS NULL only). The random rounds with a recompute therefore report each
-// delete right after it is made.
+// A capacity recompute that runs between a DELETE and its host's report already leaves the tombstoned sandbox out of
+// the live sum (the recomputes count deleted_at IS NULL only), and the report then gives its room back again, with or
+// without the setting; the identity does not hold there in either. The last case shows the setting ends where the old
+// UPDATE did. The random rounds with a recompute therefore report each delete right after it is made, or report deletes
+// enqueued without a tombstone.
 //
 // Run: cd apps/api && DATABASE_URL=postgres://…/platinum_test bun test ./src/api/hosts.capacity-giveback.int.test.ts
 import { beforeAll, afterAll, afterEach, expect } from 'bun:test';
@@ -140,24 +142,48 @@ async function reserve(host: string) {
   });
 }
 
-/** Both sides of the identity, read in one snapshot. */
-async function identity(host: string) {
+/** Both sides of the identity, read in one snapshot. recent=false: the reservation rows are not a term (the cases whose
+ *  reservations are running sandboxes). */
+async function identity(host: string, recent = true) {
   const [r] = await pg`
     SELECT ARRAY[h.cpu_allocated, h.ram_allocated_mb, h.disk_allocated_gb]::int[] AS counters,
            ARRAY[
              (SELECT COALESCE(sum(cpu), 0) FROM sandboxes s WHERE s.host_id = h.id AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted'))
-             + (SELECT COALESCE(sum(cpu), 0) FROM host_recent_reservations r WHERE r.host_id = h.id)
+             + CASE WHEN ${recent} THEN (SELECT COALESCE(sum(cpu), 0) FROM host_recent_reservations r WHERE r.host_id = h.id) ELSE 0 END
              + (SELECT COALESCE(sum(cpu), 0) FROM host_capacity_givebacks g WHERE g.host_id = h.id),
              (SELECT COALESCE(sum(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))), 0) FROM sandboxes s WHERE s.host_id = h.id AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted'))
-             + (SELECT COALESCE(sum(ram_mb), 0) FROM host_recent_reservations r WHERE r.host_id = h.id)
+             + CASE WHEN ${recent} THEN (SELECT COALESCE(sum(ram_mb), 0) FROM host_recent_reservations r WHERE r.host_id = h.id) ELSE 0 END
              + (SELECT COALESCE(sum(ram_mb), 0) FROM host_capacity_givebacks g WHERE g.host_id = h.id),
              (SELECT COALESCE(sum(disk_gb), 0) FROM sandboxes s WHERE s.host_id = h.id AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted'))
-             + (SELECT COALESCE(sum(disk_gb), 0) FROM host_recent_reservations r WHERE r.host_id = h.id)
+             + CASE WHEN ${recent} THEN (SELECT COALESCE(sum(disk_gb), 0) FROM host_recent_reservations r WHERE r.host_id = h.id) ELSE 0 END
              + (SELECT COALESCE(sum(disk_gb), 0) FROM host_capacity_givebacks g WHERE g.host_id = h.id)
            ]::int[] AS expected,
            (SELECT count(*) FROM host_capacity_givebacks g WHERE g.host_id = h.id)::int AS pending
       FROM hosts h WHERE h.id = ${host}`;
   return r as { counters: number[]; expected: number[]; pending: number };
+}
+
+/** A placement's reservation whose sandbox is already running: the counters, its running sandbox and its reservation row
+ *  (within RESERVATION_GRACE_S, as right after a create) in one commit. */
+async function reserveRunning(host: string): Promise<string> {
+  const id = `sbx_cg_${Math.random().toString(36).slice(2, 12)}`; ids.push(id);
+  await pg.begin(async (t) => {
+    await t`UPDATE hosts SET cpu_allocated = cpu_allocated + 1, ram_allocated_mb = ram_allocated_mb + 512,
+              disk_allocated_gb = disk_allocated_gb + 2 WHERE id = ${host}`;
+    await t`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, runtime)
+            VALUES (${id}, ${on}, ${tpl}, ${host}, 'running', 1, 512, 2, now(), 'microvm')`;
+    await t`INSERT INTO host_recent_reservations (host_id, cpu, ram_mb, disk_gb, gpus) VALUES (${host}, 1, 512, 2, 0)`;
+  });
+  return id;
+}
+
+/** A sandbox.delete of a running sandbox enqueued with no tombstone: its host's report is the first thing that takes the
+ *  sandbox out of the live sum, so a recompute at any moment keeps the identity (unlike a DELETE's tombstone). */
+async function deleteCommand(host: string, sandboxId: string): Promise<{ id: string; sandbox_id: string }> {
+  const id = `cmd_cg_${Math.random().toString(36).slice(2, 12)}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at)
+           VALUES (${id}, ${host}, ${sandboxId}, 'sandbox.delete', ${pg.json({ sandboxId })}, 'in_progress', now(), now())`;
+  return { id, sandbox_id: sandboxId };
 }
 
 /** A blocker session holding the host's row (as a reservation or another report would), until release(). */
@@ -355,3 +381,82 @@ dbTest('random rounds with the capacity recomputes among reserve, delete-and-rep
     expect((await identity(host)).pending).toBe(0);
   }
 }, 90_000);
+
+dbTest('a recompute takes the rows off before it clamps: with fresh reservations already running, a dead process\'s rows are not left booked', async () => {
+  setting(true);
+  for (const recompute of [() => reconcileHostCapacity(), () => recomputeRegionHostCapacity()]) {
+    const { host, boxes } = await hostWith(4);
+    for (let i = 0; i < 3; i++) await reserveRunning(host);
+    capacityFoldTestSeams.hold = true;
+    for (const id of [boxes[0]!, boxes[1]!]) expect(await report(host, await deleteBox(id))).toBe(200);
+    capacityFoldTestSeams.hold = false;
+    // 5 running, 2 given back and not folded: 7 booked. The reservations' rows (3, in the grace) let the recompute keep
+    // up to 5 + 3; only taking the rows off first brings it to 5.
+    expect(await identity(host, false)).toEqual({ counters: [7, 3584, 14], expected: [7, 3584, 14], pending: 2 });
+    await recompute();
+    expect(await identity(host, false)).toEqual({ counters: [5, 2560, 10], expected: [5, 2560, 10], pending: 0 });
+  }
+}, 20_000);
+
+dbTest('random concurrent rounds of report, resend, fold and both recomputes keep the identity at every moment', async () => {
+  setting(true);
+  for (const seed of [21, 22, 23]) {
+    const rand = rng(seed);
+    const { host, boxes } = await hostWith(16);
+    const cmds = [];
+    for (const id of boxes.slice(0, 12)) cmds.push(await deleteCommand(host, id));
+    // Some reports committed by a process that died before folding them.
+    const crashed = cmds.filter(() => rand() < 0.3);
+    capacityFoldTestSeams.hold = true;
+    for (const c of crashed) expect(await report(host, c)).toBe(200);
+    capacityFoldTestSeams.hold = false;
+    const ops: Array<() => Promise<unknown>> = [];
+    for (const c of cmds.filter((c) => !crashed.includes(c))) ops.push(() => report(host, c));
+    for (const c of cmds.filter(() => rand() < 0.3)) ops.push(() => report(host, c));   // resent
+    for (let i = 0; i < 4; i++) ops.push(() => reconcileHostCapacity());
+    for (let i = 0; i < 4; i++) ops.push(() => recomputeRegionHostCapacity());
+    for (let i = 0; i < 3; i++) ops.push(async () => { scheduleCapacityFold(host); });
+    for (let i = ops.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [ops[i], ops[j]] = [ops[j]!, ops[i]!]; }
+    let sampling = true;
+    const broken: unknown[] = [];
+    const sampler = (async () => {
+      while (sampling) {
+        const s = await identity(host);
+        if (s.counters.some((v, i) => v !== s.expected[i])) broken.push({ seed, ...s });
+        await Bun.sleep(2);
+      }
+    })();
+    for (let i = 0; i < ops.length;) {
+      const wave = ops.slice(i, i += 1 + Math.floor(rand() * 5));
+      await Promise.all(wave.map((op) => op()));
+      if (rand() < 0.5) await Bun.sleep(Math.floor(rand() * 10));
+    }
+    await foldsDone();
+    scheduleCapacityFold(host); await foldsDone();
+    sampling = false; await sampler;
+    expect(broken).toEqual([]);
+    expect(await identity(host)).toEqual({ counters: [4, 2048, 8], expected: [4, 2048, 8], pending: 0 });
+  }
+}, 60_000);
+
+dbTest('a recompute between a DELETE and its report: the setting ends where the old UPDATE did, on a busy host and on one left empty', async () => {
+  // DELETE (tombstone) -> recompute (leaves the sandbox out) -> the host's report -> a reservation -> the fold.
+  const run = async (enabled: boolean, n: number) => {
+    setting(enabled);
+    const { host, boxes } = await hostWith(n);
+    const cmd = await deleteBox(boxes[0]!);
+    await reconcileHostCapacity();
+    capacityFoldTestSeams.hold = true;   // the fold comes after the reservation
+    expect(await report(host, cmd)).toBe(200);
+    capacityFoldTestSeams.hold = false;
+    await reserve(host);
+    scheduleCapacityFold(host); await foldsDone();
+    const [h] = await pg`SELECT cpu_allocated::int AS c FROM hosts WHERE id = ${host}`;
+    expect((await identity(host)).pending).toBe(0);
+    return h.c as number;
+  };
+  // Busy: the report gives the room back a second time either way (9 running + 1 reserved, 9 booked).
+  expect([await run(false, 10), await run(true, 10)]).toEqual([9, 9]);
+  // Left empty: the old UPDATE floored at 0 at the report, and the row holds 0, so the reservation stays booked.
+  expect([await run(false, 1), await run(true, 1)]).toEqual([1, 1]);
+}, 30_000);

@@ -15,8 +15,9 @@ made from the org's entry before the PATCH; waits 45 s for every control-plane p
 fleet's allocated vCPUs (GET /v1/admin/hosts) until they settle; sends 16 waited creates at once in the smallest shape;
 as each answers, runs one exec in it and deletes it. It fails when a create does not come up running, an exec does not
 answer, a delete does not answer 200, a deleted sandbox can still be read as live, or, on a fleet that settled before
-the burst, when its allocated vCPUs are not back within 60 s (the folds run right after each report; the recomputes
-take what a fold missed within a cycle). On a fleet that never settles (another tenant's churn) the return is recorded,
+the burst, when its allocated vCPUs are not back exactly where they started within 60 s and then settle elsewhere
+(higher: room never given back; lower: given back twice). The folds run right after each report; the recomputes take
+what a fold missed within a cycle. On a fleet that does not settle (another tenant's churn) the return is recorded,
 not judged, and a note says so. Then the override goes back, pass or fail. On production, without the operator key, or
 on an API without the setting, it runs AS-IS (the same burst, settings untouched). It never skips.
 """
@@ -164,16 +165,16 @@ def _burst(ctx, n, admin=None, judge=False):
     ctx.metric("delete_ms_max", ms[-1])
     back_s = None
     if admin:
-        last = None
-        while time.monotonic() - done < BACK_S:
+        last, low = None, None
+        while base is not None and time.monotonic() - done < BACK_S:
             last = _allocated(ctx, admin)
-            if last is not None and base is not None and last <= base:
-                back_s = round(time.monotonic() - done, 1)
-                break
-            if base is None:
-                break
+            if last is not None:
+                low = last if low is None else min(low, last)
+                if last == base:
+                    back_s = round(time.monotonic() - done, 1)
+                    break
             time.sleep(2)
-        ctx.metric("cpu_allocated", {"base": base, "peak": peak, "after": last, "back_s": back_s})
+        ctx.metric("cpu_allocated", {"base": base, "peak": peak, "after": last, "lowest_after": low, "back_s": back_s})
         after = _folds(ctx, admin)
         if before and after:
             ctx.metric("folds", after.get("folds", 0) - before.get("folds", 0))
@@ -181,14 +182,20 @@ def _burst(ctx, n, admin=None, judge=False):
             ctx.metric("fold_failures", after.get("failed", 0) - before.get("failed", 0))
         if base is None:
             ctx.note("the fleet's allocated vCPUs never settled before the burst (another tenant's churn): the return of the room is recorded, not judged")
-        elif judge and back_s is None:
-            # Not back: judged only on a fleet that settles again (a box another tenant started meanwhile is not ours).
-            again = _settled(ctx, admin, limit=30.0)
-            ctx.metric("cpu_allocated_settled_after", again)
-            if again is None:
-                ctx.note(f"the fleet's allocated vCPUs were not back to {base} within {BACK_S} s and did not settle after (churn): recorded, not judged")
-            elif again > base:
-                raise Fail(f"the fleet's allocated vCPUs were not back to {base} within {BACK_S} s of the last delete and settled at {again} (peak {peak}, last {last})")
+        elif judge:
+            if low is not None and low < base:
+                # Below where it started: room given back twice (until a recompute puts it back), or another tenant's
+                # box gone meanwhile. Said, and judged by where the fleet settles.
+                ctx.note(f"the fleet's allocated vCPUs went below their {base} before the burst (lowest {low}) after the deletes")
+            if back_s is None or (low is not None and low < base):
+                # Judged on a fleet that settles again: it must settle exactly where it started (more: room never given
+                # back; less: given back twice). A fleet that does not settle (another tenant's churn) is not judged.
+                again = _settled(ctx, admin, limit=30.0)
+                ctx.metric("cpu_allocated_settled_after", again)
+                if again is None:
+                    ctx.note(f"the fleet's allocated vCPUs did not settle after the burst (churn): its return to {base} is recorded, not judged")
+                elif again != base:
+                    raise Fail(f"the fleet's allocated vCPUs settled at {again} after the burst, not at the {base} they started from (peak {peak}, last {last}, lowest {low})")
     tail = f"; room back in {back_s} s" if back_s is not None else ""
     return f"{n} creates at once, each used and deleted as it came up: all ran, answered and were deleted; delete p50 {ms[len(ms) // 2]} ms, max {ms[-1]} ms{tail}"
 

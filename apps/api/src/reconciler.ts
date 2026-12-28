@@ -3207,6 +3207,8 @@ export async function recomputeRegionHostCapacity(): Promise<void> {
   `);
   // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
   await db.execute(expiredRecentReservations());
+  // Given-back rows of a host no longer in the fleet: nothing would take them.
+  await db.execute(sql`DELETE FROM ${hostCapacityGivebacks} g WHERE NOT EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = g.host_id)`);
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-

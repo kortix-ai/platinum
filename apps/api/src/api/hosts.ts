@@ -151,6 +151,8 @@ const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_ob
   'host_alive', h.last_heartbeat > now() - interval '60 seconds',
   'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
+// hosts.capacity_giveback_setwise: each counter of a host and its column in host_capacity_givebacks.
+const GIVEBACK_COLUMN: Record<string, string> = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' };
 // What the one-trip completion reads of the sandbox row it locks (completeRunningInOneTrip): its org (the
 // audit row, the exec prime), its runtime (a cell resets the peer cache), and its relocation origin and stop
 // epoch. The lock is the same with 4 columns as with 77, and the other 73 were built into the statement,
@@ -5591,12 +5593,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
           // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
           // hosts.capacity_giveback_setwise: a delete's report of an org with the setting writes its give-back as a row,
-          // folded into the host's counters per host after the commit (scheduler.ts foldCapacityGivebacks), instead of
-          // an UPDATE of the host's row that every report of a burst waits for in turn. Once per command.
+          // folded into the host's counters per host after the commit (scheduler.ts foldCapacityGivebacksSql), instead
+          // of an UPDATE of the host's row that every report of a burst waits for in turn. The row holds what that UPDATE
+          // would take off now: the sandbox's room, or less when the host has less booked than it once the rows not
+          // folded yet are counted (GREATEST(... - room, 0) floors there), read without locking the row. No host row,
+          // no row, as the UPDATE would change nothing. The command's finalize above makes this once per command.
           else if (sbx?.hostId && !freed && origCmd?.op === 'sandbox.delete' && capacityGivebackSetwiseEnabled(sbx.orgId)) {
-            await tx.insert(hostCapacityGivebacks).values({
-              commandId: origCmd.id, hostId: sbx.hostId, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
-            }).onConflictDoNothing();
+            const left = (col: string, own: number) => sql`LEAST(${own}::int, GREATEST(h.${sql.raw(col)}
+              - COALESCE((SELECT sum(g.${sql.raw(GIVEBACK_COLUMN[col]!)}) FROM ${hostCapacityGivebacks} g WHERE g.host_id = h.id), 0), 0))`;
+            await tx.execute(sql`
+              INSERT INTO ${hostCapacityGivebacks} (command_id, host_id, cpu, ram_mb, disk_gb, gpus)
+              SELECT ${origCmd.id}, h.id, ${left('cpu_allocated', sbx.cpu)}, ${left('ram_allocated_mb', sbx.ramMb)},
+                     ${left('disk_allocated_gb', sbx.diskGb)}, ${left('gpu_allocated', sbx.gpus ?? 0)}
+                FROM ${hostsTable} h WHERE h.id = ${sbx.hostId}
+              ON CONFLICT (command_id) DO NOTHING`);
             foldHostAfterCommit = sbx.hostId;
           }
           else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
