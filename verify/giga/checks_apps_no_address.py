@@ -19,7 +19,7 @@ def no_address(ctx):
         visit = lambda name: apps.visit({"url": f"//{name}"})[0]
 
         seen = look(bot)
-        if seen["url"] or seen["state"] != "live":
+        if seen["url"] or seen["state"] != "running":
             raise Fail(f"an app with no address is {seen['state']} and says its URL is {seen['url']!r}")
         if visit(host.replace(web["slug"], bot["slug"], 1)) != 404:
             raise Fail("the name of an app with no address leads somewhere")
@@ -33,7 +33,7 @@ def no_address(ctx):
         apps.call("PATCH", f"/{web['id']}", {"access_mode": "none"})
         _until("the address to be gone", lambda: visit(host) == 404, 10)
         seen = look(web)
-        if seen["url"] or seen["state"] != "live" or seen["currentSandboxId"] != vm:
+        if seen["url"] or seen["state"] != "running" or seen["currentSandboxId"] != vm:
             raise Fail(f"without its address the app is {seen['state']}, its URL {seen['url']!r}, its VM {'the same' if seen['currentSandboxId'] == vm else 'another'}")
         apps.call("PATCH", f"/{web['id']}", {"access_mode": "public"})
         _until("the address to be back", lambda: visit(host) == 200, 10)
