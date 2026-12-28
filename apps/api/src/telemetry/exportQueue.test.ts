@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Chunk } from './exportFormats';
 import { ExportQueue, type ExportQueueOptions, type Gone } from './exportQueue';
-import { GiB, KiB, MiB } from './limits';
+import { EXPORT_BODY, GiB, KiB, MiB } from './limits';
+import { headed } from './spool';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -155,6 +156,29 @@ test('a disk that does not write costs the lines, which are counted, and nothing
   expect((await takeAll(q, 'alt_1')).flat().at(-1)).toBe('after');
   expect(q.used('alt_1')).toEqual({ lines: 0, size: 0, files: 0, at: null });
 });
+
+test('whatever fails on the way to the disk, the lines are counted, and the file and the memory are free again', async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'export-')), 'export'), own = join(dir, 'alt_1'), gz = Buffer.from('not gzip');
+  dirs.push(join(dir, '..'));
+  mkdirSync(own, { recursive: true });
+  writeFileSync(join(own, `${String(Date.now()).padStart(14, '0')}.seg`), Buffer.concat([headed({ at: Date.now(), lines: 3, bytes: 90, sizes: [[90, 3]] }, gz).front, gz]));
+  const { q, gone } = rig({ dir, limits: { memory: 100, body: 1_000 } }), was = q.used('alt_1');
+  // Each fills the memory. The file they are to be added to is as it was written, and does not unzip.
+  for (let i = 0; i < 3; i++) { q.push('alt_1', [chunk('x'.repeat(98))]); await q.flush(); }
+  expect(gone).toEqual([['alt_1', 1, 'disk'], ['alt_1', 1, 'disk'], ['alt_1', 1, 'disk']]);
+  expect([was.lines, q.used('alt_1')]).toEqual([3, was]);
+  q.done(q.next('alt_1')!);
+  q.push('alt_1', [chunk('after')]); await q.flush();
+  expect((await takeAll(q, 'alt_1')).flat()).toEqual(['after']);
+});
+
+test('the head of a file has room for a body of the shortest chunks there can be', async () => {
+  const { q, gone } = rig(), one: Chunk = { bytes: Buffer.from('\n'), lines: 1 };
+  q.push('alt_1', Array(EXPORT_BODY).fill(one)); await q.flush();
+  const w = q.next('alt_1')!;
+  expect([w.lines, (await q.read(w))!.sizes.length, gone]).toEqual([EXPORT_BODY, EXPORT_BODY, []]);
+  expect(w.size).toBeGreaterThan(5 * MiB);
+}, 30_000);
 
 test('whatever happens in whatever order, each line is taken once, or counted as gone, or waits; the sizes are those of the disk', async () => {
   let lost = 0;
