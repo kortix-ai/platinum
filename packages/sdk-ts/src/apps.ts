@@ -139,6 +139,8 @@ export interface AppInfo {
   start_cmd?: string[] | null;
   /** The project it is in; null: none. Absent: this API has no projects yet. */
   project_id?: string | null;
+  /** Whether an edit of the app or of its project waits for the next release. In `apps.get` only, and absent from an API that has no projects yet. */
+  changes_not_deployed?: boolean;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -297,6 +299,8 @@ export interface AppQueued {
   deployment: AppDeploymentRef;
   rolling_back_to?: number;
   rolled_back_to?: number;
+  /** The names of the variables that the release a rollback restores has from a project, and that no project gives the app now: the release after it is without them. Absent: none. */
+  no_longer_shared?: { runtime_env: string[]; build_env: string[] };
   /** The release this ended had sent its release command, which may have run. */
   release_cmd_may_have_run?: true;
   [k: string]: unknown;
@@ -461,7 +465,10 @@ export interface AppProjectUpdateOptions {
 /** What `apps.projects.deploy()` did: a release for each app that an edit waited for, and those refused one, with why. */
 export interface AppProjectDeployed {
   deployments: Array<{ app_id: string; slug: string; deployment: AppDeploymentRef }>;
+  /** `internal`: it failed on the API's side; try again. */
   refused: Array<{ app_id: string; slug: string; error: string; code: string }>;
+  /** So many more were left when the call had done the most it does; the next call goes on. Absent: none. */
+  not_asked?: number;
 }
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
