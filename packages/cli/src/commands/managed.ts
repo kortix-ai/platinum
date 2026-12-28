@@ -156,11 +156,21 @@ async function turn(ctx: Ctx, s: AgentSession, message: string, opts: { yes: boo
         if (t) line(t);
       },
       // Nobody here to ask: the run ends waiting, and says for what.
-      ...(opts.yes || opts.person ? { approve: async (call: AgentSessionCall) => { quiet(); return opts.yes || confirm(`${paint.yellow('?')} run ${callLine(call)}`); } } : {}),
+      ...(opts.yes || opts.person ? { approve: async (call: AgentSessionCall) => {
+        quiet();
+        if (opts.yes) return true;
+        // All of it: what is cut off would be allowed unseen.
+        try { return await confirm(`${paint.yellow('?')} run ${termSafe(call.name)} ${termSafe(JSON.stringify(call.input))}`); }
+        catch { stop.abort(); return new Promise<never>(() => {}); }   // Ctrl-C instead of an answer stops the agent
+      } } : {}),
     });
     if (r.pending.length) throw new CliError(`the agent waits for an approval: ${r.pending.map(callLine).join('; ')}`, `answer it in: pt managed chat ${s.id}, or pass --yes`);
     if (r.stop_reason.type === 'interrupted') line(paint.dim('· stopped'));
     return r.stop_reason.type === 'end_turn';
+  } catch (e) {
+    if (!stop.signal.aborted || e !== stop.signal.reason) throw e;
+    line(paint.dim('· stopped'));   // before the session had taken the message
+    return false;
   } finally { quiet(); process.removeListener('SIGINT', onSigint); }
 }
 

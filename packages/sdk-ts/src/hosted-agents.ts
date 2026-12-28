@@ -190,7 +190,7 @@ export interface AgentSessionDelta { type: 'agent.message_delta' | 'agent.thinki
 export type AgentSessionCall = Extract<AgentSessionEvent, { type: 'agent.tool_use' | 'agent.custom_tool_use' }>;
 
 export interface AgentSessionRunOptions {
-  /** Your custom tools by name. What one returns is the result (not a string: its JSON); what it throws is the tool's error. */
+  /** Your custom tools by name. Answer a session's calls from one process: two would both run a tool. What one returns is the result (not a string: its JSON); what it throws is the tool's error. */
   tools?: Record<string, (input: any, call: AgentSessionCall) => unknown>;
   /** Answers a tool call that asks first. `false`, or a reason, denies it. */
   approve?: (call: AgentSessionCall) => boolean | string | Promise<boolean | string>;
@@ -200,7 +200,7 @@ export interface AgentSessionRunOptions {
   onEvent?: (event: AgentSessionEvent) => void;
   /** Your id for the message. The same id again joins the run it started and never sends it twice. */
   clientId?: string;
-  /** Stops the agent, then ends `run()` with `interrupted`. */
+  /** Stops the agent, then ends `run()` with `interrupted`. Before the message is taken, `run()` rejects with its reason. */
   signal?: AbortSignal;
   /** How long to wait for a session that is still starting. Default 20 minutes: the first session of an image builds it. */
   startTimeoutMs?: number;
@@ -220,6 +220,11 @@ export interface AgentSessionPage<T> { data: T[]; has_more: boolean }
 export interface AgentSessionFile { name: string; type: string; size: number; modified_at: string }
 
 const MAX_FAILURES = 5;
+const QUIET_MS = 10_000;
+/** Custom tools running now, by session and call: two runs of one client on a session run a call once. */
+const running = new WeakMap<Platinum, Set<string>>();
+/** Refusals that pass: the session is changing, or too many requests. */
+const PASSING = new Set([408, 409, 429]);
 const START_TIMEOUT_MS = 20 * 60_000;
 /** Longer than the API waits for a session to come up before it answers. */
 const SEND_TIMEOUT_MS = 180_000;
@@ -282,12 +287,15 @@ export class AgentSession {
     const deadline = Date.now() + (opts.startTimeoutMs ?? START_TIMEOUT_MS);
     for (let failures = 0; ;) {
       try {
-        const r = await this.client.requestOnce<{ data: AgentSessionEvent[] }>('POST', `${this.path}/events`, { events }, { timeoutMs: SEND_TIMEOUT_MS, signal: opts.signal });
+        const r = await this.client.requestOnce<{ data: AgentSessionEvent[] }>('POST', `${this.path}/events`, { events }, { timeoutMs: SEND_TIMEOUT_MS });
         return r.data;
       } catch (e) {
-        if (wasAborted(opts.signal)) throw e;
+        // The session may have taken a message whose answer was lost: that is settled before giving up, or it would run on unseen.
+        const lost = repeatable && unsure(e);
+        if (!lost) opts.signal?.throwIfAborted();
+        const refused = e instanceof PlatinumError && (e.status === 429 || e.code === 'session_busy');
         const starting = e instanceof PlatinumError && e.code === 'session_provisioning' && Date.now() < deadline;
-        if (!starting && !(repeatable && unsure(e) && ++failures <= MAX_FAILURES)) throw e;
+        if (!starting && !((lost || refused) && ++failures <= MAX_FAILURES)) throw e;
         await sleep(starting ? 1_000 : Math.min(250 * 2 ** failures, 5_000));
       }
     }
@@ -319,64 +327,101 @@ export class AgentSession {
       usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, last_event_seq: sent!.seq,
     };
     const calls = new Map<string, AgentSessionCall>();
-    const answered = new Set<string>();
-    // The first failure to answer a call ends the run: the agent would wait for it forever.
+    // Taken up here, or answered in the log. Allowed is only what the log says is allowed.
+    const asked = new Set<string>(); const ran = new Set<string>(); const allowed = new Set<string>();
+    const record = (e: AgentSessionEvent) => {
+      if (e.type === 'user.tool_confirmation') { asked.add(e.tool_use_id); if (e.result === 'allow') allowed.add(e.tool_use_id); }
+      else if (e.type === 'user.custom_tool_result') ran.add(e.custom_tool_use_id);
+    };
     const following = new AbortController();
     let broke: { error: unknown } | null = null;
-    const answer = (key: string, work: () => Promise<unknown>) => {
-      answered.add(key);
+    const fail = (error: unknown) => { broke ??= { error }; following.abort(); };
+    let answering = 0;
+    // The first failure to answer a call ends the run: the agent would wait for it forever.
+    const answer = (work: () => Promise<unknown>) => {
+      answering++;
       void work().catch((e) => {
         // Not waiting any more: interrupted, or answered by someone else.
-        if (e instanceof PlatinumError && e.code === 'not_waiting') return;
-        broke ??= { error: e };
-        following.abort();
-      });
+        if (!(e instanceof PlatinumError && e.code === 'not_waiting')) fail(e);
+      }).finally(() => { answering--; });
     };
-    const onAbort = () => { void this.interrupt().catch((e) => { broke ??= { error: e }; following.abort(); }); };
+    /** Answers the calls that wait as of event `at`; true when one is left to the caller. */
+    const attend = async (ids: string[], at: number): Promise<boolean> => {
+      // A run that is joined is read from its start: what the log says was answered since is not answered again.
+      const since = (await this.listEvents({ after: at, limit: 1000 })).data;
+      if (since.some((e) => e.type === 'session.status_idle')) return false;
+      since.forEach(record);
+      // The message joined a run that had asked already: its calls came before it.
+      if (ids.some((id) => !calls.has(id))) await this.recall(ids, at, calls);
+      for (const call of ids.map((id) => calls.get(id))) {
+        if (!call) continue;
+        const id = callId(call);
+        // One call can wait twice: for the approval, then for the custom tool's result.
+        if (call.evaluated_permission === 'ask' && !allowed.has(id)) {
+          if (asked.has(id)) continue;
+          if (!opts.approve) { out.pending.push(call); continue; }
+          asked.add(id);
+          answer(async () => {
+            const verdict = await opts.approve!(call);
+            await this.confirm(call, verdict === true, typeof verdict === 'string' ? verdict : undefined);
+          });
+        } else if (call.type === 'agent.custom_tool_use' && !ran.has(id)) {
+          const tool = opts.tools && Object.hasOwn(opts.tools, call.name) ? opts.tools[call.name]! : null;
+          if (!tool) { out.pending.push(call); continue; }
+          const inFlight = running.get(this.client) ?? new Set<string>();
+          running.set(this.client, inFlight);
+          const key = `${this.id} ${id}`;
+          if (inFlight.has(key)) continue;
+          inFlight.add(key);
+          ran.add(id);
+          answer(async () => { try {
+            let result: { text: string; failed: boolean };
+            try {
+              const v = await tool(call.input, call);
+              result = { text: typeof v === 'string' ? v : JSON.stringify(v) ?? 'done', failed: false };
+            } catch (err) { result = { text: err instanceof Error ? err.message : String(err), failed: true }; }
+            await this.send({ type: 'user.custom_tool_result', custom_tool_use_id: id, content: textContent(result.text || '(empty)'), ...(result.failed ? { is_error: true } : {}) });
+          } finally { inFlight.delete(key); } });
+        }
+      }
+      if (out.pending.length) out.stop_reason = { type: 'requires_action', event_ids: ids };
+      return out.pending.length > 0;
+    };
+    // A stopped sandbox says nothing, and a worker of an older release does not repeat what waits: after a while without events, ask.
+    let heard = Date.now();
+    const quiet = setInterval(() => {
+      if (answering || Date.now() - heard < QUIET_MS) return;
+      heard = Date.now();
+      void (async () => {
+        const now = await this.refresh().catch(() => null);
+        if (!now || answering || Date.now() - heard > QUIET_MS) return;
+        if (['stopped', 'failed', 'deleting'].includes(now.worker_status)) {
+          if ((await this.listEvents({ after: out.last_event_seq, limit: 1 })).data.length) return;   // the stream has more to say
+          return fail(new PlatinumConnectionError(undefined, `session ${this.id} is ${now.worker_status}: the run did not end${now.worker_status === 'stopped' ? '. start() goes on with it' : ''}`));
+        }
+        if (now.pending_event_ids?.length && await attend(now.pending_event_ids, now.last_event_seq)) following.abort();
+      })().catch(fail);
+    }, QUIET_MS / 4);
+    const onAbort = () => { void this.interrupt().catch(fail); };
     if (wasAborted(signal)) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
     try {
       for await (const e of this.events({ after: sent!.seq - 1, deltas: !!opts.onText, signal: following.signal })) {
+        heard = Date.now();
         if (!('seq' in e)) { if (e.type === 'agent.message_delta') opts.onText?.(e.delta); continue; }
         out.last_event_seq = e.seq;
         opts.onEvent?.(e);
+        record(e);
         if (e.type === 'agent.message') out.text = e.content.map((b) => b.text).join('');
         else if (e.type === 'agent.tool_use' || e.type === 'agent.custom_tool_use') calls.set(e.id, e);
-        else if (e.type === 'user.tool_confirmation') answered.add(`ask:${e.tool_use_id}`);
-        else if (e.type === 'user.custom_tool_result') answered.add(`run:${e.custom_tool_use_id}`);
         else if (e.type === 'span.model_request_end') for (const k of Object.keys(out.usage) as Array<keyof AgentSessionUsage>) out.usage[k] += e.usage[k] ?? 0;
         if (e.type !== 'session.status_idle') continue;
-        out.stop_reason = e.stop_reason;
-        if (e.stop_reason.type !== 'requires_action') return out;
-        // The message joined a run that had asked already: its calls came before it.
-        if (e.stop_reason.event_ids.some((id) => !calls.has(id))) await this.recall(e.stop_reason.event_ids, e.seq, calls);
-        const waiting = e.stop_reason.event_ids.map((id) => calls.get(id)).filter((c) => !!c);
-        for (const call of waiting) {
-          const id = callId(call);
-          // One call can wait twice: for the approval, then for the custom tool's result.
-          if (call.evaluated_permission === 'ask' && !answered.has(`ask:${id}`)) {
-            if (!opts.approve) { out.pending.push(call); continue; }
-            answer(`ask:${id}`, async () => {
-              const verdict = await opts.approve!(call);
-              await this.confirm(call, verdict === true, typeof verdict === 'string' ? verdict : undefined);
-            });
-          } else if (call.type === 'agent.custom_tool_use' && !answered.has(`run:${id}`)) {
-            const tool = opts.tools && Object.hasOwn(opts.tools, call.name) ? opts.tools[call.name]! : null;
-            if (!tool) { out.pending.push(call); continue; }
-            answer(`run:${id}`, async () => {
-              let result: { text: string; failed: boolean };
-              try {
-                const v = await tool(call.input, call);
-                result = { text: typeof v === 'string' ? v : JSON.stringify(v) ?? 'done', failed: false };
-              } catch (err) { result = { text: err instanceof Error ? err.message : String(err), failed: true }; }
-              await this.send({ type: 'user.custom_tool_result', custom_tool_use_id: id, content: textContent(result.text || '(empty)'), ...(result.failed ? { is_error: true } : {}) });
-            });
-          }
-        }
-        if (out.pending.length) return out;
+        if (e.stop_reason.type !== 'requires_action') { out.stop_reason = e.stop_reason; return out; }
+        if (await attend(e.stop_reason.event_ids, e.seq)) return out;
       }
       if (broke) throw (broke as { error: unknown }).error;
+      if (out.pending.length) return out;
       throw new PlatinumConnectionError(undefined, `session ${this.id}: the event stream ended before the run did`);
-    } finally { signal?.removeEventListener('abort', onAbort); }
+    } finally { clearInterval(quiet); signal?.removeEventListener('abort', onAbort); }
   }
 
   /** The calls of these event ids, read back from the log. */
@@ -401,7 +446,7 @@ export class AgentSession {
         // A quiet session's stream is ended by the server now and then: that is no failure.
       } catch (e) {
         if (wasAborted(opts.signal)) return;
-        if (e instanceof PlatinumError && e.status >= 400 && e.status < 500) throw e;
+        if (e instanceof PlatinumError && e.status >= 400 && e.status < 500 && !PASSING.has(e.status)) throw e;
         why = e instanceof Error ? e.message : String(e);
         if (++failures > MAX_FAILURES) throw new PlatinumConnectionError(undefined, `GET ${this.path}/events/stream kept dropping after event ${after}: ${why}`);
       }

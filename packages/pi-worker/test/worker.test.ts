@@ -954,6 +954,9 @@ test('an MCP tool runs unasked only when every server it could be of allows it',
   expect(mcpPolicy('mcp__b__x', [{ name: 'a', ...allow }, { name: 'b', url: 'https://y' }])).toBe('always_ask');
   expect(mcpPolicy('mcp__a__b__x', [{ name: 'a', ...allow }, { name: 'a__b', url: 'https://y' }])).toBe('always_ask');
   expect(mcpPolicy('mcp__gone__x', [])).toBe('always_ask');
+  // An extension's own gateway to the servers.
+  expect(mcpPolicy('mcp_call', [{ name: 'a', ...allow }])).toBe('always_ask');
+  expect(mcpPolicy('mcp', [])).toBe('always_ask');
   expect(mcpPolicy('read_mcp_resource', [{ name: 'a', ...allow }, { name: 'b', url: 'https://y' }])).toBe('always_ask');
 });
 

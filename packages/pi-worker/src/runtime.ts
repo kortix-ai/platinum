@@ -92,10 +92,12 @@ const MCP_RESOURCE_TOOL = /^(list|read)_mcp_resource/;
 /**
  * Whether an MCP tool asks first; undefined for a tool that is not one. PI names
  * them mcp__<server>__<tool>, so a name can fit two servers (`a` and `a__b`):
- * it runs unasked only when every server it could be of allows that.
+ * it runs unasked only when every server it could be of allows that. Any other
+ * name that starts with mcp may be a gateway to servers not declared here.
  */
 export function mcpPolicy(tool: string, servers: AgentConfig['mcp_servers']): PermissionPolicy | undefined {
-  if (!tool.startsWith('mcp__') && !MCP_RESOURCE_TOOL.test(tool)) return undefined;
+  if (!tool.startsWith('mcp') && !MCP_RESOURCE_TOOL.test(tool)) return undefined;
+  if (!tool.startsWith('mcp__') && !MCP_RESOURCE_TOOL.test(tool)) return 'always_ask';
   const of = tool.startsWith('mcp__') ? servers.filter((s) => tool.startsWith(`mcp__${s.name.replaceAll('-', '_')}__`)) : servers;
   return of.length && of.every((s) => s.permission_policy === 'always_allow') ? 'always_allow' : 'always_ask';
 }
