@@ -6,12 +6,14 @@ import { join } from 'node:path';
 import { BinaryWriter } from '@bufbuild/protobuf/wire';
 import { EgressRefused, type PinnedInit, pinnedFetch } from '../net/publicEgress';
 import { GiB, MiB } from './limits';
+import { givenUp, nothing, older, takeAddresses, takeList } from './exportOrder';
 import { LogExport, type LogExportOptions, RESERVED_HEADER, type ReadAt, type Target, type TargetList, type To } from './logExport';
 import type { LogRow } from './rows';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
-const ends: (() => unknown)[] = [];
-afterEach(async () => { for (const f of ends.splice(0)) await f(); });
+const ends: (() => unknown)[] = [], stops: (() => unknown)[] = [];
+// The senders first, as one that cannot write any more tries it for a second.
+afterEach(async () => { await Promise.all(stops.splice(0).map((f) => f())); for (const f of ends.splice(0)) await f(); });
 
 type Got = { lines: string[]; headers: Headers; raw: number };
 /** A receiver. `says` decides; what it answers 2xx to is in `got`. */
@@ -30,8 +32,8 @@ function receiver(says: (g: Got, n: number) => number | Response | Promise<numbe
 }
 type Full = Target & { to: To | null };
 const target = (id: string, url: string, more: Partial<Full> = {}): Full => {
-  const t = { id, org: 'org_a', app: null, format: 'jsonl' as const, rev: 1, off: false, to: { url, headers: { authorization: 'Bearer abc' } } as To | null, ...more };
-  return { version: Bun.hash(JSON.stringify([t.rev, t.to])).toString(36), ...t };
+  const t = { id, org: 'org_a', app: null, format: 'jsonl' as const, rev: 1, off: null as string | null, to: { url, headers: { authorization: 'Bearer abc' } } as To | null, ...more };
+  return { version: Bun.hash(JSON.stringify([t.rev, t.to])).toString(36), change: `${t.rev}`, ...t };
 };
 let reads = 0;
 /** Each is newer than the one before it. */
@@ -41,21 +43,25 @@ const row = (line: string, more: Partial<LogRow> = {}): LogRow => ({ org_id: 'or
 const long = (s: string) => `${s} ${'x'.repeat(16_000)}`;
 
 function rig(o: Partial<LogExportOptions> = {}, dir = mkdtempSync(join(tmpdir(), 'logexport-'))) {
-  const clock = { now: Date.now() }, inits: PinnedInit[] = [], box = { dead: false };
+  const clock = { now: Date.now() }, inits: PinnedInit[] = [], box = { dead: false, ticket: '' };
   const x = new LogExport({
     dir: join(dir, 'export'), stateDir: dir, box: 'box1', now: () => clock.now, queue: { free: async () => 100 * GiB },
     post: (url, init) => { inits.push(init); const { port: _p, refuse: _r, timeoutMs, ...rest } = init; return fetch(url, { ...rest, redirect: 'manual', signal: AbortSignal.any([init.signal!, AbortSignal.timeout(timeoutMs!)]) }); }, ...o,
   });
-  ends.push(() => rmSync(dir, { recursive: true, force: true }), () => (box.dead ? null : x.stop().catch(() => {})));
+  ends.push(() => rmSync(dir, { recursive: true, force: true }));
+  stops.push(() => (box.dead ? null : x.stop().catch(() => {})));
   const until = async (f: () => unknown) => { for (let i = 0; i < 400; i++) { if (f()) return; await Bun.sleep(5); } throw new Error('it did not happen'); };
   /** As a control plane does it: the list without what is secret, and then what is asked for. */
   const feed = async (l: List) => {
-    const { need } = await x.feed({ ...l, targets: l.targets.map(({ to: _, ...t }) => t) } satisfies TargetList);
-    if (need.length) x.told(Object.fromEntries(l.targets.filter((t) => need.includes(t.id)).map((t) => [t.id, t])));
+    const { need, ticket } = await x.feed({ ...l, targets: l.targets.map(({ to: _, ...t }) => t) } satisfies TargetList);
+    box.ticket = ticket;
+    if (need.length) tell(...l.targets.filter((t) => need.includes(t.id)));
     return need;
   };
+  /** Says where targets are, as somebody who looked after the last answer. */
+  const tell = (...of: Full[]) => x.told({ ticket: box.ticket, targets: Object.fromEntries(of.map((t) => [t.id, t])) });
   return {
-    x, dir, clock, inits, until, feed, box,
+    x, dir, clock, inits, until, feed, tell, box,
     /** Lines, and what comes of them now. */
     put: async (...lines: string[]) => { x.take(lines.map((l) => row(l))); await x.tick(); await Bun.sleep(30); },
     /** Time goes by, a minute at a time, with a list each. */
@@ -190,9 +196,11 @@ test('after three days without one line taken a target is off and has nothing le
   await r.until(() => b.lines().length);
   expect([b.lines()[0], r.state()!.status]).toEqual(['again', 'ok']);
   // Another box switched it off.
-  await r.feed(list(target('alt_1', b.url, { rev: 2, off: true })));
+  const long = '2026-12-01T00:00:00.000Z';
+  await r.feed(list(target('alt_1', b.url, { rev: 2, off: long })));
   await r.put('more');
-  expect([r.state()!.status, b.lines().includes('more')]).toEqual(['off', false]);
+  // It says when it was found, and not when this box heard of it.
+  expect([r.state()!.status, r.state()!.since, b.lines().includes('more')]).toEqual(['off', long, false]);
 }, 30_000);
 
 test('receivers that are slow do not hold up the others, and each has one request at a time', async () => {
@@ -270,7 +278,7 @@ test('where a target is is asked for once, and one that cannot be read is failin
   expect([a.lines(), r.state()!.status, r.state()!.dropped_lines]).toEqual([['one', 'one'], 'ok', 0]);
   // What was asked for before a change says nothing of it.
   await r.feed(list(target('alt_1', 'http://127.0.0.1:1/', { rev: 2 })));
-  r.x.told({ alt_1: target('alt_1', a.url) });
+  r.tell(target('alt_1', a.url));
   await r.put('two');
   expect(a.lines().filter((l) => l === 'two').length).toBe(0);
 });
@@ -302,9 +310,9 @@ test('a test says what came back, does not wait in the queue, and goes only wher
   expect([most, many.filter((x) => x.status === 'fulfilled').length]).toEqual([8, 8]);
   expect(r.state('alt_0')).toMatchObject({ status: 'ok', http_status: null });
   // Not as it was before a change, and not once nobody says any more which targets there are. One that is off can be tried.
-  const next = list(target('alt_0', 'http://127.0.0.1:1/', { rev: 2 }), target('alt_1', a.url, { off: true })), n = a.asked.length;
+  const next = list(target('alt_0', 'http://127.0.0.1:1/', { rev: 2 }), target('alt_1', a.url, { off: new Date().toISOString() })), n = a.asked.length;
   await r.feed(next);
-  r.x.told({ alt_1: next.targets[1]! });
+  r.tell(next.targets[1]!);
   await expect(r.x.test(all[0]!)).rejects.toThrow();
   expect(await r.x.test(next.targets[0]!)).toEqual({ ok: false, http_status: null, error: 'unreachable' });
   expect(await r.x.test(all[1]!)).toMatchObject({ http_status: 403 });
@@ -418,7 +426,7 @@ test('a list that is older than the last one deletes nothing, also when none cam
   await first.x.stop();
   const r = rig({}, first.dir), now = target('alt_2', a.url), needs = await r.feed(late[1]!);
   // Paused: nothing goes there, not even what is asked for, and lines go on waiting. The others go on.
-  r.x.told({ alt_2: now });
+  r.tell(now);
   await r.put('two');
   await expect(r.x.test(now)).rejects.toThrow('no list');
   expect([needs, waits(r) > had, a.lines()]).toEqual([['alt_1'], true, ['one', 'two']]);
@@ -430,14 +438,57 @@ test('a list that is older than the last one deletes nothing, also when none cam
   expect([r.x.states().map((s) => s.target), readdirSync(join(r.dir, 'export')).includes('alt_2')]).toEqual([['alt_1'], false]);
 });
 
-test('what waits for a target that stays paused goes by its age and is counted, and after a day the target goes too', async () => {
-  const a = receiver(), r = rig(), late = list();
-  await r.feed(list(target('alt_1', a.url, { to: null })));
-  await r.put('one');
-  await r.pass(DAY + HOUR, late, HOUR);
-  expect(r.state()).toMatchObject({ waiting_bytes: 0, dropped_lines: 1 });
-  await r.pass(2 * HOUR, late, HOUR);
+test('a target that is missing for a day: all that waits is counted as lost, how new it may be, and it says so when it is back', async () => {
+  const a = receiver(), r = rig(), late = list(), t = target('alt_1', a.url), waits = () => r.state()!.waiting_bytes > 0;
+  await r.feed(list(t));
+  await r.put('zero');
+  await r.pass(2 * MIN, late);
+  await r.put('one', 'two');
+  await r.pass(DAY - 5 * MIN, late, HOUR);
+  await r.put('three');
+  expect([waits(), r.state()!.dropped_lines]).toEqual([true, 0]);
+  await r.pass(10 * MIN, late, 5 * MIN);
+  await r.put('four');
+  expect(r.state()).toMatchObject({ waiting_bytes: 0, sent_lines: 1, dropped_lines: 3 });
+  // Somebody looked, and it is there.
+  await r.feed({ ...list(t), read: late.read });
+  await r.put('five');
+  await r.x.tick();
+  await r.until(() => a.lines().length === 3);
+  expect(a.lines()).toEqual(['zero', 'five', 'platinum: 3 lines from before this one could not be sent here: this target was on no list for 24 hours']);
+  await r.pass(2 * DAY + 3 * HOUR, late, HOUR);
   expect([r.x.states(), readdirSync(join(r.dir, 'export'))]).toEqual([[], []]);
+});
+
+test('whoever tests a target all the time does not keep its lines from it', async () => {
+  const a = receiver(async () => { await Bun.sleep(5); return 200; }), r = rig(), t = target('alt_1', a.url);
+  await r.feed(list(t));
+  let on = true;
+  const tests = (async () => { while (on) await r.x.test(t); })();
+  await Bun.sleep(30);
+  for (let i = 1; i <= 5; i++) { r.x.take([row(`n${i}`)]); await r.x.tick(); await Bun.sleep(40); }
+  on = false; await tests;
+  expect(a.lines().filter((l) => l.startsWith('n'))).toEqual(['n1', 'n2', 'n3', 'n4', 'n5']);
+});
+
+test('sealed again, a target that is off stays off, and one that fails keeps the time since when it does', async () => {
+  const a = receiver(() => 503), r = rig(), l = list(target('alt_1', a.url)), sealed = (n: number) => list(target('alt_1', a.url, { version: `sealed ${n}` }));
+  await r.feed(l);
+  await r.put('one');
+  const { since } = r.state()!;
+  await r.pass(2 * DAY, l, 4 * HOUR);
+  expect(await r.feed(sealed(1))).toEqual(['alt_1']);
+  expect(r.state()).toMatchObject({ status: 'failing', since });
+  await r.pass(DAY, sealed(1), 4 * HOUR);
+  r.x.take([row('two')]);
+  await r.pass(8 * HOUR, sealed(1), HOUR);
+  expect(r.state()!.status).toBe('off');
+  const n = a.asked.length;
+  await r.feed(sealed(2)); await r.put('three');
+  expect([r.state()!.status, a.asked.length]).toEqual(['off', n]);
+  await r.feed(list(target('alt_1', a.url, { version: 'changed', change: '2' })));
+  await r.put('four');
+  expect([r.state()!.status, a.asked.length]).toEqual(['failing', n + 1]);
 });
 
 test('a database that was put back: the same id and revision can be another address, and nothing goes to the one from before', async () => {
@@ -450,7 +501,7 @@ test('a database that was put back: the same id and revision can be another addr
   r.clock.now += 61_000;
   const l = { ...list(again), read: [back + 50, 0] as ReadAt };
   await r.x.feed(l);
-  r.x.told({ alt_1: edited });
+  r.tell(edited);
   await r.put('two');
   await expect(r.x.test(edited)).rejects.toThrow('no list');
   expect([lost.lines(), here.lines(), await r.feed(l)]).toEqual([['one'], [], ['alt_1']]);
@@ -543,7 +594,7 @@ test('what still waits as a target is switched off is counted as lost, whoever s
       r.clock.now += MIN; await r.feed(l); await r.x.tick();
       await r.until(() => a.asked.length > 1);
       r.x.take([row('three'), row('four')]);
-      await r.feed(list(target('alt_1', a.url, { off: true })));
+      await r.feed(list(target('alt_1', a.url, { off: new Date().toISOString() })));
       go();
       await Bun.sleep(50); await r.x.tick();
     }
@@ -561,28 +612,32 @@ test('what still waits as a target is switched off is counted as lost, whoever s
 async function anything(steps: number, ends_: boolean): Promise<{ got: number; paused: number; back: number; tested: number }> {
   const pick = <T>(of: T[]) => of[Math.floor(Math.random() * of.length)]!, chance = (p: number) => Math.random() < p;
   /** `at`: where it is, another number for each change there ever was, also of one that was undone. */
-  type T = { id: string; rev: number; at: number };
+  type T = { id: string; rev: number; at: number; seal: number };
   let db = new Map<string, T>(), read = 0;
   const off = new Set<string>(), dir = mkdtempSync(join(tmpdir(), 'logexport-')), isOff = (t: T) => off.has(`${t.id}:${t.at}`);
-  /** What the process is to go by: the list it took last, and the targets that are paused, which it keeps lines for. */
+  /** The targets that the process has. */
   type Known = T & { off: boolean };
-  let known = new Map<string, Known>(), went: ReadAt = [0, 0], heard = 0, since = 0, sends = false;
-  const seen = new Map<string, number>(), paused = new Map<string, Known & { since: number }>();
+  let known = new Map<string, Known>();
+  /** The rule has a test of its own (exportOrder.test.ts). Beside it, what must hold of each request whatever it says. */
+  let order = nothing(0), n = 0, newest_: { read: ReadAt; has: Map<string, number>; n: number } = { read: [0, 0], has: new Map(), n: 0 };
+  /** When somebody last said where a target is. */
+  const given = new Map<string, number>();
   /** Lines are taken for these. */
-  const takes = () => [...known.values(), ...paused.values()].filter((t) => !t.off).map((t) => t.id);
+  const takes = () => [...known.values()].filter((t) => !t.off && !givenUp(order.targets.get(t.id)!, clock.now)).map((t) => t.id);
   let made = 0, line = 0, well = false, loose: string[] = [], pauses = 0, backs = 0, tested = 0, backup = { db: new Map(db), read };
   /** Of each target: what was taken for it, what came, how often, and what may be missing, or may come twice. */
   const wants = new Map<string, Set<string>>(), came = new Map<string, Map<string, number>>(), mayMiss = new Set<string>(), mayRepeat = new Set<string>();
   /** What a target was heard to have taken. */
   const said: string[] = [];
-  /** Its line that says how many are missing can be lost as well: refused, or as it is switched off. */
-  const notes = new Map<string, { refused: number; off: number }>();
+  /** Its line that says how many are missing can be lost as well: refused, too old, or as it is switched off. */
+  const notes = new Map<string, { refused: number; off: number; old: number }>();
   /** Deleted, or gone for a day, and there again: its counts began anew. */
   const anew = new Set<string>();
   const wrong: string[] = [], clock = { now: Date.now() }, under = new Map<string, number>();
   const missed = (id: string) => { for (const x of wants.get(id)!) if (!came.get(id)!.has(x)) mayMiss.add(`${id} ${x}`); };
   const start = () => {
-    since = clock.now; sends = false; under.clear();
+    order = { ...nothing(clock.now), read: order.read, targets: new Map([...order.targets].map(([id, k]) => [id, { ...k, known: false, from: 0 }])) };
+    under.clear();
     const it: ReturnType<typeof rig> = rig({ now: () => clock.now, post: async (url, init) => {
       if (box.dead) await new Promise(() => {});
       const [id, at] = new URL(url).pathname.slice(1).split('/') as [string, string], raw = Buffer.from(Bun.gunzipSync(init.body as Uint8Array<ArrayBuffer>)), all = raw.toString().trimEnd().split('\n').map((l) => JSON.parse(l).message as string);
@@ -600,7 +655,8 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
         for (const [i, ip] of addresses.entries()) {
           if (init.refuse!(ip)) throw no();
           const t = known.get(id);
-          if (!t || (t.off && !test) || String(t.at) !== at || !sends || clock.now - heard > MIN) wrong.push(`a request to ${id}/${at}, which is ${JSON.stringify(t)}, ${clock.now - heard} ms after a list`);
+          if (!t || (t.off && !test) || String(t.at) !== at || !order.heard || clock.now - order.heardAt > MIN) wrong.push(`a request to ${id}/${at}, which is ${JSON.stringify(t)}, ${clock.now - order.heardAt} ms after a list`);
+          else if (newest_.has.get(id) !== t.at && !((given.get(`${id}/${at}`) ?? 0) > newest_.n)) wrong.push(`a request to ${id}/${at}, which the newest list lacks, and nobody has looked since`);
           if (i === addresses.length - 1 || chance(0.4)) break;
           await late();
         }
@@ -622,24 +678,24 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
     return it;
   };
   let r = start();
-  const look = () => ({ read: [++read, 0] as ReadAt, targets: [...db.values()].map((t) => ({ ...target(t.id, `https://x.test/${t.id}/${t.at}`, { rev: t.rev, off: isOff(t) }), at: t.at })), names: { app_1: 'shop' }, ours: [] as string[] });
+  const look = () => ({ read: [++read, 0] as ReadAt, targets: [...db.values()].map((t) => ({ ...target(t.id, `https://x.test/${t.id}/${t.at}`, { rev: t.rev, off: isOff(t) ? new Date(clock.now).toISOString() : null, change: `${t.at}`, version: `${t.at} ${t.seal}` }), at: t.at })), names: { app_1: 'shop' }, ours: [] as string[] });
   let lists = [look()];
   const feed = async (l: ReturnType<typeof look>) => {
-    if (l.read[0] >= went[0] || clock.now - (sends ? heard : since) > MIN) {
-      went = l.read; heard = clock.now; sends = true;
-      const had = new Map<string, Known>([...known, ...paused]);
+    if (!older(l.read, newest_.read)) newest_ = { read: l.read, has: new Map(l.targets.map((t) => [t.id, t.at])), n: ++n };
+    const by = takeList(order, l, clock.now);
+    if (by) {
+      order = by.order;
+      for (const id of by.deeds.gone) { known.delete(id); missed(id); anew.add(id); }
       // One that is off stays so while it is where it was, whatever an older list says.
-      known = new Map(l.targets.map((t) => { const was = had.get(t.id); return [t.id, { id: t.id, rev: t.rev, at: t.at, off: t.off || (was?.at === t.at && was.off) }]; }));
-      for (const [id, t] of had) if (!known.has(id)) {
-        const since = paused.get(id)?.since;
-        if (l.read[0] > seen.get(id)! || (since !== undefined && clock.now - since > DAY)) { paused.delete(id); missed(id); anew.add(id); }
-        else if (since === undefined) { paused.set(id, { ...t, since: clock.now }); pauses++; }
-      }
-      for (const t of known.values()) { paused.delete(t.id); seen.set(t.id, l.read[0]); if (t.off) missed(t.id); }
+      for (const t of l.targets) { const was = known.get(t.id); known.set(t.id, { id: t.id, rev: t.rev, at: t.at, seal: 0, off: !!t.off || (was?.at === t.at && was.off) }); }
+      for (const t of known.values()) { if (t.off) missed(t.id); if (order.targets.get(t.id)!.paused) pauses++; }
     }
-    const fed = r.feed(l), waits = r.x.waiting();
-    if (`${waits.sort()}` !== `${[...paused.keys()].sort()}`) wrong.push(`${waits} are paused, and ${[...paused.keys()]} should be`);
-    await fed;
+    const it = r, { need, ticket } = await it.x.feed(l), looked = ++n, at = [...db.values()].filter((t) => need.includes(t.id));
+    // Somebody looks now where they are, and says so now or a little later.
+    if (chance(0.2)) await Bun.sleep(Math.random() * 5);
+    order = takeAddresses(order, Number(ticket.split('.')[1]), Object.fromEntries(at.map((t) => [t.id, `${t.at} ${t.seal}`]))).order;
+    for (const t of at) given.set(`${t.id}/${t.at}`, Math.max(looked, given.get(`${t.id}/${t.at}`) ?? 0));
+    it.x.told({ ticket, targets: Object.fromEntries(at.map((t) => [t.id, { version: `${t.at} ${t.seal}`, to: { url: `https://x.test/${t.id}/${t.at}`, headers: {} } }])) });
   };
   const newest = async () => { lists = [...lists.slice(-6), look()]; await feed(lists.at(-1)!); };
   const doing: Promise<unknown>[] = [];
@@ -652,14 +708,17 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
     } else if (p < 0.58) { const n = loose.length; const t = r.x.tick(); if (chance(0.5)) { await t; loose = loose.slice(n); } else doing.push(t); }
     else if (p < 0.7) doing.push(newest());
     else if (p < 0.78) { if (chance(0.3)) clock.now += 61_000; doing.push(feed(pick(lists))); }
-    else if (p < 0.82 && db.size < 5) { const id = `alt_${++made}`; db.set(id, { id, rev: 1, at: ++made }); wants.set(id, new Set()); came.set(id, new Map()); notes.set(id, { refused: 0, off: 0 }); }
-    else if (p < 0.88 && db.size) { const t = pick([...db.values()]); db.set(t.id, { ...t, rev: t.rev + 1, at: ++made }); }
+    else if (p < 0.82 && db.size < 5) { const id = `alt_${++made}`; db.set(id, { id, rev: 1, at: ++made, seal: 0 }); wants.set(id, new Set()); came.set(id, new Map()); notes.set(id, { refused: 0, off: 0, old: 0 }); }
+    else if (p < 0.875 && db.size) { const t = pick([...db.values()]); db.set(t.id, { ...t, rev: t.rev + 1, at: ++made }); }
+    else if (p < 0.883 && db.size) { const t = pick([...db.values()]); db.set(t.id, { ...t, seal: ++made }); }
     else if (p < 0.89 && db.size) { const t = pick([...db.values()]); off.add(`${t.id}:${t.at}`); notes.get(t.id)!.off++; }
     else if (p < 0.905 && db.size) db.delete(pick([...db.keys()]));
     else if (p < 0.912) backup = { db: new Map(db), read };
     // From here on it counts again what it had counted, and gives the same revisions to other addresses.
     else if (p < 0.92) { db = new Map(backup.db); read = backup.read; backs++; }
-    else if (p < 0.935 && known.size) { const t = pick([...known.values()]); doing.push(r.x.test(target(t.id, `https://x.test/${t.id}/${t.at}`, { rev: t.rev })).catch(() => {})); }
+    else if (p < 0.935 && known.size) { const t = pick([...known.values()]); doing.push(r.x.test({ id: t.id, version: order.targets.get(t.id)!.version }).catch(() => {})); }
+    // More than a day: whatever waits is too old, and who was missing before is given up.
+    else if (p < 0.937) { await r.x.tick(); await r.x.tick(); clock.now += DAY + HOUR; for (const id of known.keys()) { missed(id); notes.get(id)!.old++; } }
     else if (p < 0.95 && ends_) {
       await Promise.all(doing.splice(0));
       if (chance(0.5)) await r.x.stop();
@@ -694,8 +753,8 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
     // Without a kill each line is in one of the two counts, and in it once.
     const took = said.filter((x) => x.startsWith(`${t.id} `)), lines = took.filter((x) => !x.endsWith(' platinum:'));
     if (ends_ || anew.has(t.id)) continue;
-    const { refused, off: offs } = notes.get(t.id)!, more = s.dropped_lines - (wants.get(t.id)!.size - lines.length);
-    expect([t.id, s.sent_lines, new Set(lines).size, more >= refused && more <= refused + offs]).toEqual([t.id, took.length, lines.length, true]);
+    const { refused, off: offs, old } = notes.get(t.id)!, more = s.dropped_lines - (wants.get(t.id)!.size - lines.length);
+    expect([t.id, s.sent_lines, new Set(lines).size, more >= refused && more <= refused + offs + old]).toEqual([t.id, took.length, lines.length, true]);
   }
   return { got: [...came.values()].reduce((n, c) => n + c.size, 0), paused: pauses, back: backs, tested };
 }

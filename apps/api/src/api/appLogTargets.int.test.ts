@@ -189,6 +189,7 @@ dbTest('what an app prints arrives at the address that was named here, with its 
 
 dbTest('how it does is of its newest change, over all boxes', async () => {
   const { id } = (await make()).body, now = Date.now();
+  await pg`UPDATE app_log_targets SET updated_at = now() - interval '9 days' WHERE id = ${id}`;
   const say = (box: string, status: string, o: { rev?: number; since?: number; sent?: number; seen?: number; http?: number } = {}) => pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since, http_status, sent_at, sent_lines, sent_bytes, seen_at)
     VALUES (${id}, ${box}, ${org}, ${o.rev ?? 1}, ${status}, ${new Date(now - (o.since ?? 0) * 60_000)}, ${o.http ?? 200}, ${o.sent === undefined ? null : new Date(now - o.sent * 60_000)}, 5, 50, ${new Date(now - (o.seen ?? 0) * 60_000)}) ON CONFLICT (target_id, box) DO UPDATE SET status = excluded.status, rev = excluded.rev, since = excluded.since`;
   const how = async () => { const [t] = await list(); return [t.status, t.http_status, t.sent_lines]; };
@@ -207,7 +208,18 @@ dbTest('how it does is of its newest change, over all boxes', async () => {
   await say('a', 'failing', { rev: await revOf(id), http: 500 });
   expect((await how())[0]).toBe('failing');
   // A box that is silent for long says nothing of now.
-  expect(standing({ rev: 1 }, [{ rev: 1, status: 'failing', seenAt: new Date(now - 30 * 60_000), since: new Date(now), sentLines: 0, sentBytes: 0, droppedLines: 0, waitingBytes: 0 } as any]).status).toBe('no_data');
+  expect(standing({ rev: 1, updatedAt: new Date(now) }, [{ rev: 1, status: 'failing', seenAt: new Date(now - 30 * 60_000), since: new Date(now), sentLines: 0, sentBytes: 0, droppedLines: 0, waitingBytes: 0 } as any]).status).toBe('no_data');
+});
+
+dbTest('a database that was put back: a change that counts to the number of one that was off is not off', async () => {
+  const { keepStates, targetList } = await import('../apps/logTargets'), { id } = (await make()).body, ahead = 2_000_000_000, day = 24 * 3600_000;
+  const off = async () => (await targetList()).targets.find((t) => t.id === id)!.off;
+  await pg`UPDATE app_log_targets SET rev = ${ahead + 1}, updated_at = now() - interval '5 days' WHERE id = ${id}`;
+  await keepStates({ box: 'box1', need: [], ticket: '', states: [{ target: id, org, rev: ahead + 1, status: 'off', since: new Date(Date.now() - day).toISOString(), http_status: 503, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
+  expect([(await list())[0].status, !!await off()]).toEqual(['off', true]);
+  await pg`UPDATE app_log_targets SET rev = ${ahead}, updated_at = now() - interval '6 days' WHERE id = ${id}`;
+  const { body } = await call('PATCH', `/log-targets/${id}`, { resume: true });
+  expect([await revOf(id), body.status, await off()]).toEqual([ahead + 1, 'no_data', null]);
 });
 
 dbTest('a test line goes to a target that was made or changed a moment ago, or is off, and by no other way than the lines do', async () => {
@@ -216,14 +228,14 @@ dbTest('a test line goes to a target that was made or changed a moment ago, or i
   const x = new LogExport({ dir: join(dir, 'export'), stateDir: dir, box: 'box1', post: async (url) => { got.push(url); return new Response(''); } });
   const say = (async (route: string, what: any) => JSON.parse(JSON.stringify(route === LOG_TARGETS ? await x.feed(what) : route === LOG_TARGET_TEST ? await x.test(what) : (x.told(what), {})))) as any;
   try {
-    const { id } = (await make()).body, taken = { ok: true, http_status: 200, error: null }, since = new Date().toISOString();
+    const { id } = (await make()).body, taken = { ok: true, http_status: 200, error: null }, since = () => new Date().toISOString();
     expect(await tryTarget({ id, rev: 1 }, say)).toEqual(taken);
     expect((await call('PATCH', `/log-targets/${id}`, { url: `${URL_}2`, headers: {} })).status).toBe(200);
     // As it was before the change.
     await expect(tryTarget({ id, rev: 1 }, say)).rejects.toThrow();
     const rev = await revOf(id);
     expect(await tryTarget({ id, rev }, say)).toEqual(taken);
-    await keepStates({ box: 'gone', need: [], states: [{ target: id, org, rev, status: 'off', since, http_status: 404, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
+    await keepStates({ box: 'gone', need: [], ticket: '', states: [{ target: id, org, rev, status: 'off', since: since(), http_status: 404, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
     expect(await tryTarget({ id, rev }, say)).toEqual(taken);
     expect(got).toEqual([URL_, `${URL_}2`, `${URL_}2`]);
     // Still off once the box that found it out is gone.
