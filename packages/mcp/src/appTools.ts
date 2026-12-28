@@ -557,6 +557,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
   if (a.project_id) lines.push(`project: ${a.project_id} (its shared variables are in app_project_get)`);
+  if (a.changes_not_deployed) lines.push('changes not deployed: an edit of the app or of its project waits for the next release');
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -615,7 +616,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, project_id: a.project_id ?? null, runtime_env: rt, build_env: bt, deployments,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, project_id: a.project_id ?? null, ...(a.changes_not_deployed === undefined ? {} : { changes_not_deployed: a.changes_not_deployed }), runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -799,7 +800,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       to_deployment_id: deploymentIdSchema.optional(),
       wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error.'),
     },
-    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, release_cmd_may_have_run: ranOut },
+    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, no_longer_shared: z.array(z.string()).optional(), release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, to_release, to_deployment_id, wait }) => {
     try {
@@ -808,7 +809,11 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
       const restoring = typeof (r.rolled_back_to ?? r.rolling_back_to) === 'number' ? (r.rolled_back_to ?? r.rolling_back_to)! : null;
-      return answer([`rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`, ...ranLines(r)], { app_id, restoring, deployment, ...ranOf(r) });
+      const gone = [...new Set([...r.no_longer_shared?.runtime_env ?? [], ...r.no_longer_shared?.build_env ?? []])];
+      return answer([
+        `rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`,
+        ...(gone.length ? [`from a project that does not share them any more, so the next release is without them: ${namesLine(gone)}`] : []), ...ranLines(r),
+      ], { app_id, restoring, deployment, ...(gone.length ? { no_longer_shared: gone } : {}), ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 

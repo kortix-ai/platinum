@@ -113,7 +113,7 @@ export function registerAppProjectTools(server: McpServer, client: Platinum, opt
     inputSchema: { project_id: projectIdSchema },
     outputSchema: {
       project_id: z.string(), deployments: z.array(z.object({ app_id: z.string(), slug: z.string(), deployment: refOut })),
-      refused: z.array(z.object({ app_id: z.string(), slug: z.string(), code: z.string() })), truncated: z.boolean(),
+      refused: z.array(z.object({ app_id: z.string(), slug: z.string(), code: z.string() })), not_asked: z.number().optional(), truncated: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, async ({ project_id }) => {
@@ -125,7 +125,8 @@ export function registerAppProjectTools(server: McpServer, client: Platinum, opt
         ...deployments.map((d) => `deploying ${d.slug} (${d.app_id}): ${refLine(d.deployment)}`),
         ...refused.map((d) => `NOT deployed, ${d.slug} (${d.app_id}): ${appErrorText(d.code) ?? 'the call was refused'}`),
         ...(deployments.length || refused.length ? [] : ['nothing to deploy: no running app waits for an edit']),
-      ], { project_id, deployments, refused }, ['deployments', 'refused']);
+        ...(r.not_asked ? [`the most for one call: ${r.not_asked} more apps were not asked yet, call it again`] : []),
+      ], { project_id, deployments, refused, ...(r.not_asked ? { not_asked: r.not_asked } : {}) }, ['deployments', 'refused']);
       return refused.length ? { ...said, isError: true } : said;
     } catch (e) { return failed(e); }
   });

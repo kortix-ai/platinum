@@ -758,16 +758,20 @@ describe('app tools: list, status and lifecycle', () => {
   });
 
   it('lifecycle, rollback and delete hit their routes', async () => {
+    let gone = {};
     const { m, client, close } = await connect([
       { method: 'POST', path: `/v1/apps/${AID}/restart`, respond: () => ({ status: 202, json: { id: AID, op: 'restart', state: 'deploying' } }) },
-      { method: 'POST', path: `/v1/apps/${AID}/rollback`, respond: () => ({ status: 202, json: { queued: true, rolling_back_to: 1, deployment: ref } }) },
+      { method: 'POST', path: `/v1/apps/${AID}/rollback`, respond: () => ({ status: 202, json: { queued: true, rolling_back_to: 1, deployment: ref, ...gone } }) },
       { method: 'DELETE', path: `/v1/apps/${AID}`, respond: () => ({ json: { id: AID, state: 'deleted' } }) },
     ]);
     expect((await callTool(client, 'app_lifecycle', { app_id: AID, action: 'restart' })).structuredContent).toEqual({ app_id: AID, action: 'restart', state: 'deploying', deployment: null });
     expect((await callTool(client, 'app_rollback', { app_id: AID, to_release: 1 })).structuredContent).toEqual({ app_id: AID, restoring: 1, deployment: ref });
+    gone = { no_longer_shared: { runtime_env: ['TOKEN'], build_env: ['TOKEN', 'ARG'] } };
+    const back = await callTool(client, 'app_rollback', { app_id: AID });
+    expect([(back.structuredContent as any).no_longer_shared, back.text.includes('without them: TOKEN, ARG')]).toEqual([['TOKEN', 'ARG'], true]);
     expect((await callTool(client, 'app_delete', { app_id: AID })).structuredContent).toEqual({ app_id: AID, deleted: true });
     expect(m.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
-      `POST /v1/apps/${AID}/restart`, `POST /v1/apps/${AID}/rollback`, `DELETE /v1/apps/${AID}`,
+      `POST /v1/apps/${AID}/restart`, `POST /v1/apps/${AID}/rollback`, `POST /v1/apps/${AID}/rollback`, `DELETE /v1/apps/${AID}`,
     ]);
     expect(m.calls[1].body).toEqual({ to_release: 1 });
     await close();

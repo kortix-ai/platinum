@@ -67,6 +67,13 @@ describe('app tools: projects', () => {
     }
   });
 
+  it('a deploy that did the most for one call says to call it again', async () => {
+    const { client, close } = await connect([{ method: 'POST', path: `${P}/${ID}/deploy`, respond: () => ({ status: 202, json: { deployments: [], refused: [], not_asked: 7 } }) }]);
+    const r = await callTool(client, 'app_project_deploy', { project_id: ID });
+    expect([(r.structuredContent as any).not_asked, r.text.includes('7 more apps were not asked yet')]).toEqual([7, true]);
+    await close();
+  });
+
   it('app_deploy puts an app in a project and takes it out, and deploys nothing for that alone', async () => {
     const app = { id: 'app_1', slug: 'api', name: null, state: 'running', health: 'healthy', url: 'https://api.apps.test/', runtime_env: {}, build_env: {}, project_id: null, deployments: [] };
     const { client, sent, close } = await connect([
