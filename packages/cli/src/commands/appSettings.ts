@@ -72,6 +72,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
   if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
+  if (args['watch-path']) body.watch_paths = args['watch-path'];
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args.region !== undefined) body.region = args.region;
@@ -135,6 +136,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 384, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
+  watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),
   release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,

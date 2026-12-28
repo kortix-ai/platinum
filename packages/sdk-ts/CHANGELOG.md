@@ -10,6 +10,8 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `watch_paths` on `apps.create` and `apps.update`: the folders and files that a push has to change to be deployed. `apps.get`
+  shows them, and in `skipped_push` the last push that was left out.
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at

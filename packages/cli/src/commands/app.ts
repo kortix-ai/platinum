@@ -87,6 +87,7 @@ function warnIfRan(r: { release_cmd_may_have_run?: boolean } | null | undefined)
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
+const WATCH_ARG = { 'watch-path': { type: 'string', repeatable: true, description: 'With --repo: a folder or file, from the top of the repository, that a push has to change to be deployed. Repeatable (at most 20). None: every push deploys' } } as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
@@ -140,15 +141,17 @@ const create = defineCommand({
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
     port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
-    ...RUNTIME_ARGS, region: { type: 'string' },
+    ...WATCH_ARG, ...RUNTIME_ARGS, region: { type: 'string' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
+    if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
+    if (settings.watch_paths && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
@@ -325,6 +328,8 @@ const SET_ARGS = {
   port: { type: 'string', description: 'Port the app listens on' },
   'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
   ...SLEEP_ARG,
+  'watch-path': { ...WATCH_ARG['watch-path'], description: 'A folder or file, from the top of the app\'s repository, that a push has to change to be deployed. Repeatable (at most 20); replaces every one the app has' },
+  'clear-watch-paths': { type: 'boolean', description: 'Deploy on every push again' },
   volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
   'clear-volumes': { type: 'boolean', description: 'Remove every volume mount' },
   'release-cmd': RUNTIME_ARGS['release-cmd'],
@@ -335,14 +340,15 @@ const SET_ARGS = {
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after, --watch-path or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
+    if (args['watch-path'] && args['clear-watch-paths']) throw new CliError('--watch-path and --clear-watch-paths: give one');
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
     const body: Record<string, unknown> = checkSettings({
-      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
+      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before a command would save the rest of the edit, and deploy it without that command.
@@ -351,11 +357,12 @@ const set = defineCommand({
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
+    if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');
     // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
     // these are new ones: the same mounts again keep the secret.
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));

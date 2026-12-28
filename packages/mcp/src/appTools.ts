@@ -470,16 +470,19 @@ const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
 /** Only an API that can set it shows it in an app. One from before either refuses it or drops it without a word. */
 const NO_START_CMD = "start_cmd is not available yet on this API: the app starts with its image's own command";
 const refusesStartCmd = (e: unknown) => e instanceof PlatinumError && e.status === 400 && /^start_cmd: not available yet/.test(String((e.body as { error?: unknown } | null)?.error));
+/** One from before watch paths takes them without a word, and goes on to deploy every push. */
+const NO_WATCH_PATHS = 'watch_paths is not available yet on this API: every push still deploys';
+const dropsWatchPaths = (asked: string[] | undefined, app: AppInfo) => !!asked?.length && app.watch_paths === undefined;
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
-  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
+  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
   'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -530,6 +533,9 @@ function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean):
 
 const mountNames = (a: AppInfo) => Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`);
 
+/** The push that was left out, without its message and author: those are whoever pushed's own words. */
+const skippedPush = ({ skipped_push: p }: AppDetail) => (p ? { sha: p.sha, files: p.files, at: p.at } : null);
+
 /** The app's settings as tool text: env as key names only, no webhook secret, no URL credential. */
 function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
@@ -546,6 +552,9 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
+  if (a.watch_paths?.length) lines.push(`watch_paths: ${namesLine(a.watch_paths)}`);
+  const left = skippedPush(a);
+  if (left) lines.push(`last push not deployed: ${left.sha.slice(0, 7)} at ${left.at}, none of its ${left.files} files is in watch_paths`);
   if (a.git_webhook) lines.push(`push webhook: ${a.git_webhook.path} (its secret is shown in the dashboard)`);
   return lines;
 }
@@ -600,7 +609,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       }, {
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
-        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
+        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, watch_paths: a.watch_paths ?? [], skipped_push: skippedPush(a),
         volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
@@ -819,7 +828,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, "
-      + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
+      + 'sleep_after_minutes, access_mode, access_secret, auto_deploy or watch_paths it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
@@ -835,6 +844,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       health_path: z.string().min(1).max(512).optional(),
       health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
       auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),
+      watch_paths: z.array(z.string().min(1).max(200)).max(20).optional()
+        .describe('Only for an app built from a git repository: the folders and files, from its top, that a push has to change to be deployed '
+          + '(["apps/web", "go.mod"]; no patterns). Replaces the list. [] or left out on a new app: every push deploys.'),
       env: envSet.optional().describe('Runtime variables to set.'),
       build_env: envSet.optional().describe('Build variables to set.'),
       cpu: z.number().int().min(1).max(16).optional(),
@@ -872,9 +884,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored = !!a.start_cmd && r.start_cmd === undefined;
-        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...(ignored ? [`[${NO_START_CMD}]`] : [])],
-          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored ? { note: NO_START_CMD } : {}) }, ['env_keys']);
+        const ignored = [...(!!a.start_cmd && r.start_cmd === undefined ? [NO_START_CMD] : []), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : [])];
+        return answer([`created ${r.id} (${r.slug}) at ${r.url || '(no apps domain)'}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((n) => `[${n}]`)],
+          { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
@@ -913,7 +925,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return answer([`deploying ${app_id}: ${refLine(deployment)}`, `[${note}]`],
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
-      const note = app.auto_deploy_paused_by
+      const note = dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : app.auto_deploy_paused_by
         ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
       const at = `${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],

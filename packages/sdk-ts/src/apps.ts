@@ -156,6 +156,9 @@ export interface AppInfo {
   auto_deploy: boolean;
   /** `'rollback'` while a rollback holds deploy-on-push off, until the next `deploy`; null otherwise. */
   auto_deploy_paused_by: string | null;
+  /** The folders and files of its repository that a push has to change to be deployed; empty: every push is. Absent: this
+   *  API cannot leave a push out yet. */
+  watch_paths?: string[];
   stopped_at: string | null;
   /** Minutes without traffic before the app sleeps; null: always on. */
   sleep_after_minutes: number | null;
@@ -179,6 +182,8 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** The last push since its newest release that was not deployed, as it changed none of `watch_paths`. `files`: how many it did change. */
+  skipped_push?: { sha: string; message: string | null; author: string | null; files: number; at: string } | null;
   /** For an app built from a repository on GitHub: what its connection allows there. */
   github_access?: components['schemas']['AppGithubAccess'];
   /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
@@ -206,6 +211,9 @@ export interface AppCreateOptions {
   health_allow_auth?: boolean;
   /** Deploy on every push to a git app's branch. Default true. */
   auto_deploy?: boolean;
+  /** Of a git app: the folders and files, from the top of the repository, that a push has to change to be deployed
+   *  (`['apps/web', 'go.mod']`). At most 20, no patterns. Empty or left out: every push is. */
+  watch_paths?: string[];
   build_env?: Record<string, AppEnvValue>;
   runtime_env?: Record<string, AppEnvValue>;
   cpu?: number;
@@ -237,6 +245,8 @@ export interface AppUpdateOptions {
   health_path?: string;
   health_allow_auth?: boolean;
   auto_deploy?: boolean;
+  /** Of a git app: the folders and files that a push has to change to be deployed. Replaces the list; `[]`: every push is. */
+  watch_paths?: string[];
   cpu?: number | null;
   ram_mb?: number | null;
   disk_gb?: number | null;
@@ -494,7 +504,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 
 /** The fields an edit can change; `env_mode` only says how the env maps apply. */
 const UPDATE_FIELDS = new Set([
-  'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
+  'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
   'volumes', 'release_cmd', 'start_cmd',
 ]);
@@ -543,7 +553,7 @@ export class AppsClient {
   }
 
   /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
-   *  access and deploy-on-push settings do not); with
+   *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {

@@ -19,6 +19,8 @@
   release that failed, say when its release command may have run.
 - `app_deploy` takes `start_cmd`, what an app starts with in place of its image's command, and `app_get` shows it. An API
   that cannot set it yet is told apart: the tool says so and changes nothing.
+- `app_deploy` takes `watch_paths`, the folders and files that a push has to change to be deployed; alone it deploys nothing.
+  `app_get` shows them, and the last push that was left out: its commit, how many files and when.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:
