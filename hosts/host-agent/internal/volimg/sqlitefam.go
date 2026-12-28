@@ -125,16 +125,22 @@ var ErrNotSQLite = errors.New("volimg: not a sqlite database")
 // and checkpoints or rolls back produces the other. Files that do not parse
 // as SQLite (or use a feature this does not model) are never the same.
 func SQLiteSame(a, b SQLiteFiles) (bool, error) {
-	va, err := sqliteView(a)
+	same, err := SQLiteCompare(a, b)
 	if errors.Is(err, ErrNotSQLite) {
 		return false, nil
-	} else if err != nil {
+	}
+	return same, err
+}
+
+// SQLiteCompare is SQLiteSame for a caller that must tell "not the same" from
+// "not known": files that do not parse as SQLite are ErrNotSQLite here.
+func SQLiteCompare(a, b SQLiteFiles) (bool, error) {
+	va, err := sqliteView(a)
+	if err != nil {
 		return false, err
 	}
 	vb, err := sqliteView(b)
-	if errors.Is(err, ErrNotSQLite) {
-		return false, nil
-	} else if err != nil {
+	if err != nil {
 		return false, err
 	}
 	if va.pageSize != vb.pageSize || va.nPages != vb.nPages {
@@ -155,6 +161,50 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// SQLiteUndoes reports whether a journal undoes something in the database it
+// lies beside: it is in use, and played back, as SQLite would, it leaves other
+// content than the file has. Then the file has a transaction that only the
+// journal keeps from being committed. A journal that a commit ended by zeroing
+// its header undoes nothing, and one of a transaction that only set another
+// journal mode nothing that counts. It reads the journal and the pages the
+// journal names, however large the database is. ErrNotSQLite: the files do not
+// read as a database with its journal.
+func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
+	if db == nil || db.Size() == 0 || journal == nil {
+		return false, ErrNotSQLite
+	}
+	v, err := sqliteView(SQLiteFiles{DB: db, Journal: journal})
+	if err != nil {
+		return false, err
+	}
+	if v.nPages*int64(v.pageSize) != db.Size() {
+		return true, nil
+	}
+	now, was := make([]byte, v.pageSize), make([]byte, v.pageSize)
+	for pg := range v.over {
+		if int64(pg) > v.nPages {
+			continue
+		}
+		if err := v.page(pg, was); err != nil {
+			return false, err
+		}
+		if err := (&sqlView{pageSize: v.pageSize, db: db}).page(pg, now); err != nil {
+			return false, err
+		}
+		if pg == 1 {
+			for _, p := range [][]byte{was, now} {
+				clear(p[18:20])  // the journal mode
+				clear(p[24:28])  // the number of transactions
+				clear(p[92:100]) // that number again, and SQLite's version
+			}
+		}
+		if !bytes.Equal(was, now) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // SQLiteImage is a database's committed content as one self-contained
