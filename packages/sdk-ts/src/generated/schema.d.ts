@@ -7791,6 +7791,18 @@ export interface operations {
                         slug: string;
                         /** @description Absent for an app that is not built from a repository on GitHub. */
                         github_access?: components["schemas"]["AppGithubAccess"];
+                        /** @description The folders and files of its repository that a push has to touch to be deployed. Empty: every push is. */
+                        watch_paths?: string[];
+                        /** @description The last push since its newest release that was not deployed, as it touched none of `watch_paths`. */
+                        skipped_push?: {
+                            sha: string;
+                            message: string | null;
+                            author: string | null;
+                            /** @description How many files it changed. */
+                            files: number;
+                            /** Format: date-time */
+                            at: string;
+                        } | null;
                         /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
                         preview_of?: {
                             app_id: string;
