@@ -131,6 +131,21 @@ test('a fork of a just-stopped session waits until both volumes are saved', asyn
   expect(reads).toBe(6);
 });
 
+test('the wait for a just-stopped session reads a mount list again after a failed read, and passes a refusal of the caller\'s on', async () => {
+  const { api } = platform(false);
+  let reads = 0;
+  api.volumes = async (_a, _m, path) => {
+    reads++;
+    if (reads === 1) return { status: 500, body: { error: 'database went away' } };
+    return { status: 200, body: { mounts: [{ id: `vm_${path.split('/')[1]}`, sandbox_id: 'sbx_1', read_only: false, state: 'parked' }] } };
+  };
+  const s = { id: 's', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' };
+  await new PlatinumProvisioner(api).untilSaved(auth, s);
+  expect(reads).toBe(4);
+  api.volumes = async () => ({ status: 429, body: { error: 'slow down', code: 'rate_limited' } });
+  await expect(new PlatinumProvisioner(api).untilSaved(auth, s)).rejects.toMatchObject({ status: 429, code: 'rate_limited' });
+});
+
 test('a stop keeps the memory unless a new process is wanted, and says when nothing was running', async () => {
   const { api } = platform(false);
   const sent: unknown[] = [];
