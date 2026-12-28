@@ -7,7 +7,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('captcha-solutions'), { pg } = rig, id = (n: number) => `cap_rk${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_captcha_solves WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_captcha_solves WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const rows = () => pg`SELECT * FROM browser_captcha_solves WHERE org_id = ${rig.org} ORDER BY id`;
 const read = (r: any, keys = KEYS.settled) => r.solution_enc && opens(r.solution_enc, solutionAad(r.org_id, r.id), keys);
 
