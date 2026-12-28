@@ -170,6 +170,12 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
       go(of ? appsHref({ page: 'app', id: of.app_id, tab: 'previews' }) : afterDeployHref(app!.id, r));
       return r;
     }),
+    /** Set the app to the port it listens on: that deploys it. */
+    usePort: (port: number) => run('port', async () => {
+      const r = await api.patch(base, { port }, { quiet: true });
+      go(afterDeployHref(app!.id, r));
+      return r;
+    }),
     rollBack: async (d: Deployment) => {
       const pushes = app?.source?.kind === 'git' && app.auto_deploy !== undefined;
       if (!await ui.confirm({
