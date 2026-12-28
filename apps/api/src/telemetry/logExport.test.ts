@@ -574,11 +574,14 @@ function slowDisk() {
   let go = () => {}, wait = Promise.resolve();
   return { hold: () => { wait = new Promise((ok) => { go = ok; }); }, go: () => go(), queue: { free: async () => 100 * GiB, write: async (path: string, parts: readonly Uint8Array[]) => { await wait; await writeWhole(path, parts); } } };
 }
-test('a target was missing for too long as a line of it was on its way to the disk or to it, and then somebody says that it is there: that line is given up, and those that come after are sent', async () => {
-  for (const where of ['disk', 'receiver'] as const) {
-    let answer = (_: number) => {};
+test('a target was missing for too long as a line of it was on its way to the disk, was read from it, or was sent, and then somebody says that it is there: that line is given up, and those that come after are sent', async () => {
+  for (const where of ['disk', 'read', 'receiver'] as const) {
+    let answer = (_: number) => {}, reading = false;
     const disk = slowDisk(), a = receiver(() => (a.asked.length === 1 && where === 'receiver' ? new Promise<number>((ok) => { answer = ok; }) : 200)), r = rig({ queue: disk.queue }), late = list(), t = target('alt_1', a.url);
     await r.feed(list(t));
+    const read = Promise.withResolvers<void>(), queue = r.x['queue'], whole = queue.read.bind(queue);
+    if (where === 'read') queue.read = async (...of) => { reading = true; await read.promise; return whole(...of); };
+    if (where === 'read') { await r.put('one'); await r.until(() => reading); }
     if (where === 'receiver') { await r.put('one'); await r.until(() => a.asked.length); }
     r.clock.now += 61_000; await r.feed(late);
     r.clock.now += DAY - 1;
@@ -587,7 +590,7 @@ test('a target was missing for too long as a line of it was on its way to the di
     if (where === 'disk') { disk.hold(); r.x.take([row('one')]); writing = r.x.tick(); await Bun.sleep(20); }
     r.clock.now += 2;
     r.box.ticket = ticket; r.tell(t);
-    disk.go(); answer(503); await writing; await Bun.sleep(30);
+    disk.go(); read.resolve(); answer(503); await writing; await Bun.sleep(30);
     expect([where, r.state()!.dropped_lines, r.state()!.waiting_bytes]).toEqual([where, 1, 0]);
     r.clock.now += HOUR; await r.feed({ ...list(t), read: late.read }); r.tell(t); await r.put('two'); await r.x.tick();
     await r.until(() => a.lines().includes('two'));

@@ -297,6 +297,8 @@ export class LogExport {
     if (l.file.id !== w.id) l.file = { id: w.id, failed: 0, most: Infinity };
     const b = await this.queue.read(w, l.file.most);
     if (!b) return;
+    // Its lines were given up while they were read.
+    if (w.given) return this.queue.back(w);
     const a = await this.request(l, version, b);
     if (!a) return this.queue.back(w);
     // These lines are there, whatever has become of the target meanwhile.
