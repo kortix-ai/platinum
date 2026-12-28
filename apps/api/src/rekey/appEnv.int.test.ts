@@ -43,6 +43,19 @@ dbTest('what is no map, and no value and no secret in one, counts as unreadable,
   expect(now.map((a) => [JSON.parse(a.run), read(a.build_env)])).toEqual(odd.map(([run]) => [run, plain('ok')]));
 }, 30_000);
 
+dbTest('a number beside the variables of previews that would come back as another one: the app stays as it is, is named and counted, also where one secret cannot be opened', async () => {
+  const lost = { secret: { n: Buffer.alloc(12).toString('base64'), c: Buffer.alloc(40).toString('base64') } }, big = '{"repo": {"repositoryId": 9007199254740993, "installationId": 2}}';
+  const add = async (n: number, run: object, repo: string) => { await app(n, run, {}, { address: 'a', runtime_env: env(`p${n}`) }); await pg`UPDATE apps SET previews = previews || ${repo}::text::jsonb WHERE id = ${id(n)}`; };
+  // The same number written in another way is no reason.
+  await add(200, env('r200'), big); await add(201, { ...env('r201'), LOST: lost }, big); await add(202, env('r202'), '{"repo": {"repositoryId": 9007199254740991, "installationId": 1.50}}');
+  const text = () => pg`SELECT runtime_env::text || previews::text AS t FROM apps WHERE id = ANY(${[id(200), id(201)]}) ORDER BY id`, was = await text(), r = await rig.run();
+  expect([r.code, await text(), was.every((x) => x.t.includes('9007199254740993'))]).toEqual([1, was, true]);
+  for (const n of [200, 201]) expect(r.lines.filter((l) => l.startsWith(`FAILED app-env ${id(n)}: something in it, like a number of more than 15 digits`)).length).toBeGreaterThan(0);
+  const [a] = await pg`SELECT runtime_env, previews FROM apps WHERE id = ${id(202)}`;
+  expect([read(a!.runtime_env), read(a!.previews.runtime_env), a!.previews.repo]).toEqual([plain('r202'), plain('p202'), { repositoryId: 9007199254740991, installationId: 1.5 }]);
+  await pg`DELETE FROM apps WHERE id = ANY(${[200, 201, 202].map(id)})`;
+}, 30_000);
+
 dbTest('so do those of its releases, where they are, and one that cannot be opened stays beside those that can', async () => {
   const lost = { n: Buffer.alloc(12).toString('base64'), c: Buffer.alloc(40).toString('base64') }, half = { ...env('half'), LOST: { secret: lost } };
   const add = (n: number, run: object | null, build: object | null) => pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, trigger, env_snapshot, build_env)
