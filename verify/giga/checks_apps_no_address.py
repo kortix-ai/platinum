@@ -28,10 +28,17 @@ def no_address(ctx):
             raise Fail(f"a domain for an app with no address -> HTTP {code}, want 409: {str(b)[:300]}")
 
         vm = look(web)["currentSandboxId"]
-        if visit(host) != 200:
-            raise Fail("an app that is up does not answer at its address")
+        answered = lambda: sum(visit(host) == 200 for _ in range(20))
+        before = answered()
+        ctx.metric("apps_address_answered_before", before)
+        if before != 20:
+            raise Fail(f"an app that is up answered {before} of 20 visits at its address")
         apps.call("PATCH", f"/{web['id']}", {"access_mode": "none"})
         _until("the address to be gone", lambda: visit(host) == 404, 10)
+        after = answered()
+        ctx.metric("apps_address_answered_after", after)
+        if after:
+            raise Fail(f"{after} of 20 visits reached an app whose address was taken away")
         seen = look(web)
         if seen["url"] or seen["state"] != "running" or seen["currentSandboxId"] != vm:
             raise Fail(f"without its address the app is {seen['state']}, its URL {seen['url']!r}, its VM {'the same' if seen['currentSandboxId'] == vm else 'another'}")
