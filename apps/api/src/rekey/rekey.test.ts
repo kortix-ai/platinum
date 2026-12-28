@@ -5,7 +5,7 @@ import * as agents from '../agents/schema';
 import * as apps from '../apps/schema';
 import * as browsers from '../browsers/schema';
 import * as schema from '../db/schema';
-import { GLOBAL_TABLES } from '../db/ownership';
+import { ownerOf } from '../db/ownership';
 import { SEALED, kinds } from './rekey';
 
 /** Sealed with the keyring of organizations' secrets and not with PT_SECRETS_KEY: scripts/rewrap-secrets.ts. */
@@ -56,6 +56,6 @@ test('each kind names places that are there and nobody else does, and writes whe
     const table = getTableName(k.table);
     expect(k.sealed.map((c) => `${table}.${k.columns[c]!.name}`).sort()).toEqual([...k.places].sort());
     expect(k.places.filter((p) => SEALED[p] !== null)).toEqual([]);
-    expect([k.name, k.scope]).toEqual([k.name, GLOBAL_TABLES.has(table) ? 'global' : 'regional']);
+    expect([k.name, k.scope]).toEqual([k.name, ownerOf(table)]);
   }
 });
