@@ -2,6 +2,7 @@
 // create, edit, deploy or rollback queues a release the API builds, boots,
 // health-checks and switches the URL to.
 //
+// Domains and cron jobs have files of their own (appDomainTools.ts, appCronTools.ts).
 // Groups: read = app_list, app_get, app_status, app_logs; exec = app_exec;
 // write = app_env, app_rollback, app_lifecycle; manage = app_deploy (creates
 // and bills) and app_delete. The `apps` toolset is opt-in
@@ -118,6 +119,14 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   payload_too_large: 'the request is too large',
   rate_limited: 'rate limited: wait before the next call',
   invalid_resource_id: 'an id is not valid',
+  bad_schedule: 'the schedule or the time zone cannot be read: five cron fields such as "30 3 * * *", or @hourly, @daily, @weekly, @monthly, @yearly, and a time zone such as Europe/Paris',
+  name_taken: 'the app has a cron job of that name: change that one, or pick another name',
+  cron_limit: 'the app has the most cron jobs it may have: delete one first',
+  cron_not_found: 'the app has no such cron job: see app_crons',
+  run_not_found: 'that run is not kept any more: see app_cron_runs',
+  cron_not_run: 'it was not started: a run of it is still under way, the app is stopped or has no live release, or it may not run now. app_cron_runs shows what its last runs say',
+  app_is_preview: 'the app is a preview of a pull request, and follows the app it is of',
+  app_has_no_vm: 'a static site has no VM to run a command in',
 };
 
 const STATUS_TEXT: Readonly<Record<number, string>> = {
@@ -360,7 +369,7 @@ function fitStart(t: string, room: number): string {
   return t.slice(0, splitsPair(t, n) ? n - 1 : n);
 }
 /** The longest end of `t` that takes at most `room` bytes in JSON. */
-function fitEnd(t: string, room: number): string {
+export function fitEnd(t: string, room: number): string {
   const from = t.length - largest(Math.min(t.length, Math.max(0, room)), (k) => jsonBytes(t.slice(t.length - k)) <= room);
   return t.slice(splitsPair(t, from) ? from + 1 : from);
 }
@@ -370,7 +379,7 @@ function fitEnd(t: string, room: number): string {
  * at the whole budget and gives back what the rest of the answer took, then
  * twice that and so on: a body cut at a word may not shrink by the first step.
  */
-function budgeted(build: (room: number) => ToolResult): ToolResult {
+export function budgeted(build: (room: number) => ToolResult): ToolResult {
   let room = MAX_TEXT_BYTES;
   for (let step = 1; room > 0; step *= 2) {
     const r = build(room);

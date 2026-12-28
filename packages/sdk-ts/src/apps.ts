@@ -412,6 +412,25 @@ export type AppPullRequest = Omit<PullRequest, 'preview'> & {
 /** An app's previews: whether it has any, for which pull requests, and what one is given, costs and is held to. */
 export type AppPreviews = Omit<components['schemas']['AppPreviews'], 'pull_requests'> & { pull_requests: AppPullRequest[] };
 
+/** A command that an app runs on a schedule, each time in a VM of its own made from the live release, and how its last run ended. */
+export type AppCron = components['schemas']['AppCron'];
+/** One run of a cron job, or a time at which it was due and did not run (`error` says why). */
+export type AppCronRun = components['schemas']['AppCronRun'];
+export interface AppCronOptions {
+  /** Lowercase letters, digits and dashes; one job of the app has it. */
+  name: string;
+  /** Five cron fields (`30 3 * * *` is 03:30 every day), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. */
+  schedule: string;
+  /** The program and its arguments, word for word. Not a shell line: for one, `['sh', '-c', line]`. */
+  command: string[];
+  /** What the schedule is read in, such as `Europe/Paris`. Default `UTC`. */
+  timezone?: string;
+  /** Stop a run after this many seconds: 10-3600, default 300. */
+  timeout_s?: number;
+  /** Default true. */
+  enabled?: boolean;
+}
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -670,6 +689,38 @@ export class AppsClient {
       if (!Number.isSafeInteger(number) || number < 1) throw refuse('number', 'previews.deploy needs the number of a pull request');
       return this.change('POST', `${path}/${number}/deploy`, {});
     },
+  };
+
+  private cron(id: string, cronId?: string): string {
+    const path = `${this.base(id)}/crons`;
+    return cronId === undefined ? path : `${path}/${resourceIdSegment(cronId, 'cron job id')}`;
+  }
+  /** The commands an app runs on a schedule. */
+  readonly crons = {
+    /** GET /v1/apps/:id/crons — at most 10, by name. */
+    list: async (id: string): Promise<AppCron[]> => (await this.read(this.cron(id))).crons,
+    /** POST /v1/apps/:id/crons — a schedule or time zone that cannot be read is a 400 `bad_schedule`. */
+    create: async (id: string, opts: AppCronOptions): Promise<AppCron> => {
+      const path = this.cron(id);
+      if (!isPlainObject(opts)) throw refuse('options', 'crons.create needs a plain options object');
+      return this.change('POST', path, opts);
+    },
+    /** PATCH /v1/apps/:id/crons/:cron — what is not named stays as it is. `{ enabled: false }` turns it off. */
+    update: async (id: string, cronId: string, opts: Partial<AppCronOptions>): Promise<AppCron> => {
+      const path = this.cron(id, cronId);
+      if (!isPlainObject(opts) || !Object.values(opts).some((v) => v !== undefined)) throw refuse('options', 'crons.update needs at least one field to change');
+      return this.change('PATCH', path, opts);
+    },
+    /** DELETE /v1/apps/:id/crons/:cron — with its runs; one that is under way is ended. */
+    delete: async (id: string, cronId: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.cron(id, cronId)),
+    /** POST /v1/apps/:id/crons/:cron/run — run it now. It answers at once; `getRun` says how it went. One that is
+     *  running already, or cannot run, is a 409 `cron_not_run`. */
+    run: async (id: string, cronId: string): Promise<AppCronRun> => this.change('POST', `${this.cron(id, cronId)}/run`, {}),
+    /** GET /v1/apps/:id/crons/:cron/runs — the last 50 of 30 days, newest first. */
+    runs: async (id: string, cronId: string): Promise<AppCronRun[]> => (await this.read(`${this.cron(id, cronId)}/runs`)).runs,
+    /** GET /v1/apps/:id/crons/:cron/runs/:run — one run, with the last 16 KiB of what it printed once it has ended. */
+    getRun: async (id: string, cronId: string, runId: string): Promise<AppCronRun & { output: string | null }> =>
+      this.read(`${this.cron(id, cronId)}/runs/${resourceIdSegment(runId, 'run id')}`),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */
