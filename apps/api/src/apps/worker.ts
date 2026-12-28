@@ -801,6 +801,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
       : end(c, 'cancelled', { code: 'cancelled', message: r.reason === 'gone' ? 'its VMs were deleted' : `the app was ${r.reason}` });
   }
   appRouteChanged(r.app);
+  await pause('switch:done', c.d);
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   // The count may have changed while it was on its way.
@@ -877,6 +878,7 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
     await repoint(tx, a);
     return true;
   });
+  if (serves) await pause('vm:serves', c.d);
   // In place of one that was lost, or did not come up.
   if (serves && v.restarts > 0) platformLine({ orgId: c.d.orgId, id: v.appId }, v.id, { what: 'recovered' }, { vm: v.sandboxId, release: c.d.seq });
   return serves;
