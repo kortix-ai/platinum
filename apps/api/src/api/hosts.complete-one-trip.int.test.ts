@@ -24,7 +24,9 @@ import { waitForCommandRow, waitForSandboxState } from '../sandboxEvents';
 import * as webhookEmitter from '../webhookEmitter';
 import { hostsRoute, oneTripCompletionCounts, oneTripCompletionEligible } from './hosts';
 import { sandboxesRoute, __sbxCachedForTests } from './sandboxes';
-import { noteBoot, __peekBoot, __resetBootOrgHints } from '../bootOrgHint';
+import { noteBoot, notePeerBootHint, __peekBoot, __resetBootOrgHints } from '../bootOrgHint';
+import { bootHintStats, installSandboxEventsDbWake, resetDbWakeForTests, sandboxEventStats, selfForTests, startDbWake, dbWakeHealthy, SANDBOX_EVENT_CHANNEL } from '../dbWake';
+import { url as dbUrl } from '../db/client';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname, join } from 'node:path';
 
@@ -65,7 +67,8 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
-  setFlag(undefined); __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, undefined);
+  setFlag(undefined); __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, undefined); __setConfigValueForTest(K.COMPLETE_CROSS_PROCESS, undefined);
+  __setConfigValueForTest(K.SANDBOX_EVENTS_DB_WAKE, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined); __resetBootOrgHints();
 });
 
@@ -312,6 +315,85 @@ dbTest('a sandbox with live mounts still gets its drive sync after a one-trip co
   expect(second.stmts.some((s) => /FROM volume_mounts m JOIN volumes v/.test(s.sql))).toBe(true);
   await pg!`DELETE FROM volume_mounts WHERE id = ${`vm_c1t_${RUN}`}`;
   await pg!`DELETE FROM volumes WHERE id = ${`vol_c1t_${RUN}`}`;
+}, 30_000);
+
+// ── a boot another process noted (hosts.complete_cross_process) ──────────────
+
+/** The flag on, the org with createGateBatch and the setting, and the boot noted by ANOTHER process (a peer hint). */
+const peerNoted = (overrides: Record<string, unknown> = { createGateBatch: true, completeCrossProcess: true }) => (f: Fixture) => {
+  setFlag(true);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: overrides });
+  expect(notePeerBootHint({ sandboxId: f.sbxId, orgId, commandId: f.cmdId, op: f.body.__op ?? 'sandbox.create' })).toBe(true);
+};
+
+dbTest('a create reported to a process that only heard of its boot from another: one trip, the same outcome as the ordinary path', async () => {
+  for (const op of ['sandbox.create', 'sandbox.restore_clone']) {
+    const r = await twin(`peer_${op.split('.')[1]}`, async (tag) => {
+      const f = await boot(op, 'provisioning')(tag);
+      f.body.__op = op;
+      return f;
+    }, peerNoted());
+    expect({ op, path: r.path, state: r.on.sbx.state }).toEqual({ op, path: 'one-trip', state: 'running' });
+  }
+}, 30_000);
+
+dbTest('a peer hint for an org without the setting, or without createGateBatch: not tried, the ordinary path', async () => {
+  for (const [name, overrides] of [['peer_off', { createGateBatch: true, completeCrossProcess: false }], ['peer_nogb', { completeCrossProcess: true }]] as const) {
+    const r = await twin(name, async (tag) => { const f = await boot('sandbox.create', 'provisioning')(tag); f.body.__op = 'sandbox.create'; return f; },
+      peerNoted(overrides as Record<string, unknown>));
+    expect({ name, path: r.path }).toEqual({ name, path: 'not-tried' });
+  }
+}, 30_000);
+
+dbTest('the events of a one-trip completion of an org with the setting reach the other processes AT its commit; with a fallback, as before', async () => {
+  // This process listens and sends as a control plane does; another connection hears every NOTIFY, as another process.
+  await resetDbWakeForTests(dbUrl);
+  installSandboxEventsDbWake(() => true);
+  startDbWake();
+  const ear = (await import('postgres')).default(dbUrl, { max: 1 });
+  const heard: Array<{ from: string; d: string[] }> = [];
+  try {
+    await ear.listen(SANDBOX_EVENT_CHANNEL, (raw) => heard.push(JSON.parse(raw)));
+    const t0 = Date.now(); while (!dbWakeHealthy() && Date.now() - t0 < 4_000) await Bun.sleep(20);
+    __setConfigValueForTest(K.SANDBOX_EVENTS_DB_WAKE, true);
+    const keysOf = (f: Fixture) => [`cmd:${f.cmdId}`, `sbx:${f.sbxId}`];
+    const settle = () => Bun.sleep(150);
+
+    // 1. Opted in, one trip: one NOTIFY, from this process, carrying both keys, and nothing flushed after it.
+    const a = await boot('sandbox.create', 'provisioning')('commit_on');
+    peerNoted()({ ...a, body: { ...a.body, __op: 'sandbox.create' } });
+    const flushed0 = sandboxEventStats.keysSent, inCommit0 = bootHintStats.eventsInCommit;
+    expect((await complete(a.hostId, a.body)).status).toBe(200);
+    await settle();
+    expect(heard.filter((m) => m.d.some((k) => keysOf(a).includes(k)))).toEqual([{ from: selfForTests, d: keysOf(a) }]);
+    expect(sandboxEventStats.keysSent - flushed0).toBe(0);
+    expect(bootHintStats.eventsInCommit - inCommit0).toBe(1);
+
+    // 2. Not opted in (the org's setting off), one trip from its own hint: the keys go out after the commit, as before.
+    const b = await boot('sandbox.create', 'provisioning')('commit_off');
+    setFlag(true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { createGateBatch: true, completeCrossProcess: false } });
+    noteBoot(b.sbxId, orgId, b.cmdId);
+    const flushed1 = sandboxEventStats.keysSent;
+    expect((await complete(b.hostId, b.body)).status).toBe(200);
+    await settle();
+    expect(sandboxEventStats.keysSent - flushed1).toBe(2);
+    expect(heard.filter((m) => m.d.some((k) => keysOf(b).includes(k))).flatMap((m) => m.d).sort()).toEqual(keysOf(b).sort());
+
+    // 3. Opted in, but the one-trip batch finds a guard that does not hold (the row already deleted): it rolls back with
+    // its NOTIFY, and the ordinary path's events go out after its own commit, as before.
+    const c = await boot('sandbox.create', 'provisioning', { sbx: { deleted: true } })('commit_back');
+    peerNoted()({ ...c, body: { ...c.body, __op: 'sandbox.create' } });
+    const flushed2 = sandboxEventStats.keysSent, inCommit2 = bootHintStats.eventsInCommit;
+    expect((await complete(c.hostId, c.body)).status).toBe(200);
+    await settle();
+    expect(bootHintStats.eventsInCommit - inCommit2).toBe(0);
+    expect(sandboxEventStats.keysSent - flushed2).toBeGreaterThan(0);
+    expect(heard.filter((m) => m.d.length === 2 && m.d[0] === `cmd:${c.cmdId}` && m.d[1] === `sbx:${c.sbxId}` && m.from === selfForTests).length).toBeLessThanOrEqual(1);
+  } finally {
+    await ear.end({ timeout: 2 });
+    await resetDbWakeForTests(null);
+  }
 }, 30_000);
 
 // ── round trips ───────────────────────────────────────────────────────────────
