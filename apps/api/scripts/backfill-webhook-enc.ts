@@ -31,11 +31,8 @@
 // write go to the global database: on a regional control plane `db` is a
 // read-only copy and the UPDATE died with 42501 (backfill-webhook-enc.int.test.ts).
 // Reading there too means the rows decided on are the rows written.
-import { dbGlobal } from '../src/db/global';
 import { webhooks } from '../src/db/schema';
-import { cfgBool, configLoaded, K, loadConfig } from '../src/config';
 import { openWebhookSecret, sealWebhookSecret, webhookSecretKey, webhookSecretVersion } from '../src/webhookSecret';
-import { told } from '../src/rekey/rekey';
 import { parseSecretKeys } from '../src/secrets';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 
@@ -46,8 +43,14 @@ function die(msg: string): never {
 
 /** Why a row was not done, in words of this file. */
 class Undone extends Error {}
-const stop = (e: unknown): never => { console.error(`[backfill-webhook-enc] STOPPED: ${told(e)}`); process.exit(3); };
+let say = (_: unknown): string => 'an error before anything was read. Is DATABASE_URL right?';
+const stop = (e: unknown): never => { console.error(`[backfill-webhook-enc] STOPPED: ${say(e)}`); process.exit(3); };
 process.on('uncaughtException', stop); process.on('unhandledRejection', stop);
+// Only now what reads the address of the database: the error of one that is wrong has all of it, the password too.
+const { told } = await import('../src/rekey/rekey').catch(stop);
+say = told;
+const { dbGlobal } = await import('../src/db/global').catch(stop);
+const { cfgBool, configLoaded, K, loadConfig } = await import('../src/config').catch(stop);
 
 let rotating = false;
 try { rotating = parseSecretKeys().previous !== null; } catch (e) { die((e as Error).message); }   // names the setting, never a key
