@@ -4,8 +4,11 @@
 //   <dir>/<target>/<id>.seg    a head and gzipped lines, as in the spool (spool.ts headed). `id` starts with the time in
 //                              milliseconds, so names sort by age, across restarts too
 //
-// Each target has its own room, and nobody waits here: push() returns at once. Every line that was pushed is taken by
-// next(), or waits, or is told to `dropped` with the reason. It holds lines and never where they go.
+// Each target has its own room, and nobody waits here: push() returns at once. It holds lines and never where they go.
+//
+// These are the books, and there are no others. A line that was pushed waits here (used) until one of two things is said of
+// it, once: that whoever sends had it settled (settle), or that it is lost (`dropped`, with the reason). A file is settled
+// from its front, so what is left of one that was sent in part is known here and not by the sender.
 import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,8 +20,11 @@ import { type Body, headed, readHead, writeWhole } from './spool';
 
 const gzip = promisify(gzipCb), gunzip = promisify(gunzipCb);
 
-/** Why lines are gone: no memory, no room, a day old, a disk that does not write, a file that is not as it was written. */
-export type Gone = 'memory' | 'full' | 'old' | 'disk' | 'damaged';
+/** Why lines are gone: no memory, no room, a day old, a disk that does not write, a file that is not as it was written, a
+ *  receiver that will not have them, a target that was switched off. */
+export type Gone = 'memory' | 'full' | 'old' | 'disk' | 'damaged' | 'refused' | 'off';
+/** A body as it is sent: gzipped, and the sizes of its chunks. */
+export type Part = { gz: Uint8Array<ArrayBuffer>; sizes: Head['sizes'] };
 /** `at`: when its first line came, in ms. `bytes` before gzip. `sizes`: of each chunk, so that a body can be split without reading it. */
 type Head = { at: number; lines: number; bytes: number; sizes: [bytes: number, lines: number][] };
 export type Waiting = Omit<Head, 'sizes'> & {
@@ -27,6 +33,8 @@ export type Waiting = Omit<Head, 'sizes'> & {
   size: number;
   /** Being sent, or added to. */
   busy: boolean;
+  /** Of its chunks, the first so many are settled, and with them so many lines. */
+  done: number; doneLines: number;
 };
 type Target = { files: Waiting[]; size: number; made: boolean };
 type Pending = { chunks: Chunk[]; bytes: number; lines: number; at: number };
@@ -47,6 +55,7 @@ export type ExportQueueOptions = {
   /** Free bytes on the disk. */
   free?: () => Promise<number>;
   now?: () => number;
+  write?: typeof writeWhole;
 };
 
 export class ExportQueue {
@@ -75,7 +84,7 @@ export class ExportQueue {
         const id = f.slice(0, -4), path = join(dir, f);
         // One that was being written as the process ended: what it was to replace is still there.
         if (!f.endsWith('.seg')) { rmSync(path, { recursive: true, force: true }); continue; }
-        const w: Waiting = { id, target, at: 0, lines: 0, bytes: 0, size: 0, busy: false };
+        const w: Waiting = { id, target, at: 0, lines: 0, bytes: 0, size: 0, busy: false, done: 0, doneLines: 0 };
         this.lastId = Math.max(this.lastId, Number(id) || 0);
         if (this.look(w)) { t.files.push(w); t.size += w.size; this.size += w.size; } else { rmSync(path, { force: true }); o.dropped(target, 0, 'damaged'); }
       }
@@ -148,9 +157,9 @@ export class ExportQueue {
   private async save(target: string, into: Waiting | null, at: number, chunks: Chunk[]): Promise<void> {
     const t = this.of(target), lines = sum(chunks, 'lines');
     /** The file they go to, once it has its place, and what they add to the sizes. */
-    let w = into, more = 0;
+    let w = into, more = 0, begun = false;
     try {
-      const before = into && await this.read(into);
+      const before = into && await this.whole(into);
       if (!before) w = into = null;
       const raw = Buffer.concat([...before ? [await gunzip(before.gz)] : [], ...chunks.map((c) => c.bytes)]);
       const h: Head = { at: into?.at ?? at, lines: (into?.lines ?? 0) + lines, bytes: raw.length, sizes: [...before?.sizes ?? [], ...chunks.map((c): [number, number] => [c.bytes.length, c.lines])] };
@@ -159,21 +168,23 @@ export class ExportQueue {
       // It has its place, and counts, before it is there: others are written meanwhile.
       if (!w) {
         this.lastId = Math.max(this.lastId + 1, Date.now());
-        t.files.push(w = { id: String(this.lastId).padStart(14, '0'), target, at, lines: 0, bytes: 0, size: 0, busy: true });
+        t.files.push(w = { id: String(this.lastId).padStart(14, '0'), target, at, lines: 0, bytes: 0, size: 0, busy: true, done: 0, doneLines: 0 });
       }
       more = adds; t.size += more; this.size += more;
       if (!t.made) { mkdirSync(join(this.o.dir, target), { recursive: true, mode: 0o700 }); t.made = true; }
-      await writeWhole(this.path(w), [front, gz]);
+      begun = true;
+      await (this.o.write ?? writeWhole)(this.path(w), [front, gz]);
       Object.assign(w, { at: h.at, lines: h.lines, bytes: h.bytes, size });
       w.busy = false;
     } catch (e: any) {
       t.size -= more; this.size -= more;
-      console.warn(`[telemetry] lines for a target could not be written to the disk: ${e?.code ?? e?.name}`);
+      console.warn(`[telemetry] writing lines for a target to the disk failed: ${e?.code ?? e?.name}`);
       t.made = false;
-      if (w) w.busy = false;
-      // Of a file that was added to there is what was there before, or all of it.
-      if (w && !into) this.forget(w); else if (w) { const was = w.size; if (this.look(w)) { t.size += w.size - was; this.size += w.size - was; } }
-      this.o.dropped(target, lines, 'disk');
+      // The file is as it was before, or all of it is there and only a power cut could still take it. The disk says which.
+      const had = into?.lines ?? 0, was = w?.size ?? 0, there = !!w && begun && this.look(w);
+      if (w) { t.size += w.size - was; this.size += w.size - was; w.busy = false; }
+      if (w && !into && !there) { this.forget(w); this.unlink(w); }
+      if (!there || w!.lines !== had + lines) this.o.dropped(target, lines, 'disk');
     }
     this.o.ready?.(target);
   }
@@ -188,15 +199,15 @@ export class ExportQueue {
   }
 
   // ── out ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-  /** The oldest lines of a target, for one sender at a time. They stay until done(), or back(). */
+  /** The oldest lines of a target, for one sender at a time. They stay until settle(), or back(). */
   next(target: string): Waiting | null {
     const w = this.targets.get(target)?.files[0];
     if (!w || w.busy) return null;
     w.busy = true;
     return w;
   }
-  /** Its lines gzipped, and the sizes of its chunks. null: it is not as it was written, and gone. */
-  async read(w: Waiting): Promise<{ gz: Uint8Array<ArrayBuffer>; sizes: Head['sizes'] } | null> {
+  /** Its file. null: it is not as it was written, and gone. */
+  private async whole(w: Waiting): Promise<Part | null> {
     try {
       const h = readHead<Head & Body>(this.path(w));
       if (h) {
@@ -207,12 +218,47 @@ export class ExportQueue {
     this.drop(w, 'damaged');
     return null;
   }
-  /** They are where they were to go, or are not to go there. */
-  done(w: Waiting): void { this.forget(w); this.unlink(w); }
+  private reading: Promise<unknown> = Promise.resolve();
+  /**
+   * What is not settled of it, or as many of the next chunks as are `most` bytes, one at least. null: it is not as it was
+   * written, and gone. One file is read at a time, as a part of one is unzipped and zipped again for it.
+   */
+  read(w: Waiting, most = Infinity): Promise<Part | null> {
+    const part = this.reading.then(async (): Promise<Part | null> => {
+      const f = await this.whole(w);
+      if (!f) return null;
+      let to = w.done, bytes = 0;
+      do bytes += f.sizes[to++]![0]; while (to < f.sizes.length && bytes + f.sizes[to]![0] <= most);
+      if (!w.done && to === f.sizes.length) return f;
+      const from = f.sizes.slice(0, w.done).reduce((n, s) => n + s[0], 0);
+      return { gz: await gzip((await gunzip(f.gz)).subarray(from, from + bytes), { level: 3 }), sizes: f.sizes.slice(w.done, to) };
+    });
+    this.reading = part.catch(() => {});
+    return part;
+  }
+  /** The next chunks of it are where they were to go; or with `why`, will never be. The rest waits on. */
+  settle(w: Waiting, sizes: Part['sizes'], why?: Gone): void {
+    const lines = sizes.reduce((n, s) => n + s[1], 0);
+    w.done += sizes.length; w.doneLines += lines; w.busy = false;
+    if (why) this.o.dropped(w.target, lines, why);
+    if (w.doneLines >= w.lines) { this.forget(w); this.unlink(w); }
+  }
   /** They are not, and wait on. */
   back(w: Waiting): void { w.busy = false; }
+  /** What the first file of a target has settled, for another process to go on from (resume). */
+  begun(target: string): { id: string; done: number } | null { const w = this.targets.get(target)?.files[0]; return w?.done ? { id: w.id, done: w.done } : null; }
+  resume(target: string, { id, done }: { id: string; done: number }): void {
+    const w = this.targets.get(target)?.files.find((x) => x.id === id), sizes = w && readHead<Head & Body>(this.path(w))?.head.sizes;
+    if (sizes && done > 0) this.settle(w, sizes.slice(0, done));
+  }
 
-  private drop(w: Waiting, why: Gone): void { this.done(w); this.o.dropped(w.target, w.lines, why); }
+  /** Lets go of all that waits for a target, but for what is being sent or written at this moment. */
+  empty(target: string, why: Gone): void {
+    const p = this.pending.get(target);
+    if (p) { this.pending.delete(target); this.memory -= p.bytes; this.o.dropped(target, p.lines, why); }
+    for (const w of this.targets.get(target)?.files.filter((x) => !x.busy) ?? []) this.drop(w, why);
+  }
+  private drop(w: Waiting, why: Gone): void { this.forget(w); this.unlink(w); this.o.dropped(w.target, w.lines - w.doneLines, why); }
   private forget(w: Waiting): void {
     const t = this.targets.get(w.target), i = t?.files.indexOf(w) ?? -1;
     if (i < 0) return;
@@ -239,6 +285,6 @@ export class ExportQueue {
   /** What waits for a target. `at`: since when, in ms. */
   used(target: string): { lines: number; size: number; files: number; at: number | null } {
     const t = this.targets.get(target), p = this.pending.get(target);
-    return { lines: (t?.files.reduce((n, w) => n + w.lines, 0) ?? 0) + (p?.lines ?? 0), size: t?.size ?? 0, files: t?.files.length ?? 0, at: t?.files[0]?.at ?? p?.at ?? null };
+    return { lines: (t?.files.reduce((n, w) => n + w.lines - w.doneLines, 0) ?? 0) + (p?.lines ?? 0), size: t?.size ?? 0, files: t?.files.length ?? 0, at: t?.files[0]?.at ?? p?.at ?? null };
   }
 }

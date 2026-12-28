@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { Chunk } from './exportFormats';
 import { ExportQueue, type ExportQueueOptions, type Gone } from './exportQueue';
 import { EXPORT_BODY, GiB, KiB, MiB } from './limits';
-import { headed } from './spool';
+import { headed, writeWhole } from './spool';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -30,7 +30,7 @@ async function takeAll(q: ExportQueue, target: string): Promise<string[][]> {
     expect([w.lines, w.bytes]).toEqual([r.sizes.reduce((n, s) => n + s[1], 0), text.length]);
     expect(r.sizes.reduce((n, s) => n + s[0], 0)).toBe(text.length);
     out.push(text.trimEnd().split('\n').map(first));
-    q.done(w);
+    q.settle(w, r.sizes);
   }
   return out;
 }
@@ -136,7 +136,7 @@ test('a target that is no more has nothing left, whether it waited, was being wr
   await q.keep(new Set(['alt_3'])); await writing;
   expect(readdirSync(dir)).toEqual(['alt_3']);
   expect(await q.read(sent)).toBeNull();
-  q.done(sent);
+  q.settle(sent, [[7, 1]]);
   expect([q.next('alt_1'), q.next('alt_2'), (await takeAll(q, 'alt_3')).flat()]).toEqual([null, null, ['alt_3']]);
   expect(gone.filter((g) => g[2] !== 'damaged')).toEqual([]);
 });
@@ -167,9 +167,46 @@ test('whatever fails on the way to the disk, the lines are counted, and the file
   for (let i = 0; i < 3; i++) { q.push('alt_1', [chunk('x'.repeat(98))]); await q.flush(); }
   expect(gone).toEqual([['alt_1', 1, 'disk'], ['alt_1', 1, 'disk'], ['alt_1', 1, 'disk']]);
   expect([was.lines, q.used('alt_1')]).toEqual([3, was]);
-  q.done(q.next('alt_1')!);
+  q.settle(q.next('alt_1')!, [[90, 3]]);
   q.push('alt_1', [chunk('after')]); await q.flush();
   expect((await takeAll(q, 'alt_1')).flat()).toEqual(['after']);
+});
+
+test('the folder cannot be synced after the file has its name: the lines are there, and are not called lost as well', async () => {
+  let fails = false;
+  const { q, dir, gone } = rig({ write: async (path, parts) => { await writeWhole(path, parts); if (fails) throw Object.assign(new Error('sync'), { code: 'EIO' }); } });
+  // A new file, and one that is added to.
+  for (const [target, first] of [['alt_1', true], ['alt_2', false]] as const) {
+    fails = first; q.push(target, [chunk('a')]); await q.flush();
+    fails = true; q.push(target, [chunk('b')]); await q.flush();
+    const own = join(dir, target);
+    expect(q.used(target)).toMatchObject({ lines: 2, files: 1, size: readdirSync(own).reduce((n, f) => n + statSync(join(own, f)).size, 0) });
+    expect((await takeAll(q, target)).flat()).toEqual(['a', 'b']);
+  }
+  expect(gone).toEqual([]);
+});
+
+test('a file that was sent in part has the rest, which is added to, is told as lost, or goes on after a restart', async () => {
+  const { q, dir, gone } = rig();
+  const words = async (from: ExportQueue, most?: number) => { const w = from.next('alt_1')!, part = (await from.read(w, most))!; return { w, part, lines: Buffer.from(Bun.gunzipSync(part.gz)).toString().trimEnd().split('\n') }; };
+  q.push('alt_1', ['a', 'b', 'c', 'd'].map((x) => chunk(x))); await q.flush();
+  const one = await words(q, 5);
+  expect([one.lines, one.part.sizes]).toEqual([['a', 'b'], [[2, 1], [2, 1]]]);
+  q.settle(one.w, one.part.sizes);
+  q.push('alt_1', [chunk('e')]); await q.flush();
+  expect(q.used('alt_1')).toMatchObject({ lines: 3, files: 1 });
+  const again = new ExportQueue({ dir, dropped: () => {} });
+  again.resume('alt_1', q.begun('alt_1')!);
+  expect([(await words(again)).lines, again.used('alt_1').lines]).toEqual([['c', 'd', 'e'], 3]);
+  const two = await words(q, 0);
+  q.settle(two.w, two.part.sizes, 'refused');
+  // What is on its way is not taken from whoever sends it.
+  const three = await words(q, 0);
+  q.empty('alt_1', 'off');
+  expect([three.lines, q.used('alt_1').lines]).toEqual([['d'], 2]);
+  q.settle(three.w, three.part.sizes);
+  q.push('alt_1', [chunk('f')]); q.empty('alt_1', 'off');
+  expect([gone, q.used('alt_1').lines, readdirSync(join(dir, 'alt_1'))]).toEqual([[['alt_1', 1, 'refused'], ['alt_1', 1, 'off'], ['alt_1', 1, 'off']], 0, []]);
 });
 
 test('the head of a file has room for a body of the shortest chunks there can be', async () => {
@@ -191,7 +228,7 @@ test('whatever happens in whatever order, each line is taken once, or counted as
     if (r < 0.6) { q.push(t, [chunk(`${i}`, Math.random() * 30 * KiB)]); pushed++; }
     else if (r < 0.75) flushes.push(q.flush());
     else if (r < 0.9) { const w = q.next(t); if (w) busy.push({ w, t }); }
-    else if (busy.length) { const { w } = busy.splice(Math.floor(Math.random() * busy.length), 1)[0]!; if (Math.random() < 0.5) q.back(w); else { taken += w.lines; q.done(w); } }
+    else if (busy.length) { const { w } = busy.splice(Math.floor(Math.random() * busy.length), 1)[0]!; if (Math.random() < 0.5) q.back(w); else if (Math.random() < 0.2) q.settle(w, (await q.read(w, 0))!.sizes, 'refused'); else { const part = (await q.read(w, Math.random() * 60 * KiB))!; expect(Buffer.from(Bun.gunzipSync(part.gz)).length).toBe(part.sizes.reduce((n, s) => n + s[0], 0)); taken += part.sizes.length; q.settle(w, part.sizes); } }
     clock.now += Math.random() * 5_000;
     // A slow disk has its turn too, or there would be nothing to take.
     if (i % 40 === 0) await q.flush(); else if (i % 5 === 0) await Bun.sleep(0);
