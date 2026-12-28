@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-targets-cli",
+  "pr": 5411,
+  "commit": "c4dc7a670fd377a05eaf44adbb0844f0bbfbff27",
+  "claim": "pt app log-target sets, lists, changes and removes a place app logs go to: 7 of 7 commands did what they say on a running control plane, where the CLI of the parent branch has no such command.",
+  "metrics": [
+    {
+      "name": "pt app log-target commands that did what they say",
+      "unit": "commands",
+      "before": 0,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_log_target, run 20261228T195251-d96b35: an add with a token on the command line that is refused, an add from a pipe, ls, a set without the headers that is refused, a set, rm, and rm of what is gone; before: the parent branch's CLI has no pt app log-target"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_log_targets_cli.py::apps.cli_log_target",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_log_target",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the parent branch at 24416213e: unknown command \"log-target\", run 20261228T195159-b14da2"
+    },
+    {
+      "id": "packages/cli/test/app-log-target.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-log-target.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the parent branch at 24416213e: 0 of 7 pass, there is no such command"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c4dc7a670fd377a05eaf44adbb0844f0bbfbff27",
+      "result": "pass",
+      "detail": "apps.cli_log_target passed in 46.8 s, of which most is switching Apps on and off: neither the token nor the address was in anything the commands printed, with --debug too.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_log_target, on a control plane and a telemetry process of this commit on a build machine, with Postgres, a log store and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pt app log-target test against a receiver",
+      "why": "the live check sends nothing to the internet, and an app or a sandbox here cannot receive logs yet; packages/cli/test/app-log-target.test.ts has it with a stand-in for the API, and the API's own test sends a real line"
+    },
+    {
+      "what": "the packed npm release of the CLI",
+      "why": "the check runs the CLI from its source; the release workflow builds and publishes it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit and release the CLI again. Targets that are set stay in the API."
+}
