@@ -2,7 +2,7 @@
 
 // The ground every product picture stands on: the violet grain, the 3D pieces, and the few DOM parts over them.
 // One clock per picture (timeline.ts) drives both the 3D and the DOM's `step`; it runs only while the picture is on
-// screen. prefers-reduced-motion holds the picture at its `still` moment.
+// screen. prefers-reduced-motion holds the picture at its `still` moment, and a browser without WebGL shows an image of it.
 
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -13,6 +13,10 @@ import { BEATS, STAGES, stepAt, type ArtId } from './timeline';
 import './art.css';
 
 const Pieces = dynamic(() => import('./pieces'), { ssr: false });
+
+// Half a screen ahead, not WebGLOnly's one and a half: on a phone the first picture is within that of the top of the page, so
+// three.js would download for a reader who has not scrolled.
+const NEAR = '50% 0px';
 
 export default function Stage({ id, label, children }: { id: ArtId; label: string; children?: (step: number) => ReactNode }) {
   const beats = BEATS[id];
@@ -55,11 +59,19 @@ export default function Stage({ id, label, children }: { id: ArtId; label: strin
     <div className="art" role="img" aria-label={label} data-art={id} ref={root}>
       <div className="art-in" aria-hidden style={{ '--H': STAGES[id].size[1] } as CSSProperties}>
         <div className="art-world">
-          <WebGLOnly><Pieces id={id} onReady={onReady} />{children?.(step)}</WebGLOnly>
+          <WebGLOnly near={NEAR} fallback={<Still id={id}>{children?.(stepAt(beats, beats.still))}</Still>}>
+            <Pieces id={id} onReady={onReady} />{children?.(step)}
+          </WebGLOnly>
         </div>
       </div>
     </div>
   );
+}
+
+/** The picture without WebGL: its `still` moment as an image (scripts/build-landing-art.mjs). */
+function Still({ id, children }: { id: ArtId; children?: ReactNode }) {
+  // eslint-disable-next-line @next/next/no-img-element -- a transparent file at the size it is shown at
+  return <><img src={`/landing/art/still-${id}.webp`} alt="" loading="lazy" decoding="async" className="art-canvas" />{children}</>;
 }
 
 /**

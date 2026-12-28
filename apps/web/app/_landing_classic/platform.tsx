@@ -1,7 +1,6 @@
 // PLATFORM — what every product shares, as numbered cards (Modal-style). Every claim maps to the README or docs.
 
-import Figure from './art/figure';
-import type { FigureId } from './art/figure-canvas';
+import Figure, { type FigureId } from './art/figure';
 
 const CARDS: { art: FigureId; t: string; d: string; href: string; cta: string }[] = [
   {
