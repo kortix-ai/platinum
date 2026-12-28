@@ -527,6 +527,10 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		for _, c := range valid {
 			inDiff[c.Path] = true
 		}
+		removed := make(map[string][16]byte, len(o.Removed))
+		for _, r := range o.Removed {
+			removed[r.Path] = r.Vid
+		}
 		for _, r := range o.Removed {
 			plan.key = r.Path
 			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
@@ -545,6 +549,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 			if !ok || cur.Type == TypeDir || cur.Vid != r.Vid {
 				continue // gone already, or head moved on: that change stays
+			}
+			if saw, err := sawDatabase(ctx, h, m, r.Path, pre, removed); err != nil {
+				return nil, err
+			} else if !saw {
+				continue // head's database moved on in another of its files
 			}
 			h.remove(p) // R7
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
@@ -872,6 +881,38 @@ func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry)
 		}
 	}
 	return !madeAfter(cur, b), nil
+}
+
+// sawDatabase reports whether a job's mount saw all of the SQLite database that
+// head has the removed copy rel of: each part is among the copies it removed
+// (removed, by path), or m has it. The newest rows can be in a -wal it never
+// saw, and are lost without the database file.
+func sawDatabase(ctx context.Context, h *HeadView, m Tree, rel string, pre func(string) string, removed map[string][16]byte) (bool, error) {
+	if db, ok := SQLiteSidecar(rel); ok {
+		rel = db
+	}
+	names := SQLiteMembers(rel)
+	at := names
+	for i := range at {
+		at[i] = pre(at[i])
+	}
+	head, err := lookupSide(ctx, h, at)
+	if err != nil {
+		return false, err
+	}
+	if head[0] == nil || head[0].Type != TypeFile {
+		return true, nil // no database: a file as any other
+	}
+	mine, err := lookupSide(ctx, m, names)
+	if err != nil {
+		return false, err
+	}
+	for i, e := range head[:3] {
+		if e != nil && e.Vid != removed[names[i]] && (mine[i] == nil || e.Vid != mine[i].Vid) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // dirTimesOnly reports whether m is the folder b was, changed only in what
