@@ -85,3 +85,11 @@ test('takes exactly the answers it asks for, and no message repeats one', () => 
   expect(said).toMatchObject({ code: 'template_env_unknown', unknown: ['LOG_LEVEL'] });
   expect(JSON.stringify(said)).not.toContain('hunter22');
 });
+
+test('who may open each one, and what it asks for, is decided here', () => {
+  expect(Object.fromEntries(appTemplates().map((t) => [t.id, [t.access, ...templateView(t).asks.map((a) => a.key)].join(' ')]))).toEqual({
+    excalidraw: 'public',
+    gotenberg: 'token',
+    searxng: 'password',
+  });
+});
