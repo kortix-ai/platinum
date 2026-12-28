@@ -883,6 +883,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	}
 	opts := volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), OwnVids: ownVids(job),
+		BaseOwn:  job.BaseSide != nil && *job.BaseSide,
 		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
