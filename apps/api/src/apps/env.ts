@@ -107,7 +107,7 @@ export function sameSealed(a: EncryptedSecret, b: EncryptedSecret): boolean {
   if (canonicalJson(a) === canonicalJson(b)) return true;
   try { return decrypt(a) === decrypt(b); } catch { return false; }
 }
-const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null;
+const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isSecret = (v: unknown): v is { secret: EncryptedSecret } => isObject(v) && 'secret' in v;
 /**
  * Whether two stored maps give an app the same variables, secret or not in the same way. Never throws: what a broken row
