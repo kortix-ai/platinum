@@ -429,6 +429,20 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   return out;
 }
 
+/** The schemas these paths use, and those they use in turn. No others: a schema by itself would tell of what is hidden. */
+function schemasOf(paths: unknown): Record<string, unknown> {
+  const used = new Set<string>();
+  const add = (x: unknown) => {
+    for (const [, name] of (JSON.stringify(x) ?? '').matchAll(/"#\/components\/schemas\/([^"]+)"/g)) {
+      if (used.has(name!)) continue;
+      used.add(name!);
+      add(COMPONENTS[name!]);
+    }
+  };
+  add(paths);
+  return Object.fromEntries(Object.entries(COMPONENTS).filter(([name]) => used.has(name)));
+}
+
 export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
   for (const { method, path, params } of liveOps(app, hidden)) {
@@ -462,7 +476,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     security: [{ bearerAuth: [] }],
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
-      schemas: COMPONENTS,
+      schemas: schemasOf(sortedPaths),
     },
     paths: sortedPaths,
   };
