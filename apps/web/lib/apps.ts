@@ -46,6 +46,8 @@ export type App = {
   access_mode?: AccessMode; has_access_secret?: boolean;
   /** Run once per deploy in the new image, before it goes live. The words as they are run: no shell unless they name one. */
   release_cmd?: string[] | null;
+  /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
+  start_cmd?: string[] | null;
   /** The VMs that serve it now. An older API leaves it out. */
   vms?: Array<{ id: string; state: string }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
@@ -346,22 +348,22 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
-/* ── release command ───────────────────────────────────────────────────────── */
+/* ── an app's commands ─────────────────────────────────────────────────────── */
 
 const PLAIN_WORD = /^[\w@%+=:,./-]+$/;
 /** The command as one line. Words a shell would read otherwise are quoted, so the line means the same to one. */
-export function releaseLine(cmd?: string[] | null): string {
+export function cmdLine(cmd?: string[] | null): string {
   if (!cmd?.length) return '';
   if (cmd.length === 3 && cmd[0] === 'sh' && cmd[1] === '-c') return cmd[2];
   return cmd.map((w) => (PLAIN_WORD.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`)).join(' ');
 }
 /** What the API is sent: plain words as they are, which needs no shell in the image; anything more goes through `sh`. */
-export function releaseCmd(line: string): string[] | null {
+export function cmdWords(line: string): string[] | null {
   const text = line.trim(), words = text.split(/[ \t]+/);
   if (!text) return null;
   return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
 }
-export const releaseProblem = (line: string): string | null => (line.trim().length > 4096 ? 'Keep the release command under 4,096 characters.' : null);
+export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 

@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd-sdk-ts",
+  "pr": 5230,
+  "commit": "6c070fc469423f1a354e430219a5b47b7124d234",
+  "claim": "The TypeScript SDK sets, changes and clears the command an app starts with: 4 of 4 steps, where main's SDK refuses the edit after 1.",
+  "metrics": [
+    {
+      "name": "steps of an app's start command with the SDK: create, change, one that is refused, clear",
+      "unit": "steps",
+      "before": 1,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "apps_sdk_ts_start_cmd_steps of apps.sdk_ts_start_cmd on a control plane of main 978c51f8699c on a build machine, with Postgres and no VM host; before: the same check with main's packages/sdk-ts, whose create passes the field on and whose update refuses it"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_start_cmd_sdk.py::apps.sdk_ts_start_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_start_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK: 1 of 4 steps, then update() threw bad_request on field options before any request was sent"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-start-cmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-start-cmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK: 0 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6c070fc469423f1a354e430219a5b47b7124d234",
+      "result": "pass",
+      "detail": "apps.sdk_ts_start_cmd passed once, in 45.3 s, of which most is switching Apps on and off. 7 words with an empty one, quotes, a newline and $HOME were read back as sent.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_start_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app started on a VM with a command set this way",
+      "why": "the build machine has no VM host; apps.start_cmd of the change in the API started one on real VMs"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the command they have, and the API still takes it."
+}

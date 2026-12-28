@@ -392,19 +392,20 @@ test('a chart of several lines names each, says which one has no sample, and bre
   });
 });
 
-test('the release command is saved from Settings', async () => {
-  let app: App = { ...APP, release_cmd: null }; const sent: any[] = [];
+for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
+  let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press }) => {
-    const box = node.querySelector('textarea[aria-label="Release command"]');
+    assert.deepEqual([...node.querySelectorAll('textarea.ap-cmd')].map((x: any) => x.getAttribute('aria-label')), [label]);
+    const box = node.querySelector('textarea.ap-cmd');
     await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!.call(box, 'npm run migrate'); box.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
     await press(/^Save/);
   });
-  assert.deepEqual(sent, [{ release_cmd: ['npm', 'run', 'migrate'] }]);
+  assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
 });
 
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
-  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);
