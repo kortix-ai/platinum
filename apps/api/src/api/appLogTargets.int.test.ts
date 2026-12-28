@@ -196,6 +196,27 @@ dbTest('how it does is of its newest change, over all boxes', async () => {
   expect(standing({ rev: 1 }, [{ rev: 1, status: 'failing', seenAt: new Date(now - 30 * 60_000), since: new Date(now), sentLines: 0, sentBytes: 0, droppedLines: 0, waitingBytes: 0 } as any]).status).toBe('no_data');
 });
 
+dbTest('a test line goes to a target that was made or changed a moment ago, or is off, and by no other way than the lines do', async () => {
+  const { LOG_TARGETS, LOG_TARGET_TEST, LogExport } = await import('../telemetry/logExport'), { keepStates, tryTarget } = await import('../apps/logTargets');
+  const dir = mkdtempSync(join(tmpdir(), 'apitargets-')), got: string[] = [];
+  const x = new LogExport({ dir: join(dir, 'export'), stateDir: dir, box: 'box1', post: async (url) => { got.push(url); return new Response(''); } });
+  const say = (async (route: string, what: any) => JSON.parse(JSON.stringify(route === LOG_TARGETS ? await x.feed(what) : route === LOG_TARGET_TEST ? await x.test(what) : (x.told(what), {})))) as any;
+  try {
+    const { id } = (await make()).body, taken = { ok: true, http_status: 200, error: null }, since = new Date().toISOString();
+    expect(await tryTarget({ id, rev: 1 }, say)).toEqual(taken);
+    expect((await call('PATCH', `/log-targets/${id}`, { url: `${URL_}2`, headers: {} })).status).toBe(200);
+    // As it was before the change.
+    await expect(tryTarget({ id, rev: 1 }, say)).rejects.toThrow();
+    expect(await tryTarget({ id, rev: 2 }, say)).toEqual(taken);
+    await keepStates({ box: 'gone', need: [], states: [{ target: id, org, rev: 2, status: 'off', since, http_status: 404, error: null, sent_at: null, sent_lines: 0, sent_bytes: 0, dropped_lines: 3, waiting_bytes: 0, oldest_at: null }] });
+    expect(await tryTarget({ id, rev: 2 }, say)).toEqual(taken);
+    expect(got).toEqual([URL_, `${URL_}2`, `${URL_}2`]);
+    // Still off once the box that found it out is gone.
+    await pg`DELETE FROM app_log_target_state WHERE target_id = ${id} AND box = 'gone'`;
+    expect((await list())[0]).toMatchObject({ id, status: 'off', http_status: 404, dropped_lines: 0 });
+  } finally { await x.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 dbTest('a test line without the telemetry process says so, and is paced; without a store there are no targets', async () => {
   const { id } = (await make()).body;
   const all = await Promise.all(Array.from({ length: 7 }, () => raw('POST', `/log-targets/${id}/test`)));

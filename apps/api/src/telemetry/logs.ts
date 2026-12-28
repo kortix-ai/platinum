@@ -32,8 +32,7 @@ export function startLogs(t: Pick<Telemetry, 'ship' | 'hurry' | 'leftOut' | 'onS
   try { saved = readFileSync(file, 'utf8'); } catch {}
   const reader = new LogReader({
     piece: readPiece, small: readSmall, progress: progressOf, tell: writeProgress, now: Date.now, sleep: Bun.sleep,
-    // What the day has no room for is the end of them.
-    ship: async (rows, note, since) => { const n = await t.ship('logs', rows, note, since); taken?.(n < rows.length ? rows.slice(0, n) : rows); return n; },
+    ship: (rows, note, since) => t.ship('logs', rows, note, since, taken),
     hurry: () => t.hurry('logs'),
     leftOut: (org, app, reason, rows, bytes) => t.leftOut('logs', org, app, reason, rows, bytes),
     reserve: (bytes) => t.reserve(bytes),

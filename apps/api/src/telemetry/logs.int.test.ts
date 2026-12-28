@@ -208,7 +208,7 @@ storeTest('what an app printed is also sent to the place its owner named, masked
   } });
   try {
     const vm = new Vm('sbx_x1', 'org_x', 'app_x'), other = new Vm('sbx_x2', 'org_y', 'app_y');
-    const list: TargetList = { targets: [{ id: 'alt_x', org: 'org_x', app: null, format: 'jsonl', rev: 1, off: false }], names: { app_x: 'shop' }, ours: [] };
+    const list: TargetList = { read: [1, 0], targets: [{ id: 'alt_x', org: 'org_x', app: null, format: 'jsonl', rev: 1, off: false }], names: { app_x: 'shop' }, ours: [] };
     let p = await new Box().up();
     const feed = async () => { const a = await p.call<TargetAnswer>(LOG_TARGETS, list); if (a.need.length) await p.call(LOG_TARGET_SECRETS, { alt_x: { rev: 1, to: { url: `http://127.0.0.1:${to.port}/`, headers: {} } } } satisfies TargetSecrets); await p.feed(vm, other); return a.states[0]!; };
     await feed();
