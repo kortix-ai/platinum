@@ -111,6 +111,7 @@ func TestVolLogNSReaderCommitsNoRmdirOfALoggedRemoval(t *testing.T) {
 		}
 	}
 	for _, r := range volNSMadeRecords(steps, lines, time.Now(), nil) {
+		r.PlacedAt = 1 // reported
 		recs[r.Path] = r
 	}
 	if g.exists("w/e05") {

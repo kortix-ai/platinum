@@ -669,9 +669,11 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		if !slices.Contains(recs, ahead) {
 			again = append(again, r)
 		}
-		if !r.Gone && !r.Dir && r.Size >= 0 {
+		if !r.Dir && r.Size >= 0 {
 			placed = append(placed, r)
-			unlike = append(unlike, vold.AdoptEntry{Path: r.Path, Size: -1})
+			if !r.Gone {
+				unlike = append(unlike, vold.AdoptEntry{Path: r.Path, Size: -1})
+			}
 		}
 	}
 	// Also when the run was given up meanwhile, but only under the hold, of

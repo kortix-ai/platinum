@@ -420,6 +420,60 @@ func TestPlacedAdoptionRecordIsNotReplacedByAnUnplacedOne(t *testing.T) {
 		}
 	})
 
+	t.Run("a removal waits until it is made", func(t *testing.T) {
+		gone := AdoptEntry{Path: "d/f.bin", Vid: vid, Gone: true}
+		again := func(m *Mount) { // as after a restart
+			m.adoptMu.Lock()
+			m.adopt, m.adoptNext = nil, nil
+			m.adoptMu.Unlock()
+			adoptStash.Delete(m.adoptStashKey())
+			m.takeAdoptStash()
+		}
+		for _, cold := range []bool{false, true} {
+			m := newTestMount(t, 4*BlockSize)
+			m.coldReopen = cold
+			m.Adopt([]AdoptEntry{logCopy})
+			m.Placed([]AdoptEntry{logCopy})
+			m.Adopt([]AdoptEntry{gone}) // refused, as far as anyone knows
+			again(m)
+			if all := m.adoptSnapshot(); len(all) != 2 || all[0].Ino != 21 || all[1] != gone {
+				t.Fatalf("cold=%v: records %+v, want the copy's, and the removal's behind it", cold, all)
+			}
+			m.Placed([]AdoptEntry{gone})
+			if all := m.adoptSnapshot(); len(all) != 1 || !all[0].Gone || all[0].PlacedAt == 0 {
+				t.Fatalf("cold=%v: records %+v, want the removal alone, made", cold, all)
+			}
+			m.Adopt([]AdoptEntry{syncCopy}) // on its way
+			again(m)
+			if all := m.adoptSnapshot(); len(all) != 2 || !all[0].Gone || (all[0].PlacedAt == 0) != cold || all[1].Ino != 22 {
+				t.Fatalf("cold=%v: records %+v, want the removal's, and the copy's behind it", cold, all)
+			}
+		}
+	})
+
+	t.Run("a removal restored before the copy waits behind it too", func(t *testing.T) {
+		m, gone, there := newTestMount(t, 4*BlockSize), AdoptEntry{Path: "d/f.bin", Vid: vid, Gone: true}, logCopy
+		there.PlacedAt = 7
+		m.Adopt([]AdoptEntry{gone, there})
+		if all := m.adoptSnapshot(); len(all) != 2 || all[0] != there || all[1] != gone {
+			t.Fatalf("records %+v, want the copy's, and the removal's behind it", all)
+		}
+	})
+
+	t.Run("a removal of what is there again is not made yet", func(t *testing.T) {
+		m := newTestMount(t, 4*BlockSize)
+		for _, at := range []int64{0, 7} { // the same removal, and one of another time
+			gone := AdoptEntry{Path: "d/f.bin", Vid: vid, Gone: true, LogAt: at}
+			m.Adopt([]AdoptEntry{gone})
+			m.Placed([]AdoptEntry{gone})
+			gone.LogAt = 0
+			m.Adopt([]AdoptEntry{gone})
+			if all := m.adoptSnapshot(); len(all) != 1 || all[0] != gone {
+				t.Fatalf("records %+v, want the last removal's, not made", all)
+			}
+		}
+	})
+
 	t.Run("a commit that saw only the old record leaves the new one", func(t *testing.T) {
 		m := newTestMount(t, 4*BlockSize)
 		m.Adopt([]AdoptEntry{logCopy})

@@ -885,9 +885,11 @@ type AdoptEntry struct {
 	// type (and a link's size) until the record with the inode replaces it.
 	Pending bool `json:"pending,omitempty"`
 	// Gone: a sync removed the path (another mount's delete of version Vid).
-	// The commit's delete of it is that mount's change, not this one's: it
-	// is never adopted as anything, and the drive change log does not send
-	// it back.
+	// The commit's delete of it is that mount's change, not this one's, once
+	// the guest is known to have made it (PlacedAt). Until then a program may
+	// have removed what the guest refused to, and the merge decides. It is
+	// never adopted as anything, and the drive change log does not send it
+	// back, made or not.
 	Gone bool `json:"gone,omitempty"`
 	// LogAt (unix ms), when set, says the drive change log brought this
 	// change (a copy at Vid, or the removal of Vid), so the mount also keeps

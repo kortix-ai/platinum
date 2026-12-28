@@ -1593,25 +1593,27 @@ func (m *Mount) AdoptFor(ctx context.Context, entries []AdoptEntry) error {
 // replaces one already in place: the copy it names may never land (its
 // guarded rename refused because another applier's copy is there now), and
 // that copy, still in place, would then match no record and commit as the
-// mount's own write. It waits in adoptNext instead. A removal (Gone) and a
-// placed record (restored from disk or a stash) take the path as before.
+// mount's own write. It waits in adoptNext instead. So does a removal (Gone),
+// which the guest may refuse, and a copy behind a removal that was made. A new
+// removal takes the place of an earlier one, made or not: a file is there again.
+// A placed record (restored from disk or a stash) takes the path as before.
 func (m *Mount) adoptLocked(e AdoptEntry) {
 	cur, ok := m.adopt[e.Path]
 	switch {
-	case ok && sameAdopt(cur, e):
+	case ok && sameAdopt(cur, e) && !(e.Gone && e.PlacedAt == 0):
 		if e.PlacedAt > cur.PlacedAt {
 			if e.CtimeNs == 0 {
 				e.CtimeNs = cur.CtimeNs
 			}
 			m.adopt[e.Path] = e
 		}
-	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !e.Gone:
+	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !(cur.Gone && e.Gone):
 		if m.adoptNext == nil {
 			m.adoptNext = map[string]AdoptEntry{}
 		}
 		m.adoptNext[e.Path] = e
 	default:
-		if ok && cur.PlacedAt == 0 && !cur.Gone && e.PlacedAt > 0 {
+		if ok && cur.PlacedAt == 0 && e.PlacedAt > 0 {
 			// Restored out of order: the unplaced one waits behind it.
 			if m.adoptNext == nil {
 				m.adoptNext = map[string]AdoptEntry{}
@@ -1938,9 +1940,10 @@ func (m *Mount) tookFromHead(sha Sha) {
 
 // Placed records that the copies of entries are in place in the guest (the
 // rename that put each at its path reported back), with the ctime each has
-// there when the report carries one (AdoptEntry.CtimeNs). Only a record
-// still standing for exactly that copy is marked; one a newer sync
-// replaced, or a commit already settled, is left alone.
+// there when the report carries one (AdoptEntry.CtimeNs), and that the
+// removals among them (Gone) were made. Only a record still standing for
+// exactly that copy is marked; one a newer sync replaced, or a commit already
+// settled, is left alone.
 func (m *Mount) Placed(entries []AdoptEntry) { _ = m.PlacedFor(context.Background(), entries) }
 
 // PlacedFor is Placed for a sender that may have given up (AdoptFor).
@@ -2068,7 +2071,7 @@ func (m *Mount) restoreAdopt(entries []AdoptEntry) {
 			e.PlacedAt = 0
 			n++
 		}
-		if cur, ok := m.adopt[e.Path]; ok && !cur.Gone && !e.Gone && !sameAdopt(cur, e) {
+		if cur, ok := m.adopt[e.Path]; ok && !sameAdopt(cur, e) {
 			if m.adoptNext == nil {
 				m.adoptNext = map[string]AdoptEntry{}
 			}

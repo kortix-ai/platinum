@@ -21,23 +21,23 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// A move or a removal of the log that the guest did not make leaves this
-// mount's files as they were, so what a program then does with them is its own
-// change. Recorded as made, it read as the writer's, and the volume's next
-// version did not have it. That shows once the volume holds the files as they
-// were before the writer's change, after a restore.
+// A move or a removal of the log, or of a sync, that the guest did not make
+// leaves this mount's files as they were, so what a program then does with them
+// is its own change. Recorded as made, it read as the writer's, and the volume's
+// next version did not have it. That shows once the volume holds the files as
+// they were before the writer's change, after a restore. What the guest did make
+// is the writer's change, and a restore undoes it.
 func TestVolLogStepsNotMade(t *testing.T) {
-	const sbx, mount = "sbx_unmade", "vm_unmade"
 	type tree = map[string]uint64 // a file's size says which it is, a folder has 0
 	b, c, d := uint64(2), uint64(3), uint64(4)
 	rm := func(p string) func(string) error {
 		return func(dir string) error { return os.Remove(filepath.Join(dir, p)) }
 	}
 	nothing := func(string) error { return nil }
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name     string
 		files    tree
-		log      []string // the writer's changes, "from to", or a folder it removed
+		log      []string // the writer's changes, "from to", or what it removed
 		answers  []string // of the agent, by move; "": none at all. nil: an older one
 		restored int      // to the version after so many of them
 		program  func(dir string) error
@@ -55,8 +55,20 @@ func TestVolLogStepsNotMade(t *testing.T) {
 		{"no answer to the end of a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"OK", "", "BUSY"}, 2, nothing, tree{"d": b}},
 		{"a rotation", tree{"b": b, "c": c}, []string{"c d", "b c"}, []string{"OK", "BUSY"}, 0, nothing, tree{"b": b, "c": c}},
 		{"a folder", tree{"e": 0}, []string{"e"}, []string{}, 0, rm("e"), tree{}},
+		{"a folder that did go", tree{"e": 0}, []string{"e"}, []string{}, 0, nothing, tree{"e": 0}},
+		{"a file", tree{"d": d}, []string{"d"}, []string{"BUSY"}, 0, rm("d"), tree{}},
+		{"a file, no answer", tree{"d": d}, []string{"d"}, []string{""}, 0, rm("d"), tree{}},
+		{"a file that did go", tree{"d": d}, []string{"d"}, []string{"DEL"}, 0, nothing, tree{"d": d}},
+		{"a move that was made", tree{"b": b}, []string{"b c"}, []string{"OK"}, 0, nothing, tree{"b": b}},
+		{"a sync, a folder", tree{"e": 0}, []string{"e"}, []string{}, 0, rm("e"), tree{}},
+		{"a sync, a folder that did go", tree{"e": 0}, []string{"e"}, []string{}, 0, nothing, tree{"e": 0}},
+		{"a sync, a file", tree{"d": d}, []string{"d"}, []string{"BUSY"}, 0, rm("d"), tree{}},
+		{"a sync, a file, no answer", tree{"d": d}, []string{"d"}, []string{""}, 0, rm("d"), tree{}},
+		{"a sync, a file that did go", tree{"d": d}, []string{"d"}, []string{"DEL"}, 0, nothing, tree{"d": d}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Its own: what the log touched, a sync of the same mount leaves alone.
+			sbx, mount := fmt.Sprintf("sbx_unmade%d", i), fmt.Sprintf("vm_unmade%d", i)
 			dr, ctx := newSwapDrive(t, sbx, mount), context.Background()
 			info := dr.rig.info
 			dr.rig.info = func(mi *vold.MountInfo) { info(mi); mi.Policy.DriveLog = true }
@@ -120,6 +132,9 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				from, to, move := strings.Cut(l, " ")
 				delete(now, from)
 				e := volLogEntry{Seq: int64(i + 1), Path: from, Op: "rmdir", BaseVid: volimg.VidString(was[from].Vid)}
+				if was[from].Type == volimg.TypeFile {
+					e.Op = "del"
+				}
 				if move {
 					moved := *was[from]
 					moved.Path, moved.Vid, now[to] = to, version(i+1), &moved
@@ -165,6 +180,8 @@ func TestVolLogStepsNotMade(t *testing.T) {
 							t.Error(err)
 						}
 						l = fmt.Sprintf("OK %d", swapStamp(t, f.Path).CtimeNs)
+					} else if l == "DEL" {
+						_ = os.Remove(f.Path)
 					}
 					lines = append(lines, l)
 				}
@@ -172,11 +189,20 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			}, func(cmd []string) {
 				if cmd[2] == volNSScript && caps == nil {
 					put("c", 9) // the program does, so the script leaves both
-				} else if cmd[2] == volNSScript {
+				} else if (cmd[0] == "delete_path" || cmd[2] == volNSScript) && !strings.HasSuffix(tc.name, "did go") {
 					put("e/new", 1)
 				}
 			})
-			for rest := volLogFold(nil, entries); len(rest) > 0; {
+			rest := volLogFold(nil, entries)
+			if strings.HasPrefix(tc.name, "a sync") {
+				var es []*volimg.Entry
+				for _, e := range versions[len(tc.log)] {
+					es = append(es, e)
+				}
+				dr.head, rest = dr.commit("vc_head", es...), nil
+				_, _ = dr.rig.run()
+			}
+			for len(rest) > 0 {
 				st := &volLogRunState{gate: volLogGate{mountID: mount}}
 				left, n, err := volLogApply(ctx, st, sbx, mount, rest, 0, func() bool { return false })
 				st.gate.drop()

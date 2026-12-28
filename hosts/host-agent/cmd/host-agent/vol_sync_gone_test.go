@@ -231,8 +231,10 @@ func TestVolSyncRecordsHeadsDeletesFirst(t *testing.T) {
 	ops := []volGuardOp{{del: true, path: "a", expect: "x"}, {del: true, path: "b", expect: "y"}}
 	var seq []string
 	var recorded []vold.AdoptEntry
-	record := func(_ context.Context, gone []vold.AdoptEntry) error {
-		seq = append(seq, "record")
+	record := func(_ context.Context, gone []vold.AdoptEntry, made bool) error {
+		if seq = append(seq, "record"); made {
+			seq[len(seq)-1] = "made"
+		}
 		recorded = append(recorded, gone...)
 		return nil
 	}
@@ -257,7 +259,7 @@ func TestVolSyncRecordsHeadsDeletesFirst(t *testing.T) {
 
 	// A refused record removes nothing; a refused removal is kept.
 	seq = nil
-	if _, _, _, err := volSyncRemoveFiles(ctx, dels, ops, func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") }, guarded); err == nil || len(seq) != 0 {
+	if _, _, _, err := volSyncRemoveFiles(ctx, dels, ops, func(context.Context, []vold.AdoptEntry, bool) error { return errors.New("vold down") }, guarded); err == nil || len(seq) != 0 {
 		t.Fatalf("err = %v, steps %v: nothing may be removed unrecorded", err, seq)
 	}
 	a, k, ag, err := volSyncRemoveFiles(ctx, dels, ops, nil, func(context.Context, []volGuardOp) ([]volGuardResult, error) {
@@ -265,6 +267,14 @@ func TestVolSyncRecordsHeadsDeletesFirst(t *testing.T) {
 	})
 	if err != nil || a != 1 || k != 1 || ag != 1 {
 		t.Fatalf("applied %d kept %d again %d err %v", a, k, ag, err)
+	}
+
+	// Only what the guest removed is recorded as removed.
+	recorded = nil
+	if _, _, _, err = volSyncRemoveFiles(ctx, dels, ops, record, func(context.Context, []volGuardOp) ([]volGuardResult, error) {
+		return []volGuardResult{{}, {done: true}}, nil
+	}); err != nil || !reflect.DeepEqual(seq, []string{"record", "made"}) || !reflect.DeepEqual(recorded, append(want, want[1])) {
+		t.Fatalf("%v, steps %v, recorded %+v", err, seq, recorded)
 	}
 }
 
@@ -318,11 +328,15 @@ func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
 		dels = append(dels, volimg.Change{Path: fmt.Sprintf("d%02d", i), Del: true, B: dir(fmt.Sprint(i))})
 	}
 	var seq []string
-	recorded := map[string]string{}
-	record := func(_ context.Context, gone []vold.AdoptEntry) error {
+	recorded, made := map[string]string{}, map[string]bool{}
+	record := func(_ context.Context, gone []vold.AdoptEntry, done bool) error {
 		for _, a := range gone {
 			if !a.Gone {
 				t.Fatalf("%s recorded as a copy", a.Path)
+			}
+			if done {
+				made[a.Path] = true
+				continue
 			}
 			recorded[a.Path] = a.Vid
 			seq = append(seq, "record "+a.Path)
@@ -356,10 +370,13 @@ func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
 	if _, ok := recorded["d01"]; ok || recorded["d00"] != volimg.VidString(dels[0].B.Vid) {
 		t.Fatalf("records %v", recorded)
 	}
+	if len(made) != a || made["d03"] {
+		t.Fatalf("recorded as removed: %v", made)
+	}
 	// A refused record removes nothing.
 	n := 0
 	_, _, err = volSyncRemoveDirs(ctx, dels, func(volimg.Change) (bool, bool) { return true, false },
-		func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") },
+		func(context.Context, []vold.AdoptEntry, bool) error { return errors.New("vold down") },
 		func(context.Context, volimg.Change) error { n++; return nil }, func() {})
 	if err == nil || n != 0 {
 		t.Fatalf("err %v, %d removed unrecorded", err, n)

@@ -1328,6 +1328,13 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			return fmt.Errorf("logapply: record removals: %w", err)
 		}
 		res, err := a.g.guarded(ctx, dels)
+		var made []vold.AdoptEntry
+		for i, r := range res {
+			if r.done {
+				made = append(made, gone[i])
+			}
+		}
+		volPlaced(ctx, c, a.mountID, a.gen, made)
 		release()
 		if err != nil {
 			return err

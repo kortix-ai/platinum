@@ -574,7 +574,7 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 			records := reflect.ValueOf(&daemon).Elem().FieldByName("adopt") // by path; nothing gives them all
 			got := placed{}
 			for _, k := range records.MapKeys() {
-				if r := records.MapIndex(k); r.FieldByName("PlacedAt").Int() != 0 {
+				if r := records.MapIndex(k); r.FieldByName("PlacedAt").Int() != 0 && !r.FieldByName("Gone").Bool() {
 					v, _ := volimg.ParseULID(r.FieldByName("Vid").String())
 					got[k.String()] = file{v[0], r.FieldByName("CtimeNs").Int()}
 				}
@@ -608,7 +608,8 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 }
 
 // volStageGuest is a guest with these capabilities. swap answers swap_files:
-// lines, or an error, or, with neither, not at all; ran sees every command.
+// lines, or an error, or, with neither, not at all; ran sees every command, and
+// every removal of a path, first.
 func volStageGuest(t *testing.T, sandboxID string, caps []string, swap func(files []volSwapReq) (lines []string, failed string), ran func(cmd []string)) {
 	fakeGuest(t, sandboxID, func(req map[string]json.RawMessage, c net.Conn) {
 		var op string
@@ -627,6 +628,15 @@ func volStageGuest(t *testing.T, sandboxID string, caps []string, swap func(file
 			if lines, failed := swap(files); lines != nil || failed != "" {
 				_ = writeJSON(c, volGuestFileResp{OK: failed == "", Error: failed, Results: lines})
 			}
+		case "delete_path":
+			var p string
+			_ = json.Unmarshal(req["path"], &p)
+			ran([]string{op, p, ""})
+			if err := os.Remove(p); err != nil {
+				_ = writeJSON(c, volGuestFileResp{Error: err.Error()})
+				return
+			}
+			_ = writeJSON(c, volGuestFileResp{OK: true})
 		default:
 			t.Errorf("asked %s", op)
 			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + op})

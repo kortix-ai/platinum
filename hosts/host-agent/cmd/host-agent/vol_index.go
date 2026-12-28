@@ -708,10 +708,10 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 // nothing of the mount's own: every file, link or directory carries another
 // commit's vid (a copy a sync or the change log brought in, still as it was
 // left; a folder a sync or the log made, adopted by its inode), a removal is
-// one recorded as head's (Gone) or the old row of a path an adopted copy
-// replaced, and a directory of the mount's own changed only in its times,
-// size or link count (its children moved). It needs at least one such copy
-// or removal; no changes is never foreign-only.
+// one recorded as head's (Gone) and as made (PlacedAt), or the old row of a
+// path an adopted copy replaced, and a directory of the mount's own changed
+// only in its times, size or link count (its children moved). It needs at
+// least one such copy or removal; no changes is never foreign-only.
 //
 // A drive mount's delta of its own folders' times alone qualifies too
 // (foldersOnly): a sync or a change-log batch stages its copies beside their
@@ -728,7 +728,7 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
 	for _, a := range adopt {
-		if a.Gone {
+		if a.Gone && a.PlacedAt > 0 {
 			gone[a.Path] = true
 		}
 	}
