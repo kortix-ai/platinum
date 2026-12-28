@@ -463,10 +463,11 @@ if (directTcp) {
   console.log(`[edge-direct] off (${EDGE_ROLE === 'direct' ? 'EDGE_ROLE=direct' : 'PT_DIRECT_TCP=0'})`);
 }
 
-// Drain buffered error events on shutdown, then exit (edge has no other
-// graceful-shutdown path; default signal handling would exit immediately).
+// On shutdown: drain buffered error events, close the direct listener (the file of its close socket
+// goes with it), then exit (edge has no other graceful-shutdown path; default signal handling would
+// exit immediately).
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, async () => { await flushSentry(); process.exit(0); });
+  process.on(sig, async () => { await flushSentry(); try { direct.stop(); } finally { process.exit(0); } });
 }
 
 // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
@@ -858,7 +859,7 @@ if (EDGE_ROLE === 'proxy') {
   // serving direct sockets no close can reach would let a handoff open beside an agent's socket;
   // exiting hands the restart to systemd (platinum-edge-direct.service) and its alert.
   if (EDGE_ROLE === 'direct') {
-    try { direct.startControl(); }
+    try { await direct.startControl(); }
     catch (e: any) {
       console.error(`[edge-direct] FATAL: the close socket could not be bound (${e?.code ?? ''} ${e?.message ?? e}); not serving direct`);
       process.exit(1);
