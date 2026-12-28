@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-deploy-hook",
   "pr": 5297,
-  "commit": "fcb74f4a6d580a5c44eda7c8092e538911f99b4f",
+  "commit": "ba1e091a080d6222608e3279a5be096002e9142d",
   "claim": "An app can have a deploy hook: a secret address, and one POST to it deploys the app. It is shown once, can be replaced and removed, and grants nothing but that deploy.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "fcb74f4a6d580a5c44eda7c8092e538911f99b4f",
+      "commit": "ba1e091a080d6222608e3279a5be096002e9142d",
       "result": "pass",
-      "detail": "apps.deploy_hook passed, in 53.3 s: made, called without a key, replaced (the old address is refused) and removed.",
+      "detail": "apps.deploy_hook passed, in 63.4 s: made, called with its key in the address and in a header, replaced (the old address is refused) and removed. A full API key of the same organization in the header is refused.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.deploy_hook, on a control plane of this commit with Postgres and no VM host"
     }
   ],
