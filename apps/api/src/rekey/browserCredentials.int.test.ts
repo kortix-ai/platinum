@@ -7,7 +7,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('browser-credentials'), { pg } = rig, id = (n: number) => `bcr_rk${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_credentials WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM browser_credentials WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const rows = () => pg`SELECT * FROM browser_credentials WHERE org_id = ${rig.org} ORDER BY id`;
 const read = (r: any, keys = KEYS.settled) => opens(r.secret_enc, credentialAad(r.org_id, r.id, r.origins, r.login_url), keys);
 
