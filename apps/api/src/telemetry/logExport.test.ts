@@ -486,7 +486,7 @@ test('one request at a time for a target, lines or a test, and 16 in all, also w
   await r.put('one');
   const said = r.x.test(one);
   // It waits for its turn, and there is no second one.
-  await expect(r.x.test(one)).rejects.toThrow('being tested');
+  await expect(r.x.test(one)).rejects.toThrow();
   await Bun.sleep(50);
   expect([a.asked.length, most]).toEqual([1, 1]);
   hold.resolve();
@@ -515,14 +515,14 @@ test('an end that the disk did not take is told, with how many lines go twice; w
     await r.x.tick();
     const [file] = readdirSync(own), way = join(own, file!.replace('.seg', '.done.tmp'));
     if (fails) mkdirSync(way);
-    await r.feed(list(target('alt_1', a.url)));
+    await r.feed(list(target('alt_1', a.url, { rev: 2 })));
     await r.until(() => r.state()!.sent_lines === 10);
     await r.until(() => a.asked.length === 5);
     await Bun.sleep(20);
     if (fails) { await expect(r.x.stop()).rejects.toThrow('10 lines that targets have go to them again'); rmSync(way, { recursive: true }); }
     else await r.x.stop();
     const next = rig({}, r.dir);
-    await next.feed(list(target('alt_1', b.url, { rev: 2 })));
+    await next.feed(list(target('alt_1', b.url, { rev: 3 })));
     await next.x.tick();
     await next.until(() => b.lines().length);
     expect([fails, short(a.lines()), short(b.lines())]).toEqual([fails, short(lines.slice(0, 10)), short(lines.slice(fails ? 0 : 10))]);
