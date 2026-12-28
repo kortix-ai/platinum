@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-no-port-clients",
+  "pr": 5312,
+  "commit": "4382745d24b44985ba437310038d805f0a87abf0",
+  "claim": "pt app create --repo and an agent's app_deploy make an app from a git repository without a port. It gets the port that its Dockerfile exposes, else 3000.",
+  "metrics": [
+    {
+      "name": "clients that make an app from a repository without a port",
+      "unit": "clients",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the new tests in packages/cli and packages/mcp. Before: the clients of #5256, f86990d00"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_expose.py::apps.clients_no_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_no_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of f86990d00: 'pt app create without a port exited 1', --port is missing"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of f86990d00: the new test fails, --port is missing"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the tools of f86990d00: 356 pass, 1 fail. The tool asks for a port"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4382745d24b44985ba437310038d805f0a87abf0",
+      "result": "pass",
+      "detail": "apps.clients_no_port passed, in 49.2 s: an app made from the CLI without a port is live on its Dockerfile's port 80, an agent's is made too, and an app from an image is still refused without one.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_no_port, on a control plane of this commit with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a build on a real VM host",
+      "why": "the build machine has none. Reading the port from a build is #5256"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have, and the two ask for one again."
+}
