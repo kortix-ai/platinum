@@ -717,19 +717,26 @@ func TestVolSQLiteSetLeavesNoStaleShm(t *testing.T) {
 }
 
 // Files that do not read as SQLite change while there is no database, and a
-// sidecar that both versions have is never missing meanwhile.
+// sidecar that both versions have is never missing meanwhile. When one file is
+// all that differs, the others stay where they are.
 func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
 	for _, tc := range []struct {
 		guest, head string // sidecars
+		same        string // the file that is the same at head
 		gone        bool   // at head
 		want        string
 	}{
-		{"-wal", "-wal", false, "-x.db +x.db-wal +x.db"},
-		{"-wal", "-journal", false, "-x.db -x.db-wal +x.db-journal +x.db"},
-		{"", "-wal", false, "-x.db +x.db-wal +x.db"},
-		{"-wal", "", false, "-x.db -x.db-wal +x.db"},
-		{"-wal", "", true, "-x.db -x.db-wal"},
-		{"", "", false, "+x.db"},
+		{"-wal", "-wal", "", false, "-x.db +x.db-wal +x.db"},
+		{"-wal", "-journal", "", false, "-x.db -x.db-wal +x.db-journal +x.db"},
+		{"", "-wal", "", false, "-x.db +x.db-wal +x.db"},
+		{"-wal", "", "", false, "-x.db -x.db-wal +x.db"},
+		{"-wal", "", "", true, "-x.db -x.db-wal"},
+		{"", "", "", false, "+x.db"},
+		{"-wal", "-wal", "x.db", false, "+x.db-wal"},
+		{"", "-wal", "x.db", false, "+x.db-wal"},
+		{"-wal", "", "x.db", false, "-x.db-wal"},
+		{"-wal", "-wal", "x.db-wal", false, "+x.db"},
+		{"-wal", "-journal", "x.db", false, "-x.db -x.db-wal +x.db-journal +x.db"},
 	} {
 		r := newSQLiteRig(t)
 		f := &volSQLiteFam{key: "x.db"}
@@ -739,6 +746,9 @@ func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
 			}
 			if (s == "" || s == tc.head) && !tc.gone {
 				f.h[i] = r.head("x.db"+s, []byte("ENCRYPTED new"+s), "vc-head"+s)
+				if "x.db"+s == tc.same {
+					f.h[i].Vid = f.m[i].Vid
+				}
 			}
 		}
 		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
