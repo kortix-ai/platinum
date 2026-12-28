@@ -8,6 +8,7 @@ import { FEED_BYTES, LAST_BYTES } from './limits';
 import { type FeedVm, LogReader, type Note, type Page, type Secrets } from './logReader';
 import { progressOf, writeProgress } from './logStore';
 import type { Telemetry } from './process';
+import type { LogRow } from './rows';
 
 /** What the control plane sends every few seconds, and what it is answered. A field that is not known is left alone: the two can be of two releases. */
 export type LogFeed = { vms: FeedVm[]; secrets?: Secrets; page?: Page };
@@ -23,15 +24,16 @@ const TICK_MS = 50, SAVE_MS = 5_000;
 /** A stop waits this long for lines that are being read, and then for the store. The process has 8 s after it (STOP_MS), and the unit 15 for all. */
 const STOP_READS_MS = 2_000, STOP_STORE_MS = 1_000;
 
-/** Call it before the process listens: batches from before a restart are told to it as well. */
-export function startLogs(t: Pick<Telemetry, 'ship' | 'hurry' | 'leftOut' | 'onStored' | 'route' | 'reserve' | 'dayLeft' | 'stateDir'>): { stop(): Promise<void>; status(): ReturnType<LogReader['status']> } {
+/** Call it before the process listens: batches from before a restart are told to it as well. `taken` is given every line once it is safe here. */
+export function startLogs(t: Pick<Telemetry, 'ship' | 'hurry' | 'leftOut' | 'onStored' | 'route' | 'reserve' | 'dayLeft' | 'stateDir'>, taken?: (rows: readonly LogRow[]) => void): { stop(): Promise<void>; status(): ReturnType<LogReader['status']> } {
   const file = join(t.stateDir, 'log-reader.json');
   let saved: string | null = null;
   // Not there on a first start. Without it the store is asked where to go on.
   try { saved = readFileSync(file, 'utf8'); } catch {}
   const reader = new LogReader({
     piece: readPiece, small: readSmall, progress: progressOf, tell: writeProgress, now: Date.now, sleep: Bun.sleep,
-    ship: (rows, note, since) => t.ship('logs', rows, note, since),
+    // What the day has no room for is the end of them.
+    ship: async (rows, note, since) => { const n = await t.ship('logs', rows, note, since); taken?.(n < rows.length ? rows.slice(0, n) : rows); return n; },
     hurry: () => t.hurry('logs'),
     leftOut: (org, app, reason, rows, bytes) => t.leftOut('logs', org, app, reason, rows, bytes),
     reserve: (bytes) => t.reserve(bytes),

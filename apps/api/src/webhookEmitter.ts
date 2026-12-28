@@ -20,7 +20,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
-import { embeddedV4, firstBytes, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
+import { canonicalIp, firstBytes, isBlockedIp } from './net/publicEgress';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
@@ -101,21 +101,7 @@ function sample(s: string, max = 500): string {
 
 // The address ranges live in net/publicEgress.ts, shared with every other
 // customer-named endpoint (a connected bucket's).
-export { isBlockedIp };
-
-// One spelling per address, so a resolved `::ffff:51.158.1.2` and a stored
-// `51.158.1.2` compare equal. null for anything that is not an IP literal.
-export function canonicalIp(ip: string): string | null {
-  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const n = v4Int(s);
-  if (n !== null) return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-  const pct = s.indexOf('%');
-  const hx = v6Hextets(pct >= 0 ? s.slice(0, pct) : s);
-  if (!hx) return null;
-  const v4 = embeddedV4(hx);
-  if (v4 && !(hx[0] === 0x2002)) return v4;   // mapped / translated / compat / NAT64 name the v4 itself
-  return hx.map((h) => h.toString(16)).join(':');
-}
+export { canonicalIp, isBlockedIp };
 
 // THE PLATFORM'S OWN HOSTS. A host's edge on :80 trusts the control plane as
 // its one peer (EDGE_PEER_GATE), and its vsock-rpc proxy on :18048 answers the

@@ -105,3 +105,13 @@ export const EXPORT_MEMORY = 16 * MiB;
 export const EXPORT_BODY = 900_000;
 /** How long lines are gathered for a body, and for how long a file that nobody has taken yet is added to: a target that is down gets a few large ones. */
 export const EXPORT_LINGER_MS = 1_000, EXPORT_JOIN_MS = 10 * 60_000;
+/** Requests at once, one for a target at most, and of them those to targets that took over EXPORT_SLOW_MS last time. */
+export const EXPORT_AT_ONCE = 16, EXPORT_SLOW_AT_ONCE = 8, EXPORT_SLOW_MS = 2_000;
+/** For one request: the name lookup, the body and the answer, of which no more is read than EXPORT_REPLY. */
+export const EXPORT_REQUEST_MS = 10_000, EXPORT_REPLY = 4 * KiB;
+/** The first and the longest wait before lines go again. */
+export const EXPORT_RETRY_MS = 5_000, EXPORT_RETRY_MAX_MS = 5 * 60_000;
+/** A target that took nothing for this long is not tried any more, until its owner changes it. */
+export const EXPORT_OFF_MS = 3 * 24 * 3600_000;
+/** Most of the list of targets a control plane sends every few seconds, and how long the process goes by one. */
+export const EXPORT_LIST_BYTES = 8 * MiB, EXPORT_LIST_MS = 60_000;

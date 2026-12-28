@@ -113,6 +113,20 @@ export function isBlockedIp(ip: string): boolean {
   return false;
 }
 
+// One spelling per address, so a resolved `::ffff:51.158.1.2` and a stored
+// `51.158.1.2` compare equal. null for anything that is not an IP literal.
+export function canonicalIp(ip: string): string | null {
+  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const n = v4Int(s);
+  if (n !== null) return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+  const pct = s.indexOf('%');
+  const hx = v6Hextets(pct >= 0 ? s.slice(0, pct) : s);
+  if (!hx) return null;
+  const v4 = embeddedV4(hx);
+  if (v4 && !(hx[0] === 0x2002)) return v4;   // mapped / translated / compat / NAT64 name the v4 itself
+  return hx.map((h) => h.toString(16)).join(':');
+}
+
 /** The endpoint may not be dialed: it names, or resolves to, a blocked address. */
 export class EgressRefused extends Error {
   constructor(public reason: 'blocked_address' | 'unresolvable' | 'bad_url', message: string) {

@@ -5,6 +5,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DAY, KiB, SPOOL } from './limits';
+import { LOG_TARGETS, LOG_TARGET_SECRETS, type TargetAnswer, type TargetList, type TargetSecrets } from './logExport';
 import type { FeedVm } from './logReader';
 import { progressOf } from './logStore';
 import { LAST_LINES, LOG_FEED, type LastLines, type LogFeed, type LogFeedAnswer } from './logs';
@@ -197,6 +198,41 @@ for (const before of [0, SPOOL.logs.files / 2]) storeTest(`the last lines of a V
   away = false;
   await new Box(p.dir).up();
   await until('the last lines', async () => (await lines(known.f.app)).length === 4 && (await lines(fresh.f.app)).length === 1);
+});
+
+storeTest('what an app printed is also sent to the place its owner named, masked, and each line of it through a kill, a stop and a receiver that is down', async () => {
+  let status = 200;
+  const got: string[] = [], to = Bun.serve({ port: 0, fetch: async (req) => {
+    if (status === 200) got.push(...Buffer.from(Bun.gunzipSync(new Uint8Array(await req.arrayBuffer()))).toString().trimEnd().split('\n').map((l) => { const x = JSON.parse(l); return `${x.app} ${x.id}: ${x.message}`; }));
+    return new Response('', { status });
+  } });
+  try {
+    const vm = new Vm('sbx_x1', 'org_x', 'app_x'), other = new Vm('sbx_x2', 'org_y', 'app_y');
+    const list: TargetList = { targets: [{ id: 'alt_x', org: 'org_x', app: null, format: 'jsonl', rev: 1, off: false }], names: { app_x: 'shop' }, ours: [] };
+    let p = await new Box().up();
+    const feed = async () => { const a = await p.call<TargetAnswer>(LOG_TARGETS, list); if (a.need.length) await p.call(LOG_TARGET_SECRETS, { alt_x: { rev: 1, to: { url: `http://127.0.0.1:${to.port}/`, headers: {} } } } satisfies TargetSecrets); await p.feed(vm, other); return a.states[0]!; };
+    await feed();
+    vm.print('ready', `password ${SECRET} here`); other.print('not of this org');
+    await until('the first lines there', async () => { await feed(); return got.length === 2; });
+    expect(got[0]).toBe(`shop sbx_x1/${vm.boot}/0: ready`);
+    expect(got[1]).toContain(': password ');
+    expect(got.join()).not.toContain('swordfish');
+    status = 503;
+    vm.print('while it was down');
+    await until('it waits on the disk', async () => { const s = await feed(); return s.status === 'failing' && s.waiting_bytes > 0; });
+    await p.kill();
+    status = 200;
+    p = await new Box(p.dir).up();
+    vm.print('after the kill');
+    await until('both there', async () => { await feed(); return got.length >= 4; });
+    vm.print('before the stop');
+    await until('it was read', async () => { await feed(); return (await lines('app_x')).length === 5; });
+    await p.stop();
+    p = await new Box(p.dir).up();
+    await until('the last one there', async () => { await feed(); return got.some((l) => l.endsWith('before the stop')); });
+    // One can come twice, with the same id; none is missing.
+    expect([...new Set(got)].map((l) => l.split(': ')[1])).toEqual(['ready', expect.stringMatching(/^password .* here$/), 'while it was down', 'after the kill', 'before the stop']);
+  } finally { to.stop(true); }
 });
 
 storeTest('a log that was emptied, with an app that writes on at its old place after another box took over: each line is there', async () => {
