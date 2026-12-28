@@ -435,6 +435,46 @@ test('far behind, it goes on near the end and counts what it passed over', async
   expect(w.lines('h', 'platform')).toEqual(['platinum: 1.0 MiB of lines are left out here: they are from before this log was read for the first time']);
 }, 30_000);
 
+test('far behind on short lines, it goes on near the end: a flood that goes on after a look does not keep its newest line away for minutes', async () => {
+  // A line of 50 bytes counts as 370 (LINE_COST): an org reads ~2,800 of them a second, 140 KB. A look lands in the
+  // middle of the flood, goes on near the end there, and the flood writes 20 MiB more: 20 MiB of such lines are 2.5
+  // minutes of reading, though less than BEHIND of bytes. That is behind as well (the release gate's apps.log_limits).
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'z'.repeat(49)}\n`;
+  g.print('first\n');
+  await w.pass(r, 5_000);
+  g.print(row.repeat(Math.ceil((BEHIND + MiB) / row.length)));
+  await w.pass(r, 3_000);
+  expect(w.used('a', 'behind').bytes).toBeGreaterThan(BEHIND);
+  g.print(row.repeat(Math.ceil((20 * MiB) / row.length)));
+  g.print('newest\n');
+  await w.pass(r, 30_000);
+  expect(w.lines('s').at(-1)).toBe('newest');
+  // Each look that went on near the end said so, and every byte is either stored or counted as passed over.
+  expect(w.lines('s', 'platform').length).toBeGreaterThanOrEqual(1);
+  expect(w.lines('s', 'platform').every((l) => / MiB of lines are left out here: they came faster than they are read$/.test(l))).toBe(true);
+  const stored = w.lines('s').reduce((n, l) => n + l.length + 1, 0);
+  expect(stored + w.used('a', 'behind').bytes).toBe(g.file.length);
+}, 30_000);
+
+test('a flood of short lines that grows the file between every two reads has lines stored all along, and its newest soon after', async () => {
+  // 4 MiB of 50-byte lines each time the guest is asked: more than such lines may be behind once it went on near the end.
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'z'.repeat(49)}\n`;
+  const chunk = enc.encode(row.repeat(Math.ceil((4 * MiB) / row.length)));
+  g.print('first\n');
+  await w.pass(r, 5_000);
+  const until = w.now + 6_000;
+  g.before = () => { if (w.now < until) g.print(chunk); };
+  await w.pass(r, 6_000);
+  const during = w.lines('s').length - 1;
+  // An org's second is ~2,800 such lines; the store has them from each look, though each look finds the file further on.
+  expect(during).toBeGreaterThan(5_000);
+  g.print('newest\n');
+  await w.pass(r, 30_000);
+  expect(w.lines('s').at(-1)).toBe('newest');
+  const stored = w.lines('s').reduce((n, l) => n + l.length + 1, 0);
+  expect(stored + w.used('a', 'behind').bytes).toBe(g.file.length);
+}, 30_000);
+
 test('an app whose day is used up keeps the last lines of every ten minutes, never goes over, and says what is missing', async () => {
   const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a'), row = `${'z'.repeat(1023)}\n`;
   // Little more is left than the trickle of the rest of the day.

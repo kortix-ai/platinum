@@ -20,7 +20,7 @@
 // bytes, sizes and the boot's name, and those tell its own lines apart and
 // nobody else's. How much is read is in logBudget.ts.
 import type { GuestVm, readPiece, readSmall } from './guestFile';
-import { BEHIND, BEHIND_KEEP, DAY, FIRST, GiB, LAST, LAST_MS, MiB, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, GiB, LAST, LAST_MS, LINE_COST, MiB, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
 import { type Grant, type Left, LogBudget, type Over } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
@@ -148,6 +148,10 @@ type Vm = {
   want: number;
   /** Since when a line has been unfinished, or 0. */
   waiting: number;
+  /** What a byte of what waits to be read counts as (costPerByte), as the newest read of it found; 1 before one did. */
+  ratio: number;
+  /** How long the file was when a look last chose where to read on from, as it was too far behind (tooFar), or 0. */
+  tailEnd: number;
   /** When it was last seen to be read to its end (Seen.end), or 0. */
   endAt: number;
   /** The read of its last lines, which is under way. */
@@ -222,7 +226,7 @@ export class LogReader {
   }
 
   private met(f: FeedVm, now: number): Vm {
-    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, handing: false, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, waiting: 0, endAt: 0, last: null };
+    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, handing: false, stop: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: null, want: READ_MIN, ratio: 1, tailEnd: 0, waiting: 0, endAt: 0, last: null };
   }
 
   /**
@@ -339,7 +343,7 @@ export class LogReader {
     if (!v.c) await this.sameBoot(v, signal);
     const c = v.c!;
     c.usedAt = began;
-    await this.askStore(f, c, signal, last);
+    await this.askStore(v, c, signal, last);
     /** `ends`: the file is said to be no longer than what was read of it. */
     const nothingNew = async (ends: boolean): Promise<Seen> => {
       v.waiting = 0; v.want = READ_MIN;
@@ -349,11 +353,14 @@ export class LogReader {
     };
     if (c.was && !await this.writesOn(f, c, signal)) { v.size = 0; return nothingNew(true); }
 
+    // This look asked how long the file is, and chose where to read on from by that.
+    let sized = false;
     if (!secrets || grant.over || v.want >= READ_MAX) {
       // Only how long the file is: a place past its end answers with nothing else. So nothing is read to be passed over.
       const { size } = await this.d.piece(f, LOG_FILE, Number.MAX_SAFE_INTEGER, 1, signal);
       if (!await this.sameBoot(v, signal)) return NOTHING;
       v.size = size;
+      sized = true;
       if (!secrets) {
         this.leaveOut(v, c, size, 'no_secrets');
         this.say(v, c, `no_secrets:${f.sandbox}:${c.boot}`, 'what this VM prints is not stored, because the release\'s secrets could not be read to mask them');
@@ -363,10 +370,11 @@ export class LogReader {
       if (grant.over) {
         this.leaveOut(v, c, size - grant.bytes, grant.over);
         this.sayLimit(v, grant.over, began);
-      } else if (this.tooFar(c, size, last)) {
+      } else if (this.tooFar(v, c, size, last)) {
         // Somebody may have read most of it. The store says, once it answers.
         if (c.fresh && !c.asked && !last) { v.nextAt = began + STORE_MS; return NOTHING; }
         this.leaveOut(v, c, size - (last ? LAST : c.fresh ? FIRST : BEHIND_KEEP), c.fresh && !last ? 'start' : 'behind');
+        v.tailEnd = size;
       }
     }
 
@@ -384,12 +392,13 @@ export class LogReader {
     if (got <= 0) return nothingNew(r.size === from);
     // These are this boot's bytes only if the VM is still in it now that they are here.
     if (!await this.sameBoot(v, signal)) return NOTHING;
+    v.ratio = costPerByte(r.bytes.subarray(had));
 
     if (grant.over) {
       // Short lines count more than their bytes: of what came, the last that there is room for.
       this.leaveOut(v, c, from + lastLines(r.bytes.subarray(had), grant.bytes), grant.over);
       from = c.next;
-    } else if (this.tooFar(c, r.size, last)) { v.want = READ_MAX; return NOTHING; }
+    } else if (!sized && this.tooFar(v, c, r.size, last)) { v.want = READ_MAX; return NOTHING; }
 
     const full = got >= grant.bytes;
     const take = (whole: boolean) => takeLines(r.bytes, at, from, secrets, { whole, seek: c.seek !== null, room: grant.bytes });
@@ -446,8 +455,17 @@ export class LogReader {
     if (v.waiting && !grant.over) v.nextAt = Math.min(v.nextAt, Math.max(began + SOON_MS, v.waiting + LINE_MS));
   }
 
-  /** So far behind that it goes on near the end. */
-  private tooFar(c: Cursor, size: number, last: boolean): boolean { return size - c.next > (last ? LAST : c.fresh ? FIRST : BEHIND); }
+  /**
+   * So far behind that it goes on near the end. Of a log this reader reads on, what came after the end it last chose
+   * to keep (v.tailEnd) counts as its lines do (v.ratio, of the newest bytes read): an org reads RATE_ORG of that a second,
+   * so BEHIND bounds how long a new line waits. In bytes, 32 MiB of 50-byte lines are 4 minutes of reading, and a flood
+   * that went on past the look that left lines out kept its newest line away that long. The end it kept counts in bytes.
+   */
+  private tooFar(v: Vm, c: Cursor, size: number, last: boolean): boolean {
+    if (last || c.fresh) return size - c.next > (last ? LAST : FIRST);
+    const tail = Math.max(0, Math.min(size, v.tailEnd) - c.next);
+    return tail + (size - c.next - tail) * v.ratio > BEHIND;
+  }
   /** Go on at `to`, if that is further, and count what is passed over. */
   private leaveOut(v: Vm, c: Cursor, to: number, why: string): void {
     if (to <= c.next) return;
@@ -474,6 +492,7 @@ export class LogReader {
   private begin(v: Vm, boot: string, was = 0): Cursor {
     if (v.c) this.sayMissing(v.f, v.c);
     v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: this.d.now(), said: '', unread: null };
+    v.tailEnd = 0;
     this.kept.set(v.f.sandbox, v.c);
     this.dirty = true;
     return v.c;
@@ -531,7 +550,8 @@ export class LogReader {
   }
 
   /** Once for each boot, and again after another reader had its turn: go on from where the store has everything. */
-  private async askStore(f: FeedVm, c: Cursor, signal: AbortSignal, last: boolean): Promise<void> {
+  private async askStore(v: Vm, c: Cursor, signal: AbortSignal, last: boolean): Promise<void> {
+    const f = v.f;
     if (c.asked || this.d.now() < this.storeAt) return;
     const late = new AbortController();
     void this.d.sleep(last ? ASK_LAST_MS : ASK_MS).then(() => late.abort());
@@ -541,7 +561,7 @@ export class LogReader {
     c.asked = true;
     const nth = (name: string) => Number(name.slice(BOOT_CHARS + 1));
     // Begun anew since, as the other reader saw. Or as this one did, and the store was told of the file before.
-    if (nth(boot) > nth(c.boot)) Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: false });
+    if (nth(boot) > nth(c.boot)) { Object.assign(c, { boot, next: 0, stored: [], open: false, seek: null, gap: null, missing: null, was, fresh: false }); v.tailEnd = 0; }
     if (!to || nth(boot) < nth(c.boot)) return;
     c.stored = joined(c.stored, [[0, to]]);
     c.fresh = false;
@@ -643,5 +663,11 @@ export class LogReader {
   }
 }
 
+/** What a byte of these lines counts as: its own and LINE_COST a line (an unfinished one as one). */
+function costPerByte(bytes: Uint8Array): number {
+  let lines = 0;
+  for (let i = bytes.indexOf(10); i >= 0; i = bytes.indexOf(10, i + 1)) lines++;
+  return bytes.length ? 1 + (LINE_COST * Math.max(1, lines)) / bytes.length : 1;
+}
 /** What of a VM's file is not dealt with, as far as is known. */
 const unreadOf = (v: Vm) => (v.c && v.size !== null ? Math.max(0, v.size - v.c.next) : null);

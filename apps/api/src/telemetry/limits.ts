@@ -82,7 +82,10 @@ export const READS_ORG = 4, READS_ALL = 32, RATE_ORG = MiB, RATE_ALL = 4 * MiB;
  * still finds new lines.
  */
 export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
-/** Of a log nobody has read: the end that is kept. Further behind than BEHIND, reading goes on at its last BEHIND_KEEP. */
+/**
+ * Of a log nobody has read: the end that is kept. Further behind than BEHIND, reading goes on at its last BEHIND_KEEP;
+ * what came after the end it kept counts there as its lines do (LINE_COST), so BEHIND is time to read, not bytes.
+ */
 export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
 /** The end of a log that is read before its VM goes, and how long that may take. Whoever waits for it waits no longer. */
 export const LAST = 8 * MiB, LAST_MS = 3_000;
