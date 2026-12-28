@@ -58,6 +58,8 @@
     { "op": "apps.connections.create", "ts": "apps.connections.create", "py": "apps.connections.create" },
     { "op": "apps.connections.delete", "ts": "apps.connections.delete", "py": "apps.connections.delete" },
     { "op": "apps.connections.repos", "ts": "apps.connections.repos", "py": "apps.connections.repos" },
+    { "op": "apps.previews.list", "ts": "apps.previews.list", "py": "apps.previews.list" },
+    { "op": "apps.previews.deploy", "ts": "apps.previews.deploy", "py": "apps.previews.deploy" },
     { "op": "auth.oidc_exchange",    "ts": "auth.oidcExchange",     "py": "auth.oidc_exchange" },
     { "op": "browsers.create", "ts": "browsers.create", "py": "browsers.create" },
     { "op": "browsers.list", "ts": "browsers.list", "py": "browsers.list" },

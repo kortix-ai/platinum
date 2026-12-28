@@ -101,6 +101,8 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.connections.delete("gc_4"), "DELETE", "/v1/apps/connections/gc_4", {}, None),
     (lambda a: a.connections.repos("gc_4"), "GET", "/v1/apps/connections/gc_4/repos", {}, None),
     (lambda a: a.connections.repos("gc_4", q="api", cursor="2"), "GET", "/v1/apps/connections/gc_4/repos", {"q": "api", "cursor": "2"}, None),
+    (lambda a: a.previews.list("app_1"), "GET", "/v1/apps/app_1/previews", {}, None),
+    (lambda a: a.previews.deploy("app_1", 7), "POST", "/v1/apps/app_1/previews/7/deploy", {}, {}),
 ]
 
 
@@ -172,6 +174,10 @@ REFUSED: List[Call] = [
     lambda a: a.domains.remove("app_1", ""),
     lambda a: a.connections.create(""),
     lambda a: a.connections.repos("gc 4"),
+    lambda a: a.previews.deploy("app_1", 0),
+    lambda a: a.previews.deploy("app_1", "7"),
+    lambda a: a.previews.deploy("app_1", True),
+    lambda a: a.previews.deploy("a/b", 7),
 ]
 
 

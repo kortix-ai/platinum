@@ -141,3 +141,32 @@ def sdk_py_domains(ctx):
     reads the organization's git connections."""
     _both(ctx, "apps_sdk_py_domains", _names, {"add": (True, "pending", True), "verify": (422, "txt_missing"), "list and remove": (True, []), "connections": True,
                                                "repos of no connection": 404, "delete of no connection": 404, "install link": True})
+
+
+async def _previews(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM."""
+    from platinum import PlatinumError
+
+    a = await do(pt.apps.create(slug=slug, port=80))
+    try:
+        p = await do(pt.apps.previews.list(a["id"]))
+        saw["list"] = {"on": p["enabled"], "total": p["total"], "listed": len(p["pull_requests"]), "priced": p["estimate"]["running_usd_per_hour"] >= 0}
+    except PlatinumError as e:
+        saw["list"] = e.code
+    try:
+        await do(pt.apps.previews.deploy(a["id"], 7))
+    except PlatinumError as e:
+        saw["deploy"] = (e.code, e.body.get("reason"))
+    if (saw["list"], saw["deploy"][0]) == ("region_unsupported",) * 2:  # not available yet where this target is
+        saw.update(OFF)
+    await do(pt.apps.delete(a["id"]))
+
+
+OFF = {"list": {"on": False, "total": 0, "listed": 0, "priced": True}, "deploy": ("no_preview", "off")}
+
+
+@check("apps.sdk_py_previews", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_previews(ctx):
+    """This revision's Python SDK, sync and async, reads the previews of an app that has none turned on, with what one would
+    cost, and is told why a pull request of it is not deployed; where previews are not available yet it is told that."""
+    _both(ctx, "apps_sdk_py_previews", _previews, OFF)

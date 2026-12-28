@@ -100,6 +100,13 @@ def _token(token: Any, name: Optional[str]) -> Dict[str, Any]:
     return _compact({"token": token, "name": name})
 
 
+def _preview(app_id: str, number: Any) -> str:
+    path = _app(app_id, "previews")
+    if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+        raise _refused("number", "previews.deploy needs the number of a pull request")
+    return f"{path}/{number}/deploy"
+
+
 def _send(c: Any, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
           query: Optional[Dict[str, Any]] = None, read_s: Optional[float] = None) -> Any:
     """One Apps request, of the sync client or (awaited) of the async one.
@@ -240,6 +247,25 @@ class _AppConnections:
         return cast("Dict[str, Any]", _send(self._c, "GET", _connection(connection_id, "repos"), query={"q": q, "cursor": cursor}))
 
 
+class _AppPreviews:
+    """``client.apps.previews``: the previews an app has of its pull requests."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self, app_id: str) -> Dict[str, Any]:
+        """Whether the app has previews (``enabled``), for which ``pull_requests`` (at most 200; ``total`` counts them all),
+        and what one is given, costs and is held to. A preview is an app of its own: :meth:`_Apps.get`, ``logs`` and
+        ``delete`` take its ``id``."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "previews")))
+
+    def deploy(self, app_id: str, number: int) -> Dict[str, Any]:
+        """Deploy the newest commit of an open pull request, also when its preview was deleted. It gets in line: the answer
+        says what it waits for (``waits``), and :meth:`list` when it is deployed. One that can have no preview is a 409
+        ``no_preview``, with the ``reason`` in the error's body."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _preview(app_id, number), {}))
+
+
 class _Apps:
     """``client.apps``. Each create, edit, deploy or rollback queues a release: the API builds it, boots it, checks its
     health path and switches the URL to it. With ``wait_for_live=True`` the call answers once that release has ended, and
@@ -252,6 +278,7 @@ class _Apps:
         self._c = c
         self.domains = _AppDomains(c)
         self.connections = _AppConnections(c)
+        self.previews = _AppPreviews(c)
 
     def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -445,6 +472,19 @@ class _AsyncAppConnections:
         return cast("Dict[str, Any]", await _send(self._c, "GET", _connection(connection_id, "repos"), query={"q": q, "cursor": cursor}))
 
 
+class _AsyncAppPreviews:
+    """``client.apps.previews``: the async mirror of :class:`_AppPreviews`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "previews")))
+
+    async def deploy(self, app_id: str, number: int) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _preview(app_id, number), {}))
+
+
 class _AsyncApps:
     """``client.apps``: the async mirror of :class:`_Apps`."""
 
@@ -452,6 +492,7 @@ class _AsyncApps:
         self._c = c
         self.domains = _AsyncAppDomains(c)
         self.connections = _AsyncAppConnections(c)
+        self.previews = _AsyncAppPreviews(c)
 
     async def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:

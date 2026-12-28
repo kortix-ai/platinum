@@ -12,6 +12,7 @@
 - `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
 - `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
   `client.apps.github_install`: hostnames of your own, and saved git credentials.
+- `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
 
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
