@@ -32,7 +32,7 @@ export type Kind<R extends Record<string, unknown> = any> = {
   columns: { [K in keyof R]: PgColumn };
   /** Those that secrets are in. A row where all of them are null is not read. */
   sealed: (keyof R & string)[];
-  /** What is to be written, with each secret given to `again`. */
+  /** What is to be written, with each secret given to `again`. One that cannot be read keeps none of the others from being done. */
   again(row: R, again: Again): Partial<R>;
 };
 export const kind = <R extends Record<string, unknown>>(k: Kind<R>): Kind => k;
@@ -65,9 +65,10 @@ const CODES: Record<string, string> = {
   '23505': 'unique constraint', '28P01': 'wrong password', '3D000': 'no such database', CONNECT_TIMEOUT: 'no answer', CONNECTION_CLOSED: 'connection closed', CONNECTION_ENDED: 'connection ended',
   CONNECTION_DESTROYED: 'connection destroyed', ECONNREFUSED: 'connection refused', ECONNRESET: 'connection reset',
 };
-const MISMATCH = new Error();
+const MISMATCH = new Error(), LOSSY = new Error();
 export function told(e: any): string {
   if (e === MISMATCH) return 'what was sealed is not what was opened, so it was not written';
+  if (e === LOSSY) return 'something in it, like a number of more than 15 digits, would not be written as it is there, so nothing of the row was';
   const code = [e?.code, e?.cause?.code].find((c) => typeof c === 'string' && Object.hasOwn(CODES, c));
   return code ? `${CODES[code]} (${code})` : 'an error that this command has no name for, so it does not show it';
 }
@@ -102,6 +103,10 @@ async function walk(k: Kind, write: boolean, say: (line: string) => void, page: 
         else if (keys.size) did.current++;
         const changed = Object.keys(next).filter((c) => !Bun.deepEquals(next[c], row[c]));
         if (!write || !changed.length) continue;
+        // A jsonb column is written whole. What is beside the secret has to be what is there, and only the database can say
+        // so: here a number past 2^53 is another one as soon as it is read.
+        const whole = changed.filter((c) => json(k.columns[c]!)).map((c) => sql`${JSON.stringify(row[c])}::jsonb = ${was[c]}::jsonb`);
+        if (whole.length && !(await on.execute<{ kept: boolean }>(sql`select ${and(...whole)} as kept`))[0]!.kept) throw LOSSY;
         // Only where all of what was read is still there: an AAD can be made of the other columns.
         const same = columns.map(([c, col]) => is(col, was[c]));
         const set = Object.fromEntries(changed.map((c) => [propertyOf(k.table, k.columns[c]!), next[c]]));
