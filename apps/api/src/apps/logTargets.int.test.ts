@@ -72,10 +72,26 @@ dbTest('a target in the database gets the lines of its org, at its address and w
   expect(b.r.got.length).toBe(2);
 });
 
+dbTest('a database that was put back: the same id with the same rev is another place, and the lines go there', async () => {
+  const a = await target(), b = box(), rev2 = async (url: string) => { await pg`UPDATE app_log_targets SET rev = 2, secret_enc = ${pg.json(x.sealTo({ url, headers: {} }, { id: a.id, orgId: org }) as any)} WHERE id = ${a.id}`; };
+  await rev2('https://later.example.test/');
+  await b.feed(); await b.print();
+  // Put back to rev 1, and changed again.
+  await rev2('https://now.example.test/');
+  await b.feed(); await b.print();
+  expect(b.r.got.map((g) => g.url)).toEqual(['https://later.example.test/', 'https://now.example.test/']);
+  // Each part of what says what goes where makes another version; what does not, does not.
+  const seen = new Set<string>(), version = async () => (await x.targetList()).targets.find((t) => t.id === a.id)!.version, shop = await app('of-a-version');
+  seen.add(await version());
+  for (const [i, set] of [pg`rev = rev + 1`, pg`app_id = ${shop}`, pg`format = 'otlp'`].entries()) { await pg`UPDATE app_log_targets SET ${set} WHERE id = ${a.id}`; seen.add(await version()); expect(seen.size).toBe(i + 2); }
+  await pg`UPDATE app_log_targets SET updated_at = now() WHERE id = ${a.id}`;
+  expect(seen.has(await version())).toBe(true);
+});
+
 dbTest('the list has the targets of all organizations, the names of their apps, and our own addresses', async () => {
   const shop = await app('shop'), gone = await app('gone-today', 0.5), old = await app('gone-long', 3);
   const a = await target({ app: shop }), b = await target({ org: other });
-  const list = await x.targetList(), mine = list.targets.filter((t) => [a.id, b.id].includes(t.id));
+  const list = await x.targetList(), mine = list.targets.filter((t) => [a.id, b.id].includes(t.id)).map(({ version, ...t }) => t);
   expect(mine).toEqual([{ id: a.id, org, app: shop, format: 'jsonl', rev: 1, off: false }, { id: b.id, org: other, app: null, format: 'jsonl', rev: 1, off: false }]);
   expect([shop, gone, old].map((id) => list.names[id])).toEqual(['shop', 'gone-today', undefined as any]);
   expect(['203.0.113.8', '10.9.8.7'].every((ip) => list.ours.includes(ip))).toBe(true);
@@ -99,7 +115,7 @@ dbTest('a ciphertext copied into another row does not open, and that target fail
   const p = box(), { answer } = await p.feed();
   expect(answer.need.filter((id) => [a.id, b.id].includes(id)).sort()).toEqual([a.id, b.id].sort());
   const told = p.r.said.find(([route]) => route === LOG_TARGET_SECRETS)![1] as TargetSecrets;
-  expect([told[a.id], told[b.id]]).toEqual([{ rev: 1, to: a.to }, { rev: 1, to: null }]);
+  expect([told[a.id]!.to, told[b.id]!.to]).toEqual([a.to, null]);
 });
 
 dbTest('how a target does is kept: once a minute at most, not at all where there is nothing to say, and again while nothing changes', async () => {
@@ -176,6 +192,32 @@ dbTest('several control planes beside one process: a row is written once a minut
   expect(await row()).toEqual([[3, 6]]);
   // Two at the same moment: one of them.
   expect((await Promise.all([7, 7].map((n) => { other(); return x.keepStates(says(3, n), t0 + 3 * MIN); }))).sort()).toEqual([0, 1]);
+});
+
+dbTest('a change shows at once, and changes in a loop cost one write for each round, of the same row', async () => {
+  const a = await target(), b = box(), t0 = Date.now(), change = () => pg`UPDATE app_log_targets SET rev = rev + 1 WHERE id = ${a.id}`;
+  await b.feed(); await b.print();
+  expect(await x.keepStates((await b.feed()).answer, t0)).toBe(1);
+  const written: number[] = [];
+  for (let round = 1; round <= 5; round++) {
+    for (let i = 0; i < 20; i++) await change();
+    await b.feed(); await b.print();
+    const { answer } = await b.feed();
+    // A second control plane says the same of the same process.
+    for (const other of [false, true]) { if (other) x.__forgetWrittenForTests(); written.push(await x.keepStates(answer, t0 + round * 5_000)); }
+  }
+  expect([written, (await kept()).map((r) => [r.rev, r.sent_lines])]).toEqual([[1, 0, 1, 0, 1, 0, 1, 0, 1, 0], [[101, 6]]]);
+});
+
+dbTest('a database that was put back: how a target does is said again, though its rev is a lower one', async () => {
+  const a = await target(), t0 = Date.now();
+  const says = (rev: number) => ({ box: 'box1', need: [], states: [{ target: a.id, org, rev, status: 'off' as const, since: new Date(t0).toISOString(), http_status: 503, error: null, sent_at: null, sent_lines: 1, sent_bytes: 1, dropped_lines: 0, waiting_bytes: 0, oldest_at: null }] });
+  await x.keepStates(says(9), t0);
+  // What is late is not taken for it.
+  await x.keepStates(says(3), t0 + 19 * MIN);
+  expect((await kept()).map((r) => [r.box, r.rev])).toEqual([['', 9], ['box1', 9]]);
+  await x.keepStates(says(3), t0 + 20 * MIN);
+  expect((await kept()).map((r) => [r.box, r.rev])).toEqual([['', 3], ['box1', 3]]);
 });
 
 dbTest('that a target is off is one row for the region, however many boxes come and go, and stays when they are gone', async () => {
