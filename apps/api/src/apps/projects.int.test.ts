@@ -40,6 +40,15 @@ dbTest('a project is made, listed, renamed and deleted, under a name the organiz
   }
 });
 
+dbTest('no app can be put in one yet, and is told so', async () => {
+  const p = (await make('later')).body, slug = rig.slug();
+  expect(await rig.call('POST', '/', { slug, port: 80, project_id: p.id })).toMatchObject({ status: 400, body: { issues: [{ path: ['project_id'], message: expect.stringContaining('not available yet') }] } });
+  const app = (await rig.call('POST', '/', { slug, port: 80, project_id: null })).body;
+  expect((await rig.call('PATCH', `/${app.id}`, { project_id: p.id })).status).toBe(400);
+  expect((await pg`SELECT project_id FROM apps WHERE id = ${app.id}`)[0]!.project_id).toBeNull();
+  await rig.call('DELETE', `/projects/${p.id}`);
+});
+
 dbTest("another organization's project is not there, and its name is free", async () => {
   await pg`INSERT INTO app_projects (id, org_id, name) VALUES (${`prj_${other}`}, ${other}, 'theirs')`;
   for (const [method, body] of [['GET'], ['PATCH', { name: 'x' }], ['DELETE']] as const) {

@@ -676,6 +676,9 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
  */
 const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
 
+/** A control plane from before projects would take one and forget it. */
+const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
+
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
@@ -702,6 +705,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
+  project_id: NoProjectYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -734,6 +738,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
+  project_id: NoProjectYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
