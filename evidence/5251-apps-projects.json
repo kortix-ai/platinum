@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects",
   "pr": 5251,
-  "commit": "36e0b18dbca0004b49c62f27704eedac17774d4b",
+  "commit": "a50a67552849d5cb2836941be6c9b6f5aab42141",
   "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "36e0b18dbca0004b49c62f27704eedac17774d4b",
+      "commit": "a50a67552849d5cb2836941be6c9b6f5aab42141",
       "result": "pass",
-      "detail": "apps.projects passed once, 6 of 6 steps, in 59.8 s, of which most is switching Apps on and off.",
+      "detail": "apps.projects passed once, 6 of 6 steps, in 45.2 s, of which most is switching Apps on and off.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
     }
   ],
