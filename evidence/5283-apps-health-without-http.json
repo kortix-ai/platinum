@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-health-without-http",
+  "pr": 5283,
+  "commit": "884859bd76e1099161a8204cc487056735e4d336",
+  "claim": "A release can be asked whether it is well by a command, or by whether its program runs, where before it was asked over HTTP only. The API refuses the new field until the release after this one.",
+  "metrics": [
+    {
+      "name": "ways a release can be asked whether it is well",
+      "unit": "ways",
+      "before": 1,
+      "after": 3,
+      "n": 6,
+      "where": "local",
+      "source": "the 6 tests of apps/api/src/apps/health.int.test.ts, on real Postgres: over HTTP, by a command, and by whether the program runs. Before: the code of #5255, where all 6 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_health.py::apps.health_cmd_refused",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd_refused",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of #5255: a create with a health command got HTTP 201 and made an app that would be asked over HTTP"
+    },
+    {
+      "id": "apps/api/src/apps/health.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/health.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5255: 0 pass, 6 fail"
+    },
+    {
+      "id": "apps/api/src/apps/health.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/health.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the script it runs is new"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "884859bd76e1099161a8204cc487056735e4d336",
+      "result": "pass",
+      "detail": "apps.health_cmd_refused passed in 45.2 s: a create, an edit and a deploy with a health command are refused, and none made or deployed anything.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd_refused, on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "884859bd76e1099161a8204cc487056735e4d336",
+      "result": "pass",
+      "detail": "The script that tells whether a program runs, sent as a command to two sandboxes on Dev. One whose program runs: new, 11 s later up, and ended after the program was killed. One whose program ends as it starts: never up. A health command's exit code 3 came back as 3.",
+      "source": "POST /v1/sandboxes, then POST /v1/sandboxes/:id/exec with the command askInside sends; both sandboxes deleted"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a whole deploy of such an app on a real VM",
+      "why": "the API does not take one until the release after this one"
+    },
+    {
+      "what": "this control plane beside an older one on one database",
+      "why": "read from the code: the older one would ask such an app over HTTP and start it again, which is why the API refuses the field for one release"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The column apps.health_cmd can stay: nothing else reads it, and no app has one."
+}
