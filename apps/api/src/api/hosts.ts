@@ -91,7 +91,6 @@ import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, ho
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled } from '../config';
-import { peerEventNotifyText, SANDBOX_EVENT_CHANNEL, bootHintStats } from '../dbWake';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -138,6 +137,7 @@ const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
 // prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
 const sandboxesModule = importOnce(() => import('./sandboxes'));
 // The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const dbWakeModule = importOnce(() => import('../dbWake'));
 const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
@@ -1247,10 +1247,14 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   // while this process sends sandbox events at all (flags.sandbox_events_db_wake). A report of a boot this process
   // sent wakes its waiter in process, and its peers as before: no transaction of it carries a NOTIFY (one that does
   // holds Postgres's notify lock through its COMMIT, one at a time across the database).
+  // dbWake is loaded only here, on a peer's report: it holds the listener's client (several hosts.ts tests mock db/client).
   let peerText: string | null = null;
+  let wake: Awaited<ReturnType<typeof dbWakeModule>> | null = null;
   try {
-    peerText = peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)
-      ? peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]) : null;
+    if (peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)) {
+      wake = await dbWakeModule();
+      peerText = wake.peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]);
+    }
   } catch { peerText = null; }
   // One instant for the finalize, so the transition and the audit row can tell that THIS completion's
   // finalize wrote the command row (as the attach's landedIf does).
@@ -1366,7 +1370,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
         // Behind the refusal, and only when the transition landed (a command with no row reads no row for the
         // refusal to refuse on): delivered by that COMMIT, never otherwise.
-        ...(peerText ? [sql`SELECT pg_notify(${SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
+        ...(peerText && wake ? [sql`SELECT pg_notify(${wake.SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
                               WHERE current_setting('pt.complete_one_trip', true) = ${marker}`] : []),
       ], { commit: true });
     });
@@ -1415,7 +1419,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
 
   // After the COMMIT: what the ordinary path does after its own, in its order. The other processes heard both events
   // at that COMMIT already when its batch carried them (peerText).
-  if (peerText) bootHintStats.eventsInCommit++;
+  if (peerText && wake) wake.bootHintStats.eventsInCommit++;
   notifyCommand(body.commandId, finalizedRow, { peersTold: !!peerText });
   notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) }, { peersTold: !!peerText });
   if (lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
