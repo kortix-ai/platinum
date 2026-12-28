@@ -13,7 +13,7 @@ const own = (lines: string[]) => lines.filter((l) => l.includes(`_${process.pid}
 let before: Awaited<ReturnType<RekeyRig['run']>>;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
 beforeEach(async () => { if (DB_READY) { await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; before ??= await rig.run(['--dry-run']); for (const n of [1, 2, 3]) await add(n); await add(4, null); } }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 /** What there is beside what other tests left. */
 const more = ({ n }: typeof before) => [n.current - before.n.current, n.previous - before.n.previous, n.unreadable - before.n.unreadable];
 
