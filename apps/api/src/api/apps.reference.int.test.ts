@@ -113,3 +113,20 @@ dbTest('an app built from a git repository tells of its webhook', async () => {
   await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://git.example/a/b', ref: 'main' })} WHERE id = ${id}`;
   expect((await ask('GET /v1/apps/{id}', `/v1/apps/${id}`)).git_webhook.path).toBe(`/v1/apps/${id}/git-push`);
 });
+
+dbTest('stopped, started and restarted: a static site, and an app whose VM is gone', async () => {
+  const { id } = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80, source: IMAGE }, 201), at = `/v1/apps/${id}`;
+  expect((await ask('POST /v1/apps/{id}/stop', `${at}/stop`, undefined, 409)).code).toBe('no_release');
+  await served(id, 1);
+  await pg`UPDATE app_deployments SET site_id = 'site_none' WHERE app_id = ${id}`;
+  expect(await ask('POST /v1/apps/{id}/restart', `${at}/restart`)).toMatchObject({ op: 'restart', sandbox: null });
+  expect(await ask('POST /v1/apps/{id}/stop', `${at}/stop`)).toEqual({ id, op: 'stop', state: 'stopped', sandbox: null });
+  expect((await ask('POST /v1/apps/{id}/restart', `${at}/restart`, undefined, 409)).code).toBe('app_stopped');
+  expect(await ask('POST /v1/apps/{id}/start', `${at}/start`)).toMatchObject({ op: 'start', sandbox: null });
+
+  await pg`UPDATE app_deployments SET site_id = NULL WHERE app_id = ${id}`;
+  expect((await ask('POST /v1/apps/{id}/restart', `${at}/restart`, undefined, 202)).deployment.seq).toBe(2);
+  expect(await ask('POST /v1/apps/{id}/stop', `${at}/stop`)).toMatchObject({ state: 'stopped', sandbox: null });
+  expect((await ask('POST /v1/apps/{id}/start', `${at}/start`, undefined, 202)).deployment.seq).toBe(3);
+  await ask('POST /v1/apps/{id}/start', '/v1/apps/app_none/start', undefined, 404);
+});

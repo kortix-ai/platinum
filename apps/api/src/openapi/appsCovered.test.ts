@@ -20,9 +20,6 @@ const NOT_DESCRIBED: Record<string, string> = {
   'GET /v1/apps/{id}/domains': LATER,
   'POST /v1/apps/{id}/domains/{did}/verify': LATER,
   'DELETE /v1/apps/{id}/domains/{did}': LATER,
-  'POST /v1/apps/{id}/stop': LATER,
-  'POST /v1/apps/{id}/start': LATER,
-  'POST /v1/apps/{id}/restart': LATER,
 };
 
 /** "METHOD /v1/apps/…" of all that server.ts serves there, by a router or by itself. */

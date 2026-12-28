@@ -23635,6 +23635,161 @@
         }
       }
     },
+    "/v1/apps/{id}/restart": {
+      "post": {
+        "operationId": "postV1AppsIdRestart",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "restart"
+                      ]
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The app's, now."
+                    },
+                    "sandbox": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "op",
+                    "state",
+                    "sandbox"
+                  ],
+                  "description": "A static site: it has no process to restart."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "restart"
+                      ]
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The app's, now."
+                    },
+                    "deployment": {
+                      "$ref": "#/components/schemas/AppDeploymentRef",
+                      "description": "Only when it takes a new release, as its VM is gone."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "op",
+                    "state"
+                  ],
+                  "description": "The release that serves is booted again from its disk, one VM after the other. Changes that were made to the app since wait for its next release."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`app_stopped`: start it. The others are as for a start."
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "Its VM could not be restarted, which is told as the routes of a sandbox tell it."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/rollback": {
       "post": {
         "operationId": "postV1AppsIdRollback",
@@ -23787,6 +23942,273 @@
                 "schema": {
                   "$ref": "#/components/schemas/AppDeploymentEnd",
                   "description": "With `wait_for_state=live`: it did not go live."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/start": {
+      "post": {
+        "operationId": "postV1AppsIdStart",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "start"
+                      ]
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The app's, now."
+                    },
+                    "sandbox": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": true,
+                      "description": "What a VM of it answered, as the same route of a sandbox does. null: it has none, or it was that already."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "op",
+                    "state",
+                    "sandbox"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "start"
+                      ]
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The app's, now."
+                    },
+                    "deployment": {
+                      "$ref": "#/components/schemas/AppDeploymentRef"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "op",
+                    "state",
+                    "deployment"
+                  ],
+                  "description": "With a new release: the app was changed while it was stopped, or its VM is gone."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`no_release`, `app_is_preview`: as for a stop. `app_stopped`: it was stopped, or given a new release, meanwhile. `restore_refused`: its release has a release command, and would have to be built again."
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "None of its VMs could be started, which is told as POST /v1/sandboxes/{id}/start tells it. The app is stopped as it was."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/stop": {
+      "post": {
+        "operationId": "postV1AppsIdStop",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "stop"
+                      ]
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The app's, now."
+                    },
+                    "sandbox": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "additionalProperties": true,
+                      "description": "What a VM of it answered, as the same route of a sandbox does. null: it has none, or it was that already."
+                    },
+                    "release_cmd_may_have_run": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ],
+                      "description": "This ended a release whose release command had been sent, and may have run."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "op",
+                    "state",
+                    "sandbox"
+                  ],
+                  "description": "It serves nobody, and no visit wakes it, until it is started or deployed."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`no_release`: nothing of it serves yet. `app_is_preview`: it follows its pull request."
                 }
               }
             }

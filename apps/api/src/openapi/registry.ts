@@ -3666,6 +3666,10 @@ const APP_QUEUED: JSON = { type: 'object', description: 'It is queued.', propert
   rolling_back_to: { type: 'integer', description: 'Of a rollback: the number of the release that it brings back.' },
   release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'Of a rollback: it ended a release whose release command had been sent, and may have run.' },
 }, required: ['queued', 'deployment'] };
+const APP_OP_VM: Record<string, JSON> = { sandbox: { type: ['object', 'null'], additionalProperties: true, description: 'What a VM of it answered, as the same route of a sandbox does. null: it has none, or it was that already.' } };
+const appOp = (op: string, more: Record<string, JSON>, required: string[]): JSON => ({ type: 'object', properties: {
+  id: { type: 'string' }, op: { type: 'string', enum: [op] }, state: { type: ['string', 'null'], description: 'The app\'s, now.' }, ...more,
+}, required: ['id', 'op', 'state', ...required] });
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -4024,6 +4028,27 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'A release was ended by this after its release command was sent, which may have run.' },
     }, required: ['id', 'state'] },
     '404': noSuch('app'),
+  },
+  'POST /v1/apps/{id}/stop': {
+    '200': { ...appOp('stop', { ...APP_OP_VM, release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'This ended a release whose release command had been sent, and may have run.' } }, ['sandbox']), description: 'It serves nobody, and no visit wakes it, until it is started or deployed.' },
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_release`: nothing of it serves yet. `app_is_preview`: it follows its pull request.' },
+  },
+  'POST /v1/apps/{id}/start': {
+    '200': appOp('start', APP_OP_VM, ['sandbox']),
+    '202': { ...appOp('start', { deployment: ref('AppDeploymentRef') }, ['deployment']), description: 'With a new release: the app was changed while it was stopped, or its VM is gone.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_release`, `app_is_preview`: as for a stop. `app_stopped`: it was stopped, or given a new release, meanwhile. `restore_refused`: its release has a release command, and would have to be built again.' },
+    default: { ...ref('ApiError'), description: 'None of its VMs could be started, which is told as POST /v1/sandboxes/{id}/start tells it. The app is stopped as it was.' },
+  },
+  'POST /v1/apps/{id}/restart': {
+    '200': { ...appOp('restart', { sandbox: { type: 'null' } }, ['sandbox']), description: 'A static site: it has no process to restart.' },
+    '202': { ...appOp('restart', { deployment: { ...ref('AppDeploymentRef'), description: 'Only when it takes a new release, as its VM is gone.' } }, []), description: 'The release that serves is booted again from its disk, one VM after the other. Changes that were made to the app since wait for its next release.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`app_stopped`: start it. The others are as for a start.' },
+    default: { ...ref('ApiError'), description: 'Its VM could not be restarted, which is told as the routes of a sandbox tell it.' },
   },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
     alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
