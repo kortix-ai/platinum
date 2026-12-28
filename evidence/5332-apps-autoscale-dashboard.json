@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-autoscale-dashboard",
   "pr": 5332,
-  "commit": "d9e3935183cb367aed7dfc0292dc6ef7b40d6a30",
+  "commit": "c58372342105bf6144e328550cd3758c5244de8b",
   "claim": "Settings have a switch Automatic beside the number of VMs. On, the owner sets from how many to how many VMs, and the CPU to stay under. Off, they set the number, as before.",
   "metrics": [
     {
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "d9e3935183cb367aed7dfc0292dc6ef7b40d6a30",
+      "commit": "c58372342105bf6144e328550cd3758c5244de8b",
       "result": "pass",
-      "detail": "web.apps_pages passed on a production build of this commit, in 84.0 s.",
+      "detail": "web.apps_pages passed on a production build of this commit, in 46.7 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
     }
   ],
