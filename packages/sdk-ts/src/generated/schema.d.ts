@@ -7789,6 +7789,12 @@ export interface operations {
                         id: string;
                         /** @description Its name in its URL. */
                         slug: string;
+                        /** @description What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM. */
+                        size: {
+                            cpu: number;
+                            ram_mb: number;
+                            disk_gb: number;
+                        } | null;
                         /** @description Absent for an app that is not built from a repository on GitHub. */
                         github_access?: components["schemas"]["AppGithubAccess"];
                         /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */

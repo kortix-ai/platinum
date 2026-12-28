@@ -11715,6 +11715,29 @@
                       "type": "string",
                       "description": "Its name in its URL."
                     },
+                    "size": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM.",
+                      "properties": {
+                        "cpu": {
+                          "type": "integer"
+                        },
+                        "ram_mb": {
+                          "type": "integer"
+                        },
+                        "disk_gb": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "cpu",
+                        "ram_mb",
+                        "disk_gb"
+                      ]
+                    },
                     "github_access": {
                       "$ref": "#/components/schemas/AppGithubAccess",
                       "description": "Absent for an app that is not built from a repository on GitHub."
@@ -11747,7 +11770,8 @@
                   },
                   "required": [
                     "id",
-                    "slug"
+                    "slug",
+                    "size"
                   ]
                 }
               }

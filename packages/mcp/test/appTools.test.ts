@@ -165,6 +165,18 @@ describe('app tools: environment', () => {
     await close();
   });
 
+  it('app_get shows the size an app gets where none was set, and what an API that does not say it leaves open', async () => {
+    let over: Record<string, unknown> = { ramMb: 1024, size: { cpu: 1, ram_mb: 1024, disk_gb: 2 } };
+    const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail(over) }) }]);
+    const said = async () => { const r = await callTool(client, 'app_get', { app_id: AID }); return [r.text.split('\n').find((l) => l.startsWith('size: ')), (r.structuredContent as any).size]; };
+    expect(await said()).toEqual(['size: cpu=1 (default) ram_mb=1024 disk_gb=2 (default)', over.size]);
+    over = { ramMb: 1024 };
+    expect(await said()).toEqual(['size: cpu=default ram_mb=1024 disk_gb=default', null]);
+    over = { size: null };
+    expect(await said()).toEqual(['size: none: a static site has no VM', null]);
+    await close();
+  });
+
   it('app_get shows env key names, release failures by code, and no value, webhook secret or error text', async () => {
     const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail() }) }]);
     const r = await callTool(client, 'app_get', { app_id: AID });

@@ -530,13 +530,16 @@ function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean):
 
 const mountNames = (a: AppInfo) => Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`);
 
+/** One part of its size: what its owner set, or what it gets as they set none; an API that does not say gives neither. */
+const sizeWord = (set: number | null, gets: number | undefined) => set ?? (gets === undefined ? 'default' : `${gets} (default)`);
+
 /** The app's settings as tool text: env as key names only, no webhook secret, no URL credential. */
 function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
     `${a.id}  ${a.slug}${a.name ? ` (${a.name})` : ''}  state=${a.state} health=${a.health}`,
     `url: ${a.url || '(no apps domain)'}`,
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
-    `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'}${a.region ? ` region=${a.region}` : ''}`,
+    `size: ${a.size === null ? 'none: a static site has no VM' : `cpu=${sizeWord(a.cpu, a.size?.cpu)} ram_mb=${sizeWord(a.ramMb, a.size?.ram_mb)} disk_gb=${sizeWord(a.diskGb, a.size?.disk_gb)}`}${a.region ? ` region=${a.region}` : ''}`,
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
@@ -598,7 +601,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const n = Object.keys(shown.volumes).length, cut = n < mounts.length || namesLine(mounts) !== (mounts.join(', ') || 'none');
         return cut ? [`[NOT all volumes are shown: the app has ${mounts.length} mounts. app_deploy replaces every mount, so do not send this list back]`, ...lines] : lines;
       }, {
-        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
+        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, size: a.size ?? null,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
         volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, runtime_env: rt, build_env: bt, deployments,
