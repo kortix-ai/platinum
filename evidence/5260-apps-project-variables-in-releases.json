@@ -30,7 +30,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the code before the last change, where a dropped variable became the app's own: 3 pass, the 2 tests of rollbacks fail. With the code of #5252 the VMs have none of the project's variables"
+      "without_change": "with the code of #5252: 0 pass, 5 fail. With only the rollback of main put back, the 2 tests of rollbacks fail, on 3 variables left with the app"
     }
   ],
   "eval": [
