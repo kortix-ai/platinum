@@ -24,7 +24,8 @@
 // plaintext before it is written, and the UPDATE only lands if the row still
 // holds what was read (two runs at once cannot clobber each other). A row
 // that does not decrypt is reported and left untouched, and the exit code is
-// 1 so it is not missed. Nothing secret is printed: ids and counts only.
+// 1 so it is not missed. Nothing secret is printed: ids, counts, and of an error
+// fixed words and a known code (rekey.ts told), as its message can quote a row.
 //
 // webhooks is a GLOBAL table (src/db/ownership.ts), so both the read and the
 // write go to the global database: on a regional control plane `db` is a
@@ -34,7 +35,8 @@ import { dbGlobal } from '../src/db/global';
 import { webhooks } from '../src/db/schema';
 import { cfgBool, configLoaded, K, loadConfig } from '../src/config';
 import { openWebhookSecret, sealWebhookSecret, webhookSecretKey, webhookSecretVersion } from '../src/webhookSecret';
-import { secretsRotating } from '../src/secrets';
+import { told } from '../src/rekey/rekey';
+import { parseSecretKeys } from '../src/secrets';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 
 function die(msg: string): never {
@@ -42,6 +44,13 @@ function die(msg: string): never {
   process.exit(2);
 }
 
+/** Why a row was not done, in words of this file. */
+class Undone extends Error {}
+const stop = (e: unknown): never => { console.error(`[backfill-webhook-enc] STOPPED: ${told(e)}`); process.exit(3); };
+process.on('uncaughtException', stop); process.on('unhandledRejection', stop);
+
+let rotating = false;
+try { rotating = parseSecretKeys().previous !== null; } catch (e) { die((e as Error).message); }   // names the setting, never a key
 await loadConfig();
 // The flag decides the format written. A failed read would look like "off",
 // which is the wrong answer to act on for either direction.
@@ -51,7 +60,6 @@ const downgrade = process.argv.includes('--downgrade');
 if (downgrade && bound) {
   die(`--downgrade with ${K.WEBHOOK_SECRET_AAD} on would race the control plane, which writes v2 again. Turn the flag off first.`);
 }
-const rotating = secretsRotating();
 console.log(`${K.WEBHOOK_SECRET_AAD}=${bound}${downgrade ? ' (--downgrade)' : ''}: writing ${bound ? 'v2' : 'legacy'}` +
   (rotating ? '; PT_SECRETS_PREVIOUS_KEY set: re-keying rows sealed under it' : '; PT_SECRETS_PREVIOUS_KEY not set: this run says nothing about keys'));
 
@@ -84,12 +92,13 @@ for (const w of rows) {
     n.failed++; console.log(`FAILED ${w.id}: unrecognised secret_enc format`); continue;
   }
   try {
-    const plaintext = action === 'encrypted' ? w.secret! : openWebhookSecret(w.secretEnc, ctx);
-    if (!plaintext) throw new Error('empty secret');
+    let plaintext = w.secret;
+    if (action !== 'encrypted') try { plaintext = openWebhookSecret(w.secretEnc, ctx); } catch { throw new Undone('no key that is set opens it'); }
+    if (!plaintext) throw new Undone('empty secret');
     // A re-key keeps the row's format; the other actions write the one asked for.
     const next = sealWebhookSecret(plaintext, ctx, { bound: action === 'rekeyed' ? version === 2 : action !== 'downgraded' && bound });
-    if (openWebhookSecret(next, ctx) !== plaintext) throw new Error('round trip mismatch');
-    if (rotating && webhookSecretKey(next, ctx) !== 'current') throw new Error('new ciphertext is not under PT_SECRETS_KEY');
+    if (openWebhookSecret(next, ctx) !== plaintext) throw new Undone('round trip mismatch');
+    if (rotating && webhookSecretKey(next, ctx) !== 'current') throw new Undone('new ciphertext is not under PT_SECRETS_KEY');
     const unchanged = action === 'encrypted'
       ? and(eq(webhooks.id, w.id), isNull(webhooks.secretEnc), eq(webhooks.secret, w.secret!))
       : and(eq(webhooks.id, w.id), sql`${webhooks.secretEnc} = ${JSON.stringify(w.secretEnc)}::jsonb`);
@@ -102,9 +111,8 @@ for (const w of rows) {
     }
     n[action]++;
     console.log(`${action} ${w.id}`);
-  } catch (e: any) {
-    // The message names the failing step, never the secret.
-    n.failed++; console.log(`FAILED ${w.id}: ${e?.message ?? e}`);
+  } catch (e) {
+    n.failed++; console.log(`FAILED ${w.id}: ${e instanceof Undone ? e.message : told(e)}`);
     if (under === 'previous') stillPrevious++;
   }
 }
