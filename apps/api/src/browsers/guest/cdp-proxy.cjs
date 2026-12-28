@@ -1745,12 +1745,14 @@ const MOUSE_FORCE = 0.5;
  *      and arguments only the utility script's object, so the tag is a string literal in the code
  *      (SET_CONTENT_LITERAL), whose quotes the command's JSON escapes (\"<tag>\"). */
 const SET_CONTENT_VALUE = /^--playwright--set--content--[\w-]{1,128}--$/;
-const SET_CONTENT_LITERAL = /"(--playwright--set--content--[\w-]{1,128}--)"/g;
+/** A whole literal: its opening quote is not an escaped one (\"), which only a quote inside another
+ *  string is; the closing one follows the tag's last '-', so it is the literal's own. */
+const SET_CONTENT_LITERAL = /(?<!\\)"(--playwright--set--content--[\w-]{1,128}--)"/g;
 /** The setContent tags a Runtime.callFunctionOn or evaluate carries (q: its params, parsed), in the
  *  order they come: whole string literals of its code, then whole string values of its arguments
- *  (nested this deep at most: Playwright's are 5). A tag-shaped string inside the html is not one
- *  (its quotes are escaped in the literal; the value is the whole html); html that is nothing but
- *  a tag-shaped string is, and the client hears a debug message it did not register, which
+ *  (at most 12 levels deep: Playwright's tag is 5 down). A tag-shaped string inside the html is not
+ *  one (in the literal its quotes are escaped; the value is the whole html); html that is nothing
+ *  but a tag-shaped string is, and the client hears a debug message it did not register, which
  *  Playwright passes on as a console message. At most the last 8: in both framings the tag comes
  *  after the html. */
 function setContentTags(q) {

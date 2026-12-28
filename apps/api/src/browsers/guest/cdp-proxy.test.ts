@@ -457,9 +457,9 @@ test("Playwright 1.66's setContent, its tag a string literal in the code, is tol
   const c = await client();
   const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
   await c.send('Runtime.enable', {}, sessionId);
-  // Both as captured from the two releases' frame.setContent over CDP (pw:protocol), html with a
-  // quoted tag-shaped string of its own: only the call's own tag is told.
-  const html = '<h1 title="--playwright--set--content--not-mine--">hello</h1>';
+  // Both as captured from the two releases' frame.setContent over CDP (pw:protocol), html with
+  // quoted tag-shaped strings of its own, one at its end: only the call's own tag is told.
+  const html = '<h1 title="--playwright--set--content--not-mine--">hello</h1> "--playwright--set--content--nor-mine--';
   const fn = '({ html: html2, tag: tag2 }) => {\n  document.open();\n  console.debug(tag2);\n  document.write(html2);\n  document.close();\n}';
   const TAG165 = '--playwright--set--content--97744273912614a7e86fed1210c1b245--';
   const TAG166 = '--playwright--set--content--d0b0df4dc9f0d3e494dff27341718781--';
