@@ -21,6 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
+import { startRestoreFromResult } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -438,7 +439,7 @@ export const platform = {
     const now = Number(s.now), started = s.startedAt?.getTime() ?? now;
     let askedMs = s.asked === null ? undefined : now - Number(s.asked);
     // Booted since: it runs the app again. Resumed with its memory it does not. Looked up once: the mark goes.
-    if (s.asked !== null && started > Number(s.asked) && await platform.stoppedCold(sandboxId)) {
+    if (s.asked !== null && started > Number(s.asked) && await platform.bootedAfresh(sandboxId)) {
       await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - ${ASKED_KEY}::text` }).where(and(eq(sandboxes.id, sandboxId), sql`${sandboxes.metadata}->>${ASKED_KEY} = ${s.asked}`));
       askedMs = undefined;
     }
@@ -480,7 +481,7 @@ export const platform = {
     if (vm.state !== 'running' || vm.hostLost) return true;
     if (vm.askedMs === undefined) {
       // The older word stands, if another control plane asked just now.
-      const [marked] = await db.update(sandboxes).set({ metadata: sql`jsonb_build_object(${ASKED_KEY}::text, ${nowMs}) || COALESCE(${sandboxes.metadata}, '{}'::jsonb)` })
+      const [marked] = await db.update(sandboxes).set({ metadata: sql`jsonb_build_object(${ASKED_KEY}::text, ${nowMs}::bigint) || COALESCE(${sandboxes.metadata}, '{}'::jsonb)` })
         .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
       if (!marked) return true;
     } else if (!(vm.askedMs >= 0 && vm.askedMs < ASK.maxMs)) return true;
@@ -510,6 +511,16 @@ export const platform = {
     const [stop] = await db.select({ discard: sql<boolean>`COALESCE((${hostCommands.payload}->>'discardMemory')::boolean, false)` }).from(hostCommands)
       .where(and(eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.stop'))).orderBy(desc(hostCommands.createdAt)).limit(1);
     return stop?.discard === true;
+  },
+  /**
+   * Whether the last start of a VM booted it from its disk. Its host says so: a VM stopped with its memory can come up
+   * without it, on another host for one. A host too old to say goes by how the VM was stopped.
+   */
+  async bootedAfresh(sandboxId: string): Promise<boolean> {
+    const [start] = await db.select({ result: hostCommands.result }).from(hostCommands)
+      .where(and(eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.start'), eq(hostCommands.status, 'done'))).orderBy(desc(hostCommands.createdAt)).limit(1);
+    const did = startRestoreFromResult(start?.result);
+    return did ? !did.ramRestored : platform.stoppedCold(sandboxId);
   },
   async startVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
     const { sandboxesRoute } = await import('../api/sandboxes');

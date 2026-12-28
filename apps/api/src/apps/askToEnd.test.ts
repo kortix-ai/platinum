@@ -2,7 +2,7 @@
 // processes of a VM (for how long it is waited for: gracefulStop.int.test.ts). The script runs in a pid
 // namespace of its own, where the test's shell is pid 1 as pt-init is: Linux only.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ASK_SH, programEnded } from './askToEnd';
@@ -25,6 +25,7 @@ describe('the script, among the processes of a VM', () => {
   /** `app` as pid 1's child with its output in the log, started as pt-app-launch does, then `then`, in which `ask` is one call of the script. */
   const run = (app: string, then: string, shell = 'sh') => {
     for (const f of ['log', 'mark', 'out']) rmSync(join(dir, f), { force: true });
+    for (const f of readdirSync(dir)) if (f.startsWith('mark')) rmSync(join(dir, f));
     writeFileSync(join(dir, 'app.sh'), app);
     writeFileSync(join(dir, 'init.sh'), `cd ${dir}; ask() { ${shell} ask.sh "$PWD/mark" "$PWD/log" "\${1:-0}" >> out; }\n: > out; env --default-signal=INT sh app.sh </dev/null >log 2>&1 &\nsleep 0.5\n${then}\nkill -9 -1 2>/dev/null; true\n`);
     Bun.spawnSync([...own, 'sh', join(dir, 'init.sh')], { timeout: 20_000 });
@@ -55,11 +56,16 @@ describe('the script, among the processes of a VM', () => {
     expect(r.log).toEqual(['up', 'term']);
     expect(r.said).toHaveLength(1);
   });
-  on('a mark of an earlier boot is none, and one that cannot be written sends no signal', () => {
-    expect(run(TRAPS, 'echo "another-boot 1 2 3 4 5 6 7 8 9" > mark; ask')).toEqual({ said: ['ending'], log: ['up', 'term'] });
-    expect(run(TRAPS, 'mkdir mark; ask || echo refused >> out; rmdir mark')).toEqual({ said: ['refused'], log: ['up'] });
+  on('asked by several at the same moment it still gets one signal', () => {
+    const r = run(TRAPS, 'all=; for i in 1 2 3 4 5 6 7 8; do ask & all="$all $!"; done; wait $all');
+    expect(r.log).toEqual(['up', 'term']);
+    expect(r.said).toEqual(Array(8).fill('ending'));
+  });
+  on('a file of an earlier boot is none, and one that cannot be written sends no signal', () => {
+    expect(run(TRAPS, 'for p in 1 2 3 4 5 6 7 8 9; do : > mark-another-boot-$p; done; ask')).toEqual({ said: ['ending'], log: ['up', 'term'] });
+    expect(run(TRAPS, 'sh ask.sh "$PWD/none/mark" "$PWD/log" 0 >> out || echo refused >> out')).toEqual({ said: ['refused'], log: ['up'] });
   });
   on('a VM booted since it was sent is left alone: what runs there was not to end', () => {
-    expect(run(TRAPS, 'ask 999999999 || echo refused >> out')).toEqual({ said: ['refused'], log: ['up'] });
+    expect(run(TRAPS, 'read -r u _ < /proc/uptime; ask $((${u%%.*} + 5)) || echo refused >> out')).toEqual({ said: ['refused'], log: ['up'] });
   });
 });

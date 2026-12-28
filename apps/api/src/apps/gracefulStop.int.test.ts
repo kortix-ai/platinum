@@ -170,17 +170,25 @@ dbTest('of several VMs, started again, those are booted that were asked, and non
   await remove(a.id);
 });
 
-dbTest('a VM resumed with its memory still lacks its program, one booted from its disk has it', async () => {
+dbTest('a VM resumed with its memory still lacks its program, one that came up without it has it, whatever its stop was', async () => {
   const a = await live();
-  await askedByAnother(a.vm);
-  const again = async (payload: object) => {
-    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) SELECT ${`cmd_${crypto.randomUUID()}`}, host_id, id, 'sandbox.stop', ${pg.json(payload as any)}, 'done' FROM sandboxes WHERE id = ${a.vm}`;
-    await pg`UPDATE sandboxes SET started_at = now() WHERE id = ${a.vm}`;
-    return (await platform.vmState(a.vm)).askedMs;
+  const again = async (stop: object, start: object) => {
+    for (const [op, payload, result] of [['sandbox.stop', stop, {}], ['sandbox.start', {}, start]] as [string, any, any][]) {
+      await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result) SELECT ${`cmd_${crypto.randomUUID()}`}, host_id, id, ${op}, ${pg.json(payload)}, 'done', ${pg.json(result)} FROM sandboxes WHERE id = ${a.vm}`;
+    }
+    await pg`UPDATE sandboxes SET started_at = now() + interval '1 second' WHERE id = ${a.vm}`;
+    return (await platform.vmState(a.vm)).askedMs === undefined;
   };
-  expect(await again({})).toBeGreaterThanOrEqual(0);
-  expect(await again({ discardMemory: true })).toBeUndefined();
+  const MEMORY = { restore: 'memory', ramRestored: true }, DISK = { restore: 'disk_only', ramRestored: false }, COLD = { discardMemory: true };
+  await askedByAnother(a.vm);
+  expect(await again({}, MEMORY)).toBe(false);
+  // Stopped with its memory, and it came up without: on another host, or its memory was not to be used.
+  expect(await again({}, DISK)).toBe(true);
   expect((await pg`SELECT metadata FROM sandboxes WHERE id = ${a.vm}`)[0]!.metadata).not.toHaveProperty('app_asked');
+  // A host that does not say what it did: by the stop.
+  await askedByAnother(a.vm);
+  expect(await again({}, {})).toBe(false);
+  expect(await again(COLD, {})).toBe(true);
   await remove(a.id);
 });
 
@@ -230,6 +238,20 @@ dbTest('VMs nobody has a release for any more go in one sweep, also where the pr
     expect(await Promise.all([...hostile, c, b.sandbox_id].map(state))).toEqual(['deleted', 'deleted', 'deleted', 'deleted', 'running']);
   } finally { worker.TUNING.perProcess = 4; ASK.maxMs = 10_000; }
   for (const x of [a, ...others]) { rig.ends = () => true; await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
+});
+
+dbTest('the sweep says how many went, also when several go at the same moment', async () => {
+  const all = await Promise.all([live(), live()]);
+  for (const o of all) { await rig.ended(await edit(o.id, 'v2')); await rig.settled(o.id); }
+  worker.TUNING.perProcess = 0;
+  let rows: Promise<boolean> | undefined;
+  try {
+    for (const o of all) await live0(o.id);
+    // Nobody can delete a row until both are at it.
+    rig.ends = () => rows ??= new Promise((held) => void pg.begin(async (tx) => { await tx`SELECT 1 FROM app_vms WHERE state = 'draining' FOR UPDATE`; held(true); await Bun.sleep(1500); }));
+    expect(await worker.sweepVms()).toBe(2);
+  } finally { worker.TUNING.perProcess = 4; }
+  for (const x of all) { rig.ends = () => true; await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
 });
 /** A VM of a retired release of the app: the first release's, there again. */
 async function live0(app: string): Promise<string> {

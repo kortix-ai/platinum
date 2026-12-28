@@ -25,40 +25,32 @@ export const ASK = {
   answerMs: 4_000,
 };
 
-/** One line in the VM: its boot, the processes that were asked. One from an earlier boot is none. */
+/** An empty file in the VM for each process that was asked: this, its boot, the process. */
 const MARK = '/run/pt-app-asked';
 // Only the shell and `sleep` are used: an image can lack all else. A postgres is asked with SIGINT, as its image names
 // it (STOPSIGNAL): at SIGTERM it waits for its clients. No other image can say so here yet.
-// Prints `ended`, or `ending`. No signal is sent without its mark: some programs take a second one as "at once". Nor
-// is one in a VM that has not been up for even half of the `up` seconds it was when this was sent: it was stopped and
-// booted meanwhile, and its program is not the one that was to end.
+// Prints `ended`, or `ending`. A process is asked by whoever makes its file, so once, also when two control planes ask at
+// the same moment: some programs take a second signal as "at once". Without the file there is no signal. Nor is there one
+// in a VM that has been up for less than the `up` seconds it had been when this was sent: it was stopped and booted
+// meanwhile, and its program is not the one that was to end.
 export const ASK_SH = String.raw`mark=$1 log=$2 up=$3
-read -r now _ < /proc/uptime && [ $((${'$'}{now%%.*} * 2 + 2)) -ge "$up" ] && read -r boot < /proc/sys/kernel/random/boot_id || exit 1
-asked=
-if [ -f "$mark" ]; then
-  read -r b more < "$mark"
-  [ "$b" != "$boot" ] || asked=$more
-fi
+read -r now _ < /proc/uptime && [ "${'$'}{now%%.*}" -ge "$up" ] && read -r boot < /proc/sys/kernel/random/boot_id || exit 1
 n=0
 while :; do
-  left= new=
+  left=
   for d in /proc/[0-9]*; do
     [ "$d/fd/1" -ef "$log" ] || continue
     s=; read -r s 2>/dev/null < "$d/stat" || continue
     s=${'$'}{s##*) }; s=${'$'}{s#* }
     [ "${'$'}{s%% *}" = 1 ] || continue
-    left=1
-    case " $asked " in *" ${'$'}{d#/proc/} "*) ;; *) new="$new ${'$'}{d#/proc/}" ;; esac
+    left=1 p=${'$'}{d#/proc/}
+    f=$mark-$boot-$p
+    [ ! -e "$f" ] || continue
+    (set -C; : > "$f") 2>/dev/null || { [ -e "$f" ] && continue; exit 1; }
+    c=; read -r c 2>/dev/null < "/proc/$p/comm"
+    if [ "$c" = postgres ]; then kill -INT "$p"; else kill -TERM "$p"; fi 2>/dev/null
   done
   [ -n "$left" ] || { echo ended; exit 0; }
-  if [ -n "$new" ]; then
-    asked="$asked$new"
-    echo "$boot $asked" > "$mark" || exit 1
-    for p in $new; do
-      c=; read -r c 2>/dev/null < "/proc/$p/comm"
-      if [ "$c" = postgres ]; then kill -INT "$p"; else kill -TERM "$p"; fi 2>/dev/null
-    done
-  fi
   n=$((n + 1))
   [ "$n" -lt 5 ] && sleep 0.2 2>/dev/null || break
 done

@@ -971,7 +971,8 @@ export async function sweepVms(limit = 50): Promise<number> {
         try {
           if (v.sandboxId && !await on.askToEnd(v.sandboxId)) { ending.push(o); continue; }
           if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
-          gone += (await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id })).length;
+          const [row] = await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id });
+          if (row) gone++;
         } catch (e) { await failed(o, e); }
       }
     }));
