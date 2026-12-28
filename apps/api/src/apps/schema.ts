@@ -96,6 +96,14 @@ export type AppAccessMode = 'public' | 'password' | 'token';
  */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
+/** The platform keeps the app's CPU under `cpu` percent with `min` to `max` VMs, by moving `replicas` (apps/autoscale.ts). */
+export type AppAutoscale = { min: number; max: number; cpu: number };
+/**
+ * What became of that, times as ISO text. `last`: the last change it made. `waits`: why it adds no VM now, though one is
+ * needed. `adding`: since when those of a step up are on their way. `gave_up`: when some of them never came.
+ */
+export type AppAutoscaleNote = { last?: { at: string; from: number; to: number; reason: string }; waits?: string; adding?: string; gave_up?: string };
+
 /** What an app can be alerted about (apps/alertRules.ts). */
 export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'disk';
 /**
@@ -178,6 +186,8 @@ export const apps = pgTable('apps', {
   ports: jsonb('ports').$type<Record<string, number> | null>(),
   // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
   replicas: integer('replicas').notNull().default(1),
+  // The range in which the platform moves `replicas` by itself. Null = it does not.
+  autoscale: jsonb('autoscale').$type<AppAutoscale>(),
   // The live release + its VM. app_vms says what serves; this names one of them
   // for control planes from before that table. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
@@ -332,6 +342,8 @@ export const appRuntime = pgTable('app_runtime', {
   metrics: jsonb('metrics').$type<AppMetricPoint[]>().notNull().default([]),
   // More than one VM: app_vms says what serves, and how each is (apps/vms.ts).
   perVm: boolean('per_vm').notNull().default(false),
+  // What the platform last did about the number of VMs: one value, written over. Null = it never did anything.
+  autoscale: jsonb('autoscale').$type<AppAutoscaleNote>(),
 });
 
 // One VM of an app (apps/vms.ts), from before it is made until it is deleted.

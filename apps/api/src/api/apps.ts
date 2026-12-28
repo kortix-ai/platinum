@@ -48,7 +48,7 @@ import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
-import { spendRefusal } from '../apps/spend';
+import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
@@ -245,7 +245,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, autoscale: _autoscale, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -675,6 +675,8 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
  * that does not would answer that there is no such app. Null asks for none, so it is taken.
  */
 const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
+/** Refused until every control plane keeps to it (apps/autoscale.ts): one from before this would drop it without a word. */
+const NoAutoscaleYetZ = z.null({ message: 'not available yet; set `replicas`' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -702,6 +704,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -734,6 +737,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
+  autoscale: NoAutoscaleYetZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -757,17 +761,6 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 
 /** Fields of a PATCH that no release has. */
 const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
-
-/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
-async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
-  if (more <= 0) return null;
-  const older = await olderRuns();
-  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
-  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
-  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
-  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
-  return full && { status: 429, body: poolExceededBody(full) };
-}
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {

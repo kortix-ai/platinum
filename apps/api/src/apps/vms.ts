@@ -47,9 +47,9 @@ import { COLD_RESTART, PENDING, RESTARTING, isRestarting, replicasOf, type AppRo
 /** `perVm`: the rows decide, and hold their own health. Else a row that serves reads here as app_runtime has it. */
 export type VmRow = typeof appVms.$inferSelect & { perVm: boolean };
 export type VmPatch = Partial<Omit<typeof appVms.$inferInsert, 'id' | 'appId' | 'stateAt' | 'drainUntil'>> & { stateAt?: any; drainUntil?: any };
-type Runtime = Omit<typeof appRuntime.$inferSelect, 'metrics'>;
-const { metrics: _, ...columns } = getTableColumns(appRuntime);
-/** Without the metrics: they can be 20 kB, and no decision needs them. */
+type Runtime = Omit<typeof appRuntime.$inferSelect, 'metrics' | 'autoscale'>;
+const { metrics: _, autoscale: _note, ...columns } = getTableColumns(appRuntime);
+/** Without the metrics, which can be 20 kB, and what autoscale.ts keeps: no decision here needs them. */
 export const RUNTIME = columns;
 
 /** VMs of one app that could not be deleted, before it is given no new ones. */

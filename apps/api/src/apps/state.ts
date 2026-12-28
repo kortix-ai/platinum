@@ -200,7 +200,7 @@ async function servingStates(list: AppRow[]): Promise<Map<string, { vm: string |
     const sleeps = (a.sleepAfterMinutes ?? 0) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
     return [a.id, {
       vm: sleeps.find((x) => x === 'gone') ?? sleeps.find((x) => x !== 'running') ?? sleeps[0]!, health, restarting,
-      short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.replicas),
+      short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.autoscale?.min ?? a.replicas),
     }];
   }));
 }
