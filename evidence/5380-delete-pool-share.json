@@ -1,0 +1,96 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "delete-pool-share",
+ "pr": 5380,
+ "commit": "e0f843374edf2b96ae45b7f9a9a553f7f16749af",
+ "claim": "With flags.delete_pool_share an opted-in org's deletes hold at most half of the request pool: a report's pool wait p50 27 -> 18 ms and report-to-answer 39.5 -> 29 ms in a local create/delete burst.",
+ "metrics": [
+  {
+   "name": "Local burst, one CP process, pool 16, 7 ms RTT: pool wait of a host report's transaction (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 27,
+   "after": 18,
+   "n": 4,
+   "where": "local",
+   "source": "cd apps/api && CPB_TRACE=1 CPB_COMPLETE=1 CPB_AFTER=delete CPB_N=100 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 CPB_HOST_RUN_MS=150-350 bash scripts/cp-burst.sh, arms w,off,on x4 (flags.delete_pool_share false/true), warm burst dropped: complete-tx pool wait p50 off 25 29 30 16, on 19 17 18 18; p90 off 48 48 52 38, on 54 31 29 41"
+  },
+  {
+   "name": "The same bursts, off arms: pool wait by caller, p50 (delete transactions)",
+   "unit": "ms p50",
+   "before": 37.5,
+   "n": 4,
+   "where": "local",
+   "source": "the same runs' gate report: delete-tx pool wait p50 35 44 40 28 (p90 77 62 55 39); admission 0, reservation 0, rank 0, spawn 0 (p90 0-9), completion 16-30"
+  },
+  {
+   "name": "The same bursts: host report to the create's answer (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 39.5,
+   "after": 29,
+   "n": 4,
+   "where": "local",
+   "source": "the same runs: off 39 44 40 27, on 31 27 29 29; p95 off 63 65 65 49, on 71 44 46 55"
+  },
+  {
+   "name": "The same bursts: whole create answer (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 485.5,
+   "after": 422.5,
+   "n": 4,
+   "where": "local",
+   "source": "the same runs: off 475 513 496 416, on 439 417 428 417; deletes answered p50 off 113 121 114 79, on 129 101 111 93"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.delete-pool-share.int.test.ts: a share of 2: of 5 deletes at once 2 hold a transaction, 3 wait in order, all finish once; two opted-in orgs share it; settle-after-answer keeps the slot until its settlement drains; flag off or no createGateBatch: all at once",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/api/sandboxes.delete-pool-share.int.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the delete route not passing the slot, the share case fails: 5 sandboxes tombstoned while held, not 2 (Expected tombstoned 2, Received 5)"
+  },
+  {
+   "id": "apps/api/src/deletePoolShare.test.ts: half the pool, in order, a slot handed straight on, a release counted once, no slot outside a request, a 53300 after the 5 s bound; the setting's gating",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/deletePoolShare.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with config.ts and deletePoolShare.ts reverted the file does not load (deletePoolShareEnabled, acquireDeleteSlot missing)"
+  },
+  {
+   "id": "verify/giga/checks_delete_pool_share.py::delete.pool_share_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check delete.pool_share_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "e0f843374edf2b96ae45b7f9a9a553f7f16749af",
+   "result": "pass",
+   "detail": "delete.pool_share_burst on Development main, as-is mode (no operator key; no such setting before this merges): 16 creates at once, each used and deleted as it came up; delete p50 108 ms; run 20261228T143810-f4fe62",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check delete.pool_share_burst --cost heavy"
+  },
+  {
+   "kind": "load",
+   "commit": "e0f843374edf2b96ae45b7f9a9a553f7f16749af",
+   "result": "pass",
+   "detail": "cp-burst as in metrics: 900 waited creates and 900 deletes over 9 bursts, every create running and every delete answered in both arms",
+   "source": "apps/api/scripts/cp-burst.sh CPB_COMPLETE=1 CPB_AFTER=delete CPB_TRACE=1, Postgres 16 behind netem 7 ms"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "off by default, so the gate's lane runs the unchanged path; the giga check turns it on there for its own org"
+  },
+  {
+   "what": "prod effect",
+   "why": "off by default; after release bench-lab opts in and runs c100 through NYC with it off and on, outside the client windows"
+  }
+ ],
+ "rollback": "Unset the org's override (PATCH /internal/admin/org-overrides/{org id} with unset deletePoolShare) or keep flags.delete_pool_share off, live within a config refresh; or revert the PR. No migration."
+}
