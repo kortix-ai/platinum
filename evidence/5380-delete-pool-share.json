@@ -2,9 +2,27 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "delete-pool-share",
  "pr": 5380,
- "commit": "e0f843374edf2b96ae45b7f9a9a553f7f16749af",
- "claim": "With flags.delete_pool_share an opted-in org's deletes hold at most half of the request pool: a report's pool wait p50 27 -> 18 ms and report-to-answer 39.5 -> 29 ms in a local create/delete burst.",
+ "commit": "5209e7fd6303d97a6917f3d6524297072cdf37ee",
+ "claim": "With flags.delete_pool_share an opted-in org's deletes and their host reports hold at most half of the request pool: report-to-answer 39.5 -> 29 ms in a local create/delete burst.",
  "metrics": [
+  {
+   "name": "Prod NYC CP, board c100 through NYC: busy request connections spent on delete reports waiting for the host row",
+   "unit": "% samples",
+   "before": 40,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-12-28T14:42Z/PT7M",
+   "source": "runs np1 14:42Z and np2 14:48Z (release 9b7b341c0, 100/100 and 99/100): read-only pg_stat_activity of NYC's request sessions every 25 ms for 10 s (activity_probe.mjs on the Ashburn CP): of busy session samples, delete reports waiting on their host row 37% and 43%, the deletes' own transactions 27% and 24%, commits 8%, the creates' gates and spawns 5% and 4%, the creates' reports 1% and 0%; 57 and 69 samples with 12+ of 16 sessions busy"
+  },
+  {
+   "name": "The same runs: host report start to the client holding the create's answer",
+   "unit": "ms p50",
+   "before": 151.5,
+   "n": 200,
+   "where": "prod",
+   "window": "2026-12-28T14:42Z/PT7M",
+   "source": "client log against host_commands.finished_at with the LISTEN probe's clock calibration: p50 141 and 162 (mean 151.5), p95 286 and 385"
+  },
   {
    "name": "Local burst, one CP process, pool 16, 7 ms RTT: pool wait of a host report's transaction (median of per-burst p50s)",
    "unit": "ms p50",
@@ -49,6 +67,14 @@
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with the delete route not passing the slot, the share case fails: 5 sandboxes tombstoned while held, not 2 (Expected tombstoned 2, Received 5)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.delete-pool-share.int.test.ts: the host's reports of 5 opted-in deletes, their host row held elsewhere: 2 hold a slot, 3 wait; all answer 200 and give the room back once",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/api/sandboxes.delete-pool-share.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the report path not taking a slot, the case fails: the gate shows held 0, waiting 0 while 5 reports wait on the host row"
   },
   {
    "id": "apps/api/src/deletePoolShare.test.ts: half the pool, in order, a slot handed straight on, a release counted once, no slot outside a request, a 53300 after the 5 s bound; the setting's gating",
