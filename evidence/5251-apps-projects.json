@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects",
   "pr": 5251,
-  "commit": "a50a67552849d5cb2836941be6c9b6f5aab42141",
-  "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet.",
+  "commit": "82dc6a698a0b0fd5c4512eba83794636cf5468ef",
+  "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet. A project that has an app all the same, put there by a newer control plane, is not deleted.",
   "metrics": [
     {
       "name": "steps of the live check of projects that pass",
@@ -30,13 +30,13 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on main 9b7b341c0: 0 pass, 5 fail. There is no such route, and an app that names a project is made as if it had not"
+      "without_change": "on main 9b7b341c0, before the last test was added: 0 pass, 5 fail. There is no such route, and an app that names a project is made as if it had not. The last test, on this branch without its fix (ff1de5c56): 5 pass, 1 fail, the delete answers 200 and the app points at a project that is gone"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "a50a67552849d5cb2836941be6c9b6f5aab42141",
+      "commit": "82dc6a698a0b0fd5c4512eba83794636cf5468ef",
       "result": "pass",
       "detail": "apps.projects passed once, 6 of 6 steps, in 45.2 s, of which most is switching Apps on and off.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects, on a control plane of this commit on a build machine, with Postgres and no VM host"
