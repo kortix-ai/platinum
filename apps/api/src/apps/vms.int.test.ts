@@ -78,6 +78,22 @@ describe('as many VMs as the app wants', () => {
     await remove(a.id);
   });
 
+  dbTest('fewer are kept, on as many hosts as can be: the unhealthy one goes first, then one by one the newest on the host that has the most', async () => {
+    const a = await live('x', 5);
+    const vms = await serving(a.id);
+    // All came up on one host. Say they run on three.
+    const [second, third] = [await rig.addHost(), await rig.addHost()];
+    rig.full.add(second).add(third);
+    await Promise.all([rig.host, rig.host, second, third, third].map((h, i) => pg`UPDATE sandboxes SET host_id = ${h} WHERE id = ${vms[i]!}`));
+    await pg`UPDATE app_vms SET unhealthy_since = now() WHERE sandbox_id = ${vms[2]!}`;
+    await want(a.id, 2);
+    const { makeDue } = await import('./deploys');
+    await makeDue(a.d);
+    await settled(a.id, 2);
+    expect(await serving(a.id)).toEqual([vms[0]!, vms[3]!]);
+    await remove(a.id);
+  });
+
   dbTest('a deploy makes them all before the first is asked for, and leaves none of the old', async () => {
     const a = await live('v1', 3);
     const old = await serving(a.id);
