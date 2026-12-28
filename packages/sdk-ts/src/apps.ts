@@ -748,7 +748,7 @@ export class AppsClient {
    * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
    */
   async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
+    return this.read(`${this.base(id)}/metrics`, asked(opts, 'apps.metrics'));
   }
 
   /**
