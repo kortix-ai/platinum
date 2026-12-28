@@ -76,6 +76,9 @@ export interface VolumesAt { state?: string; workspace?: string }
 
 export interface SessionMount { volume: string; path: string; read_only: boolean }
 
+/** A mount as GET /v1/volumes/:v/mounts lists it: the fields the provisioner reads. */
+interface VolumeMountRow { id: string; sandbox_id: string; read_only: boolean; state: string }
+
 export interface WorkerUp {
   sandboxId: string;
   imageKey: string;
@@ -300,27 +303,45 @@ export class PlatinumProvisioner implements Provisioner {
     return this.makeVolumes(auth, sessionId, onCreated, (_which, name) => this.api.volumes(auth, 'POST', '/', spec(name)));
   }
 
+  // A session's mounts are read and saved through the volume routes, never
+  // /v1/sandboxes/:id/volumes*: api/volumes.ts serves those beside the
+  // sandboxes route on the public app only, and the in-process dispatcher
+  // (compat/core/dispatch.ts) mounts the sandboxes route alone. There every
+  // fork of a running session was a bare 404, "save /workspace: HTTP 404"
+  // (the pre-prod gate's agents.session_fork, 2026-12-27), and a fork of a
+  // stopped one never waited for its last writes: the mount list was a 404
+  // too, read as "no sandbox".
+
+  /** The live mounts of a session volume. Null: the volume is gone. */
+  private async mountsOf(auth: AuthCtx, volumeId: string): Promise<VolumeMountRow[] | null> {
+    const r = await this.api.volumes(auth, 'GET', `/${volumeId}/mounts`);
+    if (r.status === 404) return null;
+    if (r.status !== 200 || !Array.isArray(r.body?.mounts)) fail(`read the mounts of volume ${volumeId}`, r);
+    return r.body.mounts as VolumeMountRow[];
+  }
+
   async commitVolumes(auth: AuthCtx, s: SessionRef, cwd: string): Promise<VolumesAt> {
-    const commit = async (path: string) => {
-      const r = await this.api.sandboxes(auth, 'POST', `/${s.sandboxId}/volumes/${encodeURIComponent(path)}/commit`, {});
+    const commit = async (volumeId: string | null, path: string) => {
+      const mine = volumeId && s.sandboxId ? (await this.mountsOf(auth, volumeId))?.find((m) => m.sandbox_id === s.sandboxId && !m.read_only) : undefined;
+      if (!volumeId || !mine) throw new ProvisionError(`${path} is not mounted in the session's sandbox; retry shortly`, 409, 'sandbox_not_running');
+      // That one mount: POST /v1/volumes/:v/commit with mount_id, the route that replaces the sandbox's.
+      const r = await this.api.volumes(auth, 'POST', `/${volumeId}/commit`, { mount_id: mine.id });
       if (r.status === 202) throw new ProvisionError(`${path} is still being saved; retry shortly`, 409, 'volume_busy');
       if (r.status !== 200 || !r.body?.commit_id) fail(`save ${path}`, r);
       return r.body.commit_id as string;
     };
-    const [state, workspace] = await Promise.all([commit(WORKER_STATE_DIR), commit(cwd)]);
+    const [state, workspace] = await Promise.all([commit(s.stateVolumeId, WORKER_STATE_DIR), commit(s.workspaceVolumeId, cwd)]);
     return { state, workspace };
   }
 
   async untilSaved(auth: AuthCtx, s: SessionRef): Promise<void> {
     if (!s.sandboxId) return;
     const until = Date.now() + SAVE_WAIT_MS;
+    const ids = [s.stateVolumeId, s.workspaceVolumeId].filter((v): v is string => !!v);
     for (;;) {
-      const r = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}/volumes`);
-      if (r.status === 404) return;
-      if (r.status === 200 && Array.isArray(r.body?.mounts)) {
-        const open = r.body.mounts.some((m: any) => [s.stateVolumeId, s.workspaceVolumeId].includes(m.volume_id) && (LIVE_MOUNT_STATES as readonly string[]).includes(m.state));
-        if (!open) return;
-      }
+      const lists = await Promise.all(ids.map((v) => this.mountsOf(auth, v)));
+      const open = lists.some((ms) => (ms ?? []).some((m) => m.sandbox_id === s.sandboxId && (LIVE_MOUNT_STATES as readonly string[]).includes(m.state)));
+      if (!open) return;
       if (Date.now() > until) throw new ProvisionError('the session was just stopped and its files are still being saved; retry shortly', 409, 'volume_busy');
       await Bun.sleep(250);
     }

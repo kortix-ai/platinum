@@ -47,25 +47,47 @@ test('without exclusive mounts, the session volumes keep the API default type', 
   ]);
 });
 
-test('a fork saves both mounts of the running sandbox, then forks each volume at the version that made', async () => {
+test('a fork saves the running sandbox\'s own mount of each volume, then forks each volume at the version that made', async () => {
   const { api, calls } = platform(true);
   const saved: string[] = [];
-  api.sandboxes = async (_a, method, path) => { saved.push(`${method} ${path}`); return { status: 200, body: { commit_id: path.includes('state') ? 'c_state' : 'c_work' } }; };
+  api.sandboxes = async (_a, method, path) => ({ status: 500, body: { error: `no sandboxes call expected: ${method} ${path}` } });
   const inner = api.volumes;
   api.volumes = async (a, method, path, body) => {
-    if (path.endsWith('/fork')) { calls.push({ method, path, body }); return { status: 201, body: { id: `fork_of_${path.split('/')[1]}` } }; }
+    const v = path.split('/')[1]!;
+    if (method === 'GET' && path.endsWith('/mounts')) {
+      return { status: 200, body: { mounts: [
+        { id: `vm_old_${v}`, sandbox_id: 'sbx_0', volume_id: v, read_only: false, state: 'parked' },
+        { id: `vm_${v}`, sandbox_id: 'sbx_1', volume_id: v, read_only: false, state: 'mounted' },
+      ] } };
+    }
+    if (method === 'POST' && path.endsWith('/commit')) { saved.push(`${path} ${JSON.stringify(body)}`); return { status: 200, body: { commit_id: v === 'vol_s' ? 'c_state' : 'c_work' } }; }
+    if (path.endsWith('/fork')) { calls.push({ method, path, body }); return { status: 201, body: { id: `fork_of_${v}` } }; }
     return inner(a, method, path, body);
   };
   const p = new PlatinumProvisioner(api);
   const from = { id: 'ses_01SRC', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' };
   const at = await p.commitVolumes(auth, from, '/workspace');
-  expect(saved).toEqual(['POST /sbx_1/volumes/%2Fstate/commit', 'POST /sbx_1/volumes/%2Fworkspace/commit']);
+  expect(at).toEqual({ state: 'c_state', workspace: 'c_work' });
+  expect(saved.sort()).toEqual(['/vol_s/commit {"mount_id":"vm_vol_s"}', '/vol_w/commit {"mount_id":"vm_vol_w"}']);
   expect(await p.forkVolumes(auth, from, at, 'ses_01NEW', async () => {})).toEqual({ stateVolumeId: 'fork_of_vol_s', workspaceVolumeId: 'fork_of_vol_w' });
   expect(calls).toEqual([
     { method: 'POST', path: '/vol_s/fork', body: { name: 'agent-state-ses-01new', at: 'c_state' } },
     { method: 'POST', path: '/vol_w/fork', body: { name: 'agent-workspace-ses-01new', at: 'c_work' } },
     { method: 'PATCH', path: '/fork_of_vol_s', body: { durability: 'fsync' } },
   ]);
+});
+
+test('a fork of a running session whose sandbox has no mount of a volume is refused, retryable, before that volume is saved', async () => {
+  const { api } = platform(false);
+  const saved: string[] = [];
+  api.volumes = async (_a, method, path) => {
+    if (method === 'GET') return { status: 200, body: { mounts: path.startsWith('/vol_s') ? [{ id: 'vm_s', sandbox_id: 'sbx_1', read_only: false, state: 'mounted' }] : [] } };
+    saved.push(path);
+    return { status: 200, body: { commit_id: 'c' } };
+  };
+  const from = { id: 'ses_01SRC', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' };
+  await expect(new PlatinumProvisioner(api).commitVolumes(auth, from, '/workspace')).rejects.toMatchObject({ status: 409, code: 'sandbox_not_running' });
+  expect(saved.filter((x) => x.startsWith('/vol_w'))).toEqual([]);
 });
 
 test('when one volume cannot be made, the other is deleted and the reason is the caller\'s to see', async () => {
@@ -84,9 +106,16 @@ test('a fork of a just-stopped session waits until both volumes are saved', asyn
   const { api } = platform(false);
   const states = [['mounted', 'mounted'], ['parked', 'unflushed'], ['parked', 'parked']];
   let reads = 0;
-  api.sandboxes = async () => { const [a, b] = states[Math.min(reads++, 2)]!; return { status: 200, body: { mounts: [{ volume_id: 'vol_s', state: a }, { volume_id: 'vol_w', state: b }, { volume_id: 'vol_shared', state: 'mounted' }] } }; };
+  api.sandboxes = async (_a, method, path) => ({ status: 500, body: { error: `no sandboxes call expected: ${method} ${path}` } });
+  api.volumes = async (_a, method, path) => {
+    if (method !== 'GET' || !path.endsWith('/mounts')) return { status: 500, body: { error: `unexpected ${method} ${path}` } };
+    const v = path.split('/')[1]!;
+    const [a, b] = states[Math.min(Math.floor(reads++ / 2), 2)]!;
+    // Another sandbox's live mount of the same volume is not this session's to wait for.
+    return { status: 200, body: { mounts: [{ id: `vm_${v}`, sandbox_id: 'sbx_1', volume_id: v, read_only: false, state: v === 'vol_s' ? a : b }, { id: 'vm_x', sandbox_id: 'sbx_other', volume_id: v, read_only: true, state: 'mounted' }] } };
+  };
   await new PlatinumProvisioner(api).untilSaved(auth, { id: 's', sandboxId: 'sbx_1', imageKey: 'k', stateVolumeId: 'vol_s', workspaceVolumeId: 'vol_w' });
-  expect(reads).toBe(3);
+  expect(reads).toBe(6);
 });
 
 test('a stop keeps the memory unless a new process is wanted, and says when nothing was running', async () => {
