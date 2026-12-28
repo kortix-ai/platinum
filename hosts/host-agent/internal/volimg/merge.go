@@ -531,6 +531,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		for _, r := range o.Removed {
 			removed[r.Path] = r.Vid
 		}
+		var gone []string // after all are decided: a database is no longer one without its -wal
 		for _, r := range o.Removed {
 			plan.key = r.Path
 			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
@@ -555,6 +556,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			} else if !saw {
 				continue // head's database moved on in another of its files
 			}
+			gone = append(gone, p)
+		}
+		for _, p := range gone {
 			h.remove(p) // R7
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		}
@@ -889,27 +893,31 @@ func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry)
 // saw, and are lost without the database file.
 func sawDatabase(ctx context.Context, h *HeadView, m Tree, rel string, pre func(string) string, removed map[string][16]byte) (bool, error) {
 	if db, ok := SQLiteSidecar(rel); ok {
-		rel = db
+		if part, err := sqlitePart(ctx, h, pre(rel)); err != nil {
+			return false, err
+		} else if part != nil {
+			rel = db
+		}
 	}
 	names := SQLiteMembers(rel)
-	at := names
-	for i := range at {
-		at[i] = pre(at[i])
+	db, ok, err := h.Lookup(ctx, pre(rel))
+	if err != nil || !ok || db.Type != TypeFile {
+		return true, err // no database: a file as any other
 	}
-	head, err := lookupSide(ctx, h, at)
-	if err != nil {
-		return false, err
+	parts := []*Entry{db}
+	for _, name := range names[1:3] {
+		part, err := sqlitePart(ctx, h, pre(name))
+		if err != nil {
+			return false, err
+		}
+		parts = append(parts, part)
 	}
-	if head[0] == nil || head[0].Type != TypeFile {
-		return true, nil // no database: a file as any other
-	}
-	mine, err := lookupSide(ctx, m, names)
-	if err != nil {
-		return false, err
-	}
-	for i, e := range head[:3] {
-		if e != nil && e.Vid != removed[names[i]] && (mine[i] == nil || e.Vid != mine[i].Vid) {
-			return false, nil
+	for i, e := range parts {
+		if e == nil || e.Vid == removed[names[i]] {
+			continue
+		}
+		if mine, ok, err := m.Lookup(ctx, names[i]); err != nil || !ok || mine.Vid != e.Vid {
+			return false, err
 		}
 	}
 	return true, nil
@@ -1097,6 +1105,22 @@ func lookupSide(ctx context.Context, t Tree, paths [4]string) (s sqliteSide, err
 		}
 	}
 	return s, nil
+}
+
+// sqlitePart is what t has at p, the name of a database's -wal or -journal, if
+// that is part of the database: no folder or link, and no file with a -wal or
+// -journal of its own, which is a database itself.
+func sqlitePart(ctx context.Context, t Tree, p string) (*Entry, error) {
+	s, err := lookupSide(ctx, t, SQLiteMembers(p))
+	if err != nil || s[0] == nil || s[0].Type != TypeFile {
+		return nil, err
+	}
+	for _, own := range s[1:3] {
+		if own != nil && own.Type == TypeFile {
+			return nil, nil
+		}
+	}
+	return s[0], nil
 }
 
 func sameVersion(a, b *Entry) bool {

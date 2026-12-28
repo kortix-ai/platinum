@@ -29,6 +29,14 @@ func TestDriveRemovedCopyOfADatabaseTakesNoNewerPartApart(t *testing.T) {
 		{"the -wal is newer, and the mount has the older one still", "", spec{"x.db": "f:D", "x.db-wal": "f:W2"}, spec{"x.db-wal": "f:W"}, copies{cp("x.db", "D")}, []string{"x.db", "x.db-wal"}},
 		{"the database file is newer", "", spec{"x.db": "f:D2", "x.db-wal": "f:W"}, spec{}, both, []string{"x.db", "x.db-wal"}},
 
+		{"a file, and a newer folder with the name of a -wal", "", spec{"x": "f:D", "x-wal": "d:W", "x-wal/k": "f:W"}, spec{}, copies{cp("x", "D")}, []string{"x-wal", "x-wal/k"}},
+		{"a file, and a newer link with the name of a -journal", "", spec{"x": "f:D", "x-journal": "l:W"}, spec{}, copies{cp("x", "D")}, []string{"x-journal"}},
+		{"a database with the name of a newer file's -wal", "", spec{"x": "f:N", "x-wal": "f:D", "x-wal-wal": "f:W"}, spec{}, copies{cp("x-wal", "D"), cp("x-wal-wal", "W")}, []string{"x"}},
+		{"the same, its -wal first", "", spec{"x": "f:N", "x-wal": "f:D", "x-wal-wal": "f:W"}, spec{}, copies{cp("x-wal-wal", "W"), cp("x-wal", "D")}, []string{"x"}},
+		{"the same, and its -wal is newer", "", spec{"x": "f:N", "x-wal": "f:D", "x-wal-wal": "f:W2"}, spec{}, copies{cp("x-wal", "D"), cp("x-wal-wal", "W")}, []string{"x", "x-wal", "x-wal-wal"}},
+		{"a file, beside a newer database with the name of its -wal", "", spec{"x": "f:D", "x-wal": "f:N", "x-wal-wal": "f:N"}, spec{}, copies{cp("x", "D")}, []string{"x-wal", "x-wal-wal"}},
+
+		{"the -wal is newer, and a folder has the name of the -wal's own", "", spec{"x": "f:D", "x-wal": "f:N", "x-wal-wal": "d:N"}, spec{}, copies{cp("x", "D")}, []string{"x", "x-wal", "x-wal-wal"}},
 		{"it is as it was placed", "", spec{"x.db": "f:D"}, spec{}, copies{cp("x.db", "D")}, nil},
 		{"it is as it was placed, with its -wal", "", spec{"x.db": "f:D", "x.db-wal": "f:W"}, spec{}, both, nil},
 		{"the same in the folder that a mount is of", "s", spec{"s": "d:D", "s/x.db": "f:D", "s/x.db-wal": "f:W"}, spec{}, both, []string{"s"}},
