@@ -34,7 +34,7 @@ async function push(id: string, before: string, after: string, files: string[], 
   head = after;
   const { secret } = (await rig.call('GET', `/${id}`)).body.git_webhook;
   const raw = JSON.stringify({ ref: 'refs/heads/main', before, after, forced: false, repository: { id: 1, default_branch: 'main' }, commits: [{ id: after, added: [], removed: [], modified: files }], ...over });
-  const r = await (await hooks.request(`/${id}`, { method: 'POST', body: raw, headers: { 'x-github-event': 'push', 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` } })).json();
+  const r: any = await (await hooks.request(`/${id}`, { method: 'POST', body: raw, headers: { 'x-github-event': 'push', 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` } })).json();
   if (r.deployment) await rig.ended(r.deployment.id);
   return r.deploying ?? r.ignored;
 }
