@@ -121,3 +121,23 @@ dbTest('a target that its owner changes meanwhile keeps the change', async () =>
   await rekey();
   expect(await opens({ PT_SECRETS_KEY: NEW })).toEqual({ alt_1: to(9), alt_2: to(2) });
 }, 60_000);
+
+dbTest('an error of the database is told by its code, never by its message, which can have the row in it', async () => {
+  const name = `rekey_quotes_${process.pid}`, before = await rows();
+  await pg.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'row: % %', OLD.secret_enc, NEW.secret_enc USING ERRCODE = '57014'; END $$;
+    CREATE TRIGGER ${name} BEFORE UPDATE ON app_log_targets FOR EACH ROW WHEN (NEW.id = 'alt_1') EXECUTE FUNCTION ${name}()`);
+  try {
+    const r = await rekey();
+    expect([r.code, r.said]).toEqual([1, ['FAILED alt_1: an error with the code 57014. Its message can quote the row, so it is not shown', 'rekeyed alt_2', `2 log targets: 1 ${COUNTS([0, 0, 1, 0])}`, 'KEEP THE PREVIOUS KEY: 1 may still be sealed under it. Run this again']]);
+    expect(['row: ', '"n"', (before[0]!.secret_enc as any).c].filter((s) => `${r.out}${r.err}`.includes(s))).toEqual([]);
+  } finally { await pg.unsafe(`DROP FUNCTION ${name} CASCADE`); }
+  // Nor is one that nobody catches, or a key that is none.
+  const away = await rekey({ ...rotating, PT_DATABASE_URL_GLOBAL: 'postgres://someone:a-password@127.0.0.1:1/x' });
+  expect([away.code, away.err.trim().split('\n').at(-1), `${away.out}${away.err}`.includes('a-password')]).toEqual([3, 'STOPPED: an error with the code ECONNREFUSED. Its message can quote the row, so it is not shown', false]);
+  for (const which of ['PT_DATABASE_URL_GLOBAL', 'DATABASE_URL']) {
+    const wrong = await rekey({ ...rotating, [which]: 'postgres://someone:a-password@127.0.0.1:not-a-port/x' });
+    expect([which, wrong.code, wrong.err.startsWith('STOPPED: an error'), `${wrong.out}${wrong.err}`.includes('a-password')]).toEqual([which, 3, true, false]);
+  }
+  const none = await rekey({ PT_SECRETS_KEY: 'short' });
+  expect([none.code, none.err.trim()]).toEqual([2, 'PT_SECRETS_KEY is missing, or one of the two keys is not 64 hex digits, or both are the same']);
+}, 60_000);
