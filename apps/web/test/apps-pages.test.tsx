@@ -7,6 +7,7 @@ import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
+import { API_ORIGIN } from '../lib/site';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -482,9 +483,11 @@ test('a deploy hook is made, shown once with its address, replaced and removed; 
     del: async (p: string) => { sent.push(`DELETE ${p}`); hook = null; return { deploy_hook: null }; },
   };
   const shown = (node: any) => [...node.querySelectorAll('code')].map((x: any) => x.textContent).filter((x) => x.includes('deploy-hook'));
+  // On the API's own host, not the dashboard's (platinum.dev here).
+  const at = `${API_ORIGIN}/v1/apps/app_1/deploy-hook/run`, shows = (key: string) => [`curl -X POST -H "Authorization: Bearer ${key}" ${at}`, `${at}?key=${key}`];
   await mount(api, page('settings'), async ({ node, press }) => {
-    await press(/^Create deploy hook$/); assert.deepEqual(shown(node), ['https://platinum.dev/v1/apps/app_1/deploy-hook/run?key=k1']);
-    await press(/^Replace$/); assert.deepEqual(shown(node), ['https://platinum.dev/v1/apps/app_1/deploy-hook/run?key=k2']);
+    await press(/^Create deploy hook$/); assert.deepEqual(shown(node), shows('k1'));
+    await press(/^Replace$/); assert.deepEqual(shown(node), shows('k2'));
   });
   await mount(api, page('settings'), async ({ node, press, button }) => {
     assert.deepEqual(shown(node), []); button(/^Replace$/);

@@ -13,6 +13,7 @@ import { NumberField } from '@/components/ui/number-input';
 import {
   accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
+import { API_ORIGIN } from '@/lib/site';
 import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
@@ -240,14 +241,15 @@ function KindMark({ kind }: { kind: SourceForm['kind'] }) {
   return <span aria-hidden className="inline-block size-[18px] shrink-0 bg-current" style={{ mask, WebkitMask: mask }} />;
 }
 
-/** A secret address that deploys the app when something POSTs to it. The API answers it once, so it is shown until the page is left. */
+/** A secret address that deploys the app when something POSTs to it. The API answers it once, so it is shown until the page is left. On the
+ *  API's own host, and first with its key in a header: what a request passes on its way can log its address. */
 function DeployHook({ app, change }: { app: App; change: Change<App> }) {
   const { api, ui } = useApps();
-  const [url, setUrl] = useState(''), [busy, setBusy] = useState(false);
+  const [url, setUrl] = useState(''), [bare, key] = url.split('?key='), [busy, setBusy] = useState(false);
   const hook = app.deploy_hook, at = `/v1/apps/${app.id}/deploy-hook`;
   const make = async () => {
     const r = await change(() => api.post(at, {}, { quiet: true }), (a, r: any) => a && { ...a, deploy_hook: { created_at: r.created_at } }) as any;
-    setUrl(window.location.origin + r.path);
+    setUrl(API_ORIGIN.replace(/\/+$/, '') + r.path);
   };
   const create = async () => { setBusy(true); try { await make(); } catch (e) { ui.toast.error(errText(e)); } setBusy(false); };
   const replace = () => ui.confirm({ title: 'Replace the deploy hook?', body: 'You get a new address. The one you have now stops working at once.', confirmLabel: 'Replace', action: make });
@@ -256,8 +258,8 @@ function DeployHook({ app, change }: { app: App; change: Change<App> }) {
   return (
     <section><h2 className="ap-h">Deploy hook</h2>
       {!hook ? <div><Button loading={busy} onClick={create}><LinkSimple aria-hidden />Create deploy hook</Button></div> : <div className="ap-hooks">
-        {url && <><p className="ap-sub" role="status">Copy it now, it is not shown again. A POST to it deploys the app.</p>
-          <div className="ap-hook"><span>Address</span><code>{url}</code><Copy value={url} what="Address" /></div></>}
+        {url && <><p className="ap-sub" role="status">Copy it now, it is not shown again. Use the address only in a tool that cannot send a header.</p>
+          {[['Command', `curl -X POST -H "Authorization: Bearer ${key}" ${bare}`], ['Address', url]].map(([what, value]) => <div key={what} className="ap-hook"><span>{what}</span><code>{value}</code><Copy value={value} what={what} /></div>)}</>}
         <div className="flex flex-wrap items-center gap-2"><span className="ap-sub">Created <Ago at={hook.created_at} /></span>
           <Button variant="ghost" size="sm" onClick={replace}><ArrowsClockwise aria-hidden />Replace</Button><Button variant="ghost" size="sm" onClick={remove}><Trash aria-hidden />Remove</Button></div></div>}
     </section>
