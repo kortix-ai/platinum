@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-health-api",
+  "pr": 5292,
+  "commit": "c14024b71c34f0f3bef5382b2fe68d02bc2c2c6c",
+  "claim": "The API takes a health command, and an app with no address needs no port. Before, it refused both.",
+  "metrics": [
+    {
+      "name": "ways a user can have an app's health asked",
+      "unit": "ways",
+      "before": 1,
+      "after": 3,
+      "n": 7,
+      "where": "local",
+      "source": "the 7 tests of apps/api/src/apps/health.int.test.ts, on real Postgres: over HTTP, by a command, and by whether the program runs. Before: the code of #5283, where 2 of them fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_health.py::apps.health_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of #5283: the create without a port got HTTP 400, port: Required"
+    },
+    {
+      "id": "apps/api/src/apps/health.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/health.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5283: 5 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c14024b71c34f0f3bef5382b2fe68d02bc2c2c6c",
+      "result": "pass",
+      "detail": "apps.health_cmd passed in 235.8 s on a control plane of this commit with Postgres and a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a whole deploy of such an app on a real VM",
+      "why": "no control plane with this code runs on a lane with VM hosts yet; the script that asks the VM was run on two real sandboxes for #5283"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps that have a health command keep it, and the engine of #5283 goes on asking by it."
+}
