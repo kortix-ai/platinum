@@ -13,7 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCrons, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -473,7 +473,7 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
   // A soft delete fires no cascade.
-  for (const t of [appRuntime, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  for (const t of [appRuntime, appAlertState, appCrons]) await db.delete(t).where(eq(t.appId, appId));
   await (await import('./alertNotify')).endAlerts(appId);
   wake();
 }

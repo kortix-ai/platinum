@@ -20,10 +20,12 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms } from './schema';
-import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
+import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig, appCronRuns, appCrons } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
+export type CronRow = typeof appCrons.$inferSelect;
+export type CronRunRow = typeof appCronRuns.$inferSelect;
 export type DeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
 /** The worker is on it; at most one per app (app_deployments_one_active). */

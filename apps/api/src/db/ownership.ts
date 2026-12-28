@@ -144,6 +144,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments', 'app_deployment_logs', 'app_runtime', 'app_vms', 'app_sites', 'app_site_files',
   // an app's alerts: decided from its releases and the health of its VMs, by the region that has both
   'app_alert_events', 'app_alert_state',
+  // an app's cron jobs and their runs: each run is a VM of a release
+  'app_crons', 'app_cron_runs',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
   // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
