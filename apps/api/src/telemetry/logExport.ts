@@ -33,9 +33,10 @@ const gzip = promisify(gzipCb);
  * `version` is made of all that says what goes where, as it is sealed. `change` is another one after each change its owner
  * makes, and only then: not when the same address is sealed again. `rev` is a number for people and for the rows of
  * states, and nothing here goes by it, as a database that was put back can count to the same one again.
- * `off`: it was switched off, and has not been changed since.
+ * `off`: since when it is switched off, where that was after its last change. Said as it was found, so that a box that only
+ * heard of it does not say a later time, which could be one after a change.
  */
-export type Target = { id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; change: string; off: boolean };
+export type Target = { id: string; org: string; app: string | null; format: LogFormat; rev: number; version: string; change: string; off: string | null };
 export type To = { url: string; headers: Record<string, string> };
 export type { ReadAt };
 /** Every target there is, the names of the apps they are about, and the addresses that are our own. */
@@ -196,7 +197,7 @@ export class LogExport {
       // It begins anew what failed, and may bring back what was switched off. What waits goes to where it is now.
       else if (begins.has(t.id)) Object.assign(l, FRESH, { status: 'ok', since: now, http: null, error: null });
       Object.assign(l, t);
-      if (off && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: now }); }
+      if (off && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: Date.parse(off) }); }
     }
     return changed;
   }

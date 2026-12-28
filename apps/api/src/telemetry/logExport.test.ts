@@ -32,7 +32,7 @@ function receiver(says: (g: Got, n: number) => number | Response | Promise<numbe
 }
 type Full = Target & { to: To | null };
 const target = (id: string, url: string, more: Partial<Full> = {}): Full => {
-  const t = { id, org: 'org_a', app: null, format: 'jsonl' as const, rev: 1, off: false, to: { url, headers: { authorization: 'Bearer abc' } } as To | null, ...more };
+  const t = { id, org: 'org_a', app: null, format: 'jsonl' as const, rev: 1, off: null as string | null, to: { url, headers: { authorization: 'Bearer abc' } } as To | null, ...more };
   return { version: Bun.hash(JSON.stringify([t.rev, t.to])).toString(36), change: `${t.rev}`, ...t };
 };
 let reads = 0;
@@ -196,9 +196,11 @@ test('after three days without one line taken a target is off and has nothing le
   await r.until(() => b.lines().length);
   expect([b.lines()[0], r.state()!.status]).toEqual(['again', 'ok']);
   // Another box switched it off.
-  await r.feed(list(target('alt_1', b.url, { rev: 2, off: true })));
+  const long = '2026-12-01T00:00:00.000Z';
+  await r.feed(list(target('alt_1', b.url, { rev: 2, off: long })));
   await r.put('more');
-  expect([r.state()!.status, b.lines().includes('more')]).toEqual(['off', false]);
+  // It says when it was found, and not when this box heard of it.
+  expect([r.state()!.status, r.state()!.since, b.lines().includes('more')]).toEqual(['off', long, false]);
 }, 30_000);
 
 test('receivers that are slow do not hold up the others, and each has one request at a time', async () => {
@@ -308,7 +310,7 @@ test('a test says what came back, does not wait in the queue, and goes only wher
   expect([most, many.filter((x) => x.status === 'fulfilled').length]).toEqual([8, 8]);
   expect(r.state('alt_0')).toMatchObject({ status: 'ok', http_status: null });
   // Not as it was before a change, and not once nobody says any more which targets there are. One that is off can be tried.
-  const next = list(target('alt_0', 'http://127.0.0.1:1/', { rev: 2 }), target('alt_1', a.url, { off: true })), n = a.asked.length;
+  const next = list(target('alt_0', 'http://127.0.0.1:1/', { rev: 2 }), target('alt_1', a.url, { off: new Date().toISOString() })), n = a.asked.length;
   await r.feed(next);
   r.tell(next.targets[1]!);
   await expect(r.x.test(all[0]!)).rejects.toThrow();
@@ -592,7 +594,7 @@ test('what still waits as a target is switched off is counted as lost, whoever s
       r.clock.now += MIN; await r.feed(l); await r.x.tick();
       await r.until(() => a.asked.length > 1);
       r.x.take([row('three'), row('four')]);
-      await r.feed(list(target('alt_1', a.url, { off: true })));
+      await r.feed(list(target('alt_1', a.url, { off: new Date().toISOString() })));
       go();
       await Bun.sleep(50); await r.x.tick();
     }
@@ -676,7 +678,7 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
     return it;
   };
   let r = start();
-  const look = () => ({ read: [++read, 0] as ReadAt, targets: [...db.values()].map((t) => ({ ...target(t.id, `https://x.test/${t.id}/${t.at}`, { rev: t.rev, off: isOff(t), change: `${t.at}`, version: `${t.at} ${t.seal}` }), at: t.at })), names: { app_1: 'shop' }, ours: [] as string[] });
+  const look = () => ({ read: [++read, 0] as ReadAt, targets: [...db.values()].map((t) => ({ ...target(t.id, `https://x.test/${t.id}/${t.at}`, { rev: t.rev, off: isOff(t) ? new Date(clock.now).toISOString() : null, change: `${t.at}`, version: `${t.at} ${t.seal}` }), at: t.at })), names: { app_1: 'shop' }, ours: [] as string[] });
   let lists = [look()];
   const feed = async (l: ReturnType<typeof look>) => {
     if (!older(l.read, newest_.read)) newest_ = { read: l.read, has: new Map(l.targets.map((t) => [t.id, t.at])), n: ++n };
@@ -685,7 +687,7 @@ async function anything(steps: number, ends_: boolean): Promise<{ got: number; p
       order = by.order;
       for (const id of by.deeds.gone) { known.delete(id); missed(id); anew.add(id); }
       // One that is off stays so while it is where it was, whatever an older list says.
-      for (const t of l.targets) { const was = known.get(t.id); known.set(t.id, { id: t.id, rev: t.rev, at: t.at, seal: 0, off: t.off || (was?.at === t.at && was.off) }); }
+      for (const t of l.targets) { const was = known.get(t.id); known.set(t.id, { id: t.id, rev: t.rev, at: t.at, seal: 0, off: !!t.off || (was?.at === t.at && was.off) }); }
       for (const t of known.values()) { if (t.off) missed(t.id); if (order.targets.get(t.id)!.paused) pauses++; }
     }
     const it = r, { need, ticket } = await it.x.feed(l), looked = ++n, at = [...db.values()].filter((t) => need.includes(t.id));

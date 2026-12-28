@@ -173,7 +173,7 @@ test('the sender goes by it: the same with real queues, while lines come all the
       return new Response(null, { status: 200 });
     } });
     const print = async () => { x.take([{ org_id: 'org_a', app_id: 'app_1', ts: '2026-12-28T10:00:00.123Z', sandbox_id: 's', boot: 'b', pos: ++n, release: 1, source: 'app', level: 'info', line: `n${n}` }]); await x.tick(); await Bun.sleep(1); };
-    const feed = (l: ReturnType<typeof list>) => x.feed({ ...l, targets: l.targets.map((y) => ({ ...y, org: 'org_a', app: null, format: 'jsonl', rev: 1, off: false })), names: {}, ours: [] });
+    const feed = (l: ReturnType<typeof list>) => x.feed({ ...l, targets: l.targets.map((y) => ({ ...y, org: 'org_a', app: null, format: 'jsonl', rev: 1, off: null })), names: {}, ours: [] });
     const tell = (ticket: string, of: Map<string, Listed> | Listed[]) => {
       const targets = Object.fromEntries(Object.entries(versions(of)).map(([id, version]) => [id, { version, to: { url: `https://x.test/${id}/${version}`, headers: {} } }]));
       x.told({ ticket, targets });
