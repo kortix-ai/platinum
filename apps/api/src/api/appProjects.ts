@@ -15,8 +15,6 @@ const PatchBody = z.object({ name: NameZ.optional() }).strict();
 
 const view = (p: ProjectRow) => ({ id: p.id, name: p.name, created_at: p.createdAt, created_by: p.createdBy, updated_at: p.updatedAt });
 
-const told = (c: any, action: string, id: string) => audit(c, action, { resourceType: 'app_project', resourceId: id, sync: true });
-
 async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Promise<Response> {
   const g = gate(c); if (g) return g;
   try { return await work(c.get('auth')); }
@@ -32,7 +30,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', (c) => answered(c, async (auth) => {
     const { name } = CreateBody.parse(await c.req.json());
     const p = await createProject(auth.orgId, name, auth.userId ?? null);
-    await told(c, 'app_project.create', p.id);
+    await audit(c, 'app_project.create', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(view(p), 201);
   }))
   .get('/', (c) => answered(c, async (auth) => c.json((await projectsOf(auth.orgId)).map(view))))
@@ -44,12 +42,12 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .patch('/:id', (c) => answered(c, async (auth) => {
     const body = PatchBody.parse(await c.req.json());
     const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, body));
-    await told(c, 'app_project.update', p.id);
+    await audit(c, 'app_project.update', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(view(p));
   }))
   .delete('/:id', (c) => answered(c, async (auth) => {
     const id = c.req.param('id');
     await deleteProject(auth.orgId, id);
-    await told(c, 'app_project.delete', id);
+    await audit(c, 'app_project.delete', { resourceType: 'app_project', resourceId: id, sync: true });
     return c.json({ id, deleted: true });
   }));
