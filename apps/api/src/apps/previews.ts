@@ -155,7 +155,7 @@ export function given(of: AppRow, number: number) {
     port: of.port, portTaken: of.portTaken, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, ports: of.ports,
     cpu: of.cpu, ramMb: of.ramMb, diskGb: of.diskGb, region: of.region, accessMode: of.accessMode, accessSecretEnc: of.accessSecretEnc,
     sleepAfterMinutes: sleepsAfter(of),
-    replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null,
+    replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null, watchPaths: null, skippedPush: null,
   };
 }
 

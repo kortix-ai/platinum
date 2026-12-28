@@ -1996,6 +1996,13 @@
       "when": 1798432410859,
       "tag": "0300_app_port_taken",
       "breakpoints": true
+    },
+    {
+      "idx": 301,
+      "version": "7",
+      "when": 1798432685000,
+      "tag": "0301_app_watch_paths",
+      "breakpoints": true
     }
   ]
 }
