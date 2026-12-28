@@ -60,7 +60,10 @@ import (
 // the sync does not report the mount at head and syncs it again soon
 // (volSyncFollowUp). Renaming over a database only readers hold is no safer
 // in WAL mode: they share the -shm index of the old WAL with whoever opens
-// the new file.
+// the new file. An agent that has swap_sqlite (swapSets) also keeps programs
+// from opening a member while the set runs; the script of an older one
+// cannot. Only with the first is a database that has no -wal and no -journal
+// on either side a set too (volSQLiteAlone).
 //
 // Head's content is recorded with vold (Adopt) under volimg.SQLiteCanonVid:
 // the next commit of the mount does not send it as its own write, and the
@@ -631,8 +634,9 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // volSQLiteScript runs guarded sets where the guest's agent has no
 // swap_sqlite (swapSets). A program that opens a database after the look for
 // holders and commits before the rename loses that commit, or gets one
-// version's -wal beside another's database. Each set is "<nheld> <nguards> <nacts>",
-// the member paths to check for holders, the guards as "path expect" pairs,
+// version's -wal beside another's database.
+//
+// Each set is "<nheld> <nguards> <nacts>", the member paths to check for holders, the guards as "path expect" pairs,
 // then the acts as "R path - expect" or "M path tmp expect" (expect "@": the
 // stat line of what this set's previous rename put at path). A set runs
 // only if no process holds a member open and every guard holds; then its

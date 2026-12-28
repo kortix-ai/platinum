@@ -241,8 +241,9 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 	case errors.Is(err, errVolSyncStalled):
 		// A wait before the apply (the commit's merge, the hold behind a
 		// commit in flight, a head read, the guest's agent) outlasted its
-		// budget: the control plane, a merge or the guest stalled. Nothing was applied, so the host tries
-		// again itself, backing off (and the minute reconcile backs that up).
+		// budget: the control plane, a merge or the guest stalled. Nothing
+		// was applied, so the host tries again itself, backing off (and the
+		// minute reconcile backs that up).
 		return "stalled", true
 	case errors.Is(err, errVolHeadBusy):
 		// The CP was stalled or shedding load past the head read's budget.
