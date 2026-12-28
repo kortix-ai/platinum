@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron-api",
   "pr": 5316,
-  "commit": "0700185afc87522d433cdc203c533948a965453f",
+  "commit": "2614346902fddfaa80e3e6ed82c4bf44b73a5415",
   "claim": "A user can have an app run a command on a schedule over the API, and read how each run ended and what it printed. Before, an app could not.",
   "metrics": [
     {
@@ -45,9 +45,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "0700185afc87522d433cdc203c533948a965453f",
+      "commit": "2614346902fddfaa80e3e6ed82c4bf44b73a5415",
       "result": "pass",
-      "detail": "apps.cron passed in 85.5 s on a control plane of this change with Postgres and a stand-in for the VM host. Two runs before it failed on a busy test machine; the cause was not found.",
+      "detail": "apps.cron passed 9 of 9 times, in 107 to 155 s, three at a time, on a control plane of this commit with Postgres and a stand-in for the VM host. Before that commit it failed at times: the stand-in called a VM running before the VM could be reached.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron"
     }
   ],

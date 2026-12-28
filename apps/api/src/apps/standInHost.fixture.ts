@@ -75,6 +75,9 @@ class Vm {
   down(): void { this.sock?.stop(true); this.sock = null; }
 }
 const vms = new Map<string, Vm>();
+const up = (id: string, cold: boolean) => { if (!vms.has(id)) vms.set(id, new Vm(id)); vms.get(id)!.up(cold); };
+// As on a host, which says that a VM runs once its guest answers.
+rig.onBoot = (id) => up(id, true);
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
 let asked = 0;
 // As nginx: a line for each request, and one more for a file it has not got.
@@ -90,7 +93,7 @@ await rig.upHost(org, Number(process.env.PT_EDGE_PORT));
 setInterval(async () => {
   const rows = await pg`SELECT s.id, s.state, s.deleted_at, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;
   for (const s of rows) {
-    if (s.state === 'running' && !s.deleted_at) { if (!vms.has(s.id)) vms.set(s.id, new Vm(s.id)); vms.get(s.id)!.up(s.cold === 'true'); }
+    if (s.state === 'running' && !s.deleted_at) up(s.id, s.cold === 'true');
     else if (['stopped', 'deleted'].includes(s.state)) { vms.get(s.id)?.down(); if (s.state === 'deleted') { vms.delete(s.id); rmSync(join(root, s.id), { recursive: true, force: true }); } }
   }
 }, 100);

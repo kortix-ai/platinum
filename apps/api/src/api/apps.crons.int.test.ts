@@ -123,6 +123,16 @@ dbTest('a deleted job has its run cancelled by the time the answer comes, and it
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
 });
 
+dbTest('a job that may not run any more can still be turned off, and nothing else of it can be changed', async () => {
+  const id = await newApp(), made = (await rig.call('POST', crons(id), JOB)).body, one = `${crons(id)}/${made.id}`;
+  // The volume that the app mounts is gone since, or was taken from this caller.
+  await pg`UPDATE apps SET volumes = ${pg.json({ '/data': { volume: 'vol_none' } })} WHERE id = ${id}`;
+  for (const edit of [{ command: ['env'] }, { enabled: true }, { enabled: false, command: ['env'] }]) expect((await rig.call('PATCH', one, edit)).status, JSON.stringify(edit)).toBeGreaterThanOrEqual(400);
+  expect((await rig.call('GET', crons(id))).body.crons[0]).toMatchObject({ command: JOB.command, enabled: true });
+  expect(await rig.call('PATCH', one, { enabled: false })).toMatchObject({ status: 200, body: { enabled: false, next_run_at: null } });
+  await rig.call('DELETE', `/${id}`);
+});
+
 dbTest('a key that may not mount the app\'s volumes cannot have a command read them; a preview has no jobs', async () => {
   const { appCrons } = await import('../apps/schema');
   expect(appCrons).toBeDefined();
