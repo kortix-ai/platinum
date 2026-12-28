@@ -42,8 +42,8 @@ export class Rig {
   holdBoots = false;
   /** Deleted VMs do not end while this is set: their host does not get to it, or says that it could not. */
   holdDeletes: boolean | 'failed' = false;
-  /** What becomes of a new VM on a host: it runs, or never does, as the image cannot be fetched there or never is; or it ran, and ended before anybody looked. */
-  boot: (host: string, vm: string) => 'runs' | 'no image' | 'fetching' | 'ran' = () => 'runs';
+  /** What becomes of a new VM on a host: it runs, or never does, as the image cannot be fetched there or never is, or its agent does not answer; or it ran, and ended before anybody looked. */
+  boot: (host: string, vm: string) => 'runs' | 'no image' | 'fetching' | 'no agent' | 'ran' = () => 'runs';
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
@@ -210,9 +210,10 @@ export class Rig {
       await this.pg`UPDATE sandboxes SET state = 'failed-start', started_at = now() WHERE id = ${sandboxId} AND state = 'provisioning'`;
       await this.pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${commandId}`;
     }
-    if (what !== 'no image') return;
-    // What a real host posts when it cannot fetch the image (hosts/host-agent/cmd/host-agent/main.go), to the route it posts it to.
-    const errorMessage = 'template materialize failed: manifest: 403 Forbidden';
+    if (what !== 'no image' && what !== 'no agent') return;
+    // What a real host posts (hosts/host-agent/cmd/host-agent/main.go), to the route it posts it to. The second is one the
+    // platform boots once more on another host (reconciler.ts reconcileFailedColdBoots).
+    const errorMessage = what === 'no image' ? 'template materialize failed: manifest: 403 Forbidden' : "in-VM agent didn't respond across 3 boot attempts";
     await this.pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${commandId}`;
     const { hostsRoute } = await import('../api/hosts');
     const { loopback } = await import('./loopback');

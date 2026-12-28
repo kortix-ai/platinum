@@ -476,13 +476,25 @@ export const platform = {
   },
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false, deleteIf?: RecordOwner): Promise<void> {
     const last = lastLines(sandboxId);
     if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
-    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`, { vars: { deleteIf } });
     if (r.status >= 400 && r.status !== 404) throw new Error(`VM ${sandboxId}: ${refusalText(r)}`);
+  },
+  /**
+   * Delete the VM of row `v`, which failed to start, if all of that is still so as it is deleted: the release is its worker's,
+   * the row waits for this VM, and the VM never came up. If not it throws, and nothing is deleted: the platform may have booted
+   * the VM on another host since it was looked at (reconciler.ts reconcileFailedColdBoots), and it may serve. None of the three
+   * can change before the delete is committed, and a deleted VM is not booted again.
+   */
+  deleteFailedVm(d: DeploymentRow, v: VmRow): Promise<void> {
+    return platform.deleteVm(d, v.sandboxId!, false, async (tx, vm) => (await tx.select({ id: sandboxes.id }).from(appDeployments)
+      .innerJoin(appVms, and(eq(appVms.deploymentId, appDeployments.id), eq(appVms.id, v.id), eq(appVms.state, 'starting')))
+      .innerJoin(sandboxes, and(eq(sandboxes.id, appVms.sandboxId), eq(sandboxes.id, vm), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.startedAt)))
+      .where(heldAs(d)).for('update')).length > 0);
   },
 
   /** Stop without the memory image, so the next start is a fresh boot of the app. */

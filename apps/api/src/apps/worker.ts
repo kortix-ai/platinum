@@ -757,7 +757,6 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
     const { printed, ...why } = over.failed;
     return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
   }
-  if (lost.length) await db.transaction((tx) => c.hold(tx));
   for (const { v, failed } of lost) {
     const vm = v.sandboxId!;
     // Not before its host says that it ended: it could still come up, there or on another (reconciler.ts
@@ -766,7 +765,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
     // with it.
     let ended = false, why = 'its host has not said that it ended';
     try {
-      if ((await on.vmState(vm)).state !== 'gone') await on.deleteVm(c.d, vm);
+      if ((await on.vmState(vm)).state !== 'gone') await on.deleteFailedVm(c.d, v);
       ended = await on.hostEndedVm(vm);
     } catch (e: any) { why = e?.message ?? String(e); }
     if (ended) await again(c, v, failed, true);

@@ -160,6 +160,17 @@ async function noWait(app: string): Promise<void> {
   await monitorPass();
 }
 
+/** Something waits for a lock in the database, in a statement like this. */
+const waits = (like: string) => rig.until(`${like} to wait`, async () => (await pg`SELECT 1 FROM pg_stat_activity
+  WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0 AND query ILIKE ${like}`)[0]);
+/** A transaction has what `lock` locks while `during` runs. `after`: what that started, and what has to wait for the lock too. */
+async function locked(lock: (t: any) => Promise<unknown>, during: () => Promise<{ after: Promise<unknown> } | void>): Promise<void> {
+  const t = await pg.reserve();
+  let started: { after: Promise<unknown> } | void;
+  try { await t`BEGIN`; await lock(t); started = await during(); } finally { await t`ROLLBACK`; t.release(); }
+  await started?.after;
+}
+
 for (const [why, others] of [['cannot fetch the image', 'no image'], ['have not fetched it in time', 'fetching']] as const) describe(`the other hosts ${why}`, () => {
   const inTime = others === 'no image';
   beforeEach(() => { if (DB_READY && !inTime) TUNING.bootMaxMs = 3000; });
@@ -222,7 +233,7 @@ describe('no VM takes the place of one that may still run', () => {
   dbTest('until its host says that it ended, none is made, whichever worker looks and whatever became of the delete', async () => {
     rig.holdDeletes = true;
     let refused = 0;
-    fake({ deleteVm: async (...args) => { if (refused++ < 3) throw new Error('the delete failed'); return platform.deleteVm(...args); } });
+    fake({ deleteFailedVm: async (...args) => { if (refused++ < 3) throw new Error('the delete failed'); return platform.deleteFailedVm(...args); } });
     const a = await deployed(2, 'runs', 'no image');
     await rig.until('a delete to fail', async () => refused > 0);
     for (let i = 0; i < 4; i++) { await another(a.d); await Bun.sleep(150); }
@@ -252,20 +263,69 @@ describe('no VM takes the place of one that may still run', () => {
     expect(await made(a.d)).toHaveLength(2);
   });
 
-  dbTest('nor is one deleted by a worker that lost the release to another: the VM it saw fail may serve by now', async () => {
-    let seen = '', goOn = () => {};
+  // The platform boots a VM whose agent did not answer once more, on another host. Here it does that while the worker that gives
+  // the VM up is held: after its last look at the VM, and at each lock it has to wait for from there until the delete is committed.
+  const DELETE = '%"app_deployments" inner join "app_vms"%for update', BOOT = 'update "sandboxes" set%';
+  type Held = { d: string; vm: string; goOn: () => void; boot: () => Promise<void> };
+  for (const [where, kept, during] of [
+    ['before it asks for the delete, and another makes the release live meanwhile', true, async ({ d, goOn, boot }) => {
+      await boot(); await another(d); await rig.ended(d); goOn();
+    }],
+    ['at its release', true, ({ d, goOn, boot }) => locked((t) => t`SELECT 1 FROM app_deployments WHERE id = ${d} FOR UPDATE`, async () => { goOn(); await waits(DELETE); await boot(); })],
+    ['at the row of that VM', true, ({ vm, goOn, boot }) => locked((t) => t`SELECT 1 FROM app_vms WHERE sandbox_id = ${vm} FOR UPDATE`, async () => { goOn(); await waits(DELETE); await boot(); })],
+    ['at the VM, behind the platform', true, ({ vm, goOn, boot }) => locked((t) => t`SELECT 1 FROM sandboxes WHERE id = ${vm} FOR UPDATE`, async () => { const after = boot(); await waits(BOOT); goOn(); await waits(DELETE); return { after }; })],
+    ['at the VM, before the platform', false, ({ vm, goOn, boot }) => locked((t) => t`SELECT 1 FROM sandboxes WHERE id = ${vm} FOR UPDATE`, async () => { goOn(); await waits(DELETE); const after = boot(); await waits(BOOT); return { after }; })],
+    // The first statement of the delete that writes.
+    ['in the delete, which is allowed and not committed', false, ({ goOn, boot }) => locked((t) => t`LOCK TABLE sandbox_secret_bindings IN EXCLUSIVE MODE`, async () => { goOn(); await waits('%sandbox_secret_bindings%'); const after = boot(); await waits(BOOT); return { after }; })],
+  ] as [string, boolean, (h: Held) => Promise<void>][]) dbTest(`nor one that the platform boots elsewhere while the worker is held ${where}: ${kept ? 'that one serves, and stays' : 'it is deleted, and not booted again'}`, async () => {
+    let vm = '', is = false, goOn = () => {};
     const held = new Promise<void>((r) => { goOn = r; });
-    fake({ neverUp: async (vm) => { const was = await platform.neverUp(vm); if (!seen) { seen = vm; await held; } return was; } });
-    const a = await deployed(2, 'runs', 'no image');
-    await rig.until('a VM to have failed', async () => seen);
-    // The platform itself boots some of them once more (reconciler.ts reconcileFailedColdBoots).
-    await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = '10.42.255.1' WHERE id = ${seen}`;
-    await another(a.d);
+    fake({
+      neverUp: async (x) => { vm ||= x; return platform.neverUp(x); },
+      vmState: async (x) => { const s = await platform.vmState(x); if (x === vm && !is) { is = true; await held; } return s; },
+    });
+    const a = await deployed(2, 'runs', 'runs');
+    const failed = new Set<string>();
+    rig.boot = (h, x) => (h === a.home || failed.has(x) ? 'runs' : (failed.add(x), 'no agent'));
+    await rig.until('a worker to give a VM up', async () => is);
+    await during({ d: a.d, vm, goOn, boot: () => reconciler.reconcileFailedColdBoots() });
     expect((await rig.ended(a.d)).status).toBe('live');
-    goOn();
     await Bun.sleep(300);
-    expect((await made(a.d)).map((v) => v.gone)).toEqual([false, false]);
-    expect((await vms(a.id)).map((v) => v.vm)).toContain(seen);
+    const all = await made(a.d);
+    expect(all.filter((v) => v.gone).map((v) => v.vm)).toEqual(kept ? [] : [vm]);
+    expect(all).toHaveLength(kept ? 2 : 3);
+    expect(await vms(a.id)).toHaveLength(2);
+    expect(await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.create'`).toHaveLength(kept ? 2 : 1);
+  });
+
+  dbTest('its delete is refused once the release, its row or the VM itself is not what it was', async () => {
+    const said: string[] = [];
+    fake({ deleteFailedVm: async (d, v) => {
+      // With no time to run at, no other worker takes the release meanwhile.
+      const release = (set: any) => pg`UPDATE app_deployments SET run_at = NULL, ${set} WHERE id = ${d.id}`;
+      const row = (set: any) => pg`UPDATE app_vms SET ${set} WHERE id = ${v.id}`;
+      const vm = (set: any) => pg`UPDATE sandboxes SET ${set} WHERE id = ${v.sandboxId}`;
+      if (!said.length) for (const [change, back] of [
+        [release(pg`lease_owner = 'another'`), release(pg`lease_owner = ${d.leaseOwner}`)],
+        [release(pg`lease_expires_at = now()`), release(pg`lease_expires_at = now() + interval '1 minute'`)],
+        [release(pg`status = 'cancelled'`), release(pg`status = ${d.status}`)],
+        [row(pg`state = 'draining'`), row(pg`state = 'starting'`)],
+        [row(pg`sandbox_id = NULL`), row(pg`sandbox_id = ${v.sandboxId}`)],
+        [vm(pg`state = 'provisioning'`), vm(pg`state = 'failed-start'`)],
+        [vm(pg`started_at = now()`), vm(pg`started_at = NULL`)],
+      ] as const) {
+        await change;
+        await platform.deleteFailedVm(d, v).then(() => said.push('deleted'), (e) => said.push(e.message.replace(v.sandboxId, '…')));
+        await back;
+      }
+      return platform.deleteFailedVm(d, v);
+    } });
+    const a = await deployed(2, 'runs', 'no image');
+    // Not looked at before all of it is as it was again.
+    await rig.until('the seven', async () => said.length === 7);
+    expect((await rig.ended(a.d)).status).toBe('live');
+    expect(said).toEqual(Array(7).fill('VM …: it has changed since its delete was decided on, and was not deleted'));
+    expect((await made(a.d)).filter((v) => v.gone)).toHaveLength(1);
   });
 
   dbTest('both are late, no delete works, and then they come up after all: they are the only two there ever were', async () => {
@@ -320,7 +380,7 @@ function dice(seed: number): () => number {
 }
 /** More of them by hand, each with a word on how it went: APART_STORMS=30 bun test src/apps/apart.int.test.ts -t 'whatever happens'. APART_SEED: the first one's. */
 const STORMS = Number(process.env.APART_STORMS ?? 4), FIRST = Number(process.env.APART_SEED ?? 1);
-dbTest('whatever happens to a deploy of two VMs: never more than two at once, nor more than two made for either, and a release that is live names one that serves', async () => {
+dbTest('whatever happens to a deploy of two VMs: never more than two at once, nor more than two made for either, and those that serve when it is live stay, one of them named by it', async () => {
   const a = await live(2);
   rig.builds.set('*', { ms: 50 });
   let serves = a.d;
@@ -328,44 +388,65 @@ dbTest('whatever happens to a deploy of two VMs: never more than two at once, no
   for (let seed = FIRST; seed < FIRST + STORMS; seed++) {
     const roll = dice(seed), chance = (p: number) => roll() < p;
     Object.assign(TUNING, { pollMs: 30, bootMaxMs: 1200, perProcess: 10_000 });
-    // A worker dies before or after any call it makes, or at any point of its work. What it was at is never finished, or
-    // not before the storm is over, and another has the release.
-    let deaths = 0, bury: () => void = () => {};
+    // A worker dies before or after any call it makes, or at any point of its work, and another has the release. What it was
+    // at is never finished, or not before the storm is over. Or it was only held up, for a moment or until the other is
+    // through, and goes on: most often where it gives a VM up.
+    let deaths = 0, stalls = 0, stalled = 0, over = false, bury: () => void = () => {};
     const buried = new Promise<void>((r) => { bury = r; });
     const die = async (d: string): Promise<never> => { deaths++; await another(d); await buried; throw new Error('dead'); };
+    const stall = async (d: string): Promise<void> => {
+      stalls++; stalled++;
+      await another(d);
+      if (chance(0.5)) await Bun.sleep(roll() * 1000); else await rig.until('the storm to be over', async () => over);
+      stalled--;
+    };
     const releaseOf = async (vm: string): Promise<string> => (await pg`SELECT d.id FROM app_deployments d JOIN sandboxes s ON s.template_id = d.template_id WHERE s.id = ${vm}`)[0]!.id;
-    const mortal = <A extends any[], R>(call: (...args: A) => Promise<R>, release: (...args: A) => string | Promise<string>) => async (...args: A): Promise<R> => {
-      if (chance(0.05)) await die(await release(...args));
+    const hit = async (d: () => string | Promise<string>, held = 0.03): Promise<void> => { if (chance(0.03)) await die(await d()); if (chance(held)) await stall(await d()); };
+    const mortal = <A extends any[], R>(call: (...args: A) => Promise<R>, release: (...args: A) => string | Promise<string>, held?: number) => async (...args: A): Promise<R> => {
+      await hit(() => release(...args), held);
       const r = await call(...args);
-      if (chance(0.05)) await die(await release(...args));
+      await hit(() => release(...args));
       return r;
     };
     // Whoever dies in a transaction takes back what it did there.
-    worker.__setAppsPauseForTests(async (at, x) => { if (chance(0.05)) { if (at === 'switch:moved') throw new Error('dead'); await die(x.id); } });
+    worker.__setAppsPauseForTests(async (at, x) => { if (at !== 'switch:moved') await hit(() => x.id); else if (chance(0.05)) throw new Error('dead'); });
+    const fails = <A extends any[]>(del: (...args: A) => Promise<void>) => async (...args: A): Promise<void> => {
+      if (chance(0.4)) throw new Error('the delete was refused');
+      await del(...args);
+      if (chance(0.2)) throw new Error('the answer to the delete was lost');
+    };
     fake({
       createVm: mortal(platform.createVm, (_, d) => d.id), vmState: mortal(platform.vmState, releaseOf), hostEndedVm: mortal(platform.hostEndedVm, releaseOf),
       neverUp: mortal(platform.neverUp, releaseOf), probe: mortal(platform.probe, releaseOf),
-      deleteVm: mortal(async (...args: Parameters<typeof platform.deleteVm>) => {
-        if (chance(0.4)) throw new Error('the delete was refused');
-        await platform.deleteVm(...args);
-        if (chance(0.2)) throw new Error('the answer to the delete was lost');
-      }, (_, vm) => releaseOf(vm)),
+      deleteVm: mortal(fails(platform.deleteVm), (_, vm) => releaseOf(vm), 0.3), deleteFailedVm: mortal(fails(platform.deleteFailedVm), (d) => d.id, 0.3),
     });
-    // Each VM runs, fails to, or ran and ended: at once, late, or when it is too late.
+    // Each VM runs, fails to, or ran and ended: at once, late, or when it is too late. One that is booted once more mostly runs.
     const fates = new Map<string, { at: number; what: ReturnType<Rig['boot']> }>();
-    rig.boot = (_, vm) => {
-      if (!fates.has(vm)) fates.set(vm, { at: Date.now() + roll() * (chance(0.2) ? 3000 : 400), what: chance(0.5) ? 'runs' : chance(0.9) ? 'no image' : 'ran' });
-      const f = fates.get(vm)!;
+    rig.boot = (h, vm) => {
+      const boot = `${vm} on ${h}`, once = [...fates.keys()].some((k) => k.startsWith(vm));
+      if (!fates.has(boot)) fates.set(boot, { at: Date.now() + roll() * (chance(0.2) ? 3000 : 400), what: chance(once ? 0.8 : 0.5) ? 'runs' : chance(0.6) ? 'no agent' : chance(0.9) ? 'no image' : 'ran' });
+      const f = fates.get(boot)!;
       return Date.now() < f.at ? 'fetching' : f.what;
     };
 
     const d = await rig.deploy(a.id, 'web:1');
-    let over = false, settled = false, most = 0, presses = 0;
-    const watch = (async () => { while (!settled) { most = Math.max(most, (await made(d)).filter((v) => !v.ended).length); await Bun.sleep(3); } })();
+    let settled = false, most = 0, presses = 0;
+    let first: string[] | null = null;
+    const serving = async () => (await vms(a.id)).map((v) => v.vm).sort();
+    const watch = (async () => {
+      while (!settled) {
+        most = Math.max(most, (await made(d)).filter((v) => !v.ended).length);
+        if (!first && (await rig.release(d)).status === 'live') first = await serving();
+        await Bun.sleep(3);
+      }
+    })();
+    const passes: Promise<void>[] = [];
     const storm = (async () => {
       while (!over) {
         rig.holdDeletes = chance(0.3) || (chance(0.4) && 'failed');
         await reconciler.reconcileDriftedTombstones();
+        // It boots some of the failed ones on another host, whatever the workers are at.
+        if (chance(0.5)) passes.push(reconciler.reconcileFailedColdBoots());
         if (chance(0.3)) { presses++; await rig.call('POST', `/${a.id}/start`); }
         // The one that is at work goes on beside another. And what waits for longer after an error does not here.
         if (chance(0.1)) await another(d);
@@ -376,6 +457,9 @@ dbTest('whatever happens to a deploy of two VMs: never more than two at once, no
     const end = await rig.ended(d);
     over = true;
     await storm;
+    await Promise.all(passes);
+    await rig.until('those held up to go on', async () => stalled === 0);
+    await Bun.sleep(200);
     rig.holdDeletes = false; rig.boot = () => 'runs';
     fake(null); worker.__setAppsPauseForTests(null);
     bury();
@@ -386,9 +470,10 @@ dbTest('whatever happens to a deploy of two VMs: never more than two at once, no
 
     if (end.status === 'live') serves = d;
     const now = await vms(a.id), named = (await rig.call('GET', `/${a.id}/deployments/${serves}`)).body.sandboxId, all = (await made(d)).length;
-    const went = { seed, end: end.status, why: end.error?.message, deaths, presses, made: all, most };
+    const booted = Number((await pg`SELECT count(*) AS n FROM host_commands c JOIN sandboxes s ON s.id = c.sandbox_id JOIN app_deployments d ON d.template_id = s.template_id WHERE d.id = ${d} AND c.op = 'sandbox.create'`)[0]!.n);
+    const went = { seed, end: end.status, why: end.error?.message, deaths, stalls, presses, made: all, booted, most };
     if (process.env.APART_STORMS) console.log(`storm ${JSON.stringify(went)}`);
-    if (most > 2 || all > 4 || now.some((v) => v.d !== serves) || !now.some((v) => v.vm === named)) wrong.push({ ...went, serves, named, now });
+    if (most > 2 || all > 4 || now.some((v) => v.d !== serves) || !now.some((v) => v.vm === named) || (first && String(first) !== String(await serving()))) wrong.push({ ...went, serves, named, first, now });
   }
   expect(wrong).toEqual([]);
 }, 60_000 + STORMS * 5000);
