@@ -310,6 +310,59 @@ A new keypair only stops *future* decryption. The old ciphertext is still in git
 history and anyone who had the old key can still read it there. If a key was
 genuinely exposed, rotate the **values** too.
 
+## Replace PT_SECRETS_KEY
+
+`PT_SECRETS_KEY` encrypts secrets that are stored in the database. A row stays
+under the key it was written with, so a new key needs two deploys and then a
+command that encrypts the rows again. This is not the keyring of organization
+secrets (`PT_SECRETS_KEY_<KID>`), which has [its own steps](../OPS.md).
+
+Each lane has a key of its own. For one lane:
+
+1. **Let every control plane read the new key.** In the lane's profile add
+   `PT_SECRETS_PREVIOUS_KEY` with the *new* key (`openssl rand -hex 32`), and
+   leave `PT_SECRETS_KEY` as it is. Deploy to every node of every region. A
+   control plane writes with the first and reads with both. Without this step,
+   one that has not restarted yet cannot read what one that has writes.
+2. **Write with the new key.** Swap the two values: `PT_SECRETS_KEY` is the new
+   key, `PT_SECRETS_PREVIOUS_KEY` the old one. Deploy to every node of every
+   region again.
+3. **Encrypt the rows again**, once no control plane from before step 2 runs
+   any more, the old color of each node included: until then new rows still come
+   in under the old key. On a control-plane box **in every region**:
+
+   ```bash
+   cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; [ -f /etc/platinum/node.env ] && . /etc/platinum/node.env; set +a
+   bun scripts/rekey-secrets.ts --dry-run   # only looks and counts
+   bun scripts/rekey-secrets.ts             # encrypts again
+   ```
+
+   It prints how many rows are under the new key, how many still under the old
+   one, and how many neither opens, and then what it did **not** look at: other
+   regions, and what another script does. Run those scripts too. All of them can
+   be stopped, and run again.
+4. **Count once more**, with `--dry-run` in every region, at least an hour later.
+   If a row is under the old key again, something still writes with it: find it,
+   and go back to step 3.
+5. **Remove `PT_SECRETS_PREVIOUS_KEY`** only when "under the previous key" and
+   "neither opens" are 0 for everything in every region, and nothing on the list
+   of step 3 is left. The render refuses to drop a key by itself, see
+   `PT_ENV_ALLOW_REMOVE` above. Keep the old key somewhere safe for as long as
+   there are database backups from before step 4: a backup that is put back needs
+   it again.
+
+If a row opens with neither key, first ask whether the previous key is the one
+that was there before. If it is, the row was unreadable already, and only its
+owner can set that secret again.
+
+**The certificate account key.** Unless `PT_ACME_ACCOUNT_KEY` is set, the account
+that orders certificates for direct host names is made from `PT_SECRETS_KEY`. So
+step 2 makes a new account, by itself, at the next order. Certificates that are
+there stay valid. The CAA records that name the account are written anew with it.
+While control planes of both kinds run, each writes its own, so an order can be
+refused; it is tried again. Nothing is to be done, but do not do step 2 on a day
+when many hosts join.
+
 ## Know what this page does not cover
 
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
