@@ -14,7 +14,7 @@ the wire shapes are defined once.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Union, cast
 
 import httpx
 
@@ -38,6 +38,7 @@ AppVolumes = Dict[str, Union[str, Dict[str, Any]]]
 AppAccessMode = Literal["public", "password", "token"]
 #: How far back ``metrics`` looks. An installation that keeps no telemetry has only ``1h`` and ``24h``.
 AppMetricsRange = Literal["1h", "6h", "24h", "7d", "30d"]
+AppLogLevel = Literal["info", "warn", "error"]
 #: What an app's owner can be alerted about.
 AppAlertKind = Literal["app_down", "deploy_failed", "cpu", "disk"]
 
@@ -195,6 +196,22 @@ def _update_body(fields: Dict[str, Any], env_mode: Any) -> Dict[str, Any]:
             raise _refused("env_mode", 'env_mode must be "replace" or "merge"')
         body["env_mode"] = env_mode
     return body
+
+
+def _at(app_id: str, vm: Optional[str], leaf: str) -> str:
+    """The app, or the one of its VMs that is named: an address of its own, so an API that cannot choose one answers 404
+    and never for another."""
+    return _app(app_id, leaf) if vm is None else _app(app_id, "vms", _resource_id_segment(vm, "VM id"), leaf)
+
+
+def _asked(what: str, **filters: Any) -> Dict[str, Any]:
+    """What a read of saved telemetry asks for, as a query. The query drops an empty value, and a filter dropped on the way
+    finds everything: so one is refused, but for an empty text to look for."""
+    query = {k: ",".join(v) if isinstance(v, (list, tuple)) else v for k, v in filters.items() if v is not None}
+    for k, v in query.items():
+        if v == "" and k != "q":
+            raise _refused(k, f"apps.{what}: {k} is empty; leave it out to ask without it")
+    return query
 
 
 def _exec(cmd: Any, cwd: Optional[str], env: Any, timeout_ms: Optional[int]) -> Dict[str, Any]:
@@ -451,22 +468,74 @@ class _Apps:
         return cast("Dict[str, Any]", _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))
 
     def exec(self, app_id: str, cmd: List[str], *, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
-             timeout_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Run a command in the app's live VM and answer when it ends: ``exit_code`` (-1 when it has none), ``stdout``,
-        ``stderr``, ``duration_ms`` and ``truncated`` (each stream is cut at 1 MiB); ``timed_out`` or ``error`` when it did not
+             timeout_ms: Optional[int] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        """Run a command in the app's live VM (one of them, never all) and answer when it ends: ``exit_code`` (-1 when it has
+        none), ``stdout``, ``stderr``, ``duration_ms`` and ``truncated`` (each stream is cut at 1 MiB); ``timed_out`` or ``error`` when it did not
         end or did not run.
 
         ``cmd`` is the program and its arguments, not a shell line: for one, ``["sh", "-c", line]``. ``env`` is set for this
-        command only. It is stopped after ``timeout_ms`` (100 to 85000, default 30000).
+        command only. It is stopped after ``timeout_ms`` (100 to 85000, default 30000). ``vm`` names the VM; without it one is
+        chosen, the same each time while it is healthy. The answer says which (``vm``), and how many more there are (``other_vms``).
 
         Sent once: when the call fails without an answer, or with a 502 or a 413 ``output_too_large``, the command may have
-        run. An app that is asleep or stopped is a 409 ``not_running`` (its ``state`` in the error's body) and is not woken."""
-        path = _app(app_id, "exec")
+        run. An app that is asleep or stopped is a 409 ``not_running`` (its ``state`` in the error's body) and is not woken. A
+        ``vm`` that does not serve the app is a 404 ``vm_not_found``, with those that do (``vms``) in the error's body, and nothing ran."""
+        path = _at(app_id, vm, "exec")
         return cast("Dict[str, Any]", _send(self._c, "POST", path, **_exec(cmd, cwd, env, timeout_ms)))
 
-    def logs(self, app_id: str, *, lines: Optional[int] = None) -> Dict[str, Any]:
-        """The last ``lines`` (1 to 2000, default 200) of the running app's output, in ``logs``; ``truncated`` when it printed more."""
-        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "logs"), query={"lines": lines}))
+    def logs(self, app_id: str, *, lines: Optional[int] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        """The last ``lines`` (1 to 2000, default 200) of the running app's output, in ``logs``; ``truncated`` when it printed more.
+        Of the VM ``vm``, or of one that is chosen; the answer says which, and how many more there are (``other_vms``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _at(app_id, vm, "logs"), query={"lines": lines}))
+
+    def logs_search(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, q: Optional[str] = None,
+                    level: Union[AppLogLevel, Sequence[AppLogLevel], None] = None, vm: Optional[str] = None, release: Optional[int] = None,
+                    trace: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None, tail: Optional[str] = None) -> Dict[str, Any]:
+        """The app's saved ``lines``, of every VM, also of those that are gone, the newest first.
+
+        They are of the last hour, or between ``since`` and ``until`` (ISO 8601 with an offset or ``Z``, at most 31 days), and
+        are narrowed by a text (``q``), ``level`` (one or several), ``vm``, ``release`` (its number) and ``trace``. ``limit`` is 1 to
+        1000, default 200. ``older`` of an answer, sent as ``cursor`` with the same filters, goes on where it ended. ``tail``,
+        sent as ``tail``, gives what came in since: ask every two seconds or so.
+
+        An installation that saves none answers this, and the five reads below, with a 404 ``telemetry_off``."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "logs", "search"), query=_asked(
+            "logs_search", since=since, until=until, q=q, level=level, vm=vm, release=release,
+            trace=trace, limit=limit, cursor=cursor, tail=tail)))
+
+    def logs_summary(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, q: Optional[str] = None,
+                     level: Union[AppLogLevel, Sequence[AppLogLevel], None] = None, vm: Optional[str] = None, release: Optional[int] = None,
+                     trace: Optional[str] = None) -> Dict[str, Any]:
+        """How many lines the filters of ``logs_search`` find, by time and level (``buckets``, ``total``), and the ``vms`` that printed them."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "logs", "summary"), query=_asked(
+            "logs_summary", since=since, until=until, q=q, level=level, vm=vm, release=release, trace=trace)))
+
+    def requests(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None,
+                 release: Optional[int] = None) -> Dict[str, Any]:
+        """The visits the app had over the last hour or over ``range``: how many, how they were answered and how long they waited,
+        by time (``points``) and in all (``total``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "requests"),
+                                            query=_asked("requests", range=range, vm=vm, release=release)))
+
+    def traces(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, min_ms: Optional[int] = None,
+               errors: Optional[bool] = None, route: Optional[str] = None, vm: Optional[str] = None, release: Optional[int] = None,
+               sort: Optional[Literal["new", "slow"]] = None, limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        """The requests the app sent ``traces`` of, over the last hour or between ``since`` and ``until``: those that took at least
+        ``min_ms``, only those that failed (``errors``), of one ``route`` (``GET /users/:id``), ``vm`` or ``release``. The newest first, or
+        the slowest (``sort="slow"``). ``limit`` is 1 to 100, default 50; ``older``, sent as ``cursor``, goes on where it ended."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "traces"), query=_asked(
+            "traces", since=since, until=until, min_ms=min_ms, errors=errors, route=route, vm=vm,
+            release=release, sort=sort, limit=limit, cursor=cursor)))
+
+    def trace(self, app_id: str, trace_id: str, *, span: Optional[str] = None) -> Dict[str, Any]:
+        """One trace, step by step (``spans``). Of one with more steps than fit (``truncated``), those from ``span`` on. One that is
+        not there is a 404 ``trace_not_found``."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "traces", _resource_id_segment(trace_id, "trace id")),
+                                            query=_asked("trace", span=span)))
+
+    def telemetry(self, app_id: str) -> Dict[str, Any]:
+        """How long the app's logs, requests and measurements are kept, and how much of today's room is used (``signals``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id, "telemetry")))
 
     def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
         """CPU, memory and disk (``points``) over the last hour or over ``range``, of all the app's VMs or of one (``vm``)."""
@@ -637,12 +706,44 @@ class _AsyncApps:
         return cast("Dict[str, Any]", await _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))
 
     async def exec(self, app_id: str, cmd: List[str], *, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
-                   timeout_ms: Optional[int] = None) -> Dict[str, Any]:
-        path = _app(app_id, "exec")
+                   timeout_ms: Optional[int] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        path = _at(app_id, vm, "exec")
         return cast("Dict[str, Any]", await _send(self._c, "POST", path, **_exec(cmd, cwd, env, timeout_ms)))
 
-    async def logs(self, app_id: str, *, lines: Optional[int] = None) -> Dict[str, Any]:
-        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "logs"), query={"lines": lines}))
+    async def logs(self, app_id: str, *, lines: Optional[int] = None, vm: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _at(app_id, vm, "logs"), query={"lines": lines}))
+
+    async def logs_search(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, q: Optional[str] = None,
+                          level: Union[AppLogLevel, Sequence[AppLogLevel], None] = None, vm: Optional[str] = None, release: Optional[int] = None,
+                          trace: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None, tail: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "logs", "search"), query=_asked(
+            "logs_search", since=since, until=until, q=q, level=level, vm=vm, release=release,
+            trace=trace, limit=limit, cursor=cursor, tail=tail)))
+
+    async def logs_summary(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, q: Optional[str] = None,
+                           level: Union[AppLogLevel, Sequence[AppLogLevel], None] = None, vm: Optional[str] = None, release: Optional[int] = None,
+                           trace: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "logs", "summary"), query=_asked(
+            "logs_summary", since=since, until=until, q=q, level=level, vm=vm, release=release, trace=trace)))
+
+    async def requests(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None,
+                       release: Optional[int] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "requests"),
+                                            query=_asked("requests", range=range, vm=vm, release=release)))
+
+    async def traces(self, app_id: str, *, since: Optional[str] = None, until: Optional[str] = None, min_ms: Optional[int] = None,
+                     errors: Optional[bool] = None, route: Optional[str] = None, vm: Optional[str] = None, release: Optional[int] = None,
+                     sort: Optional[Literal["new", "slow"]] = None, limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "traces"), query=_asked(
+            "traces", since=since, until=until, min_ms=min_ms, errors=errors, route=route, vm=vm,
+            release=release, sort=sort, limit=limit, cursor=cursor)))
+
+    async def trace(self, app_id: str, trace_id: str, *, span: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "traces", _resource_id_segment(trace_id, "trace id")),
+                                            query=_asked("trace", span=span)))
+
+    async def telemetry(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "telemetry")))
 
     async def metrics(self, app_id: str, *, range: Optional[AppMetricsRange] = None, vm: Optional[str] = None) -> Dict[str, Any]:
         return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id, "metrics"), query={"range": range, "vm": vm}))

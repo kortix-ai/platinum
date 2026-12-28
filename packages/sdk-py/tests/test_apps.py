@@ -52,6 +52,9 @@ EVERY = {"source": GIT, "name": "API", "health_path": "/up", "health_allow_auth"
 ENV_IN = {"A": "1", "B": {"value": "2", "secret": True}, "C": None, "D": "", "E": {"keep": True}}
 ENV_SENT = {"A": {"value": "1"}, "B": {"value": "2", "secret": True}, "C": None, "D": {"value": ""}, "E": {"keep": True}}
 
+SINCE = "2026-12-28T10:00:00+05:30"
+SAVED: Dict[str, Any] = {"q": "a b&c", "vm": "sbx_1", "release": 3, "trace": "a" * 32, "since": SINCE, "until": SINCE}
+
 # (call on client.apps, method, path, query, body)
 ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.list(), "GET", "/v1/apps", {}, None),
@@ -88,6 +91,20 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
      {"cmd": ["env"], "cwd": "/srv", "env": {"K": "v"}, "timeout_ms": 85_000}),
     (lambda a: a.logs("app_1"), "GET", "/v1/apps/app_1/logs", {}, None),
     (lambda a: a.logs("app_1", lines=50), "GET", "/v1/apps/app_1/logs", {"lines": "50"}, None),
+    (lambda a: a.logs("app_1", lines=5, vm="sbx_2"), "GET", "/v1/apps/app_1/vms/sbx_2/logs", {"lines": "5"}, None),
+    (lambda a: a.exec("app_1", ["ls"], vm="sbx_2", cwd="/"), "POST", "/v1/apps/app_1/vms/sbx_2/exec", {}, {"cmd": ["ls"], "cwd": "/"}),
+    (lambda a: a.logs_search("app_1"), "GET", "/v1/apps/app_1/logs/search", {}, None),
+    (lambda a: a.logs_search("app_1", **SAVED, level=["warn", "error"], limit=5, cursor="c"), "GET", "/v1/apps/app_1/logs/search",
+     {**SAVED, "release": "3", "level": "warn,error", "limit": "5", "cursor": "c"}, None),
+    (lambda a: a.logs_search("app_1", tail="t", level="error", limit=9), "GET", "/v1/apps/app_1/logs/search", {"tail": "t", "level": "error", "limit": "9"}, None),
+    (lambda a: a.logs_search("app_1", q=""), "GET", "/v1/apps/app_1/logs/search", {}, None),
+    (lambda a: a.logs_summary("app_1", **SAVED, level="info"), "GET", "/v1/apps/app_1/logs/summary", {**SAVED, "release": "3", "level": "info"}, None),
+    (lambda a: a.requests("app_1", range="7d", vm="sbx_1", release=3), "GET", "/v1/apps/app_1/requests", {"range": "7d", "vm": "sbx_1", "release": "3"}, None),
+    (lambda a: a.traces("app_1", since=SINCE, until=SINCE, min_ms=0, errors=True, route="GET /users/:id", vm="sbx_1", release=3, sort="slow", limit=5, cursor="c"),
+     "GET", "/v1/apps/app_1/traces", {"since": SINCE, "until": SINCE, "min_ms": "0", "errors": "true", "route": "GET /users/:id", "vm": "sbx_1",
+                                      "release": "3", "sort": "slow", "limit": "5", "cursor": "c"}, None),
+    (lambda a: a.trace("app_1", "a" * 32, span="b" * 16), "GET", "/v1/apps/app_1/traces/" + "a" * 32, {"span": "b" * 16}, None),
+    (lambda a: a.telemetry("app_1"), "GET", "/v1/apps/app_1/telemetry", {}, None),
     (lambda a: a.metrics("app_1"), "GET", "/v1/apps/app_1/metrics", {}, None),
     (lambda a: a.metrics("app_1", range="7d", vm="sbx_1"), "GET", "/v1/apps/app_1/metrics", {"range": "7d", "vm": "sbx_1"}, None),
     (lambda a: a.github_install(), "GET", "/v1/apps/github/install", {}, None),
@@ -174,6 +191,19 @@ REFUSED: List[Call] = [
     lambda a: a.update("app_1", volumes=["/data"]),
     lambda a: a.exec("app_1", "ls -la"),
     lambda a: a.exec("app_1", ["env"], env={"N": 1}),
+    # A VM that is no id never means another one, and an empty filter never means all there is.
+    lambda a: a.exec("app_1", ["ls"], vm=""),
+    lambda a: a.exec("app_1", ["ls"], vm="../x"),
+    lambda a: a.logs("app_1", vm=""),
+    lambda a: a.logs_search("app_1", vm=""),
+    lambda a: a.logs_search("app_1", level=[]),
+    lambda a: a.logs_search("app_1", tail=""),
+    lambda a: a.logs_summary("app_1", trace=""),
+    lambda a: a.requests("app_1", vm=""),
+    lambda a: a.traces("app_1", route=""),
+    lambda a: a.trace("app_1", "a" * 32, span=""),
+    lambda a: a.trace("app_1", "../x"),
+    lambda a: a.telemetry("../a"),
     lambda a: a.domains.add("app_1", " "),
     lambda a: a.domains.verify("app_1", "dom?x"),
     lambda a: a.domains.remove("app_1", ""),

@@ -10,6 +10,9 @@
   `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
   `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
 - `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
+- `client.apps.logs_search` and `logs_summary`: find and count an app's saved lines, also of VMs that are gone. `requests`: its
+  visits, how they were answered and how long they waited. `traces` and `trace`: the requests it sent traces of, and one step
+  by step. `telemetry`: how long that is kept and how much of the day's room is used. `exec` and `logs` take `vm`: which VM.
 - `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
   `client.apps.github_install`: hostnames of your own, and saved git credentials.
 - `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.

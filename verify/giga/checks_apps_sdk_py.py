@@ -3,8 +3,12 @@ import asyncio
 import inspect
 import os
 import sys
+import time
+import uuid
 
-from checks_apps import IMAGE, _name, _named, apps_on
+from checks_apps import IMAGE, _name, _named, _until, apps_on
+from checks_apps_observe import STORED_S, Printing, Tracing, _iso, _needs_store
+from checks_apps_vms import _two
 from core import Fail, check
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "packages", "sdk-py"))
@@ -202,3 +206,74 @@ def sdk_py_alerts(ctx):
     it back to its default, and is told about a field or an alert that is not there."""
     _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (["app_down", "cpu", "deploy_failed", "disk"], {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
                                                "reset": True, "a threshold where there is none": 400, "no such alert": 404})
+
+
+async def _reads(pt, p, t, word, trace, saw):
+    from platinum import NotFoundError, ValidationError
+    app, until = p.app["id"], _iso(time.time())
+
+    async def lines(**more):
+        return await do(pt.apps.logs_search(app, q=word, until=until, **more))
+    every, one = (await lines(vm=p.vm, release=1))["lines"], await lines(limit=1)
+    pages = [one, await lines(limit=1, cursor=one["older"])]
+    saw["search"] = (len(every) > 1 and all(word in x["text"] and x["vm"] == p.vm for x in every), [[x["id"] for x in every].index(page["lines"][0]["id"]) for page in pages])
+    live = await do(pt.apps.logs_search(app, tail=(await do(pt.apps.logs_search(app)))["tail"]))
+    saw["tail"] = (live["more"], type(live["tail"]))
+    saw["summary"] = [(await do(pt.apps.logs_summary(app, q=word, until=until, release=n)))["total"] for n in (1, 2)] == [len(every), 0]
+    saw["requests"] = (len((await do(pt.apps.requests(app, range="1h")))["points"]), (await do(pt.apps.requests(app, release=2)))["total"]["requests"])
+    saw["traces"] = [[x["id"] == trace for x in (await do(pt.apps.traces(t.app["id"], route="GET /giga/:id", errors=True, min_ms=ms, sort="slow")))["traces"]] for ms in (500, 5000)]
+    saw["trace"] = [x["name"] for x in (await do(pt.apps.trace(t.app["id"], trace)))["spans"]]
+    saw["telemetry"] = sorted(x["signal"] for x in (await do(pt.apps.telemetry(app)))["signals"])
+    try:
+        await do(pt.apps.trace(t.app["id"], "0" * 32))
+    except NotFoundError as e:
+        saw["no such trace"] = e.code
+    try:
+        await do(pt.apps.requests(app, range="2h"))
+    except ValidationError as e:
+        saw["no such range"] = e.status
+
+
+READS = {"search": (True, [0, 1]), "tail": (False, str), "summary": True, "requests": (60, 0), "traces": [[True], []], "trace": ["GET /giga/:id", "SELECT giga"],
+         "telemetry": ["logs", "requests", "samples"], "no such trace": "trace_not_found", "no such range": 400}
+
+
+@check("apps.sdk_py_observe", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_observe(ctx):
+    """This revision's Python SDK, sync and async, finds the lines an app printed page by page, counts as many, follows new ones, and reads its visits, a request it traced with each step, and what is kept of it."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "logs/search")
+        p, t, word = Printing(ctx, apps, empty), Tracing(ctx, apps, empty), f"giga-{uuid.uuid4().hex[:12]}"
+        for n in (1, 2):
+            p.say(f"{word}-{n}")
+        trace = t.request()
+        for n in (1, 2):
+            _until(f"a line with {word}-{n}", lambda: apps.call("GET", f"/{p.app['id']}/logs/search?q={word}-{n}")["lines"], STORED_S, 2)
+        _until(f"trace {trace}", lambda: [x for x in apps.call("GET", f"/{t.app['id']}/traces")["traces"] if x["id"] == trace and x["spans"] == 2], STORED_S, 1)
+        _both(ctx, "apps_sdk_py_observe", lambda pt, _, saw: _reads(pt, p, t, word, trace, saw), READS)
+        return p.how
+
+
+async def _each_vm(pt, app, vms, saw):
+    """Each VM keeps a file in its own disk, so that a command finds the one of the VM it says it ran in."""
+    from platinum import NotFoundError
+
+    ran = [await do(pt.apps.exec(app, ["sh", "-c", f"echo {vm} | tee /tmp/{vm}"], vm=vm)) for vm in vms]
+    saw["exec"] = [(r["vm"], r["stdout"].strip(), r["other_vms"]) for r in ran] == [(vm, vm, 1) for vm in vms]
+    saw["logs"] = [(await do(pt.apps.logs(app, vm=vm, lines=5)))["vm"] for vm in vms] == vms
+    r = await do(pt.apps.exec(app, ["sh", "-c", "ls /tmp; rm -f /tmp/sbx_*"]))
+    saw["any"] = r["vm"] in r["stdout"].split()
+    for name, call in (("exec", lambda: pt.apps.exec(app, ["true"], vm="sbx_none")), ("logs", lambda: pt.apps.logs(app, vm="sbx_none"))):
+        try:
+            await do(call())
+        except NotFoundError as e:
+            saw[f"{name} of another"] = (e.code, sorted(e.body["vms"]) == vms)
+
+
+@check("apps.sdk_py_choose_vm", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_choose_vm(ctx):
+    """This revision's Python SDK, sync and async, runs a command in each VM of an app with two, and reads the log of each; a VM that is not the app's is refused."""
+    with apps_on(ctx) as apps:
+        a, vms = _two(ctx, apps)
+        _both(ctx, "apps_sdk_py_choose_vm", lambda pt, _, saw: _each_vm(pt, a["id"], vms, saw),
+              {"exec": True, "logs": True, "any": True, "exec of another": ("vm_not_found", True), "logs of another": ("vm_not_found", True)})
