@@ -6,7 +6,7 @@ import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const NAMES = ['app-source', 'release-source', 'git-connections'], rig = new RekeyRig(NAMES[0]!), { pg } = rig, p = process.pid;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { for (const t of ['app_deployments', 'apps', 'git_connections']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${rig.org}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { for (const t of ['app_deployments', 'apps', 'git_connections']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const git = (token?: unknown) => ({ kind: 'git', repo: 'https://git.test/r', ref: 'main', ...(token === undefined ? {} : { token_enc: token }) });
 const SOURCES = [git(encrypt('one')), git(encrypt('two')), git(), { ...git(), connection_id: 'gc_x' }, { kind: 'image', image: 'x:1' }, ...NOT_SEALED.map(git)];
 const tables = () => Promise.all([pg`SELECT * FROM apps WHERE org_id = ${rig.org} ORDER BY slug`, pg`SELECT * FROM app_deployments WHERE org_id = ${rig.org} ORDER BY seq`, pg`SELECT * FROM git_connections WHERE org_id = ${rig.org} ORDER BY name`]);
