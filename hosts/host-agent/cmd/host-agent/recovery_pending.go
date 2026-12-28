@@ -106,6 +106,20 @@ func dropPending(sandboxID string) *pendingVM {
 	return p
 }
 
+// release gives back what a held VM had, once its hypervisor has ended by
+// itself. The TAP before the address, as every other teardown does: a clone's
+// TAP name comes from its address, so a start given this address could
+// otherwise bring up a TAP of the same name that this teardown then strips.
+func (p *pendingVM) release() {
+	if p.tap != "" {
+		teardownTAP(p.tap)
+	}
+	if p.ipOct != 0 {
+		releaseIP(p.ipOct)
+	}
+	_ = os.Remove(p.apiSock)
+}
+
 func isPendingRecovery(sandboxID string) bool {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
@@ -234,6 +248,57 @@ func chPidForSock(apiSock string) (pid int, lookupOK bool) {
 		return 0, false
 	}
 	return idx[apiSock], true
+}
+
+// --- a VM that is not in vms[] ------------------------------------------
+//
+// Not being in vms[] does not make a sandbox stopped: a restarted agent holds
+// the VMs that have not answered it yet, and one it lost track of still has its
+// hypervisor. Both go on running, writing and serving.
+
+// untrackedCH is the hypervisor of a sandbox that is not in vms[], 0 for none.
+// known is false when nothing proves that there is none.
+func untrackedCH(sandboxID string) (pid int, known bool) {
+	apiSock := filepath.Join(jailDirFor(sandboxID), "api.sock")
+	if _, err := os.Stat(apiSock); os.IsNotExist(err) {
+		return 0, true // stopped, or never here: no /proc walk for those
+	}
+	return chPidForSock(apiSock)
+}
+
+// vmMayRun reports whether a VM of this sandbox may be running here, tracked or
+// not. The guest of one that is not is reached through the jail as usual.
+func vmMayRun(sandboxID string) bool {
+	vmsMu.Lock()
+	_, tracked := vms[sandboxID]
+	vmsMu.Unlock()
+	if tracked {
+		return true
+	}
+	pid, known := untrackedCH(sandboxID)
+	return pid > 0 || !known
+}
+
+// endUntrackedVM is teardownVM for a sandbox that is not in vms[]; held is the
+// entry it had here. nil says that no hypervisor of it is left. After an error
+// the VM is held again, so that the retry loop and the heartbeat keep it.
+func endUntrackedVM(sandboxID string, held *pendingVM) error {
+	pid, known := untrackedCH(sandboxID)
+	if known && pid == 0 {
+		if held != nil {
+			held.release() // it ended by itself while it was held
+		}
+		return nil
+	}
+	err := fmt.Errorf("sandbox %s: /proc could not be read, its hypervisor may still run", sandboxID)
+	if known {
+		log.Printf("[host-agent] sandbox %s: ending a VM this agent had not adopted (pid=%d held=%v)", sandboxID, pid, held != nil)
+		err = forceKillWedgedCHFromDisk(sandboxID)
+	}
+	if err != nil && held != nil {
+		addPending(sandboxID, held)
+	}
+	return err
 }
 
 // --- recovery failure handling -------------------------------------------
@@ -480,17 +545,7 @@ func pendingRetryOnce(budget time.Duration) {
 			if q == nil {
 				return
 			}
-			// The TAP before the address, as every other teardown does: a clone's
-			// TAP name comes from its address, so a start given this address
-			// could otherwise bring up a TAP of the same name that this
-			// teardown then strips.
-			if q.tap != "" {
-				teardownTAP(q.tap)
-			}
-			if q.ipOct != 0 {
-				releaseIP(q.ipOct)
-			}
-			_ = os.Remove(q.apiSock)
+			q.release()
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
 			return
 		}

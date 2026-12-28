@@ -3540,20 +3540,25 @@ func handle(ctx context.Context, c hostCommand) {
 		// Final commit of every volume mount while the guest can still freeze.
 		// A failed one keeps its overlay and keeps retrying through the merge
 		// path; the delete itself goes on.
-		vmsMu.Lock()
-		_, volGuestAlive := vms[p.SandboxID]
-		vmsMu.Unlock()
+		volGuestAlive := vmMayRun(p.SandboxID)
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
 		// PT_TEARDOWN_YIELD=1 (teardown_yield.go): while VMs are coming up on
 		// this host, the TAP, the address and the jail's bytes wait for them.
 		yield, yieldWhy := teardownYieldDecide()
 		vmT := planDeleteTeardown(p.SandboxID, yield)
+		var alive error
 		func() {
 			// stopVM takes the plan; this forgets it whatever stopVM did.
 			defer dropDeleteTeardownPlan(p.SandboxID)
-			stopVM(p.SandboxID)
+			alive = stopVM(p.SandboxID)
 		}()
+		if alive != nil {
+			// "deleted" says that the VM has ended. Its volumes stay open and its
+			// files stay where they are: the control plane sends the delete again.
+			errMsg = fmt.Sprintf("sandbox.delete deferred: %v", alive)
+			break
+		}
 		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
@@ -4804,7 +4809,12 @@ func handle(ctx context.Context, c hostCommand) {
 		if len(volSandboxMounts(p.SandboxID)) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
-		stopVM(p.SandboxID) // safe even if not running
+		if serr := stopVM(p.SandboxID); serr != nil { // safe even if not running
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: %v", serr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
@@ -8094,7 +8104,10 @@ func untrackVM(sandboxID string) {
 // are coming up, sends the TAP's teardown and the address's release to the
 // deferred queue once the hypervisor is reaped and moves the jail out of vms/
 // by a rename into vms-trash.
-func teardownVM(sandboxID string, keepDisk bool) {
+//
+// An error means the VM may still be running: its hypervisor outlived the kill,
+// or nothing here proves it gone. Its disks and files are then still in use.
+func teardownVM(sandboxID string, keepDisk bool) error {
 	t := takeDeleteTeardownPlan(sandboxID, keepDisk)
 	deferNet := t.deferNet
 	// Credentials go first, unconditionally and before the early return: a
@@ -8106,14 +8119,18 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	dropGuestChores(sandboxID)  // guest_chores.go: a guest going away needs no upkeep
+	// One look at both maps: the recovery loop must not adopt it in between.
+	adoptMu.Lock()
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
 		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
+	held := dropPending(sandboxID)
+	adoptMu.Unlock()
 	if !ok {
-		return
+		return endUntrackedVM(sandboxID, held)
 	}
 	t.tracked = true
 	// A tracked child's TAP goes while the kernel tears the killed VM down.
@@ -8161,7 +8178,10 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		// start, reclaims it once the process is actually dead.
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		t.net = time.Since(tNet)
-		return
+		if vmMayRun(sandboxID) { // not one stuck in its own exit: no vCPU of it runs
+			return fmt.Errorf("sandbox %s: its hypervisor (pid %v) outlived the kill", sandboxID, survivors)
+		}
+		return nil
 	}
 	if deferNet {
 		// The TAP is dead (its hypervisor is reaped) and stays on the bridge with
@@ -8179,7 +8199,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		t.files = time.Since(tFiles)
 		releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 		log.Printf("[host-agent] sandbox %s stopped (deferred ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
-		return
+		return nil
 	}
 	if v.tapName != "" && tapGone == nil {
 		teardownTAPBehindStarts(v.tapName)
@@ -8194,17 +8214,18 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if keepDisk {
 		// jailDir kept on disk so resume can find rootfs + stop-snap.
 		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
-		return
+		return nil
 	}
 	tFiles := time.Now()
 	_ = os.RemoveAll(v.jailDir)
 	t.files = time.Since(tFiles)
 	releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
+	return nil
 }
 
-func stopVM(sandboxID string)         { teardownVM(sandboxID, false) }
-func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
+func stopVM(sandboxID string) error         { return teardownVM(sandboxID, false) }
+func stopVMKeepDisk(sandboxID string) error { return teardownVM(sandboxID, true) }
 
 // removeSandboxLocalArtifacts force-removes EVERY on-disk home of a sandbox on
 // this host: the jaildir (rootfs.ext4 + stop-snap memory dump), its explicit

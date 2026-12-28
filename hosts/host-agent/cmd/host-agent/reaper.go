@@ -570,7 +570,7 @@ var killPid = func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
 // uninterruptible (D) sleep, where the signal is delivered but cannot be acted
 // on until the task leaves the kernel. For that case 5 s and 5 min give the
 // same answer, and the caller must not block a command handler to find out.
-const chKillVerifyTimeout = 5 * time.Second
+var chKillVerifyTimeout = 5 * time.Second // a var so tests need not wait
 
 // liveCHPidsForJail returns the pids of every LIVE cloud-hypervisor whose argv
 // references jailDir.

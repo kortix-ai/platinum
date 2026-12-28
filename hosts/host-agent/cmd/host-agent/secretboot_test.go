@@ -105,7 +105,7 @@ func TestProcessHardeningRunsAtTheTopOfMain(t *testing.T) {
 func TestTeardownAndStopZeroize(t *testing.T) {
 	src := srcOf(t, "main.go")
 
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) {")
+	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) error {")
 	z := strings.Index(td, "zeroizeSandbox(")
 	early := strings.Index(td, "if !ok {")
 	if z < 0 {

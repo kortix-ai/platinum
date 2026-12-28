@@ -3059,7 +3059,7 @@ func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool
 		log.Printf("[host-agent] %s: booted or torn down before its stale reap; left as it is", sandboxID)
 		return
 	}
-	alive := reported.vm != nil
+	alive := reported.vm != nil || reported.pending != nil
 	if syncGuest {
 		// A hung guest cannot sync or freeze: what reached its disk is kept. It
 		// is asked now: the probe's record (guestHung) can be of a hang it is
