@@ -15,6 +15,7 @@ import {
   COMPONENTS,
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
+  apiKeyOf,
   documentedResponses,
   QUERY_PARAMS,
   HEADER_PARAMS,
@@ -437,13 +438,13 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
     const key = `${method} ${path}`;
-    const secured = path.startsWith('/v1') || path.startsWith('/internal');
+    const { security, asks } = apiKeyOf(key);
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
     const reqBody = REQUEST_BODIES[key];
     // Responses: typed from the registry when present, else the generic 200.
     const responses = documentedResponses(key);
-    if (secured) responses['401'] = { description: 'Unauthorized' };
+    if (asks) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],
       summary: SUMMARIES[key] ?? key,
@@ -452,7 +453,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       ...(DEPRECATED_VOLUME_OPERATIONS[key] ? { deprecated: true, description: `Deprecated. Use instead: ${DEPRECATED_VOLUME_OPERATIONS[key]}.` } : {}),
       ...(parameters.length ? { parameters } : {}),
       ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
-      ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
+      ...(security ? { security } : {}),
       responses,
     };
   }

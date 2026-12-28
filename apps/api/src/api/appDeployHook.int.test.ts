@@ -1,5 +1,6 @@
 // The deploy hook of an app over the real routes, the queue and a real Postgres (apps/testRig.ts says what stands in for
 // a host). No key of ours is sent with a deploy by hook. Run: bun test src/api/appDeployHook.int.test.ts
+import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
@@ -74,6 +75,19 @@ dbTest('a wrong key, another app\'s, a GET, one that was replaced or removed, an
   await rig.call('DELETE', `/${other}`);
   expect(await said(theirs)).toEqual(NONE);
   expect((await rig.call('POST', `/${other}/deploy-hook`)).status).toBe(404);
+});
+
+dbTest('the key goes in a header as well, which then counts alone; a key of our own there opens nothing', async () => {
+  const id = await app(), hook = await make(id), [bare, key] = hook.split('?key=') as [string, string];
+  const { authenticateRequest } = await import('../auth'), ours = `pt_live_${ulid()}`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${`key_${ulid()}`}, ${rig.org}, ${ours.slice(0, 16)}, ${createHash('sha256').update(ours).digest('hex')}, ${pg.json(['*'])}, 'deploy-hook-test')`;
+  expect((await authenticateRequest(`Bearer ${ours}`, undefined))?.orgId).toBe(rig.org);   // it is one, of the app's own organization
+  const sent = async (path: string, authorization: string) => { const r = await run(path, { headers: { authorization } }); return [r.status, r.body.code ?? 'queued']; };
+  for (const [path, header] of [[bare, `Bearer ${ours}`], [hook, `Bearer ${ours}`], [bare, `Bearer ${key.slice(1)}`], [hook, 'Bearer x'], [hook, `Basic ${key}`], [hook, ''], [bare, key]] as const)
+    expect([header.slice(0, 9), await sent(path, header)]).toEqual([header.slice(0, 9), NONE]);
+  expect(await releases(id)).toEqual(['create a']);
+  expect(await sent(bare, `Bearer ${key}`)).toEqual([202, 'queued']);
+  expect(await sent(`${bare}?key=x`, `bearer ${key}`)).toEqual([202, 'queued']);
 });
 
 dbTest('it is refused as a push is: no credit, a stopped app, one that was rolled back; and more often than it may', async () => {

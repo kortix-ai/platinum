@@ -37,7 +37,8 @@ export const makeHook = (c: any) => refusals(c, async () => {
     await x.save({ deployHook: { hash: hashOf(key), created_at, ...(limited(auth) ? { volumes: x.app.volumes ?? {} } : {}) } });
   });
   await audit(c, 'app.deploy_hook.create', { resourceType: 'app', resourceId: app.id, sync: true });
-  // In the query, which no request log has: the path is in all of them.
+  // In the query, not in the path: our own logs have the path of every request. What stands in front of the API can log
+  // the query as well, so a tool that can send a header sends the key there (keyOf).
   return c.json({ path: `/v1/apps/${app.id}/deploy-hook/run?key=${key}`, created_at }, 201);
 });
 const limited = (auth: AuthCtx) => Array.isArray(auth.scopes) && !auth.scopes.includes('*');
@@ -62,14 +63,21 @@ function notNow(app: AppRow): { error: string; code: string } | null {
   return null;
 }
 
+/** The key that came with the request: `Authorization: Bearer`, or `?key=` when there is no such header. */
+function keyOf(c: any): string {
+  const sent = c.req.header('authorization');
+  return sent === undefined ? String(c.req.query('key') ?? '') : /^bearer +(\S+)$/i.exec(sent)?.[1] ?? '';
+}
+
 /**
- * POST /v1/apps/:id/deploy-hook/run?key=: PUBLIC, registered before the /v1 auth like the git webhook. Whether the app is
- * not there, has no hook or has another one is not said apart. The body is not read.
+ * POST /v1/apps/:id/deploy-hook/run: PUBLIC, registered before the /v1 auth like the git webhook, so a key of ours in the
+ * header is only a wrong one here. Whether the app is not there, has no hook or has another one is not said apart. The body
+ * is not read.
  */
 export const runHook = (c: any) => refusals(c, async () => {
   const none = () => c.json({ error: 'no such deploy hook', code: 'not_found' }, 404);
   if (!cfgBool(K.APPS_ENABLED)) return none();
-  const id = c.req.param('id'), key = String(c.req.query('key') ?? '');
+  const id = c.req.param('id'), key = keyOf(c);
   const [app] = noRowId(id) || !key ? [] : await db.select().from(apps).where(and(eq(apps.id, id), isNull(apps.deletedAt))).limit(1);
   if (!app || !opens(app.deployHook, key) || !appsEnabled(app.orgId)) return none();
   const pace = rateCheck(`deploy-hook:${app.id}`, HOOK_PACE.ratePerS, HOOK_PACE.burst);
