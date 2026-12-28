@@ -155,3 +155,37 @@ dbTest('a hostname of its own: added, refused, verified and taken away', async (
     await ask('DELETE /v1/apps/{id}/domains/{did}', `${at}/${d.id}`, undefined, 404);
   } finally { resolver(null); }
 });
+
+dbTest('a connection to GitHub, and the address a static site is uploaded to', async () => {
+  const real = globalThis.fetch, repo = { full_name: 'acme/web', private: true, default_branch: 'main', clone_url: 'https://github.com/acme/web.git' };
+  let taken = true;
+  // GitHub, stood in for.
+  globalThis.fetch = (async (to: any, init: any) => {
+    const u = new URL(to?.url ?? String(to));
+    if (u.hostname !== 'api.github.com') return real(to, init);
+    if (!taken) return Response.json({ message: 'Bad credentials' }, { status: 401 });
+    return Response.json(u.pathname === '/user' ? { login: 'acme' } : [{ ...repo, id: 1, permissions: { admin: true } }]);
+  }) as any;
+  const kept = Object.fromEntries(['PT_S3_BUCKET', 'PT_S3_ENDPOINT', 'PT_S3_ACCESS_KEY', 'PT_S3_SECRET_KEY'].map((k) => [k, process.env[k]]));
+  try {
+    const { id } = await ask('POST /v1/apps/connections', '/v1/apps/connections', { token: 'a-token' }, 201);
+    expect((await ask('GET /v1/apps/connections', '/v1/apps/connections')).connections.map((c: any) => c.id)).toEqual([id]);
+    expect(await ask('GET /v1/apps/connections/{cid}/repos', `/v1/apps/connections/${id}/repos`)).toEqual({ repos: [repo], next_cursor: null });
+    taken = false;
+    expect((await ask('POST /v1/apps/connections', '/v1/apps/connections', { token: 'another' }, 400)).code).toBe('bad_token');
+    expect((await ask('GET /v1/apps/connections/{cid}/repos', `/v1/apps/connections/${id}/repos`, undefined, 502)).code).toBe('github_error');
+    await ask('DELETE /v1/apps/connections/{cid}', `/v1/apps/connections/${id}`);
+    await ask('GET /v1/apps/connections/{cid}/repos', `/v1/apps/connections/${id}/repos`, undefined, 404);
+    expect((await ask('GET /v1/apps/github/install', '/v1/apps/github/install', undefined, 400)).code).toMatch(/^(github_app_unconfigured|user_required)$/);
+
+    for (const k of Object.keys(kept)) delete process.env[k];
+    expect((await ask('POST /v1/apps/static/presign', '/v1/apps/static/presign', {}, 503)).code).toBe('unavailable');
+    Object.assign(process.env, { PT_S3_BUCKET: 'b', PT_S3_ENDPOINT: 'http://127.0.0.1:9', PT_S3_ACCESS_KEY: 'a', PT_S3_SECRET_KEY: 's' });
+    expect((await ask('POST /v1/apps/static/presign', '/v1/apps/static/presign', { size_bytes: 250 * 1024 * 1024 + 1 }, 413)).code).toBe('upload_too_large');
+    expect((await ask('POST /v1/apps/static/presign', '/v1/apps/static/presign', { size_bytes: 10 })).upload_url).toStartWith('http://127.0.0.1:9/');
+  } finally {
+    globalThis.fetch = real;
+    for (const [k, v] of Object.entries(kept)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    await pg`DELETE FROM git_connections WHERE org_id = ${org}`;
+  }
+});

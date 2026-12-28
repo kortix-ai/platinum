@@ -2893,6 +2893,31 @@ class AppCustomDomain(BaseModel):
     dns_instructions: DnsInstructions = Field(..., description='The records to set.')
 
 
+class Provider2(Enum):
+    github = 'github'
+
+
+class Kind12(Enum):
+    """
+    `pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.
+    """
+    pat = 'pat'
+    github_app_installation = 'github_app_installation'
+
+
+class GitConnection(BaseModel):
+    """
+    A way to read private repositories, for all apps of the organization. What it signs in with is never shown.
+    """
+    id: str = Field(..., description="The `connection_id` of an app's source.")
+    provider: Provider2
+    kind: Kind12 = Field(..., description='`pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.')
+    name: str | None
+    account_login: str | None = Field(..., description='The account on GitHub that it is of.')
+    installation_id: int | None
+    created_at: AwareDatetime
+
+
 class GithubAllowed(Enum):
     yes = 'yes'
     no = 'no'

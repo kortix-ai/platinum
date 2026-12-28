@@ -6,16 +6,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RESPONSES } from './registry';
 
-const LATER = 'not described yet';
 const NOT_DESCRIBED: Record<string, string> = {
   'GET /v1/apps/github/callback': 'the page a browser is sent back to after it connected GitHub: no client calls it',
   'POST /v1/apps/{id}/git-push': 'called by the git host, which signs it in place of a key',
-  'POST /v1/apps/static/presign': LATER,
-  'POST /v1/apps/connections': LATER,
-  'GET /v1/apps/connections': LATER,
-  'DELETE /v1/apps/connections/{cid}': LATER,
-  'GET /v1/apps/connections/{cid}/repos': LATER,
-  'GET /v1/apps/github/install': LATER,
 };
 
 /** "METHOD /v1/apps/…" of all that server.ts serves there, by a router or by itself. */

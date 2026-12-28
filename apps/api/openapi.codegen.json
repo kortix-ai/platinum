@@ -8729,6 +8729,62 @@
           "dns_instructions"
         ]
       },
+      "GitConnection": {
+        "type": "object",
+        "description": "A way to read private repositories, for all apps of the organization. What it signs in with is never shown.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The `connection_id` of an app's source."
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "github"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "pat",
+              "github_app_installation"
+            ],
+            "description": "`pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account_login": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account on GitHub that it is of."
+          },
+          "installation_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "provider",
+          "kind",
+          "name",
+          "account_login",
+          "installation_id",
+          "created_at"
+        ]
+      },
       "AppGithubAccess": {
         "type": "object",
         "description": "What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.",
@@ -9165,6 +9221,79 @@
     }
   },
   "paths": {
+    "/v1/apps/connections/{cid}": {
+      "delete": {
+        "operationId": "deleteV1AppsConnectionsCid",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "An app that is built through it keeps serving, and cannot be built again until its source says otherwise.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such connection.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}": {
       "delete": {
         "operationId": "deleteV1AppsId",
@@ -13930,6 +14059,256 @@
         }
       }
     },
+    "/v1/apps/connections": {
+      "get": {
+        "operationId": "getV1AppsConnections",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "connections": {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "$ref": "#/components/schemas/GitConnection"
+                      },
+                      "description": "The newest first."
+                    },
+                    "github_app": {
+                      "type": "object",
+                      "description": "To connect without a token.",
+                      "properties": {
+                        "configured": {
+                          "type": "boolean",
+                          "description": "This API has a GitHub App."
+                        },
+                        "slug": {
+                          "type": "string"
+                        },
+                        "install_path": {
+                          "type": "string",
+                          "description": "The route that says where it is installed."
+                        }
+                      },
+                      "required": [
+                        "configured",
+                        "slug",
+                        "install_path"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "connections",
+                    "github_app"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsConnections",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "An access token of GitHub. It is stored encrypted and never shown again."
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "The account it is of when it is not set."
+                  }
+                },
+                "required": [
+                  "token"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitConnection"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`bad_token`: GitHub does not take it."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/connections/{cid}/repos": {
+      "get": {
+        "operationId": "getV1AppsConnectionsCidRepos",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Only those with this in their name, in any case."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000,
+              "description": "The `next_cursor` of the page before."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "repos": {
+                      "type": "array",
+                      "description": "A page of those that it can read.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "full_name": {
+                            "type": "string",
+                            "description": "owner/name"
+                          },
+                          "private": {
+                            "type": "boolean"
+                          },
+                          "default_branch": {
+                            "type": "string"
+                          },
+                          "clone_url": {
+                            "type": "string",
+                            "description": "The `repo` of an app's source."
+                          }
+                        },
+                        "required": [
+                          "full_name",
+                          "private",
+                          "default_branch",
+                          "clone_url"
+                        ]
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Ask with it for the next page; null when there is none. A page can be empty and not be the last."
+                    }
+                  },
+                  "required": [
+                    "repos",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such connection.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`github_error`: GitHub did not list them."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/deployments": {
       "get": {
         "operationId": "getV1AppsDeployments",
@@ -13989,6 +14368,51 @@
                       }
                     ]
                   }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/github/install": {
+      "get": {
+        "operationId": "getV1AppsGithubInstall",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "description": "Where the GitHub App is installed. Open it within 15 minutes, in a browser where you are signed in here: the connection is there once you come back."
+                    }
+                  },
+                  "required": [
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`github_app_unconfigured`: this API has no GitHub App. `user_required`: only a person who is signed in can do it."
                 }
               }
             }
@@ -23577,6 +24001,100 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/static/presign": {
+      "post": {
+        "operationId": "postV1AppsStaticPresign",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "size_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 262144000,
+                    "description": "How large the upload will be: the address then takes exactly that. Without it, one that is too large is refused only when it is deployed."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "description": "The `bundle_s3_key` of an app's source. It is of use for most of a day."
+                    },
+                    "upload_url": {
+                      "type": "string",
+                      "description": "PUT a .tar.gz of the folder here."
+                    },
+                    "expires_in_s": {
+                      "type": "integer",
+                      "description": "How long the address takes it."
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "upload_url",
+                    "expires_in_s"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "413": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`upload_too_large`"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait for the seconds in `retry-after`."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`unavailable`: this API has no object storage."
+                }
+              }
+            }
           }
         }
       }

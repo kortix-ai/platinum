@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/apps/connections/{cid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AppsConnectionsCid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}": {
         parameters: {
             query?: never;
@@ -560,6 +576,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsConnections"];
+        put?: never;
+        post: operations["postV1AppsConnections"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/connections/{cid}/repos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsConnectionsCidRepos"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/deployments": {
         parameters: {
             query?: never;
@@ -568,6 +616,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1AppsDeployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/github/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsGithubInstall"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1934,6 +1998,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1TemplatesId"];
+        trace?: never;
+    };
+    "/v1/apps/static/presign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsStaticPresign"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/apps/{id}/deploy": {
@@ -5868,6 +5948,24 @@ export interface components {
                 apex_note: string | null;
             };
         };
+        /** @description A way to read private repositories, for all apps of the organization. What it signs in with is never shown. */
+        GitConnection: {
+            /** @description The `connection_id` of an app's source. */
+            id: string;
+            /** @enum {string} */
+            provider: "github";
+            /**
+             * @description `pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.
+             * @enum {string}
+             */
+            kind: "pat" | "github_app_installation";
+            name: string | null;
+            /** @description The account on GitHub that it is of. */
+            account_login: string | null;
+            installation_id: number | null;
+            /** Format: date-time */
+            created_at: string;
+        };
         /** @description What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute. */
         AppGithubAccess: {
             /** @description The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say. */
@@ -6018,6 +6116,51 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    deleteV1AppsConnectionsCid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+        };
+    };
     getV1AppsId: {
         parameters: {
             query?: never;
@@ -8851,6 +8994,154 @@ export interface operations {
             };
         };
     };
+    getV1AppsConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The newest first. */
+                        connections: components["schemas"]["GitConnection"][];
+                        /** @description To connect without a token. */
+                        github_app: {
+                            /** @description This API has a GitHub App. */
+                            configured: boolean;
+                            slug: string;
+                            /** @description The route that says where it is installed. */
+                            install_path: string;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description An access token of GitHub. It is stored encrypted and never shown again. */
+                    token: string;
+                    /** @description The account it is of when it is not set. */
+                    name?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitConnection"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsConnectionsCidRepos: {
+        parameters: {
+            query?: {
+                q?: string;
+                cursor?: number;
+            };
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description A page of those that it can read. */
+                        repos: {
+                            /** @description owner/name */
+                            full_name: string;
+                            private: boolean;
+                            default_branch: string;
+                            /** @description The `repo` of an app's source. */
+                            clone_url: string;
+                        }[];
+                        /** @description Ask with it for the next page; null when there is none. A page can be empty and not be the last. */
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1AppsDeployments: {
         parameters: {
             query?: never;
@@ -8875,6 +9166,45 @@ export interface operations {
                             state: string;
                         };
                     })[];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsGithubInstall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Where the GitHub App is installed. Open it within 15 minutes, in a browser where you are signed in here: the connection is there once you come back. */
+                        url: string;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -14082,6 +14412,74 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1AppsStaticPresign: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description How large the upload will be: the address then takes exactly that. Without it, one that is too large is refused only when it is deployed. */
+                    size_bytes?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The `bundle_s3_key` of an app's source. It is of use for most of a day. */
+                        key: string;
+                        /** @description PUT a .tar.gz of the folder here. */
+                        upload_url: string;
+                        /** @description How long the address takes it. */
+                        expires_in_s: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

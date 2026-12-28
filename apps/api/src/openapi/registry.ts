@@ -2404,6 +2404,18 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'app_id', 'hostname', 'status', 'verified_at', 'created_at', 'checked_at', 'failing_since', 'reason', 'dns_instructions'],
   },
+  // api/apps.ts maskConnection.
+  GitConnection: {
+    type: 'object',
+    description: 'A way to read private repositories, for all apps of the organization. What it signs in with is never shown.',
+    properties: {
+      id: { type: 'string', description: 'The `connection_id` of an app\'s source.' }, provider: { type: 'string', enum: ['github'] },
+      kind: { type: 'string', enum: ['pat', 'github_app_installation'], description: '`pat`: an access token that somebody gave. `github_app_installation`: the GitHub App, installed there.' },
+      name: { type: ['string', 'null'] }, account_login: { type: ['string', 'null'], description: 'The account on GitHub that it is of.' },
+      installation_id: { type: ['integer', 'null'] }, created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'provider', 'kind', 'name', 'account_login', 'installation_id', 'created_at'],
+  },
   AppGithubAccess: {
     type: 'object',
     description: 'What the app\'s connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.',
@@ -3143,6 +3155,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     properties: { hostname: { type: 'string', description: 'Such as app.example.com: no scheme, port, path or wildcard.' } },
     required: ['hostname'],
+  },
+  'POST /v1/apps/connections': {
+    type: 'object',
+    properties: {
+      token: { type: 'string', minLength: 1, maxLength: 4096, description: 'An access token of GitHub. It is stored encrypted and never shown again.' },
+      name: { type: 'string', maxLength: 128, description: 'The account it is of when it is not set.' },
+    },
+    required: ['token'],
+  },
+  'POST /v1/apps/static/presign': {
+    type: 'object',
+    properties: { size_bytes: { type: 'integer', minimum: 1, maximum: 262144000, description: 'How large the upload will be: the address then takes exactly that. Without it, one that is too large is refused only when it is deployed.' } },
   },
   'PUT /v1/apps/{id}/alerts/{kind}': {
     type: 'object',
@@ -4106,6 +4130,39 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': { type: 'object', description: 'It serves the app no more.', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
     '404': noSuch('app or domain'),
   },
+  'POST /v1/apps/connections': { '201': ref('GitConnection'), '400': { ...ref('ApiError'), description: '`bad_token`: GitHub does not take it.' } },
+  'GET /v1/apps/connections': { '200': { type: 'object', properties: {
+    connections: { type: 'array', maxItems: 100, items: ref('GitConnection'), description: 'The newest first.' },
+    github_app: { type: 'object', description: 'To connect without a token.', properties: {
+      configured: { type: 'boolean', description: 'This API has a GitHub App.' }, slug: { type: 'string' }, install_path: { type: 'string', description: 'The route that says where it is installed.' },
+    }, required: ['configured', 'slug', 'install_path'] },
+  }, required: ['connections', 'github_app'] } },
+  'DELETE /v1/apps/connections/{cid}': {
+    '200': { type: 'object', description: 'An app that is built through it keeps serving, and cannot be built again until its source says otherwise.', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': noSuch('connection'),
+  },
+  'GET /v1/apps/connections/{cid}/repos': {
+    '200': { type: 'object', properties: {
+      repos: { type: 'array', description: 'A page of those that it can read.', items: { type: 'object', properties: {
+        full_name: { type: 'string', description: 'owner/name' }, private: { type: 'boolean' }, default_branch: { type: 'string' }, clone_url: { type: 'string', description: 'The `repo` of an app\'s source.' },
+      }, required: ['full_name', 'private', 'default_branch', 'clone_url'] } },
+      next_cursor: { type: ['string', 'null'], description: 'Ask with it for the next page; null when there is none. A page can be empty and not be the last.' },
+    }, required: ['repos', 'next_cursor'] },
+    '404': noSuch('connection'),
+    '502': { ...ref('ApiError'), description: '`github_error`: GitHub did not list them.' },
+  },
+  'GET /v1/apps/github/install': {
+    '200': { type: 'object', properties: { url: { type: 'string', description: 'Where the GitHub App is installed. Open it within 15 minutes, in a browser where you are signed in here: the connection is there once you come back.' } }, required: ['url'] },
+    '400': { ...ref('ApiError'), description: '`github_app_unconfigured`: this API has no GitHub App. `user_required`: only a person who is signed in can do it.' },
+  },
+  'POST /v1/apps/static/presign': {
+    '200': { type: 'object', properties: {
+      key: { type: 'string', description: 'The `bundle_s3_key` of an app\'s source. It is of use for most of a day.' }, upload_url: { type: 'string', description: 'PUT a .tar.gz of the folder here.' }, expires_in_s: { type: 'integer', description: 'How long the address takes it.' },
+    }, required: ['key', 'upload_url', 'expires_in_s'] },
+    '413': { ...ref('ApiError'), description: '`upload_too_large`' },
+    '429': { ...ref('ApiError'), description: '`rate_limited`: wait for the seconds in `retry-after`.' },
+    '503': { ...ref('ApiError'), description: '`unavailable`: this API has no object storage.' },
+  },
   'GET /v1/apps/{id}/alerts': { '200': { type: 'object', properties: {
     alerts: { type: 'array', items: ref('AppAlert'), description: 'One of each kind that can be told of this app: a static site has only `deploy_failed`.' },
     events: { type: 'array', items: ref('AppAlertEvent'), description: 'The last 50 that fired, newest first.' },
@@ -4836,6 +4893,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/apps/{id}/deploy': [WAIT_FOR_LIVE],
   'POST /v1/apps/{id}/rollback': [WAIT_FOR_LIVE],
   'GET /v1/apps/{id}/deployments/{d}/logs': [q('cursor', 'integer', false, { minimum: 0, default: 0, description: 'The `cursor` of the last answer. Without it, from the start.' })],
+  'GET /v1/apps/connections/{cid}/repos': [
+    q('q', 'string', false, { description: 'Only those with this in their name, in any case.' }),
+    q('cursor', 'integer', false, { minimum: 1, maximum: 100000, description: 'The `next_cursor` of the page before.' }),
+  ],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/logs/search': [
