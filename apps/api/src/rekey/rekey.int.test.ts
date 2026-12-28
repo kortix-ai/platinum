@@ -97,6 +97,15 @@ dbTest('what is no sealed value counts as unreadable, a JSON null too, and stays
   expect([r.code, r.n.unreadable - one.n.unreadable, own(r.lines).length, await rows()]).toEqual([1, NOT_SEALED.length, NOT_SEALED.length, was]);
 }, 30_000);
 
+dbTest('a row with a number that would come back as another one is left alone, named and counted, and the others are done', async () => {
+  const text = (n: number) => pg`SELECT access_secret_enc::text AS enc FROM apps WHERE id = ${id(n)}`.then((r) => r[0]!.enc as string);
+  await pg`UPDATE apps SET access_secret_enc = access_secret_enc || '{"beside": 9007199254740993}' WHERE id = ${id(2)}`;
+  const was = await text(2), r = await rig.run();
+  expect([r.code, more(r), await text(2)]).toEqual([1, [2, 1, 0], was]);
+  expect(new Set(own(r.lines))).toEqual(new Set([`FAILED app-access ${id(2)}: something in it, like a number of more than 15 digits, would not be written as it is there, so nothing of the row was`]));
+  expect(await readable()).toEqual(['secret-1', null, 'secret-3', null]);
+}, 30_000);
+
 dbTest('an error is told by what it is, never by its message, which can have the row in it', async () => {
   const name = `rk_quotes_${process.pid}`, sealed = (await rows())[1]!.access_secret_enc.c;
   await pg.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'row: % %', OLD.access_secret_enc, NEW.access_secret_enc USING ERRCODE = TG_ARGV[0]; END $$`);
