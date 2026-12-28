@@ -234,7 +234,8 @@ export function foldCapacityGivebacksSql(hostId: string): SQL {
 }
 
 // The hosts with a fold due in this process, each once: in flight (running), or waiting for one of the
-// FOLDS_AT_ONCE. The reports that land while a host's fold is in flight are taken by one more fold right after it.
+// FOLDS_AT_ONCE. The reports that land while a host's fold is in flight are taken by one more fold, queued behind the
+// hosts already waiting.
 const FOLDS_AT_ONCE = 2;
 const folding = new Map<string, { again: boolean; running: boolean }>();
 const foldQueue: string[] = [];
@@ -249,7 +250,8 @@ export const capacityFoldTestSeams = { hold: false };
 
 /**
  * Fold host `hostId`'s given-back rows soon (foldCapacityGivebacksSql): at once when no fold of it is due in this
- * process, else once more right after the one in flight, which then takes every row committed meanwhile. A burst of N
+ * process, else once more after the one in flight (behind the hosts waiting), which then takes every row committed
+ * meanwhile. A burst of N
  * reports for one host thus costs about two statements on its row instead of N. At most FOLDS_AT_ONCE folds run at once
  * per process, the rest wait in order: each holds a connection while it waits for its host's row. Sent outside any
  * request's scope, on the background lane where the process has one (db/client.ts), so they hold none of the request
@@ -274,19 +276,17 @@ function pumpCapacityFolds(): void {
     foldsRunning++;
     requestScope.exit(() => void (async () => {
       try {
-        do {
-          state.again = false;
-          capacityFoldStats.folds++;
-          try {
-            const r: any = await db.execute(foldCapacityGivebacksSql(hostId));
-            capacityFoldStats.rows += Number((r as any[])?.[0]?.n ?? 0);
-          } catch (e: any) {
-            capacityFoldStats.failed++;
-            console.warn(`[capacity] fold of ${hostId}'s given-back room failed (the next fold or recompute takes it): ${e?.message ?? e}`);
-          }
-        } while (state.again);
+        capacityFoldStats.folds++;
+        const r: any = await db.execute(foldCapacityGivebacksSql(hostId));
+        capacityFoldStats.rows += Number((r as any[])?.[0]?.n ?? 0);
+      } catch (e: any) {
+        capacityFoldStats.failed++;
+        console.warn(`[capacity] fold of ${hostId}'s given-back room failed (the next fold or recompute takes it): ${e?.message ?? e}`);
       } finally {
-        folding.delete(hostId);
+        // Reports landed while it ran: one more fold, at the back of the line, so a host with a steady stream of reports
+        // does not keep a slot from the others.
+        if (state.again) { state.again = false; state.running = false; foldQueue.push(hostId); }
+        else folding.delete(hostId);
         foldsRunning--;
         pumpCapacityFolds();
       }

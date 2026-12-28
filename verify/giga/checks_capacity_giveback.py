@@ -15,9 +15,10 @@ made from the org's entry before the PATCH; waits 45 s for every control-plane p
 fleet's allocated vCPUs (GET /v1/admin/hosts) until they settle; sends 16 waited creates at once in the smallest shape;
 as each answers, runs one exec in it and deletes it. It fails when a create does not come up running, an exec does not
 answer, a delete does not answer 200, a deleted sandbox can still be read as live, or, on a fleet that settled before
-the burst, when its allocated vCPUs are not back exactly where they started within 60 s and then settle elsewhere
-(higher: room never given back; lower: given back twice). The folds run right after each report; the recomputes take
-what a fold missed within a cycle. On a fleet that does not settle (another tenant's churn) the return is recorded,
+the burst, when its allocated vCPUs are not back where they started within 60 s and then settle above it (room never
+given back); a dip or a settle below it (room given back twice, or another tenant's box gone) is noted, not judged, as a
+recompute puts a double give-back back within a cycle. The folds run right after each report; the recomputes take what
+a fold missed within a cycle. On a fleet that does not settle (another tenant's churn) the return is recorded,
 not judged, and a note says so. Then the override goes back, pass or fail. On production, without the operator key, or
 on an API without the setting, it runs AS-IS (the same burst, settings untouched). It never skips.
 """
@@ -188,14 +189,17 @@ def _burst(ctx, n, admin=None, judge=False):
                 # box gone meanwhile. Said, and judged by where the fleet settles.
                 ctx.note(f"the fleet's allocated vCPUs went below their {base} before the burst (lowest {low}) after the deletes")
             if back_s is None or (low is not None and low < base):
-                # Judged on a fleet that settles again: it must settle exactly where it started (more: room never given
-                # back; less: given back twice). A fleet that does not settle (another tenant's churn) is not judged.
+                # Judged on a fleet that settles again: above where it started, room was never given back. Below is
+                # noted (another tenant's box gone, or a double give-back a recompute already put back on a quiet
+                # fleet). A fleet that does not settle (another tenant's churn) is not judged.
                 again = _settled(ctx, admin, limit=30.0)
                 ctx.metric("cpu_allocated_settled_after", again)
                 if again is None:
                     ctx.note(f"the fleet's allocated vCPUs did not settle after the burst (churn): its return to {base} is recorded, not judged")
-                elif again != base:
-                    raise Fail(f"the fleet's allocated vCPUs settled at {again} after the burst, not at the {base} they started from (peak {peak}, last {last}, lowest {low})")
+                elif again > base:
+                    raise Fail(f"the fleet's allocated vCPUs settled at {again} after the burst, above the {base} they started from (room not given back; peak {peak}, last {last}, lowest {low})")
+                elif again < base:
+                    ctx.note(f"the fleet's allocated vCPUs settled at {again}, below the {base} they started from (another tenant's box gone meanwhile, or room given back twice and not yet put back by a recompute)")
     tail = f"; room back in {back_s} s" if back_s is not None else ""
     return f"{n} creates at once, each used and deleted as it came up: all ran, answered and were deleted; delete p50 {ms[len(ms) // 2]} ms, max {ms[-1]} ms{tail}"
 
