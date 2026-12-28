@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-autoscale-last",
+  "pr": 5333,
+  "commit": "8e6103d819faba0803019e9a342a83f3ea36eb05",
+  "claim": "The Overview of an app with an automatic number of VMs says its last change in one line: from, to, when and why. When the platform wants to change it and cannot, a notice says why.",
+  "metrics": [
+    {
+      "name": "of the two things the API says about an app's range, those that its Overview shows",
+      "unit": "things",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx: autoscale_last and autoscale_waits. Before: the pages of #5332, 7df70ebf5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 7df70ebf5: the dashboard lacks 'The number of VMs stays as it is'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 7df70ebf5: 47 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8e6103d819faba0803019e9a342a83f3ea36eb05",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 43.0 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the page against a real API",
+      "why": "the API that says it is #5264, a draft. The unit test covers what is shown for each answer"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The two are in the API's answer only."
+}
