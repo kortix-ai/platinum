@@ -1027,6 +1027,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	var staged []volStageItem
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
+	inWay := volSyncInWay{}
 	gone := volGoneDirs(writes, locals)
 	for p := range remade {
 		delete(gone, p) // the log's removal of an older folder: head's is made
@@ -1058,6 +1059,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			// stays for its next commit and the merge.
 			if !local.isDir || e.Type != volimg.TypeDir {
 				kept++
+				inWay[ch.Path] = e.Type == volimg.TypeDir
 			}
 			if volOwnCopy(done, ch.Path, local) {
 				// Not the guest's change: an earlier sync's copy of an older
@@ -1084,17 +1086,19 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			continue
 		}
 		execs++
-		if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
+		if local.exists && local.isDir != (e.Type == volimg.TypeDir) && (local.isDir || local.raw == "") {
 			// Rare: held from here to the end of the pass.
 			if err := sh.pin(); err != nil {
 				return nil, err
 			}
 			// Head turned a path the guest left alone from a file into a
-			// directory or back: clear it first. A directory that still
-			// holds the guest's own files is left as it is.
+			// directory or back: clear it first (a file with the others,
+			// below). A directory that still holds the guest's own files is
+			// left as it is.
 			if err := g.remove(ctx, ch.Path, local.isDir); err != nil {
 				log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
 				kept++
+				inWay[ch.Path] = true
 				continue
 			}
 		}
@@ -1114,9 +1118,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			}
 			copied = append(copied, ch.Path) // made below, then adopted with the links
 			copiedAs[ch.Path] = e
+			continue
 		case volimg.TypeSymlink:
 			copied = append(copied, ch.Path)
 			copiedAs[ch.Path] = e
+			continue
 		case volimg.TypeFile:
 			// Written in place and recorded after it is made: held from
 			// here to the end of the pass.
@@ -1130,10 +1136,19 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, x, e), sandboxID, ch.Path) {
 				continue
 			}
-			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
+			read := func(e *volimg.Entry, w io.Writer) error {
 				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
-			})
+			}
+			if local.isDir { // it was: a file a program has made there since stays
+				n, err := g.applyChunk(ctx, c, mi, []volStageItem{{path: ch.Path, e: e, expect: "MISSING"}}, read, done)
+				if err != nil {
+					return nil, err
+				}
+				applied, kept, behind = applied+n.applied, kept+n.kept, behind+n.again
+				continue
+			}
+			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error { return read(e, w) })
 			if err != nil {
 				return nil, err
 			}
@@ -1162,6 +1177,20 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, err
 		}
 	}
+	// The files and links they replace go first.
+	var files []string
+	for _, p := range copied {
+		l := locals[p]
+		if l.exists && !l.isDir && l.raw != "" && !(l.isLink && copiedAs[p].Type == volimg.TypeSymlink) {
+			files = append(files, p)
+		}
+	}
+	if k, a, err := g.makeWay(ctx, files, locals, inWay); err != nil {
+		return nil, err
+	} else {
+		kept, behind = kept+k, behind+a
+	}
+	copied = slices.DeleteFunc(copied, inWay.has)
 	var links []vold.AdoptEntry
 	if len(copied) > 0 {
 		pending := make([]vold.AdoptEntry, 0, len(copied))
@@ -1176,14 +1205,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err := c.Adopt(ctx, mountID, mi.Generation, pending); err != nil {
 			return nil, fmt.Errorf("sync: adopt: %w", err)
 		}
+		failed := map[string]error{}
 		for _, p := range copied {
-			e := copiedAs[p]
-			if e.Type == volimg.TypeDir {
-				if err := g.mkdir(ctx, p, e); err != nil {
-					return nil, err
-				}
-			} else if err := g.symlink(ctx, p, e.Target); err != nil {
-				return nil, err
+			if e := copiedAs[p]; e.Type == volimg.TypeDir {
+				failed[p] = g.mkdir(ctx, p, e)
+			} else {
+				failed[p] = g.symlink(ctx, p, e.Target, locals[p])
 			}
 		}
 		ls, err := g.statAll(ctx, copied)
@@ -1193,15 +1220,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		for _, p := range copied {
 			l, e := ls[p], copiedAs[p]
 			switch {
+			case inWay.has(p):
+				continue
+			case e.Type == volimg.TypeDir && l.exists && !l.isDir:
+				inWay[p] = true // a program has made a file there since: it stays
+				kept++
+				continue
+			case failed[p] != nil:
+				return nil, failed[p]
+			case e.Type == volimg.TypeDir && l.ino != 0:
+				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true})
 			case e.Type == volimg.TypeSymlink && l.isLink && l.target == e.Target:
 				ae := vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino}
 				adopt = append(adopt, ae)
 				links = append(links, ae) // made and seen in place above
-			case e.Type == volimg.TypeDir && l.isDir && l.ino != 0:
-				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true})
+			case e.Type == volimg.TypeSymlink && l.raw != "":
+				// The guest's own (volLinkScript). The record made ahead could
+				// take another link for head's: this one matches nothing.
+				adopt = append(adopt, vold.AdoptEntry{Path: p, Size: -1})
+				kept++
+				continue
 			}
+			applied++
 		}
 	}
+	staged = slices.DeleteFunc(staged, func(it volStageItem) bool { return inWay.has(it.path) })
 	// Staged files, a chunk at a time, each recorded as head's copies before
 	// its renames: whatever cuts the sync short after that (the budget, a
 	// stop freezing the guest mid-batch) leaves every copy the guest got
@@ -1274,7 +1317,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}
 	}
 	yield()
-	famRest = volFamsUntouched(famRest, touched)
+	famRest = volFamsUntouched(famRest, func(p string) bool { return touched(p) || inWay.has(p) })
 	if famRest, err = volSyncFamsReadable(ctx, gw, mi.OrgID, img, famRest, sandboxID); err != nil {
 		return nil, err
 	}
@@ -2268,8 +2311,27 @@ func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error 
 	return g.exec(ctx, "sh", "-c", volMetaScript(own, mode), "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
 }
 
-func (g volGuestFS) symlink(ctx context.Context, p, target string) error {
-	return g.exec(ctx, "ln", "-sfn", target, g.abs(p))
+// volLinkScript makes "$2" a link to "$1" if it is still the link the sync saw
+// ("$3", its volLocal.guard), or if nothing is there ("$3" empty). Else it
+// leaves what a program has put there.
+const volLinkScript = `
+if [ -n "$3" ]; then
+  [ "$(stat -c '%s|%i|%F|%y|%z' -- "$2" 2>/dev/null)" != "$3" ] || ln -sfn -- "$1" "$2"
+else
+  [ -e "$2" ] || [ -L "$2" ] || ln -s -- "$1" "$2" || [ -e "$2" ] || [ -L "$2" ]
+fi`
+
+// symlink makes p head's link in the place of was, which is a link, or gone by
+// now. A path the batched stat did not answer for is replaced as it is.
+func (g volGuestFS) symlink(ctx context.Context, p, target string, was volLocal) error {
+	if was.exists && !was.isDir && was.raw == "" {
+		return g.exec(ctx, "ln", "-sfn", target, g.abs(p))
+	}
+	expect := ""
+	if was.isLink {
+		expect = was.guard()
+	}
+	return g.exec(ctx, "sh", "-c", volLinkScript, "sh", target, g.abs(p), expect)
 }
 
 // writeFile replaces p atomically with head's content and returns the
