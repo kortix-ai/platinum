@@ -110,6 +110,11 @@ dbTest('an error is told by what it is, never by its message, which can have the
   // One that nobody catches: the database is not there.
   const r = await rig.run([], { ...KEYS.rotating, PT_DATABASE_URL_GLOBAL: 'postgres://someone:a-password@127.0.0.1:1/x' });
   expect([r.code, r.err.trim().split('\n').at(-1), `${r.lines}${r.err}`.includes('a-password')]).toEqual([3, 'STOPPED: connection refused (ECONNREFUSED)', false]);
+  // Or its address is none.
+  for (const which of ['PT_DATABASE_URL_GLOBAL', 'DATABASE_URL']) {
+    const bad = await rig.run([], { ...KEYS.rotating, [which]: 'postgres://someone:a-password@127.0.0.1:not-a-port/x' });
+    expect([which, bad.code, bad.err.trim(), `${bad.lines}${bad.err}`.includes('a-password')]).toEqual([which, 3, 'STOPPED: an error before anything was read. Is DATABASE_URL right?', false]);
+  }
 }, 60_000);
 
 dbTest('it says which key is which first, so that two that were not swapped are seen', async () => {
