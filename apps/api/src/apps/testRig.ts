@@ -141,7 +141,7 @@ export class Rig {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
       await t`DELETE FROM host_commands WHERE host_id = ANY(${[this.host, ...this.more]})`;
-      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'app_log_targets', 'app_log_target_state', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
       await t`DELETE FROM host_recent_reservations WHERE host_id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM hosts WHERE id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;
