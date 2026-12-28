@@ -21,7 +21,7 @@ import { gzip as gzipCb } from 'node:zlib';
 import { BinaryReader } from '@bufbuild/protobuf/wire';
 import { EgressRefused, type PinnedInit, canonicalIp, firstBytes, pinnedFetch } from '../net/publicEgress';
 import { FORMATS, type Chunk, type LogFormat, encode } from './exportFormats';
-import { type Deeds, type Order, type ReadAt, givenUp, lacks, maySend, nothing, older, takeAddresses, takeList } from './exportOrder';
+import { type Deeds, type Order, type ReadAt, lacks, maySend, nothing, older, takeAddresses, takeList } from './exportOrder';
 import { ExportQueue, type ExportQueueOptions, type Gone, type Part, type Waiting } from './exportQueue';
 import { EXPORT_AT_ONCE, EXPORT_LINGER_MS, EXPORT_LIST_BYTES, EXPORT_OFF_MS, EXPORT_REPLY, EXPORT_REQUEST_MS, EXPORT_RETRY_MAX_MS, EXPORT_RETRY_MS, EXPORT_SLOW_AT_ONCE, EXPORT_SLOW_MS, EXPORT_TARGET, KiB, MiB } from './limits';
 import type { Telemetry } from './process';
@@ -125,7 +125,7 @@ export class LogExport {
       const s = JSON.parse(readFileSync(this.file, 'utf8')) as Saved;
       if (s.v === 1) {
         this.names = s.names;
-        this.order = { ...this.order, read: s.read, targets: new Map(s.targets.map((k) => [k.id, { version: k.version, change: k.change, seen: s.read, listed: true, paused: 0, ...k.order, known: false, from: 0 }])) };
+        this.order = { ...this.order, read: s.read, targets: new Map(s.targets.map((k) => [k.id, { version: k.version, change: k.change, seen: s.read, listed: true, off: false, paused: 0, lost: false, ...k.order, known: false, from: 0 }])) };
         for (const { order: _, ...k } of s.targets) this.live.set(k.id, alive(k));
       }
     } catch { /* there never was a target, or the file is gone: the list says which there are */ }
@@ -141,7 +141,7 @@ export class LogExport {
   // ── lines in ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Takes lines of one org for its targets. Never throws and never waits: a reader calls it. */
   take(rows: readonly LogRow[]): void {
-    const targets = this.byOrg.get(rows[0]?.org_id ?? '')?.filter((l) => !this.lost(l));
+    const targets = this.byOrg.get(rows[0]?.org_id ?? '')?.filter((l) => !this.order.targets.get(l.id)!.lost);
     if (!targets?.length) return;
     try {
       const made = new Map<string, Chunk[]>();
@@ -186,18 +186,18 @@ export class LogExport {
     return { box: this.o.box, states: this.states(), need: [...new Set([...lacks(this.order), ...unread])].filter((id) => !off(id)), ticket: `${this.boot}.${this.order.ticket}` };
   }
   /** Does what a list came to. Answers whether that is worth to be written down. */
-  private follow(targets: readonly Target[], { gone, forget, anew }: Deeds): boolean {
-    const now = this.now(), begins = new Set(anew);
+  private follow(targets: readonly Target[], { gone, forget, anew, off }: Deeds): boolean {
+    const now = this.now(), begins = new Set(anew), ends = new Set(off);
     let changed = gone.length + forget.length + anew.length > 0;
     for (const id of gone) this.live.delete(id);
     for (const id of forget) this.live.get(id)!.to = undefined;
-    for (const { off, ...t } of targets) {
+    for (const { off: since, ...t } of targets) {
       let l = this.live.get(t.id);
       if (!l) { changed = true; this.live.set(t.id, l = alive({ ...t, status: 'ok', since: now, http: null, error: null, sentAt: 0, lines: 0, bytes: 0, dropped: 0, untold: 0, why: [] })); }
       // It begins anew what failed, and may bring back what was switched off. What waits goes to where it is now.
       else if (begins.has(t.id)) Object.assign(l, FRESH, { status: 'ok', since: now, http: null, error: null });
       Object.assign(l, t);
-      if (off && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: Date.parse(off) }); }
+      if (ends.has(t.id) && l.status !== 'off') { changed = true; Object.assign(l, { status: 'off', since: Date.parse(since!) }); }
     }
     return changed;
   }
@@ -209,11 +209,13 @@ export class LogExport {
     for (const id of took) this.live.get(id)!.to = targets[id]!.to;
     this.pump();
   }
-  /** What waits for a target that is off, or is missing for too long, is lost. What is being written or sent at this moment is looked at the next time. */
+  /**
+   * What waits for a target that is off, or is missing for too long, is lost. It is off by what was found here (failed) or by
+   * a deed of takeList, never by what a list says. What is being written or sent at this moment is looked at the next time.
+   */
   private sweep(): void {
-    for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); else if (this.lost(l)) this.queue.empty(l.id, 'missing');
+    for (const l of this.live.values()) if (l.status === 'off') this.queue.empty(l.id, 'off'); else if (this.order.targets.get(l.id)!.lost) this.queue.empty(l.id, 'missing');
   }
-  private lost(l: Live): boolean { return givenUp(this.order.targets.get(l.id)!, this.now()); }
 
   states(): TargetState[] {
     const iso = (ms: number | null) => (ms ? new Date(ms).toISOString() : null);
@@ -229,7 +231,7 @@ export class LogExport {
    * so, for lines and for tests. A test may go to one that is off: its owner looks whether it would work again.
    */
   private may(l: Live, version: string, test = false): boolean {
-    return !this.ending.signal.aborted && this.live.get(l.id) === l && maySend(this.order, l.id, version, this.now()) && (test || l.status !== 'off');
+    return !this.ending.signal.aborted && this.live.get(l.id) === l && maySend(this.order, l.id, version, this.now(), test) && (test || l.status !== 'off');
   }
   /** How many more requests there may be, and how many of them to targets that are slow, or of which nobody knows: tests. */
   private places(): { all: number; slow: number } {
