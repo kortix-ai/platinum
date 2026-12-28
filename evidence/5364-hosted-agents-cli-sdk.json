@@ -11,7 +11,7 @@
       "after": 4151,
       "n": 5,
       "where": "dev",
-      "source": "six runs of `pt managed chat <agent> -m 'Say hi.'` one after another, the first left out: 4073, 4151, 4033, 5376, 4587 ms; the branch's agent routes run locally, sandboxes and model on Platinum Dev"
+      "source": "six runs of `pt managed chat AGENT -m 'Say hi.'` one after another, the first left out: 4073, 4151, 4033, 5376, 4587 ms; the branch's agent routes run locally, sandboxes and model on Platinum Dev"
     },
     {
       "name": "sessions that start with a secret bound to the worker's own host",
