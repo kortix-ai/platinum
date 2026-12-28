@@ -15,7 +15,7 @@
 
 import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, templates } from './db/schema';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { publicRegionForDatacenter } from './regions';
@@ -27,6 +27,12 @@ import { cpuFeaturesCompatReason } from './cpuFeatures';
 
 type MigrateOpts = {
   targetHostId: string; keepStopped?: boolean;
+  /**
+   * The start claim the caller holds on the stopped box (/resume). The move
+   * takes the row over from it in one statement, so nobody can start the box
+   * between the two. The claim's token stays the row's until the move ends.
+   */
+  claim?: { state: 'starting' | 'unarchiving'; token: string };
   /**
    * Awaited after the host pointer flips to the target and before the start
    * there (only when the box was running and keepStopped is not set). A throw
@@ -420,7 +426,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.gpus) throw new Error("a sandbox with a GPU cannot be migrated: a GPU's state cannot be saved or copied");
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  if (!(opts.claim ? [opts.claim.state] : ['running', 'stopped']).includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
@@ -506,6 +512,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // in ONE conditional UPDATE; if it matches 0 rows, another migration already
   // claimed it (or it left a migratable state) → refuse. The winner owns the
   // migration; the catch below restores state on any later failure.
+  // Only from the state read above, or from the caller's own claim: a box that
+  // was started since must not be moved as the stopped one it was.
   // Stamp migratingSince so a stuck-'migrating' reaper (reconciler, FMEA G4) can
   // converge rows orphaned by a CP death mid-migrate. No explicit clear needed:
   // success/rollback both move state off 'migrating', and the reaper only acts
@@ -513,10 +521,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // overwrites it.
   const claim = await db.execute(sql`
     WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
-    UPDATE ${sandboxes} SET state='migrating',
+    UPDATE ${sandboxes} SET state='migrating', ${opts.claim ? sql`` : sql`lifecycle_claimed_at = NOW(),`}
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
-     WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+     WHERE id=${sandboxId} AND state = ${sbx.state} AND deleted_at IS NULL
+       ${opts.claim ? sql`AND extract(epoch from lifecycle_claimed_at)::text = ${opts.claim.token}` : sql``}
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state,
+              extract(epoch from lifecycle_claimed_at)::text AS token`);
   const claimed = (claim as any[])[0];
   if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
   // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
@@ -577,7 +587,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // enqueued). A DELETE before the flip reaches only the source, so the target's
   // copy is this migration's to clean up.
   let targetTouched = false;
-  // EVERY ROW WRITE AFTER THE CLAIM IS CONDITIONAL ON deleted_at IS NULL.
+  // EVERY ROW WRITE AFTER THE CLAIM IS CONDITIONAL ON deleted_at IS NULL, and
+  // for a stopped box on the row still being this move's (its claim's stamp: any
+  // other claim writes its own). The 900 s reaper puts a slow move back on
+  // 'stopped' without a stamp: the move goes on until somebody takes the box.
   //
   // The claim serializes migrations against each other, not against DELETE,
   // which accepts any state and tombstones the row in one UPDATE. Each write
@@ -585,16 +598,20 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // with 'migrating', flipped host_id to the target, set 'starting' and queued
   // sandbox.start there — a destroyed sandbox booted on a host its delete never
   // went to — or, on any failure after that, rolled host_id back and restarted
-  // it on the source. A write that matches nothing means the delete won.
-  const live = and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt));
+  // it on the source. A write that matches nothing means the delete won, or the
+  // other claim: the catch below tells the two apart.
+  const live = and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt), ...(startedRunning ? [] : [
+    inArray(sandboxes.state, ['migrating', 'stopped']),
+    sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text = ${claimed.token}`,
+  ]));
+  const taken = () => new Error(`sandbox ${sandboxId} was deleted or taken by another operation during its move`);
   const writeLive = async (set: Partial<typeof sandboxes.$inferInsert>): Promise<void> => {
     const r = await db.update(sandboxes).set(set).where(live).returning({ id: sandboxes.id });
-    if (!r.length) throw new MigrationAbortedByDelete(sandboxId);
+    if (!r.length) throw taken();
   };
   const assertLive = async (): Promise<void> => {
-    const [r] = await db.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
-      .where(eq(sandboxes.id, sandboxId)).limit(1);
-    if (!r || r.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
+    const [r] = await db.select({ id: sandboxes.id }).from(sandboxes).where(live).limit(1);
+    if (!r) throw taken();
   };
   try {
   // Step 1: stop on source if needed.
@@ -808,10 +825,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId, error: sandboxes.errorMessage })
-      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
-    if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
-    if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, origin: sandboxes.relocationOriginHostId, error: sandboxes.errorMessage })
+      .from(sandboxes).where(live).limit(1).for('update');
+    if (!locked) throw taken();
+    if (locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
     prevOrigin = locked.origin ?? null;
     prevError = locked.error ?? null;
     // A clean error on the target, as every other host move writes: error_message

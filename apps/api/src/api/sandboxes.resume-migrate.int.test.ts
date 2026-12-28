@@ -24,7 +24,7 @@
 // by migrateSandbox's claim, so its presence PROVES the migrate got past the
 // state guard that used to reject it), and hosts.*_allocated.
 
-import { expect, beforeAll, afterAll, describe, spyOn } from 'bun:test';
+import { expect, beforeAll, afterAll, afterEach, describe, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -33,6 +33,8 @@ import { sandboxesRoute } from './sandboxes';
 import { db } from '../db/client';
 import { warmPinned } from '../db/warmOnOpen';
 import { K, resetConfig, setConfig } from '../config';
+import * as migration from '../migration';
+import * as policy from '../hostCommandPolicy';
 
 let pg: ReturnType<typeof postgres> | null = null;
 // NEIGHBOUR owns the boxes that fill a host: another tenant, so the resumed
@@ -49,6 +51,8 @@ app.use('*', async (c, next) => {
 app.route('/v1/sandboxes', sandboxesRoute);
 
 const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+const archive = (id: string) => app.request(`/v1/sandboxes/${id}/archive`, { method: 'POST' });
 
 let seq = 0;
 /** A family nobody else shares, so schedule()'s family pin can only ever land on this test's target. */
@@ -247,9 +251,8 @@ describe('cross-host resume: the migrate actually runs', () => {
         sandboxId: id,
         expectedCaptureToken: `cmd_capture_${id}`,
       });
-      // migrateSandbox's claim stamps this; it is only reachable from
-      // 'running'/'stopped', so its presence is the state transition that used
-      // to be impossible.
+      // migrateSandbox's claim stamps this, so its presence is the state
+      // transition that used to be impossible.
       expect((await sbxRow(id)).metadata?.migratingSince).toBeGreaterThan(0);
     } finally {
       await agent();
@@ -278,11 +281,11 @@ describe('cross-host resume: the migrate actually runs', () => {
 });
 
 describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', () => {
-  dbTest('its start is queued on the target only while the app may still be woken', async () => {
+  dbTest('its start is queued on the target only while the app may still be woken; one that cannot be queued leaves the VM stopped', async () => {
     await setConfig(K.APPS_ENABLED, true, 'resume-migrate-test');
     await setConfig(K.ORG_OVERRIDES, { [ORG]: { apps: 5 } }, 'resume-migrate-test');
     try {
-      for (const stopped of [false, true]) {
+      for (const end of ['started', 'app stopped', 'not queued']) {
         const fam = uniqFamily();
         const src = await readyHost(fam, { alive: false });
         const tgt = await readyHost(fam, { alive: true });
@@ -301,15 +304,20 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
         const res = await edge.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
         expect(await res.json()).toMatchObject({ state: 'migrating', host_id: tgt });
         // The move waits for its hosts, which answer only from here.
-        if (stopped) await pg!`UPDATE apps SET stopped_at = now() WHERE id = ${a}`;
+        if (end === 'app stopped') await pg!`UPDATE apps SET stopped_at = now() WHERE id = ${a}`;
+        const enqueue = policy.enqueueHostCommand;
+        const queue = spyOn(policy, 'enqueueHostCommand').mockImplementation(async (cmd, ex) => {
+          if (end === 'not queued' && cmd.op === 'sandbox.start') throw new Error('the database is away');
+          return enqueue(cmd, ex);
+        });
         const booked = (await hostAlloc(tgt)).cpu;
         const agent = fakeAgent([src, tgt], 'done');
         try {
-          await waitUntil('the move to end', async () => { const r = await sbxRow(id); return r.host_id === tgt && r.state === (stopped ? 'stopped' : 'starting'); });
-          if (stopped) await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
-          else await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
-          expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(!stopped);
-        } finally { await agent(); }
+          if (end === 'started') await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
+          else await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
+          expect(await sbxRow(id)).toMatchObject({ host_id: tgt, state: end === 'started' ? 'starting' : 'stopped' });
+          expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(end === 'started');
+        } finally { await agent(); queue.mockRestore(); }
       }
     } finally {
       await pg!`DELETE FROM apps WHERE org_id = ${ORG}`;
@@ -682,6 +690,132 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
     expect(await cmdOps(peer)).toEqual([]);
     expect(await hostAlloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
   });
+});
+
+describe('cross-host resume: another start or an archive beside the move', () => {
+  // A box left starting counts against the organization's pool.
+  afterEach(async () => { if (pg) await pg`UPDATE sandboxes SET state = 'stopped' WHERE org_id = ${ORG} AND state = 'starting'`; });
+  /** Runs `before` right before the real move and `after` right behind it. */
+  const beside = (o: { before?: () => Promise<unknown>; after?: () => Promise<unknown> }) => {
+    const real = migration.migrateSandbox;
+    return spyOn(migration, 'migrateSandbox').mockImplementation(async (id, opts) => {
+      await o.before?.();
+      const moved = await real(id, opts);
+      await o.after?.();
+      return moved;
+    });
+  };
+  /** A box whose host was last heard from 45 s ago: a /resume moves it (after 30 s), a /start still goes there (up to 60 s). */
+  const quietSource = async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam);
+    const tgt = await readyHost(fam);
+    const id = await stoppedSbx(src, { cpu: 2, ram: 4096, disk: 10 });
+    await pg!`UPDATE hosts SET last_heartbeat = now() - interval '45 seconds' WHERE id = ${src}`;
+    await arm(tgt);
+    return { src, tgt, id, fam };
+  };
+  const starts = async (hostId: string) => (await cmdOps(hostId)).filter((op) => op === 'sandbox.start').length;
+
+  dbTest('a start sent before the move joins this resume: one start, on the new host', async () => {
+    const { src, tgt, id } = await quietSource();
+    let other: Response | undefined;
+    const move = beside({ before: async () => { other = await start(id); } });
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      expect(await (await resume(id)).json()).toMatchObject({ state: 'migrating', host_id: tgt });
+      await waitUntil('the start on the target, or the move given up', async () =>
+        await starts(tgt) > 0 || (!!other && (await hostAlloc(tgt)).cpu === 0));
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
+      expect([await starts(src), await starts(tgt)]).toEqual([0, 1]);
+      expect(other!.status).toBe(202);
+    } finally { await agent(); move.mockRestore(); }
+  });
+
+  dbTest('a start that took the box after this resume lost its claim keeps it: the move is refused and writes nothing', async () => {
+    const { src, tgt, id } = await quietSource();
+    const move = beside({ before: async () => {
+      await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;   // as the reconciler takes a stale claim back
+      expect((await start(id)).status).toBe(200);
+    } });
+    try {
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the move to be given up', async () => (await starts(src)) > 0 && (await hostAlloc(tgt)).cpu === 0);
+      await Bun.sleep(100);   // past the write that used to follow
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: src });
+      expect(await cmdOps(tgt)).toEqual([]);
+    } finally { move.mockRestore(); }
+  });
+
+  dbTest('another move that took the box right after this one: no start on the host it left again', async () => {
+    const { src, tgt, id, fam } = await quietSource();
+    const hosts = [src, tgt], real = migration.migrateSandbox;
+    let third = '', booked = -1;
+    const move = beside({ after: async () => {
+      hosts.push(third = await readyHost(fam));
+      await real(id, { targetHostId: third, keepStopped: true });
+      booked = (await hostAlloc(tgt)).cpu;
+    } });
+    const agent = fakeAgent(hosts, 'done');
+    try {
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('this resume to end', async () => booked >= 0 && ((await hostAlloc(tgt)).cpu < booked || (await starts(tgt)) > 0));
+      expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: third });
+      expect([await starts(tgt), await starts(third)]).toEqual([0, 0]);
+    } finally { await agent(); move.mockRestore(); }
+  });
+
+  dbTest('a move that failed and could not put the box back itself: this resume does', async () => {
+    const { src, tgt, id } = await quietSource();
+    const move = spyOn(migration, 'migrateSandbox').mockImplementation(async () => {
+      await pg!`UPDATE sandboxes SET state = 'migrating' WHERE id = ${id}`;
+      throw new Error('the database went away');
+    });
+    try {
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu === 0);
+      expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
+    } finally { move.mockRestore(); }
+  });
+
+  dbTest('archived while this resume reads it: it moves and starts all the same', async () => {
+    const { src, tgt, id } = await quietSource();
+    const agent = fakeAgent([src, tgt], 'done');
+    const held = await pg!.reserve();
+    try {
+      await held`BEGIN`;
+      await held`UPDATE sandboxes SET state = 'archived' WHERE id = ${id}`;
+      const answer = resume(id);
+      await waitUntil('its claim to wait for the row', async () => (await pg!`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%unarchiving%'`).length > 0);
+      await held`COMMIT`;
+      expect(await (await answer).json()).toMatchObject({ state: 'migrating', host_id: tgt });
+      await waitUntil('its start on the target', async () => (await starts(tgt)) > 0);
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
+    } finally { held.release(); await agent(); }
+  });
+
+  for (const [what, other, state, op] of [
+    ['a start', start, 'starting', 'sandbox.start'],
+    ['an archive', archive, 'archiving', 'sandbox.archive'],
+  ] as const) {
+    dbTest(`${what} that took the box right after the move keeps it: this resume queues no start of its own`, async () => {
+      const { src, tgt, id } = await quietSource();
+      let booked = -1;
+      const move = beside({ after: async () => {
+        expect((await other(id)).status).toBeLessThan(300);
+        booked = (await hostAlloc(tgt)).cpu;
+      } });
+      const agent = fakeAgent([src, tgt], 'done');
+      try {
+        expect((await resume(id)).status).toBe(200);
+        await waitUntil('this resume to end', async () => booked >= 0 && ((await hostAlloc(tgt)).cpu < booked || (await starts(tgt)) > (what === 'a start' ? 1 : 0)));
+        expect(await sbxRow(id)).toMatchObject({ state, host_id: tgt });
+        expect((await cmdOps(tgt)).filter((o) => o !== 'sandbox.fetch_snap')).toEqual([op]);
+        expect((await hostAlloc(tgt)).cpu, 'its own booking given back, once').toBe(booked - 2);
+      } finally { await agent(); move.mockRestore(); }
+    });
+  }
 });
 
 describe('cross-host resume: concurrency', () => {

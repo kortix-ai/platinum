@@ -81,8 +81,9 @@ const EDGES: Record<SandboxState, readonly SandboxState[]> = {
   // create completion, the reconciler's never-transitioned reap, failover
   provisioning: ['running', 'failed-start', 'stopped', 'provisioning'],
   // start completion, claim give-backs (to the state the claim came from),
-  // reapers, a root-volume start's cold boot (-> provisioning)
-  starting: ['running', 'stopped', 'archived', 'failed-start', 'starting', 'provisioning'],
+  // reapers, a root-volume start's cold boot (-> provisioning), a /resume that
+  // moves the box to another host first (-> migrating)
+  starting: ['running', 'stopped', 'archived', 'failed-start', 'starting', 'provisioning', 'migrating'],
   // clone/fork/snapshot-restore completion, reapers
   resuming: ['running', 'stopped', 'failed-start'],
   // restore completion, the restore-exhausted reap
@@ -100,8 +101,8 @@ const EDGES: Record<SandboxState, readonly SandboxState[]> = {
   // /start and /resume claims
   archived: ['unarchiving', 'archived'],
   // the restore landed (-> stopped), a give-back, the re-claim to start, a
-  // root-volume start's cold boot
-  unarchiving: ['stopped', 'archived', 'starting', 'failed-start', 'provisioning'],
+  // root-volume start's cold boot, a /resume's move (as from 'starting')
+  unarchiving: ['stopped', 'archived', 'starting', 'failed-start', 'provisioning', 'migrating'],
   // a /start of a box that once ran, /resize, the IP-conflict convert, a late boot
   'failed-start': ['starting', 'stopped', 'running', 'failed-start'],
   // a tombstone is converged, or undone by restore-from-backup (below)

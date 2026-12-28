@@ -219,7 +219,7 @@ import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mou
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
-import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS, refuseOAuth } from './_helpers';
 import { mintSandboxKey, listSandboxKeys, revokeSandboxKey } from '../sandboxKeys';
 import {
@@ -14780,46 +14780,39 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // refs as they are NOW, not as the claim read them.
           const moveHasOffHostSnapshot = snapRefsFreshForCurrentStop(moveRow) && hasCompleteImmutableResumeRefs(moveRow);
           (async () => {
-            // Hand the resume claim over to migrateSandbox instead of pre-setting
-            // 'migrating' here. migrateSandbox accepts a row in 'running' or
-            // 'stopped' ONLY and makes the 'migrating' transition itself, in one
-            // conditional UPDATE — so pre-setting the state made the very next
-            // call throw "sandbox in migrating, can't migrate" and no cross-host
-            // resume could ever complete. Exclusivity is not what the pre-set was
-            // providing: the atomic claim at the top of this route is what makes
-            // a second /resume 409, and migrateSandbox's own claim is what makes
-            // a second migration of the same box refuse. This UPDATE releases
-            // only a claim we still hold — if the row moved on under us (a
-            // stuck-'starting' reap, a delete) we are not its owner any more and
-            // must not migrate on top of whoever is.
-            if (!await dropStartClaim(id, claim)) {
-              console.warn(`[resume] ${id}: resume claim lost before migrate, releasing capacity on ${target}`);
-              await unbookTarget();
-              return;
-            }
-            invalidateSbx(id);
+            // The claim this resume holds. The move takes the row over from it,
+            // in the one statement that makes it 'migrating'. Given back first,
+            // the row read 'stopped' until the move had read the hosts and
+            // claimed it: another start could win there and boot the box here,
+            // the move then refused, and the catch below wrote 'stopped' over
+            // that start. A claim lost before the move (a stuck-'starting' reap,
+            // a delete) is not ours to move, and migrateSandbox refuses.
+            let held = claim;
             try {
               // The start below follows: the source keeps its copy until the
               // target runs the box (relocationOrigin.ts).
-              await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true });
-              // The move gave the claim up. A visit takes a new one, under the same
-              // leave and as open to a Stop as the first, before it publishes the start.
-              let visit: SQL | null = null;
+              await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true, claim: held });
+              // The move leaves the box 'stopped', which anybody may start or archive:
+              // the start below is published only on the row as the move left it. A visit
+              // takes a new claim, under the same leave and as open to a Stop as the
+              // first, before it publishes the start.
+              let from = sqlExpr`state = 'stopped' AND extract(epoch from lifecycle_claimed_at)::text = ${held.token}`;
               if (byApp) {
                 const [again] = await db.execute(sqlExpr`
                   UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW(), metadata = metadata || ${(await import('../apps/sleep')).VISIT_CLAIM}
                    WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL AND ${byApp.claim()}
                   RETURNING extract(epoch from lifecycle_claimed_at)::text AS token`) as unknown as Array<{ token: string }>;
+                if (again) held = { state: 'starting', token: again.token };
                 const stands = !!again && await byApp.stands();
-                if (again && !stands) await dropStartClaim(id, { state: 'starting', token: again.token });
-                visit = stands ? sqlExpr`state = 'starting' AND extract(epoch from lifecycle_claimed_at)::text = ${again!.token} AND ${byApp.claim()}` : sqlExpr`false`;
+                if (again && !stands) await dropStartClaim(id, held);
+                from = stands ? sqlExpr`state = 'starting' AND extract(epoch from lifecycle_claimed_at)::text = ${held.token} AND ${byApp.claim()}` : sqlExpr`false`;
               }
               // 'starting' and the start commit together, and only onto a live
               // row: a DELETE after the migrate returned must not be answered by
               // booting the box on the target (migration.ts, the same race).
               const queued = await db.transaction(async (tx) => {
                 const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` })
-                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`, ...(visit ? [visit] : []))).returning({ id: sandboxes.id });
+                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`, from)).returning({ id: sandboxes.id });
                 if (!r.length) return false;
                 // No egress payload spread here: `sandbox.start` is classified
                 // fresh-TAP, so enqueueHostCommand replays the policy itself. The
@@ -14844,7 +14837,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               });
               invalidateSbx(id);
               if (!queued) {
-                console.warn(`[resume] ${id}: deleted${byApp ? ', or its app no longer to be woken,' : ''} after the migrate, start not queued; releasing capacity on ${target}`);
+                console.warn(`[resume] ${id}: deleted${byApp ? ', or its app no longer to be woken,' : ''} or taken by another operation after the migrate, start not queued; releasing capacity on ${target}`);
                 await unbookTarget();
                 return;
               }
@@ -14854,9 +14847,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // migrateSandbox's rollback is non-destructive — the box is back on
               // (or never left) the source, stopped and startable there — so the
               // target is holding a reservation for a VM it will never run.
-              // Never over a tombstone: a delete mid-migrate owns the row.
-              await db.update(sandboxes).set({ state: 'stopped' })
-                .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).catch(() => {});
+              // The row goes back to 'stopped' only while it is under this
+              // resume's own claim: by now a delete, another start or another
+              // move may own it.
+              await transitionSandboxState(db, id, { from: [held.state, 'migrating'], to: 'stopped', claimToken: held.token }).catch(() => {});
               invalidateSbx(id);
               await unbookTarget();
             }

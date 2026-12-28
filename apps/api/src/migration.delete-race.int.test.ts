@@ -21,13 +21,15 @@
 // the commands a step needs, so the delete lands at an exact point in the
 // migration instead of after a sleep.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
+import { db } from './db/client';
 import { migrateSandbox } from './migration';
+import * as scheduler from './scheduler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -44,6 +46,7 @@ app.route('/v1/sandboxes', sandboxesRoute);
 
 const del = (id: string) => app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
 const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
 
 /**
  * A ready, S3-capable host on a family no other suite shares (so /resume's
@@ -328,5 +331,88 @@ describe('DELETE while a sandbox is migrating', () => {
     } finally {
       await stopAgent();
     }
+  }, 15000);
+});
+
+// The other operation that can take the row away. A stopped sandbox is moved by
+// a drain, a rebalance and a /resume off a busy host; its owner may start it.
+describe('a start beside the move of a stopped sandbox', () => {
+  dbTest('started between the move\'s read and its claim: not moved as the stopped box it was', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    // The read of its secrets lies between the two.
+    const read = spyOn(scheduler, 'requiredSecretPolicyVForSandbox').mockImplementationOnce(async () => {
+      await pg!`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${id}`;
+      return 0;
+    });
+    const stopAgent = agent(id);
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt, keepStopped: true })))).toContain('already in progress');
+      expect(await row(id)).toMatchObject({ state: 'running', host_id: src });
+      expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], []]);
+    } finally { await stopAgent(); read.mockRestore(); }
+  }, 15000);
+
+  // The reconciler puts a move of more than 15 minutes back on 'stopped' (it
+  // cannot tell a slow one from one whose control plane died).
+  const putBack = (id: string) => pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+
+  for (const [what, then, left] of [
+    ['nobody took it: the move still ends on the target', async () => {}, null],
+    ['then started: the start keeps the box and its host', async (id: string) => { expect((await start(id)).status).toBe(200); }, { state: 'starting', ops: ['sandbox.start'] }],
+    // A boot's late report leaves no stamp of its own.
+    ['then its host says that it runs: it stays there', (id: string) => pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`, { state: 'running', ops: [] }],
+  ] as const) {
+    dbTest(`put back on stopped during the copy, ${what}`, async () => {
+      const fam = family();
+      const src = await host(fam), tgt = await host(fam);
+      const id = await sandbox(src, 'stopped');
+      const stopAgent = agent(id, { onFetch: async () => { await putBack(id); await then(id); } });
+      try {
+        const out: any = await settle(id, run(id, { targetHostId: tgt, keepStopped: true }));
+        expect(await row(id)).toMatchObject(left ? { state: left.state, host_id: src } : { state: 'stopped', host_id: tgt });
+        expect(await ops(id, src)).toEqual(left ? [...left.ops] : ['sandbox.delete_dir']);
+        if (left) expect(String(out)).toContain('taken by another operation');
+        else expect(out).toMatchObject({ ok: true, finalState: 'stopped' });
+      } finally { await stopAgent(); }
+    }, 15000);
+  }
+
+  dbTest('put back on stopped during the copy, then moved again: the second move decides where it goes', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam), third = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    let second!: Promise<unknown>;
+    const stopAgent = agent(id, { onFetch: async () => {
+      await putBack(id);
+      second = run(id, { targetHostId: third, keepStopped: true });
+      while (!(await ops(id, third)).length) await Bun.sleep(5);
+    } });
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt, keepStopped: true })))).toContain('taken by another operation');
+      expect(await row(id)).toMatchObject({ state: 'migrating', host_id: src });
+      await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${id} AND host_id = ${third}`;
+      expect(await second).toMatchObject({ ok: true, targetHostId: third });
+      expect(await row(id)).toMatchObject({ state: 'stopped', host_id: third });
+    } finally { await stopAgent(); }
+  }, 15000);
+
+  dbTest('put back on stopped during the copy, then started right after its host changed: the start keeps it on the target', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    const stopAgent = agent(id, { onFetch: async () => { await putBack(id); } });
+    const transaction = db.transaction.bind(db) as any;
+    const flip = spyOn(db, 'transaction').mockImplementation((async (...a: any[]) => {
+      const done = await transaction(...a);
+      if ((await row(id)).host_id === tgt) { flip.mockRestore(); expect((await start(id)).status).toBe(200); }
+      return done;
+    }) as any);
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt, keepStopped: true })))).toContain('taken by another operation');
+      expect(await row(id)).toMatchObject({ state: 'starting', host_id: tgt });
+      expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], ['sandbox.fetch_snap', 'sandbox.start']]);
+    } finally { await stopAgent(); flip.mockRestore(); }
   }, 15000);
 });
