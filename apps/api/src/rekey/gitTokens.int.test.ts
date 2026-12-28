@@ -9,7 +9,8 @@ beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
 afterAll(async () => { if (DB_READY) { for (const t of ['app_deployments', 'apps', 'git_connections']) await pg`DELETE FROM ${pg(t)} WHERE org_id = ${rig.org}`; await rig.down(); } }, 30_000);
 const git = (token?: unknown) => ({ kind: 'git', repo: 'https://git.test/r', ref: 'main', ...(token === undefined ? {} : { token_enc: token }) });
 const SOURCES = [git(encrypt('one')), git(encrypt('two')), git(), { ...git(), connection_id: 'gc_x' }, { kind: 'image', image: 'x:1' }, ...NOT_SEALED.map(git)];
-const tables = () => Promise.all([pg`SELECT * FROM apps WHERE org_id = ${rig.org} ORDER BY slug`, pg`SELECT * FROM app_deployments WHERE org_id = ${rig.org} ORDER BY seq`, pg`SELECT * FROM git_connections WHERE org_id = ${rig.org} ORDER BY name`]);
+const APP = 'github_app_installation', LOST: [string, unknown][] = [['pat', {}], ['pat', null], ['pat', undefined], [APP, null], [APP, []], [APP, true], [APP, 0], [APP, ''], [APP, { n: 'AAAA' }]];
+const tables = () => Promise.all([pg`SELECT * FROM apps WHERE org_id = ${rig.org} ORDER BY slug`, pg`SELECT * FROM app_deployments WHERE org_id = ${rig.org} ORDER BY seq`, pg`SELECT * FROM git_connections WHERE org_id = ${rig.org} ORDER BY length(name), name`]);
 const run = () => rig.run(NAMES);
 const mine = (lines: string[], kind: string) => lines.filter((l) => l.startsWith(`UNREADABLE ${kind} `) && l.includes(`_${p}`)).length;
 
@@ -21,11 +22,12 @@ dbTest('the tokens in the sources of apps and releases and of connections open u
   }
   const add = (n: number, kind: string, token: unknown) => pg`INSERT INTO git_connections (id, org_id, kind, name, token_enc) VALUES (${`gc_rkg${n}_${p}`}, ${rig.org}, ${kind}, ${`${n}`}, ${token === undefined ? null : JSON.stringify(token)}::text::jsonb)`;
   await add(1, 'pat', encryptJson({ pat: 'three' })); await add(2, 'github_app_installation', {}); await add(3, 'github_app_installation', undefined);
-  await add(4, 'pat', {}); await add(5, 'pat', null);
+  // None of these may be without a token, or is what one without it has.
+  for (const [i, [kind, token]] of LOST.entries()) await add(4 + i, kind, token);
   const was = await tables(), token = (t: any) => opens(t.source.token_enc);
   expect(was[0].slice(0, 2).map(token)).toEqual([null, null]);
   const r = await run(), [apps, releases, connections] = await tables();
-  expect([r.err, ...NAMES.map((k) => mine(r.lines, k))]).toEqual(['', NOT_SEALED.length, NOT_SEALED.length, 2]);
+  expect([r.err, ...NAMES.map((k) => mine(r.lines, k))]).toEqual(['', NOT_SEALED.length, NOT_SEALED.length, LOST.length]);
   for (const rows of [apps, releases]) expect(rows.slice(0, 2).map(token)).toEqual(['one', 'two']);
   expect(opens(connections[0]!.token_enc)).toBe('{"pat":"three"}');
   // The rest of those three, and all others as they were.

@@ -3,9 +3,11 @@ import { test, expect } from 'bun:test';
 import { getTableName, is } from 'drizzle-orm';
 import { PgTable } from 'drizzle-orm/pg-core';
 import * as schema from './schema';
+import * as apps from '../apps/schema';
 import { GLOBAL_TABLES, REGIONAL_TABLES, ownerOf } from './ownership';
 
-const schemaTables: string[] = (Object.values(schema).filter((v) => is(v, PgTable)) as PgTable[]).map((t) => getTableName(t) as string);
+// Those of apps too, as git_connections was made by hand and is not one that ./schema tells the migrator of.
+const schemaTables: string[] = [...new Set([schema, apps].flatMap((s) => (Object.values(s).filter((v) => is(v, PgTable)) as PgTable[]).map((t) => getTableName(t) as string)))];
 
 test('the schema has tables to classify', () => { expect(schemaTables.length).toBeGreaterThan(50); });
 
