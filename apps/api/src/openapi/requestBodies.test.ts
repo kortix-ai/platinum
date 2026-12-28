@@ -127,3 +127,13 @@ test('an app\'s create and change publish every field they take, and none they d
     expect({ op, ...published(op) }).toEqual({ op, fields: accepted.sort(), required: [...required] });
   }
 });
+
+test('an app\'s deploy and rollback publish what they take', () => {
+  const apps = src('api/apps.ts'), taken = (route: string) => {
+    const at = apps.indexOf(`.post('${route}'`);
+    return [...apps.slice(at, apps.indexOf('.parse(', at)).matchAll(/(\w+): (?:SourceZ|z\.)/g)].map((m) => m[1]!).sort();
+  };
+  expect(published('POST /v1/apps/{id}/deploy')).toEqual({ fields: taken('/:id/deploy'), required: [] });
+  expect(published('POST /v1/apps/{id}/rollback')).toEqual({ fields: taken('/:id/rollback'), required: [] });
+  expect(taken('/:id/rollback')).toEqual(['to_deployment_id', 'to_release']);
+});

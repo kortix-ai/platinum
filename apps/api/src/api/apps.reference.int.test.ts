@@ -73,3 +73,43 @@ dbTest('an app: made, listed, changed, refused and deleted', async () => {
   expect(await ask('DELETE /v1/apps/{id}', `/v1/apps/${full.id}`)).toEqual({ id: full.id, state: 'deleted' });
   await ask('DELETE /v1/apps/{id}', `/v1/apps/${full.id}`, undefined, 404);
 });
+
+/** The release as it is after the deploy worker took it to where it serves: here there is none. */
+async function served(app: string, seq: number) {
+  await pg`UPDATE app_deployments SET status = 'superseded' WHERE app_id = ${app} AND status = 'live'`;
+  await pg`UPDATE app_deployments SET status = 'live', template_id = ${`tpl_${app}_${seq}`}, started_at = now(), finished_at = now(), steps = ${pg.json(['build', 'release', 'boot', 'health', 'switch'].map((name) => ({ name, status: 'done', started_at: new Date().toISOString(), finished_at: new Date().toISOString() })))} WHERE app_id = ${app} AND seq = ${seq}`;
+  await pg`UPDATE apps SET current_seq = ${seq}, current_deployment_id = (SELECT id FROM app_deployments WHERE app_id = ${app} AND seq = ${seq}) WHERE id = ${app}`;
+}
+
+dbTest('its releases: deployed, read, cancelled and brought back', async () => {
+  const { id } = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80 }, 201), at = `/v1/apps/${id}`;
+  expect((await ask('POST /v1/apps/{id}/deploy', `${at}/deploy`, {}, 409)).code).toBe('no_source');
+  expect((await ask('POST /v1/apps/{id}/rollback', `${at}/rollback`, {}, 409)).code).toBe('no_rollback_target');
+  const first = (await ask('POST /v1/apps/{id}/deploy', `${at}/deploy`, { source: IMAGE }, 202)).deployment;
+  await served(id, first.seq);
+  const { deployment } = await ask('POST /v1/apps/{id}/deploy', `${at}/deploy`, { source: { kind: 'image', image: 'nginx:1.28' } }, 202);
+
+  expect((await ask('GET /v1/apps/{id}', at)).deployments.map((d: any) => [d.seq, d.status])).toEqual([[2, 'queued'], [1, 'live']]);
+  expect(await ask('GET /v1/apps/{id}/deployments', `${at}/deployments`)).toHaveLength(2);
+  expect((await ask('GET /v1/apps/deployments', '/v1/apps/deployments')).filter((d: any) => d.app.id === id)).toHaveLength(2);
+  expect(await ask('GET /v1/apps/{id}/deployments/{d}', `${at}/deployments/${deployment.id}`)).toMatchObject({ seq: 2, build_logs: '' });
+  await ask('GET /v1/apps/{id}/deployments/{d}', `${at}/deployments/dpl_none`, undefined, 404);
+  expect((await ask('GET /v1/apps/{id}/deployments/{d}/logs', `${at}/deployments/${deployment.id}/logs?cursor=0`)).done).toBe(false);
+
+  expect((await ask('POST /v1/apps/{id}/deployments/{d}/cancel', `${at}/deployments/${deployment.id}/cancel`, undefined, 202)).deployment.status).toBe('cancelled');
+  expect((await ask('POST /v1/apps/{id}/deployments/{d}/cancel', `${at}/deployments/${deployment.id}/cancel`, undefined, 409)).code).toBe('not_cancellable');
+  // Waited for, a release that is over by then is the answer. This one is told as it ends.
+  const ends = setInterval(() => void pg`UPDATE app_deployments SET status = 'failed', error_message = 'no' WHERE app_id = ${id} AND status = 'queued'`.catch(() => {}), 100);
+  try { expect((await ask('POST /v1/apps/{id}/deploy', `${at}/deploy?wait_for_state=live`, {}, 502)).deployment.status).toBe('failed'); } finally { clearInterval(ends); }
+
+  const { seq } = (await ask('POST /v1/apps/{id}/deploy', `${at}/deploy`, {}, 202)).deployment;
+  await served(id, seq);
+  expect((await ask('POST /v1/apps/{id}/rollback', `${at}/rollback`, { to_release: seq }, 409)).code).toBe('already_live');
+  expect((await ask('POST /v1/apps/{id}/rollback', `${at}/rollback`, {}, 202)).rolling_back_to).toBe(first.seq);
+});
+
+dbTest('an app built from a git repository tells of its webhook', async () => {
+  const { id } = await ask('POST /v1/apps', '/v1/apps', { slug: uniq(), port: 80 }, 201);
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://git.example/a/b', ref: 'main' })} WHERE id = ${id}`;
+  expect((await ask('GET /v1/apps/{id}', `/v1/apps/${id}`)).git_webhook.path).toBe(`/v1/apps/${id}/git-push`);
+});

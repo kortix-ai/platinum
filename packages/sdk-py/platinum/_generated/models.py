@@ -2669,6 +2669,140 @@ class AppDeploymentRef(BaseModel):
     release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
 
 
+class Status8(Enum):
+    """
+    `superseded`: it served, and another took its place; or another was queued before it began.
+    """
+    queued = 'queued'
+    building = 'building'
+    booting = 'booting'
+    checking = 'checking'
+    live = 'live'
+    superseded = 'superseded'
+    failed = 'failed'
+    cancelled = 'cancelled'
+
+
+class EnvSnapshot(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Trigger(Enum):
+    """
+    What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.
+    """
+    create = 'create'
+    manual = 'manual'
+    push = 'push'
+    env = 'env'
+    rollback = 'rollback'
+
+
+class Commit(BaseModel):
+    """
+    Of a git repository.
+    """
+    sha: str
+    branch: str | None
+    message: str | None
+    author: str | None
+
+
+class Name(Enum):
+    """
+    `release`: its release command is run. `switch`: visitors are sent to it.
+    """
+    build = 'build'
+    release = 'release'
+    boot = 'boot'
+    health = 'health'
+    switch = 'switch'
+
+
+class Status9(Enum):
+    pending = 'pending'
+    running = 'running'
+    done = 'done'
+    failed = 'failed'
+    skipped = 'skipped'
+
+
+class Step(BaseModel):
+    name: Name = Field(..., description='`release`: its release command is run. `switch`: visitors are sent to it.')
+    status: Status9
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+
+
+class Code(Enum):
+    build_failed = 'build_failed'
+    release_failed = 'release_failed'
+    boot_failed = 'boot_failed'
+    health_failed = 'health_failed'
+    quota = 'quota'
+    cancelled = 'cancelled'
+    internal = 'internal'
+
+
+class Step1(Enum):
+    """
+    Where it failed.
+    """
+    build = 'build'
+    release = 'release'
+    boot = 'boot'
+    health = 'health'
+    switch = 'switch'
+    NoneType_None = None
+
+
+class Error3(BaseModel):
+    """
+    Why it did not go live.
+    """
+    code: Code
+    step: Step1 | None = Field(..., description='Where it failed.')
+    message: str
+    hint: str | None = Field(..., description='What can be done about it.')
+
+
+class AppDeployment(BaseModel):
+    """
+    One release of an app.
+    """
+    id: str
+    appId: str
+    orgId: str
+    seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
+    status: Status8 = Field(..., description='`superseded`: it served, and another took its place; or another was queued before it began.')
+    source: AppSourceView
+    env_snapshot: dict[str, EnvSnapshot] = Field(..., description='The variables that it runs with.')
+    trigger: Trigger = Field(..., description='What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.')
+    commit: Commit | None = Field(..., description='Of a git repository.')
+    rollback_of: str | None = Field(..., description='The release that it brings back.')
+    steps: list[Step] = Field(..., description='In the order they are taken.')
+    error: Error3 | None = Field(..., description='Why it did not go live.')
+    errorMessage: str | None
+    release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
+    can_rollback: bool = Field(..., description='It served once, and what it is made of is still kept.')
+    templateId: str | None
+    sandboxId: str | None
+    createdAt: AwareDatetime
+    createdBy: str | None
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+    duration_ms: int | None = Field(..., description='Until now for one that is under way. null: it has not begun.')
+
+
+class AppDeploymentEnd(AppDeploymentRef):
+    """
+    A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes.
+    """
+    deployment: AppDeploymentRef
+    rolled_back_to: int | None = Field(None, description='Of a rollback: the number of the release that it brings back.')
+
+
 class Redeployed(Enum):
     """
     Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.

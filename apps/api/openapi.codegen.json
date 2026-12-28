@@ -8224,6 +8224,323 @@
           "status"
         ]
       },
+      "AppDeployment": {
+        "type": "object",
+        "description": "One release of an app.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "appId": {
+            "type": "string"
+          },
+          "orgId": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "description": "Its number: 1, 2, 3 and so on."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "building",
+              "booting",
+              "checking",
+              "live",
+              "superseded",
+              "failed",
+              "cancelled"
+            ],
+            "description": "`superseded`: it served, and another took its place; or another was queued before it began."
+          },
+          "source": {
+            "$ref": "#/components/schemas/AppSourceView"
+          },
+          "env_snapshot": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "secret": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Absent for a secret."
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            },
+            "description": "The variables that it runs with."
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "create",
+              "manual",
+              "push",
+              "env",
+              "rollback"
+            ],
+            "description": "What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback."
+          },
+          "commit": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Of a git repository.",
+            "properties": {
+              "sha": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "sha",
+              "branch",
+              "message",
+              "author"
+            ]
+          },
+          "rollback_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release that it brings back."
+          },
+          "steps": {
+            "type": "array",
+            "description": "In the order they are taken.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "enum": [
+                    "build",
+                    "release",
+                    "boot",
+                    "health",
+                    "switch"
+                  ],
+                  "description": "`release`: its release command is run. `switch`: visitors are sent to it."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "running",
+                    "done",
+                    "failed",
+                    "skipped"
+                  ]
+                },
+                "started_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "finished_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "name",
+                "status",
+                "started_at",
+                "finished_at"
+              ]
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Why it did not go live.",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "build_failed",
+                  "release_failed",
+                  "boot_failed",
+                  "health_failed",
+                  "quota",
+                  "cancelled",
+                  "internal"
+                ]
+              },
+              "step": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "build",
+                  "release",
+                  "boot",
+                  "health",
+                  "switch",
+                  null
+                ],
+                "description": "Where it failed."
+              },
+              "message": {
+                "type": "string"
+              },
+              "hint": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "What can be done about it."
+              }
+            },
+            "required": [
+              "code",
+              "step",
+              "message",
+              "hint"
+            ]
+          },
+          "errorMessage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release_cmd_may_have_run": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "It ended without going live after its release command was sent, which may have run."
+          },
+          "can_rollback": {
+            "type": "boolean",
+            "description": "It served once, and what it is made of is still kept."
+          },
+          "templateId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sandboxId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Until now for one that is under way. null: it has not begun."
+          }
+        },
+        "required": [
+          "id",
+          "appId",
+          "orgId",
+          "seq",
+          "status",
+          "source",
+          "env_snapshot",
+          "trigger",
+          "commit",
+          "rollback_of",
+          "steps",
+          "error",
+          "errorMessage",
+          "can_rollback",
+          "templateId",
+          "sandboxId",
+          "createdAt",
+          "createdBy",
+          "started_at",
+          "finished_at",
+          "duration_ms"
+        ]
+      },
+      "AppDeploymentEnd": {
+        "description": "A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AppDeploymentRef"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "deployment": {
+                "$ref": "#/components/schemas/AppDeploymentRef"
+              },
+              "rolled_back_to": {
+                "type": "integer",
+                "description": "Of a rollback: the number of the release that it brings back."
+              }
+            },
+            "required": [
+              "deployment"
+            ]
+          }
+        ]
+      },
       "AppMutation": {
         "allOf": [
           {
@@ -8789,49 +9106,124 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.",
-                  "properties": {
-                    "id": {
-                      "type": "string"
+                  "description": "The app, its latest releases and the VMs that serve it.",
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/AppInfo"
                     },
-                    "slug": {
-                      "type": "string",
-                      "description": "Its name in its URL."
-                    },
-                    "github_access": {
-                      "$ref": "#/components/schemas/AppGithubAccess",
-                      "description": "Absent for an app that is not built from a repository on GitHub."
-                    },
-                    "preview_of": {
+                    {
                       "type": "object",
-                      "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",
                       "properties": {
-                        "app_id": {
-                          "type": "string"
+                        "deployments": {
+                          "type": "array",
+                          "maxItems": 50,
+                          "items": {
+                            "$ref": "#/components/schemas/AppDeployment"
+                          },
+                          "description": "The newest first."
                         },
-                        "app_slug": {
-                          "type": [
-                            "string",
-                            "null"
-                          ],
-                          "description": "Null once that app is gone."
+                        "vms": {
+                          "type": "array",
+                          "description": "Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`.",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "state": {
+                                "type": "string",
+                                "description": "As a sandbox's, or `gone`."
+                              },
+                              "health": {
+                                "type": "string",
+                                "enum": [
+                                  "healthy",
+                                  "unhealthy",
+                                  "sleeping",
+                                  "unknown"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "state",
+                              "health"
+                            ]
+                          }
                         },
-                        "pull_request": {
-                          "type": "integer",
-                          "description": "Its number on GitHub."
+                        "git_webhook": {
+                          "type": "object",
+                          "description": "Only of an app that is built from a git repository: what to set up there so that a push deploys it.",
+                          "properties": {
+                            "path": {
+                              "type": "string",
+                              "description": "On this API."
+                            },
+                            "secret": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "description": "What the pushes are signed with. null for a key that may not change the app, or not mount its volumes."
+                            },
+                            "content_type": {
+                              "type": "string"
+                            },
+                            "events": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "via_github_app": {
+                              "type": "boolean",
+                              "description": "The connected GitHub App is set up to send them, so that this should not be needed. Whether they arrive, GitHub does not say."
+                            }
+                          },
+                          "required": [
+                            "path",
+                            "secret",
+                            "content_type",
+                            "events",
+                            "via_github_app"
+                          ]
+                        },
+                        "github_access": {
+                          "$ref": "#/components/schemas/AppGithubAccess",
+                          "description": "Absent for an app that is not built from a repository on GitHub."
+                        },
+                        "preview_of": {
+                          "type": "object",
+                          "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",
+                          "properties": {
+                            "app_id": {
+                              "type": "string"
+                            },
+                            "app_slug": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "description": "Null once that app is gone."
+                            },
+                            "pull_request": {
+                              "type": "integer",
+                              "description": "Its number on GitHub."
+                            }
+                          },
+                          "required": [
+                            "app_id",
+                            "app_slug",
+                            "pull_request"
+                          ]
                         }
                       },
                       "required": [
-                        "app_id",
-                        "app_slug",
-                        "pull_request"
+                        "deployments",
+                        "vms"
                       ]
                     }
-                  },
-                  "required": [
-                    "id",
-                    "slug"
                   ]
                 }
               }
@@ -8845,7 +9237,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiError"
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
                 }
               }
             }
@@ -13284,6 +13688,75 @@
         }
       }
     },
+    "/v1/apps/deployments": {
+      "get": {
+        "operationId": "getV1AppsDeployments",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "maxItems": 100,
+                  "description": "The newest releases of all the organization's apps, the newest first. Without those of previews.",
+                  "items": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/AppDeployment"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "app": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "slug": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "state": {
+                                "type": "string",
+                                "description": "As an app's, but that one which fell asleep, or was woken, a moment ago can still be told as before."
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "slug",
+                              "name",
+                              "state"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "app"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/alerts": {
       "get": {
         "operationId": "getV1AppsIdAlerts",
@@ -13352,6 +13825,245 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deployments": {
+      "get": {
+        "operationId": "getV1AppsIdDeployments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "maxItems": 200,
+                  "items": {
+                    "$ref": "#/components/schemas/AppDeployment"
+                  },
+                  "description": "The newest first."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deployments/{d}": {
+      "get": {
+        "operationId": "getV1AppsIdDeploymentsD",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "d",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/AppDeployment"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "build_logs": {
+                          "type": "string",
+                          "description": "All of its log so far."
+                        }
+                      },
+                      "required": [
+                        "build_logs"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such release.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deployments/{d}/logs": {
+      "get": {
+        "operationId": "getV1AppsIdDeploymentsDLogs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "d",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "description": "The `cursor` of the last answer. Without it, from the start."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "What its build printed, and after a failed health check what the app did.",
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "description": "What came after `cursor`."
+                    },
+                    "cursor": {
+                      "type": "integer",
+                      "description": "Ask with it for what comes next."
+                    },
+                    "done": {
+                      "type": "boolean",
+                      "description": "Nothing more will come."
+                    }
+                  },
+                  "required": [
+                    "text",
+                    "cursor",
+                    "done"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such release.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
           }
         }
       }
@@ -22448,6 +23160,289 @@
         }
       }
     },
+    "/v1/apps/{id}/deploy": {
+      "post": {
+        "operationId": "postV1AppsIdDeploy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_for_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live"
+              ],
+              "description": "Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Without a `source`, what the app is made from already: of a git repository, the newest commit of its branch. It starts an app that is stopped, and lets pushes deploy again after a rollback.",
+                "properties": {
+                  "source": {
+                    "$ref": "#/components/schemas/AppSource",
+                    "description": "The app is made from this from now on."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppDeploymentEnd",
+                  "description": "With `wait_for_state=live`: it is live."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "It is queued.",
+                  "properties": {
+                    "queued": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "deployment": {
+                      "$ref": "#/components/schemas/AppDeploymentRef"
+                    },
+                    "rolling_back_to": {
+                      "type": "integer",
+                      "description": "Of a rollback: the number of the release that it brings back."
+                    },
+                    "release_cmd_may_have_run": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ],
+                      "description": "Of a rollback: it ended a release whose release command had been sent, and may have run."
+                    }
+                  },
+                  "required": [
+                    "queued",
+                    "deployment"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`no_source`: the app has nothing to deploy yet. `app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `upload_expired`: upload it again."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/AppDeploymentEnd"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiError"
+                    }
+                  ],
+                  "description": "With `wait_for_state=live`: it did not go live. Or `git_unreachable`: then nothing was queued."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deployments/{d}/cancel": {
+      "post": {
+        "operationId": "postV1AppsIdDeploymentsDCancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "d",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deployment": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "seq": {
+                          "type": "integer"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "cancelled"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "seq",
+                        "status"
+                      ]
+                    },
+                    "release_cmd_may_have_run": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ],
+                      "description": "Its release command had been sent, and may have run."
+                    }
+                  },
+                  "required": [
+                    "deployment"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such release.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`not_cancellable`: visitors are being sent to it already, or it is over. Its `status` says which."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/exec": {
       "post": {
         "operationId": "postV1AppsIdExec",
@@ -22633,6 +23628,165 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`git_unreachable`: GitHub did not say, just now."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/rollback": {
+      "post": {
+        "operationId": "postV1AppsIdRollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_for_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live"
+              ],
+              "description": "Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The code, the variables and the size of that release become the app's. Without either field: the release that served before this one. Pushes deploy nothing after it, until the next deploy by hand.",
+                "properties": {
+                  "to_release": {
+                    "type": "integer",
+                    "description": "By its number."
+                  },
+                  "to_deployment_id": {
+                    "type": "string",
+                    "description": "By its id."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppDeploymentEnd",
+                  "description": "With `wait_for_state=live`: it is live."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "It is queued.",
+                  "properties": {
+                    "queued": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "deployment": {
+                      "$ref": "#/components/schemas/AppDeploymentRef"
+                    },
+                    "rolling_back_to": {
+                      "type": "integer",
+                      "description": "Of a rollback: the number of the release that it brings back."
+                    },
+                    "release_cmd_may_have_run": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ],
+                      "description": "Of a rollback: it ended a release whose release command had been sent, and may have run."
+                    }
+                  },
+                  "required": [
+                    "queued",
+                    "deployment"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`no_rollback_target`: there is no such release, it never served, or what it is made of is no longer kept. `already_live`: it is the one that serves. `restore_refused`: it has a release command, and would have to be built again. `app_is_preview`, `app_stopped`: as for a deploy."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppDeploymentEnd",
+                  "description": "With `wait_for_state=live`: it did not go live."
                 }
               }
             }

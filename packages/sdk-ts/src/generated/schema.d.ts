@@ -544,6 +544,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsDeployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/alerts": {
         parameters: {
             query?: never;
@@ -552,6 +568,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1AppsIdAlerts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdDeployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/deployments/{d}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdDeploymentsD"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/deployments/{d}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdDeploymentsDLogs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1840,6 +1904,38 @@ export interface paths {
         patch: operations["patchV1TemplatesId"];
         trace?: never;
     };
+    "/v1/apps/{id}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdDeploy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/deployments/{d}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdDeploymentsDCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/exec": {
         parameters: {
             query?: never;
@@ -1866,6 +1962,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1AppsIdPreviewsNumberDeploy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdRollback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5509,6 +5621,94 @@ export interface components {
              */
             release_cmd_may_have_run?: true;
         };
+        /** @description One release of an app. */
+        AppDeployment: {
+            id: string;
+            appId: string;
+            orgId: string;
+            /** @description Its number: 1, 2, 3 and so on. */
+            seq: number;
+            /**
+             * @description `superseded`: it served, and another took its place; or another was queued before it began.
+             * @enum {string}
+             */
+            status: "queued" | "building" | "booting" | "checking" | "live" | "superseded" | "failed" | "cancelled";
+            source: components["schemas"]["AppSourceView"];
+            /** @description The variables that it runs with. */
+            env_snapshot: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /**
+             * @description What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.
+             * @enum {string}
+             */
+            trigger: "create" | "manual" | "push" | "env" | "rollback";
+            /** @description Of a git repository. */
+            commit: {
+                sha: string;
+                branch: string | null;
+                message: string | null;
+                author: string | null;
+            } | null;
+            /** @description The release that it brings back. */
+            rollback_of: string | null;
+            /** @description In the order they are taken. */
+            steps: {
+                /**
+                 * @description `release`: its release command is run. `switch`: visitors are sent to it.
+                 * @enum {string}
+                 */
+                name: "build" | "release" | "boot" | "health" | "switch";
+                /** @enum {string} */
+                status: "pending" | "running" | "done" | "failed" | "skipped";
+                /** Format: date-time */
+                started_at: string | null;
+                /** Format: date-time */
+                finished_at: string | null;
+            }[];
+            /** @description Why it did not go live. */
+            error: {
+                /** @enum {string} */
+                code: "build_failed" | "release_failed" | "boot_failed" | "health_failed" | "quota" | "cancelled" | "internal";
+                /**
+                 * @description Where it failed.
+                 * @enum {string|null}
+                 */
+                step: "build" | "release" | "boot" | "health" | "switch" | null;
+                message: string;
+                /** @description What can be done about it. */
+                hint: string | null;
+            } | null;
+            errorMessage: string | null;
+            /**
+             * @description It ended without going live after its release command was sent, which may have run.
+             * @enum {boolean}
+             */
+            release_cmd_may_have_run?: true;
+            /** @description It served once, and what it is made of is still kept. */
+            can_rollback: boolean;
+            templateId: string | null;
+            sandboxId: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string | null;
+            /** Format: date-time */
+            started_at: string | null;
+            /** Format: date-time */
+            finished_at: string | null;
+            /** @description Until now for one that is under way. null: it has not begun. */
+            duration_ms: number | null;
+        };
+        /** @description A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes. */
+        AppDeploymentEnd: components["schemas"]["AppDeploymentRef"] & {
+            deployment: components["schemas"]["AppDeploymentRef"];
+            /** @description Of a rollback: the number of the release that it brings back. */
+            rolled_back_to?: number;
+        };
         AppMutation: components["schemas"]["AppInfo"] & {
             /** @description The release that this queued. Absent when there is none. */
             deployment?: components["schemas"]["AppDeploymentRef"];
@@ -5687,10 +5887,28 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        id: string;
-                        /** @description Its name in its URL. */
-                        slug: string;
+                    "application/json": components["schemas"]["AppInfo"] & {
+                        /** @description The newest first. */
+                        deployments: components["schemas"]["AppDeployment"][];
+                        /** @description Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`. */
+                        vms: {
+                            id: string;
+                            /** @description As a sandbox's, or `gone`. */
+                            state: string;
+                            /** @enum {string} */
+                            health: "healthy" | "unhealthy" | "sleeping" | "unknown";
+                        }[];
+                        /** @description Only of an app that is built from a git repository: what to set up there so that a push deploys it. */
+                        git_webhook?: {
+                            /** @description On this API. */
+                            path: string;
+                            /** @description What the pushes are signed with. null for a key that may not change the app, or not mount its volumes. */
+                            secret: string | null;
+                            content_type: string;
+                            events: string[];
+                            /** @description The connected GitHub App is set up to send them, so that this should not be needed. Whether they arrive, GitHub does not say. */
+                            via_github_app: boolean;
+                        };
                         /** @description Absent for an app that is not built from a repository on GitHub. */
                         github_access?: components["schemas"]["AppGithubAccess"];
                         /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
@@ -5717,7 +5935,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiError"];
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
                 };
             };
         };
@@ -8436,6 +8657,41 @@ export interface operations {
             };
         };
     };
+    getV1AppsDeployments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["AppDeployment"] & {
+                        app: {
+                            id: string;
+                            slug: string;
+                            name: string | null;
+                            /** @description As an app's, but that one which fell asleep, or was woken, a moment ago can still be told as before. */
+                            state: string;
+                        };
+                    })[];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AppsIdAlerts: {
         parameters: {
             query?: never;
@@ -8472,6 +8728,143 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdDeployments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeployment"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+        };
+    };
+    getV1AppsIdDeploymentsD: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                d: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeployment"] & {
+                        /** @description All of its log so far. */
+                        build_logs: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+        };
+    };
+    getV1AppsIdDeploymentsDLogs: {
+        parameters: {
+            query?: {
+                cursor?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                d: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description What came after `cursor`. */
+                        text: string;
+                        /** @description Ask with it for what comes next. */
+                        cursor: number;
+                        /** @description Nothing more will come. */
+                        done: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
             };
         };
     };
@@ -13373,6 +13766,175 @@ export interface operations {
             };
         };
     };
+    postV1AppsIdDeploy: {
+        parameters: {
+            query?: {
+                wait_for_state?: "live";
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The app is made from this from now on. */
+                    source?: components["schemas"]["AppSource"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeploymentEnd"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {boolean} */
+                        queued: true;
+                        deployment: components["schemas"]["AppDeploymentRef"];
+                        /** @description Of a rollback: the number of the release that it brings back. */
+                        rolling_back_to?: number;
+                        /**
+                         * @description Of a rollback: it ended a release whose release command had been sent, and may have run.
+                         * @enum {boolean}
+                         */
+                        release_cmd_may_have_run?: true;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeploymentEnd"] | components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1AppsIdDeploymentsDCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                d: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        deployment: {
+                            id: string;
+                            seq: number;
+                            /** @enum {string} */
+                            status: "cancelled";
+                        };
+                        /**
+                         * @description Its release command had been sent, and may have run.
+                         * @enum {boolean}
+                         */
+                        release_cmd_may_have_run?: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1AppsIdExec: {
         parameters: {
             query?: never;
@@ -13481,6 +14043,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1AppsIdRollback: {
+        parameters: {
+            query?: {
+                wait_for_state?: "live";
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description By its number. */
+                    to_release?: number;
+                    /** @description By its id. */
+                    to_deployment_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeploymentEnd"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {boolean} */
+                        queued: true;
+                        deployment: components["schemas"]["AppDeploymentRef"];
+                        /** @description Of a rollback: the number of the release that it brings back. */
+                        rolling_back_to?: number;
+                        /**
+                         * @description Of a rollback: it ended a release whose release command had been sent, and may have run.
+                         * @enum {boolean}
+                         */
+                        release_cmd_may_have_run?: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppDeploymentEnd"];
                 };
             };
         };

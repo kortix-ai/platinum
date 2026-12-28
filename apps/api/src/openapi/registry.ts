@@ -2333,6 +2333,48 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'seq', 'status'],
   },
+  // apps/deploys.ts deploymentView.
+  AppDeployment: {
+    type: 'object',
+    description: 'One release of an app.',
+    properties: {
+      id: { type: 'string' }, appId: { type: 'string' }, orgId: { type: 'string' },
+      seq: { type: 'integer', description: 'Its number: 1, 2, 3 and so on.' },
+      status: { type: 'string', enum: ['queued', 'building', 'booting', 'checking', 'live', 'superseded', 'failed', 'cancelled'], description: '`superseded`: it served, and another took its place; or another was queued before it began.' },
+      source: ref('AppSourceView'),
+      env_snapshot: { ...APP_ENV, description: 'The variables that it runs with.' },
+      trigger: { type: 'string', enum: ['create', 'manual', 'push', 'env', 'rollback'], description: 'What queued it: the new app, a deploy by hand, a push, a change of the app, or a rollback.' },
+      commit: { type: ['object', 'null'], description: 'Of a git repository.', properties: {
+        sha: { type: 'string' }, branch: { type: ['string', 'null'] }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] },
+      }, required: ['sha', 'branch', 'message', 'author'] },
+      rollback_of: { type: ['string', 'null'], description: 'The release that it brings back.' },
+      steps: { type: 'array', description: 'In the order they are taken.', items: { type: 'object', properties: {
+        name: { type: 'string', enum: ['build', 'release', 'boot', 'health', 'switch'], description: '`release`: its release command is run. `switch`: visitors are sent to it.' },
+        status: { type: 'string', enum: ['pending', 'running', 'done', 'failed', 'skipped'] },
+        started_at: { type: ['string', 'null'], format: 'date-time' }, finished_at: { type: ['string', 'null'], format: 'date-time' },
+      }, required: ['name', 'status', 'started_at', 'finished_at'] } },
+      error: { type: ['object', 'null'], description: 'Why it did not go live.', properties: {
+        code: { type: 'string', enum: ['build_failed', 'release_failed', 'boot_failed', 'health_failed', 'quota', 'cancelled', 'internal'] },
+        step: { type: ['string', 'null'], enum: ['build', 'release', 'boot', 'health', 'switch', null], description: 'Where it failed.' },
+        message: { type: 'string' }, hint: { type: ['string', 'null'], description: 'What can be done about it.' },
+      }, required: ['code', 'step', 'message', 'hint'] },
+      errorMessage: { type: ['string', 'null'] },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'It ended without going live after its release command was sent, which may have run.' },
+      can_rollback: { type: 'boolean', description: 'It served once, and what it is made of is still kept.' },
+      templateId: { type: ['string', 'null'] }, sandboxId: { type: ['string', 'null'] },
+      createdAt: { type: 'string', format: 'date-time' }, createdBy: { type: ['string', 'null'] },
+      started_at: { type: ['string', 'null'], format: 'date-time' }, finished_at: { type: ['string', 'null'], format: 'date-time' },
+      duration_ms: { type: ['integer', 'null'], description: 'Until now for one that is under way. null: it has not begun.' },
+    },
+    required: ['id', 'appId', 'orgId', 'seq', 'status', 'source', 'env_snapshot', 'trigger', 'commit', 'rollback_of', 'steps', 'error', 'errorMessage', 'can_rollback', 'templateId', 'sandboxId',
+      'createdAt', 'createdBy', 'started_at', 'finished_at', 'duration_ms'],
+  },
+  AppDeploymentEnd: {
+    description: 'A release that was waited for: `status` is `live`, or how it ended, or how far it had come after 20 minutes.',
+    allOf: [ref('AppDeploymentRef'), { type: 'object', properties: {
+      deployment: ref('AppDeploymentRef'), rolled_back_to: { type: 'integer', description: 'Of a rollback: the number of the release that it brings back.' },
+    }, required: ['deployment'] }],
+  },
   AppMutation: {
     allOf: [ref('AppInfo'), { type: 'object', properties: {
       deployment: { ...ref('AppDeploymentRef'), description: 'The release that this queued. Absent when there is none.' },
@@ -3065,6 +3107,16 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       }, additionalProperties: false },
     },
   },
+  'POST /v1/apps/{id}/deploy': {
+    type: 'object',
+    description: 'Without a `source`, what the app is made from already: of a git repository, the newest commit of its branch. It starts an app that is stopped, and lets pushes deploy again after a rollback.',
+    properties: { source: { ...ref('AppSource'), description: 'The app is made from this from now on.' } },
+  },
+  'POST /v1/apps/{id}/rollback': {
+    type: 'object',
+    description: 'The code, the variables and the size of that release become the app\'s. Without either field: the release that served before this one. Pushes deploy nothing after it, until the next deploy by hand.',
+    properties: { to_release: { type: 'integer', description: 'By its number.' }, to_deployment_id: { type: 'string', description: 'By its id.' } },
+  },
   'PUT /v1/apps/{id}/alerts/{kind}': {
     type: 'object',
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
@@ -3609,6 +3661,11 @@ const TELEMETRY_UNCERTAIN: JSON = { type: ['string', 'null'], format: 'date-time
 const TELEMETRY_MISSING: JSON = { type: 'array', description: 'When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. At most 100: past that the closest are one, with the time between them.', items: { type: 'object', properties: {
   since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
 }, required: ['since', 'until'] } };
+const APP_QUEUED: JSON = { type: 'object', description: 'It is queued.', properties: {
+  queued: { type: 'boolean', enum: [true] }, deployment: ref('AppDeploymentRef'),
+  rolling_back_to: { type: 'integer', description: 'Of a rollback: the number of the release that it brings back.' },
+  release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'Of a rollback: it ended a release whose release command had been sent, and may have run.' },
+}, required: ['queued', 'deployment'] };
 const APP_LOG_LINE: JSON = { type: 'object', properties: {
   id: { type: 'string', description: 'The same for one line however often it is asked for.' },
   t: { type: 'string', format: 'date-time', description: 'When it was read from the VM, usually within seconds of being printed.' },
@@ -3977,13 +4034,60 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   }, required: ['alerts', 'events', 'channels'] } },
   'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
-  'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
-    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+  'GET /v1/apps/{id}': { '200': { description: 'The app, its latest releases and the VMs that serve it.', allOf: [ref('AppInfo'), { type: 'object', properties: {
+    deployments: { type: 'array', maxItems: 50, items: ref('AppDeployment'), description: 'The newest first.' },
+    vms: { type: 'array', description: 'Each takes POST /v1/apps/{id}/vms/{vm}/exec and GET /v1/apps/{id}/vms/{vm}/logs by its `id`.', items: { type: 'object', properties: {
+      id: { type: 'string' }, state: { type: 'string', description: 'As a sandbox\'s, or `gone`.' }, health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'] },
+    }, required: ['id', 'state', 'health'] } },
+    git_webhook: { type: 'object', description: 'Only of an app that is built from a git repository: what to set up there so that a push deploys it.', properties: {
+      path: { type: 'string', description: 'On this API.' }, secret: { type: ['string', 'null'], description: 'What the pushes are signed with. null for a key that may not change the app, or not mount its volumes.' },
+      content_type: { type: 'string' }, events: { type: 'array', items: { type: 'string' } },
+      via_github_app: { type: 'boolean', description: 'The connected GitHub App is set up to send them, so that this should not be needed. Whether they arrive, GitHub does not say.' },
+    }, required: ['path', 'secret', 'content_type', 'events', 'via_github_app'] },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
-  }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  }, required: ['deployments', 'vms'] }] }, '404': noSuch('app') },
+  'GET /v1/apps/deployments': { '200': { type: 'array', maxItems: 100, description: 'The newest releases of all the organization\'s apps, the newest first. Without those of previews.', items: { allOf: [ref('AppDeployment'), { type: 'object', properties: {
+    app: { type: 'object', properties: { id: { type: 'string' }, slug: { type: 'string' }, name: { type: ['string', 'null'] }, state: { type: 'string', description: 'As an app\'s, but that one which fell asleep, or was woken, a moment ago can still be told as before.' } }, required: ['id', 'slug', 'name', 'state'] },
+  }, required: ['app'] }] } } },
+  'GET /v1/apps/{id}/deployments': { '200': { type: 'array', maxItems: 200, items: ref('AppDeployment'), description: 'The newest first.' }, '404': noSuch('app') },
+  'GET /v1/apps/{id}/deployments/{d}': {
+    '200': { allOf: [ref('AppDeployment'), { type: 'object', properties: { build_logs: { type: 'string', description: 'All of its log so far.' } }, required: ['build_logs'] }] },
+    '404': noSuch('release'),
+  },
+  'GET /v1/apps/{id}/deployments/{d}/logs': {
+    '200': { type: 'object', description: 'What its build printed, and after a failed health check what the app did.', properties: {
+      text: { type: 'string', description: 'What came after `cursor`.' }, cursor: { type: 'integer', description: 'Ask with it for what comes next.' }, done: { type: 'boolean', description: 'Nothing more will come.' },
+    }, required: ['text', 'cursor', 'done'] },
+    '404': noSuch('release'),
+  },
+  'POST /v1/apps/{id}/deployments/{d}/cancel': {
+    '202': { type: 'object', properties: {
+      deployment: { type: 'object', properties: { id: { type: 'string' }, seq: { type: 'integer' }, status: { type: 'string', enum: ['cancelled'] } }, required: ['id', 'seq', 'status'] },
+      release_cmd_may_have_run: { type: 'boolean', enum: [true], description: 'Its release command had been sent, and may have run.' },
+    }, required: ['deployment'] },
+    '404': noSuch('release'),
+    '409': { ...ref('ApiError'), description: '`not_cancellable`: visitors are being sent to it already, or it is over. Its `status` says which.' },
+  },
+  'POST /v1/apps/{id}/deploy': {
+    '200': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it is live.' },
+    '202': APP_QUEUED,
+    '400': { ...ref('ApiError'), description: 'Among others: `bad_source`, `repo_not_found`, `ref_not_found`.' },
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_source`: the app has nothing to deploy yet. `app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `upload_expired`: upload it again.' },
+    '502': { oneOf: [ref('AppDeploymentEnd'), ref('ApiError')], description: 'With `wait_for_state=live`: it did not go live. Or `git_unreachable`: then nothing was queued.' },
+  },
+  'POST /v1/apps/{id}/rollback': {
+    '200': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it is live.' },
+    '202': APP_QUEUED,
+    '403': ref('ApiError'),
+    '404': noSuch('app'),
+    '409': { ...ref('ApiError'), description: '`no_rollback_target`: there is no such release, it never served, or what it is made of is no longer kept. `already_live`: it is the one that serves. `restore_refused`: it has a release command, and would have to be built again. `app_is_preview`, `app_stopped`: as for a deploy.' },
+    '502': { ...ref('AppDeploymentEnd'), description: 'With `wait_for_state=live`: it did not go live.' },
+  },
   'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
   'POST /v1/apps/{id}/previews/{number}/deploy': {
     '202': { ...ref('AppPullRequest'), description: 'It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too.' } as JSON,
@@ -4648,6 +4752,9 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'POST /v1/apps': [WAIT_FOR_LIVE],
   'PATCH /v1/apps/{id}': [WAIT_FOR_LIVE],
+  'POST /v1/apps/{id}/deploy': [WAIT_FOR_LIVE],
+  'POST /v1/apps/{id}/rollback': [WAIT_FOR_LIVE],
+  'GET /v1/apps/{id}/deployments/{d}/logs': [q('cursor', 'integer', false, { minimum: 0, default: 0, description: 'The `cursor` of the last answer. Without it, from the start.' })],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/logs/search': [
