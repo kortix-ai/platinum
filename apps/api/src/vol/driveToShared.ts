@@ -708,6 +708,23 @@ async function journalMove(tx: any, volumeId: string, lease: MoveLease, slot?: S
     ON CONFLICT (volume_id) DO UPDATE SET slots = r.slots || EXCLUDED.slots, frozen = r.frozen OR EXCLUDED.frozen`);
 }
 
+/** One place in the journal: `slots @> placeOf(…)` when the mount there is on it. */
+const placeOf = (s: { sandboxId: string; mountPath: string }) => JSON.stringify([{ sandboxId: s.sandboxId, mountPath: s.mountPath }]);
+
+/** Whether a move has the mount `mount` (its id or its path, as in a URL) of this sandbox on its journal: off for now, or back already. */
+export async function inMove(sandboxId: string, mount: string): Promise<boolean> {
+  const rows = await db.execute(sql`SELECT 1 FROM volume_move_recovery WHERE slots @> jsonb_build_array(jsonb_build_object('sandboxId', ${sandboxId}::text,
+    'mountPath', COALESCE((SELECT mount_path FROM volume_mounts WHERE id = ${mount} AND sandbox_id = ${sandboxId}), ${mount}::text)))`);
+  return rows.length > 0;
+}
+
+/** Its owner detaches a mount that is back, in the transaction that does it: no later pass of the move puts it back again. */
+export async function leaveMove(tx: any, m: { volumeId: string; sandboxId: string; mountPath: string }) {
+  await tx.execute(sql`UPDATE volume_move_recovery SET slots = (SELECT COALESCE(jsonb_agg(s), '[]'::jsonb) FROM jsonb_array_elements(slots) s
+      WHERE NOT jsonb_build_array(s) @> ${placeOf(m)}::jsonb)
+    WHERE volume_id = ${m.volumeId} AND slots @> ${placeOf(m)}::jsonb`);
+}
+
 // The committed type decides which side to put back, even if the flip's reply
 // never arrived. An outstanding host command owns its path until it settles.
 async function reconcileMove(volumeId: string, lease: MoveLease) {
@@ -816,7 +833,7 @@ async function detach(r: LiveRow, volumeId: string, lease: MoveLease): Promise<{
 
 const PARKED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-/** The sandbox of `s` under its row lock, while this run holds the move: null when it is gone, thrown when it is between states or on another host. */
+/** The sandbox of `s` under its row lock, while this run holds the move: null when it is gone, or its owner detached the mount; thrown when it is between states or on another host. */
 async function lockSlot(tx: any, volumeId: string, s: Slot, lease?: MoveLease): Promise<{ parked: boolean; hostId: string | null } | null> {
   if (lease) {
     const [held] = await tx.execute(sql`SELECT 1 FROM leader_lease WHERE scope = ${moveScope(volumeId)}
@@ -826,6 +843,9 @@ async function lockSlot(tx: any, volumeId: string, s: Slot, lease?: MoveLease): 
   const [sbx] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
     .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1).for('update');
   if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return null;
+  // Asked again here: this pass read the journal before it waited for others.
+  const [journal] = await tx.execute(sql`SELECT slots @> ${placeOf(s)}::jsonb AS wanted FROM volume_move_recovery WHERE volume_id = ${volumeId}`);
+  if (journal && !journal.wanted) return null;
   const parked = PARKED_STATES.has(sbx.state);
   if (!parked && (sbx.state !== 'running' || sbx.hostId !== s.hostId)) throw new Error('sandbox moved or changed state during reattach');
   return { parked, hostId: sbx.hostId };
