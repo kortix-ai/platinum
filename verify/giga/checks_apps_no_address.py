@@ -28,15 +28,14 @@ def no_address(ctx):
             raise Fail(f"a domain for an app with no address -> HTTP {code}, want 409: {str(b)[:300]}")
 
         vm = look(web)["currentSandboxId"]
-        if visit(host) == 404:
-            raise Fail("the address of an app that is up is a 404")
+        if visit(host) != 200:
+            raise Fail("an app that is up does not answer at its address")
         apps.call("PATCH", f"/{web['id']}", {"access_mode": "none"})
-        ctx.metric("apps_no_address_visit", visit(host))
         _until("the address to be gone", lambda: visit(host) == 404, 10)
         seen = look(web)
         if seen["url"] or seen["state"] != "live" or seen["currentSandboxId"] != vm:
             raise Fail(f"without its address the app is {seen['state']}, its URL {seen['url']!r}, its VM {'the same' if seen['currentSandboxId'] == vm else 'another'}")
         apps.call("PATCH", f"/{web['id']}", {"access_mode": "public"})
-        _until("the address to be back", lambda: visit(host) != 404, 10)
+        _until("the address to be back", lambda: visit(host) == 200, 10)
         if look(web)["url"] != url:
             raise Fail("the app has another address than before")
