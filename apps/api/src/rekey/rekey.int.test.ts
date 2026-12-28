@@ -1,8 +1,8 @@
 // scripts/rekey-secrets.ts over a real Postgres, by the secrets that open apps. Run: bun test src/rekey/rekey.int.test.ts
 import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
-import { encrypt } from '../secrets';
+import { encrypt, parseSecretKeys, secretsKeyId } from '../secrets';
 import { DB_READY, dbTest } from '../test/integration';
-import { KEYS, RekeyRig, opens } from './testRig';
+import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('app-access'), { pg } = rig, id = (n: number) => `app_rk${n}_${process.pid}`;
 const add = (n: number, enc: object | null = encrypt(`secret-${n}`)) => pg`INSERT INTO apps (id, org_id, slug, source, port, access_mode, access_secret_enc) VALUES (${id(n)}, ${rig.org}, ${`rk${n}-${process.pid}`}, ${pg.json({ kind: 'image', image: 'x' })}, 80, 'token', ${enc && pg.json(enc as any)})`;
@@ -29,8 +29,9 @@ dbTest('one run seals all again, the new key alone opens them, nothing else of a
   expect(now.map(rest)).toEqual(was.map(rest));
   const second = await rig.run();
   expect([more(second), await rows()]).toEqual([[3, 0, 0], now]);
-  // It never says that the key may go for more than it looked at.
-  expect(second.lines.filter((l) => /may go/.test(l)).every((l) => l.includes('only when that is true of all of the above too'))).toBe(true);
+  // It says when it looked, and never that the key may go: it cannot know who still writes with it.
+  expect(second.lines.filter((l) => /^Counted from \S+Z to \S+Z in region us-east\. What was written since is not in it/.test(l))).toHaveLength(1);
+  expect(second.lines.filter((l) => /may go|can go|no longer/.test(l))).toEqual([]);
   expect(second.lines).toContain('  webhooks.secret_enc: run scripts/backfill-webhook-enc.ts');
 }, 30_000);
 
@@ -38,7 +39,7 @@ dbTest('what neither key opens is named, left as it is and counted; with a wrong
   const [w, none] = await Promise.all([rig.run([], KEYS.wrong), rig.run([], KEYS.settled)]), was = await rows();
   for (const r of [w, none]) {
     expect([r.code, r.n.previous, own(r.lines)]).toEqual([1, 0, [1, 2, 3].map((n) => `UNREADABLE app-access ${id(n)}: neither key opens it`)]);
-    expect([r.lines.some((l) => l.startsWith('KEEP EVERY OLD KEY')), r.lines.some((l) => l.includes('may go'))]).toEqual([true, false]);
+    expect(r.lines.some((l) => l.startsWith('KEEP EVERY OLD KEY'))).toBe(true);
   }
   expect(await readable(KEYS.old)).toEqual(['secret-1', 'secret-2', 'secret-3', null]);
   await pg`UPDATE apps SET access_secret_enc = ${pg.json({ n: 'AAAA', c: 'x' })} WHERE id = ${id(2)}`;
@@ -86,4 +87,34 @@ dbTest('a kind that is not there is refused before anything is done', async () =
   const r = await rig.run(['app-access', 'nothing']);
   expect([r.code, r.err.trim().startsWith('no such kind: nothing. There are: ')]).toEqual([2, true]);
   expect(await readable()).toEqual([null, null, null, null]);
+}, 30_000);
+
+dbTest('what is no sealed value counts as unreadable, a JSON null too, and stays as it is', async () => {
+  const one = await rig.run();
+  for (const [i, odd] of NOT_SEALED.entries()) await pg`INSERT INTO apps (id, org_id, slug, source, port, access_mode, access_secret_enc)
+    VALUES (${id(10 + i)}, ${rig.org}, ${`rk${10 + i}-${process.pid}`}, ${pg.json({ kind: 'image', image: 'x' })}, 80, 'token', ${JSON.stringify(odd)}::text::jsonb)`;
+  const was = await rows(), r = await rig.run();
+  expect([r.code, r.n.unreadable - one.n.unreadable, own(r.lines).length, await rows()]).toEqual([1, NOT_SEALED.length, NOT_SEALED.length, was]);
+}, 30_000);
+
+dbTest('an error is told by what it is, never by its message, which can have the row in it', async () => {
+  const name = `rk_quotes_${process.pid}`, sealed = (await rows())[1]!.access_secret_enc.c;
+  await pg.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'row: % %', OLD.access_secret_enc, NEW.access_secret_enc USING ERRCODE = TG_ARGV[0]; END $$`);
+  try {
+    for (const [code, words] of [['P0001', 'an error that this command has no name for, so it does not show it'], ['57014', 'statement timeout (57014)']]) {
+      await pg.unsafe(`CREATE OR REPLACE TRIGGER ${name} BEFORE UPDATE ON apps FOR EACH ROW WHEN (NEW.id = '${id(2)}') EXECUTE FUNCTION ${name}('${code}')`);
+      const r = await rig.run();
+      expect([r.code, new Set(own(r.lines)), `${r.lines}${r.err}`.includes(sealed)]).toEqual([1, new Set([`FAILED app-access ${id(2)}: ${words}`]), false]);
+    }
+  } finally { await pg.unsafe(`DROP FUNCTION ${name} CASCADE`); }
+  // One that nobody catches: the database is not there.
+  const r = await rig.run([], { ...KEYS.rotating, PT_DATABASE_URL_GLOBAL: 'postgres://someone:a-password@127.0.0.1:1/x' });
+  expect([r.code, r.err.trim().split('\n').at(-1), `${r.lines}${r.err}`.includes('a-password')]).toEqual([3, 'STOPPED: connection refused (ECONNREFUSED)', false]);
+}, 60_000);
+
+dbTest('it says which key is which first, so that two that were not swapped are seen', async () => {
+  const fp = (key: string) => secretsKeyId(parseSecretKeys({ PT_SECRETS_KEY: key })), { PT_SECRETS_KEY: now, PT_SECRETS_PREVIOUS_KEY: before } = KEYS.rotating;
+  const head = async (keys: Record<string, string>) => (await rig.run(['--dry-run'], keys)).lines[0];
+  expect(await head(KEYS.rotating)).toBe(`PT_SECRETS_KEY is ${fp(now)}, PT_SECRETS_PREVIOUS_KEY is ${fp(before)}`);
+  expect(await head({ PT_SECRETS_KEY: before, PT_SECRETS_PREVIOUS_KEY: now })).toBe(`PT_SECRETS_KEY is ${fp(before)}, PT_SECRETS_PREVIOUS_KEY is ${fp(now)}`);
 }, 30_000);
