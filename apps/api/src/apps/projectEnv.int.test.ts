@@ -107,8 +107,13 @@ dbTest('a rollback runs what the release was made with, and leaves the app its o
   await done(a.id);
 });
 
-dbTest('nobody can share one yet', async () => {
+dbTest('nobody can share one yet, and is told so', async () => {
   const p = await project();
-  const r = await rig.call('PATCH', `/projects/${p}`, { runtime_env: { K: { value: 'v' } } });
-  expect([r.status, (await pg`SELECT runtime_env FROM app_projects WHERE id = ${p}`)[0]!.runtime_env]).toEqual([400, {}]);
+  for (const kind of ['runtime_env', 'build_env']) {
+    const env = { [kind]: { K: { value: 'v' } } };
+    for (const r of [await rig.call('PATCH', `/projects/${p}`, env), await rig.call('POST', '/projects', { name: 'shares', ...env })]) {
+      expect(r).toMatchObject({ status: 400, body: { issues: [{ path: [kind], message: expect.stringContaining('not available yet') }] } });
+    }
+  }
+  expect((await pg`SELECT runtime_env, build_env FROM app_projects WHERE org_id = ${rig.org} AND (id = ${p} OR name = 'shares')`)).toEqual([{ runtime_env: {}, build_env: {} }] as any);
 });

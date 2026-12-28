@@ -10,8 +10,11 @@ import { isUniqueViolation } from '../db/pgErrors';
 import { gate } from './apps';
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
-const CreateBody = z.object({ name: NameZ }).strict();
-const PatchBody = z.object({ name: NameZ.optional() }).strict();
+/** A release has what its project shares, but not one that a control plane from before that makes. */
+const NoneYetZ = z.never({ message: 'not available yet; set the variable on each app' }).optional();
+const none = { runtime_env: NoneYetZ, build_env: NoneYetZ };
+const CreateBody = z.object({ name: NameZ, ...none }).strict();
+const PatchBody = z.object({ name: NameZ.optional(), ...none }).strict();
 
 const view = (p: ProjectRow, apps: AppIn[]) => ({
   id: p.id, name: p.name, apps: apps.flatMap((a) => (a.projectId === p.id ? [{ id: a.id, slug: a.slug, name: a.name }] : [])),
@@ -48,7 +51,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   }))
   .patch('/:id', (c) => answered(c, async (auth) => {
     const body = PatchBody.parse(await c.req.json());
-    const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, body));
+    const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, { name: body.name }));
     await audit(c, 'app_project.update', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(view(p, await appsIn(auth.orgId, p.id)));
   }))
