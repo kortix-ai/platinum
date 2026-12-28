@@ -15,8 +15,9 @@
 //   - PT_SECRETS_PREVIOUS_KEY set (a PT_SECRETS_KEY rotation, secrets.ts): a
 //     row that only the previous key opens is re-sealed under PT_SECRETS_KEY
 //     in the format it already has ("rekeyed"), and a row neither key opens is
-//     FAILED. The last line says how many rows still need the previous key; at
-//     0 it can be removed. Every other action re-seals under PT_SECRETS_KEY too.
+//     FAILED. The last line says how many rows still need the previous key, and
+//     the exit code is 0 only if none does, none FAILED and none was changed
+//     meanwhile. Every other action re-seals under PT_SECRETS_KEY too.
 //
 // Idempotent: a row already in the target format is skipped, so a second run
 // changes nothing. Every new ciphertext is opened and compared with the
@@ -52,7 +53,7 @@ if (downgrade && bound) {
 }
 const rotating = secretsRotating();
 console.log(`${K.WEBHOOK_SECRET_AAD}=${bound}${downgrade ? ' (--downgrade)' : ''}: writing ${bound ? 'v2' : 'legacy'}` +
-  (rotating ? '; PT_SECRETS_PREVIOUS_KEY set: re-keying rows sealed under it' : ''));
+  (rotating ? '; PT_SECRETS_PREVIOUS_KEY set: re-keying rows sealed under it' : '; PT_SECRETS_PREVIOUS_KEY not set: this run says nothing about keys'));
 
 const rows = await dbGlobal.select().from(webhooks);
 const n = { encrypted: 0, reencrypted: 0, downgraded: 0, rekeyed: 0, legacyLeft: 0, skipped: 0, raced: 0, failed: 0 };
@@ -113,6 +114,6 @@ console.log(
 );
 if (rotating) {
   console.log(`still sealed under PT_SECRETS_PREVIOUS_KEY: ${stillPrevious}` +
-    (stillPrevious || n.raced ? ' (re-run before removing it)' : ' (webhooks no longer need it)'));
+    (n.failed ? `, and ${n.failed} FAILED: keep every old key` : n.raced ? `, and ${n.raced} changed meanwhile: run this again` : ', and every row opens under PT_SECRETS_KEY'));
 }
-process.exit(n.failed ? 1 : 0);
+process.exit(n.failed || (rotating && n.raced) ? 1 : 0);

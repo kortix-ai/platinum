@@ -220,7 +220,26 @@ dbTest('rotation: a row neither key opens is FAILED and left as it is', async ()
   const r = await run('./backfill-webhook-enc.ts', [], { PT_SECRETS_KEY: NEW_KEY, PT_SECRETS_PREVIOUS_KEY: 'ef'.repeat(32) });
   expect(r.code).toBe(1);
   expect(r.stdout).toContain(`FAILED ${legacyHook}: opens under neither PT_SECRETS_KEY nor PT_SECRETS_PREVIOUS_KEY`);
+  // None is under the previous key, and yet it is not done.
+  expect(r.stdout.trim().split('\n').at(-1)).toMatch(/^still sealed under PT_SECRETS_PREVIOUS_KEY: 0, and \d+ FAILED: keep every old key$/);
   expect(await enc(legacyHook)).toEqual(before);
+}, 60_000);
+
+dbTest('rotation: a row that was changed meanwhile is left, and the exit code says that this was not all', async () => {
+  let ran: ReturnType<typeof run>;
+  await pg!.begin(async (tx) => {
+    await tx`UPDATE webhooks SET secret_enc = ${tx.json(encrypt('changed-meanwhile-0003') as any)} WHERE id = ${legacyHook}`;
+    ran = run('./backfill-webhook-enc.ts', [], rotation);
+    for (let i = 0; ; i++, await Bun.sleep(50)) {
+      const [{ n }] = await pg!`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'update "webhooks"%'` as any;
+      if (n) break;
+      if (i > 400) throw new Error('the script never came to that row');
+    }
+  });
+  const r = await ran!;
+  expect([r.code, r.stdout.trim().split('\n').at(-1)]).toEqual([1, 'still sealed under PT_SECRETS_PREVIOUS_KEY: 1, and 1 changed meanwhile: run this again']);
+  expect(decrypt(await enc(legacyHook))).toBe('changed-meanwhile-0003');
+  await pg!`UPDATE webhooks SET secret_enc = ${pg!.json(encrypt(LEGACY_FIXTURE) as any)} WHERE id = ${legacyHook}`;
 }, 60_000);
 
 dbTest('rotation: rows sealed under the previous key are re-keyed in their own format, once', async () => {
@@ -242,7 +261,7 @@ dbTest('rotation: rows sealed under the previous key are re-keyed in their own f
   expect({ code: first.code, why: first.why }).toEqual({ code: 0, why: null });
   expect(first.stdout).toContain(`rekeyed ${legacyHook}`);
   expect(first.stdout).toContain(`rekeyed ${boundHook}`);
-  expect(first.stdout).toContain('still sealed under PT_SECRETS_PREVIOUS_KEY: 0');
+  expect(first.stdout).toContain('still sealed under PT_SECRETS_PREVIOUS_KEY: 0, and every row opens under PT_SECRETS_KEY');
 
   // Each kept its format: a flag-off re-key must not upgrade or downgrade.
   const legacyAfter = await enc(legacyHook);

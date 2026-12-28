@@ -48,7 +48,7 @@ export const SEALED: Record<string, string | null> = {
   'browser_signing_keys.private_key_enc': null, 'browser_recordings.key_enc': null, 'browsers.proxy_enc': null,
   'cloud_providers.secrets_enc': null,
   'webhooks.secret_enc': 'run scripts/backfill-webhook-enc.ts',
-  'browser_captcha_solves.solution_enc': 'nothing to do: it is deleted within minutes',
+  'browser_captcha_solves.solution_enc': null,
 };
 
 /** Rows: under PT_SECRETS_KEY, with something only the previous key opens, and with something that neither opens. */
