@@ -3,7 +3,7 @@
   "feature": "apps-projects",
   "pr": 5251,
   "commit": "82dc6a698a0b0fd5c4512eba83794636cf5468ef",
-  "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet. A project that has an app all the same, put there by a newer control plane, is not deleted.",
+  "claim": "An organization with Apps makes, lists, renames and deletes projects, up to 50. No app can be put in one yet. A project that a newer control plane put an app in is not deleted.",
   "metrics": [
     {
       "name": "steps of the live check of projects that pass",
