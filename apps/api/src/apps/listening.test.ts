@@ -1,4 +1,4 @@
-// The tables are what Linux 6.8 gave for programs that were started to listen there. Run: bun test src/apps/listening.test.ts
+// The tables have the rows Linux prints for a program that listens there. Run: bun test src/apps/listening.test.ts
 import { expect, test } from 'bun:test';
 import { listeningIn, listensInstead } from './listening';
 
