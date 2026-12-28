@@ -7,7 +7,7 @@ import { ENV_ARGS, envEdit } from './appSettings';
 
 type AppIn = { id: string; slug: string; name: string | null; changes_not_deployed?: boolean };
 type Project = { id: string; name: string; apps: AppIn[]; runtime_env?: Record<string, unknown>; build_env?: Record<string, unknown> };
-type Deployed = { deployments: { app_id: string; slug: string; deployment: { seq: number } }[]; refused: { app_id: string; slug: string; error: string }[] };
+type Deployed = { deployments: { app_id: string; slug: string; deployment: { seq: number } }[]; refused: { app_id: string; slug: string; error: string }[]; not_asked?: number };
 
 const ID = { id: { type: 'positional', required: true, description: 'Project id, from `pt app project ls`' } } as const;
 const at = (id: string, rest = '') => `/v1/apps/projects/${id}${rest}`;
@@ -63,6 +63,7 @@ const deploy = defineCommand({
     for (const d of r.deployments) note(ctx, paint.green('✓') + ` ${d.slug}: deploying release ${d.deployment.seq}`);
     for (const d of r.refused) note(ctx, paint.red('✗') + ` ${d.slug}: ${termLines(d.error)}`);
     if (!r.deployments.length && !r.refused.length) note(ctx, 'nothing to deploy: no running app waits for an edit');
+    if (r.not_asked) note(ctx, paint.yellow('•') + ` the most for one call; ${r.not_asked} more not asked yet: pt app project deploy ${args.id}`);
     if (r.deployments.length) note(ctx, paint.dim(`  how each goes: pt app deployments ${r.deployments[0]!.app_id}`));
     if (ctx.output !== 'table') render(r, ctx.output);
     if (r.refused.length) process.exitCode = 1;

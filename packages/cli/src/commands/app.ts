@@ -382,6 +382,8 @@ const rollback = defineCommand({
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post(`/v1/apps/${args.id}/rollback`, args.release ? { to_release: Number(args.release) } : {});
     warnIfRan(r);
+    const gone = [...new Set([...r.no_longer_shared?.runtime_env ?? [], ...r.no_longer_shared?.build_env ?? []])];
+    if (gone.length) note(ctx, paint.yellow('•') + ` this release has ${gone.join(', ')} from a project that does not share ${gone.length === 1 ? 'it' : 'them'} any more; the next one will not`);
     await queued(ctx, args, args.id, r.deployment, `rolling back to release ${r.rolling_back_to}`);
     note(ctx, paint.dim('auto-deploy is paused until you deploy by hand'));
   }),

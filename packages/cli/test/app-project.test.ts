@@ -24,6 +24,7 @@ beforeAll(() => {
       if (u.pathname === '/v1/apps/projects' && req.method === 'GET') return Response.json([shop, { ...shop, id: 'prj_2', name: 'Blog', apps: [] }]);
       return Response.json({ ...shop, ...(body?.name ? { name: body.name } : {}) }, { status: req.method === 'POST' ? 201 : 200 });
     }
+    if (u.pathname.endsWith('/rollback')) return Response.json({ rolling_back_to: 1, deployment: { id: 'dpl_3', seq: 3, status: 'queued' }, ...(body.to_release ? {} : { no_longer_shared: { runtime_env: ['TOKEN'], build_env: ['ARG', 'TOKEN'] } }) }, { status: 202 });
     if (req.method === 'PATCH') return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { project_id: body.project_id }) });
     return Response.json({ id: 'app_1', slug: 'api', deployment: { id: 'dpl_1', seq: 1, status: 'queued' } }, { status: 201 });
   } });
@@ -74,6 +75,8 @@ test('deploy says what went and what was refused, and fails when any was', async
   expect(await pt(['project', 'deploy', 'prj_1'])).toMatchObject({ code: 0, err: expect.stringContaining('api: deploying release 4') });
   deployed = { status: 202, body: { deployments: [went], refused: [not] } };
   expect(await pt(['project', 'deploy', 'prj_1'])).toMatchObject({ code: 1, err: expect.stringMatching(/api: deploying release 4\n.*web: no such volume/) });
+  deployed = { status: 202, body: { deployments: [went], refused: [], not_asked: 7 } };
+  expect(await pt(['project', 'deploy', 'prj_1'])).toMatchObject({ code: 0, err: expect.stringContaining('7 more not asked yet: pt app project deploy prj_1') });
   deployed = { status: 409, body: { deployments: [], refused: [not] } };
   expect(await pt(['project', 'deploy', 'prj_1'])).toMatchObject({ code: 1, err: expect.stringContaining('web: no such volume') });
 });
@@ -96,6 +99,12 @@ test('an app is put in a project by set and create, and taken out', async () => 
   calls = [];
   expect(await pt(['create', 'api', '--image', 'nginx:1.27', '--port', '80', '--project', 'prj_gone'])).toMatchObject({ code: 1, err: expect.stringContaining('project not found') });
   expect(calls.map((c) => c.method)).toEqual(['GET']);
+});
+
+test('a rollback names what its release has from a project that does not share it any more', async () => {
+  expect(await pt(['rollback', 'app_1'])).toMatchObject({ code: 0, err: expect.stringContaining('has TOKEN, ARG from a project that does not share them any more; the next one will not') });
+  const r = await pt(['rollback', 'app_1', '--release', '1']);
+  expect([r.code, r.err.includes('any more')]).toEqual([0, false]);
 });
 
 test('a server from before projects is told apart, and no app is made there', async () => {
