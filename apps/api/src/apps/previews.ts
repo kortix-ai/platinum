@@ -165,7 +165,7 @@ export const sleepsAfter = (of: Pick<AppRow, 'sleepAfterMinutes'>): number => Ma
 /** The row of a new preview. A column that is added to apps does not compile here until somebody says what a preview has of it. */
 export const previewRow = (of: AppRow, pr: Pick<PullRequest, 'repositoryId' | 'number'>, id: string): Required<typeof apps.$inferInsert> => ({
   ...given(of, pr.number),
-  id, orgId: of.orgId, slug: previewSlug(of, pr.number), name: null, createdBy: of.previews!.on_by,
+  id, orgId: of.orgId, slug: previewSlug(of, pr.number), name: null, projectId: null, createdBy: of.previews!.on_by,
   previewOf: of.id, previewRepository: pr.repositoryId, previewNumber: pr.number, previews: null, alerts: {},
   state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, createdAt: new Date(), updatedAt: new Date(), deletedAt: null,
 });

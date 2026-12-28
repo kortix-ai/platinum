@@ -103,12 +103,14 @@ export class Rig {
   async up(): Promise<void> {
     await this.upHost(await makeOrg(this.pg));
     const { appsRoute } = await import('../api/apps');
+    const { appProjectsRoute } = await import('../api/appProjects');
     const { appAlertsRoute } = await import('../api/observe/alerts');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     await setConfig(K.APPS_ENABLED, true, 'apps-rig');
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+    this.api.route('/projects', appProjectsRoute);
     this.api.route('/', appsRoute);
     this.api.route('/', appAlertsRoute);
     this.api.onError(apiOnError);
@@ -141,7 +143,7 @@ export class Rig {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
       await t`DELETE FROM host_commands WHERE host_id = ANY(${[this.host, ...this.more]})`;
-      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'app_projects', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
       await t`DELETE FROM host_recent_reservations WHERE host_id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM hosts WHERE id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;

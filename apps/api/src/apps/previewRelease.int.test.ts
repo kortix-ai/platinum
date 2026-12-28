@@ -58,7 +58,7 @@ const everything = () => ({
   name: 'mark-name', source: source(), port: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
   runtimeEnv: { DATABASE_URL: { value: 'mark-database' }, OWN: { value: 'mark-plain' }, SEALED: { secret: sealed } }, buildEnv: { OWN: 'mark-build', SEALED: { secret: sealed } },
   volumes: { '/data': { volume: 'vol_mark' } }, releaseCmd: ['mark-migrate'], startCmd: ['node', 'server.js'], ports: { admin: 9000 }, replicas: 3, sleepAfterMinutes: 60, autoDeploy: true, autoDeployHold: 'rollback',
-  accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user',
+  accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user', projectId: 'prj_mark',
 });
 let n = 0;
 async function parent(over: Partial<typeof apps.$inferInsert> = {}): Promise<AppRow> {
@@ -75,7 +75,7 @@ dbTest('a preview has this of its app, and nothing else', async () => {
     source: { kind: 'git', repo: 'https://github.com/acme/shop', connection_id: connection, subdir: 'web', dockerfile: 'Dockerfile.web' },
     port: 3000, healthPath: '/ok', healthAllowAuth: true, startCmd: ['node', 'server.js'], ports: { admin: 9000 }, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par', accessMode: 'password', accessSecretEnc: of.accessSecretEnc,
     runtimeEnv: { ...about, ...of.previews!.runtime_env }, buildEnv: { ...about, ...of.previews!.build_env }, sleepAfterMinutes: 15, replicas: 1,
-    name: null, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null, previews: null, alerts: {},
+    name: null, projectId: null, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null, previews: null, alerts: {},
     state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, deletedAt: null, createdAt: expect.any(Date), updatedAt: expect.any(Date),
   });
   // It sleeps no later than its app does. And what was chosen under the same name is what it gets.
