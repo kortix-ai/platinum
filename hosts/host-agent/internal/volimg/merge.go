@@ -896,6 +896,11 @@ type conflictCopies struct {
 // writes one vid, and one that only adds to a database's -wal leaves the
 // database's own as it was. Any other name with something there, or that the
 // job writes to, is another version's.
+//
+// The copy of a database must have the vids too: two mounts can write the same
+// bytes, and what is done later to the copy of one is not done to the other's
+// version. A file has one copy for the same bytes, whoever wrote them: programs
+// that save the same content again and again would leave one for each time.
 func (c *conflictCopies) place(ctx context.Context, p string, side bool, version ...*Entry) (cp string, kept bool, err error) {
 	want := [4]*Entry{}
 	copy(want[:3], version)
@@ -920,7 +925,7 @@ func (c *conflictCopies) place(ctx context.Context, p string, side bool, version
 				return false, false, err
 			}
 			a, b := there[i], want[i]
-			kept = kept && (a == nil) == (b == nil) && (a == nil || a.Type == b.Type && a.Target == b.Target)
+			kept = kept && (a == nil) == (b == nil) && (a == nil || a.Type == b.Type && a.Target == b.Target && (len(version) == 1 || a.Vid == b.Vid))
 		}
 		kept = kept && !free
 		for i := 2; i >= 0 && kept; i-- { // the database last: it is the largest
