@@ -77,7 +77,6 @@ func TestMergeTakesACommitThatOnlyRemovedTheJournal(t *testing.T) {
 	if err := exec.Command("python3", "-c", "import sqlite3").Run(); err != nil {
 		t.Skip("needs python3 with sqlite3")
 	}
-	both := []bool{true, false}
 	for _, mode := range []string{"delete", "truncate"} {
 		dir := t.TempDir()
 		if out, err := exec.Command("python3", "-c", journalCommits, dir, mode).CombinedOutput(); err != nil {
@@ -95,17 +94,15 @@ func TestMergeTakesACommitThatOnlyRemovedTheJournal(t *testing.T) {
 			saves []string // of the one sandbox, after "1"
 			other int      // before which of them the other one's save is merged; -1: none
 			want  []string // the versions the volume has then
-			batch []bool
 		}{
-			{"three in a row", []string{"2 written", "2", "3 written", "3", "4 written", "4"}, -1, []string{"4"}, both},
-			{"a save between that has only another file", []string{"2 written", "2 written", "2"}, -1, []string{"2"}, both},
-			{"undone by the next program", []string{"2 written", "2 undone"}, -1, []string{"1"}, both},
-			{"another writer first", []string{"2 written", "2"}, 0, []string{"2", "9"}, both},
-			{"another writer in between", []string{"2 written", "2"}, 1, []string{"2", "9"}, both},
-			// Folded, it has no journal at either end, and "1" stays as a copy too.
-			{"another writer, undone", []string{"2 written", "2 undone"}, 0, []string{"9"}, []bool{false}},
+			{"three in a row", []string{"2 written", "2", "3 written", "3", "4 written", "4"}, -1, []string{"4"}},
+			{"a save between that has only another file", []string{"2 written", "2 written", "2"}, -1, []string{"2"}},
+			{"undone by the next program", []string{"2 written", "2 undone"}, -1, []string{"1"}},
+			{"another writer first", []string{"2 written", "2"}, 0, []string{"2", "9"}},
+			{"another writer in between", []string{"2 written", "2"}, 1, []string{"2", "9"}},
+			{"another writer, undone", []string{"2 written", "2 undone"}, 0, []string{"9"}},
 		} {
-			for _, batch := range c.batch {
+			for _, batch := range []bool{true, false} {
 				t.Run(mode+"/"+c.name+map[bool]string{true: "/in a batch", false: "/one by one"}[batch], func(t *testing.T) {
 					r, n := newMergeRig(t, 0), int64(0)
 					save := func(base volimg.CommitRef, had, state string) volimg.CommitRef {

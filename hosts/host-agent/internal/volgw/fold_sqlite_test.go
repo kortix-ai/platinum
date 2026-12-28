@@ -251,33 +251,3 @@ func TestMergeFoldStopsAtADatabaseThatASyncTouched(t *testing.T) {
 		})
 	}
 }
-
-// SQLite commits by removing its journal, when the database is written. A save
-// that fell just before that step and the one after it fold, so the volume has
-// the transaction. The next save is merged on its own.
-func TestMergeFoldKeepsACommitThatRemovesTheJournal(t *testing.T) {
-	v := newSQLiteVolume(t, `
-c = connect("x.db", "delete")
-add(1); save()
-c.execute("PRAGMA synchronous=OFF") # the journal is complete before the COMMIT
-c.execute("BEGIN"); c.execute("PRAGMA user_version=7"); add(2)
-shutil.copyfile("x.db-journal", "journal")
-c.execute("COMMIT")
-os.rename("journal", "x.db-journal"); save()
-os.remove("x.db-journal"); save()
-add(3); save()
-`, "")
-	g, err := New(Config{Store: v.st, Helper: v.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
-	v.must(err)
-	t.Cleanup(g.WaitAudits)
-	for n, want := range []string{1: "1", 2: "1 2", 3: "1 2 3"} {
-		if n == 0 {
-			continue
-		}
-		out, err := g.Merge(v.ctx, MergeReq{VolumeID: v.vol, OrgID: v.org, Head: v.head, NewCommitID: v.commitID(), Jobs: v.jobs[:n]})
-		v.must(err)
-		if got := v.rows(headTree(v.mergeRig, out)); got != want || n > 1 && out.Stats["folded"] != 2 {
-			t.Errorf("%d saves: the volume has the rows %q, want %q (%v)", n, got, want, out.Stats)
-		}
-	}
-}
