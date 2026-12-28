@@ -832,10 +832,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		return nil, fmt.Errorf("%w: the guest's agent does not say what it can do: %v", errVolSyncStalled, err)
 	}
 	g.noReplace, g.batchStage, g.swap = volStageCaps(caps)
+	g.sqlite = slices.Contains(caps, volGuestSQLiteCap)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
 	var alone map[string]bool
-	if slices.Contains(caps, volGuestSQLiteCap) {
+	if g.sqlite {
 		if alone, err = volSQLiteAlone(ctx, gw, mi.OrgID, changes, mountImg, img); err != nil {
 			return nil, fmt.Errorf("sync: sqlite: %w", err)
 		}
@@ -1928,6 +1929,8 @@ type volGuestFS struct {
 	swap    bool
 	mountID string
 	held    *volHeld
+	// sqlite: it has swap_sqlite (vol_sync_sqlite.go).
+	sqlite bool
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -2077,7 +2080,7 @@ type volGuestFileReq struct {
 	// swap_files (vol_swap.go): the files, and a conflict copy's label.
 	Swaps []volSwapReq `json:"swaps,omitempty"`
 	Label string       `json:"label,omitempty"`
-	// swap_sqlite (vol_sync_sqlite.go): the databases.
+	// swap_sqlite (vol_sync_sqlite.go): the databases, and that label.
 	Sets []volSwapSet `json:"sets,omitempty"`
 	// Root: the mount the paths of a write lie under. The guest agent
 	// resolves every directory beneath it without following a symlink, so

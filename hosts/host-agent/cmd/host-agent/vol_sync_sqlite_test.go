@@ -198,6 +198,8 @@ func TestVolSQLiteSetKeepsAWholeDatabaseAtEveryStep(t *testing.T) {
 		{"a WAL to a checkpointed database", ver{"": "wal.db", "-wal": "wal.db-wal"}, ver{"": "wal-more.db"}, "12", "13"},
 		{"a database to a WAL", ver{"": "wal-more.db"}, ver{"": "wal.db", "-wal": "wal.db-wal"}, "13", "12"},
 		{"a hot journal to no database", ver{"": "rb.db", "-journal": "rb.db-journal"}, ver{}, "20", "none"},
+		{"a WAL to no database", ver{"": "wal.db", "-wal": "wal.db-wal"}, ver{}, "12", "none"},
+		{"a database to no database", ver{"": "wal-more.db"}, ver{}, "13", "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Every crash point: the first k acts ran, the rest never did.
@@ -233,6 +235,9 @@ func TestVolSQLiteSetKeepsAWholeDatabaseAtEveryStep(t *testing.T) {
 				got := sqliteRows(t, r.dir)
 				if k < len(set.acts) && got != tc.before && got != tc.after {
 					t.Fatalf("after %d of %d steps a reader finds %s rows; the versions have %s and %s", k, len(set.acts), got, tc.before, tc.after)
+				}
+				if left, _ := filepath.Glob(r.dir + "/x.db-*"); got == "none" && len(left) > 0 {
+					t.Fatalf("after %d of %d steps there is no database, but %q", k, len(set.acts), left)
 				}
 				if k == len(set.acts) {
 					if got != tc.after {
@@ -711,35 +716,108 @@ func TestVolSQLiteSetLeavesNoStaleShm(t *testing.T) {
 	})
 }
 
-// A whole sync of a database that no transaction runs on: one file, named like
-// any other. The agent does it with swap_sqlite. While a program has it open,
-// and while the agent cannot do it, it is neither forced nor given to the
-// script: the mount is not reported at head, and a sync follows. An agent that
-// does not say what it can do is given nothing.
+// Files that do not read as SQLite change while there is no database, and a
+// sidecar that both versions have is never missing meanwhile.
+func TestVolSQLiteSetOfFilesThatDoNotReadAsOne(t *testing.T) {
+	for _, tc := range []struct {
+		guest, head string // sidecars
+		gone        bool   // at head
+		want        string
+	}{
+		{"-wal", "-wal", false, "-x.db +x.db-wal +x.db"},
+		{"-wal", "-journal", false, "-x.db -x.db-wal +x.db-journal +x.db"},
+		{"", "-wal", false, "-x.db +x.db-wal +x.db"},
+		{"-wal", "", false, "-x.db -x.db-wal +x.db"},
+		{"-wal", "", true, "-x.db -x.db-wal"},
+		{"", "", false, "+x.db"},
+	} {
+		r := newSQLiteRig(t)
+		f := &volSQLiteFam{key: "x.db"}
+		for i, s := range []string{"", "-wal", "-journal"} {
+			if s == "" || s == tc.guest {
+				f.m[i] = r.local("x.db"+s, []byte("ENCRYPTED old"+s), "vc-guest"+s)
+			}
+			if (s == "" || s == tc.head) && !tc.gone {
+				f.h[i] = r.head("x.db"+s, []byte("ENCRYPTED new"+s), "vc-head"+s)
+			}
+		}
+		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+		if err != nil || kept || set == nil {
+			t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+		}
+		var acts []string
+		for _, a := range set.acts {
+			acts = append(acts, map[bool]string{true: "-", false: "+"}[a.rm]+a.path)
+		}
+		if got := strings.Join(acts, " "); got != tc.want {
+			t.Errorf("%q here, %q at head, gone %v: %s, want %s", tc.guest, tc.head, tc.gone, got, tc.want)
+		}
+		for _, x := range r.run([]*volSQLiteSet{set})[0] { // an older agent's script does it too
+			if !x.done {
+				t.Errorf("%q here, %q at head: %s", tc.guest, tc.head, x.tag)
+			}
+		}
+	}
+}
+
+// Only an agent too old for agent_info has no capabilities. One that answers
+// and names none has said nothing.
+func TestVolGuestThatNamesNoCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		answer volGuestResp
+		known  bool
+	}{
+		{volGuestResp{Error: "unknown op: agent_info"}, true},
+		{volGuestResp{OK: true}, false},
+		{volGuestResp{OK: true, Caps: []string{}}, false},
+		{volGuestResp{Error: "busy"}, false},
+	} {
+		fakeGuest(t, "sbx_nocaps", func(_ map[string]json.RawMessage, c net.Conn) { _ = writeJSON(c, tc.answer) })
+		if caps, err := (volGuest{}).nativeCaps(context.Background(), "sbx_nocaps"); len(caps) > 0 || (err == nil) != tc.known {
+			t.Errorf("%+v: %v, %v", tc.answer, caps, err)
+		}
+	}
+}
+
+// A whole sync of databases that no transaction runs on: one file each, named
+// like any other, with two names, or where head has text. The agent does them
+// with swap_sqlite. While a program has one open, and while the agent cannot do
+// it, it is neither forced nor given to the script: the mount is not reported
+// at head, and a sync follows. An agent that does not say what it can do is
+// given nothing, and what it said first counts for the whole sync.
 func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
 	const sbx, mount = "sbx_syncdb", "vm_syncdb"
 	d := newSwapDrive(t, sbx, mount)
 	old, head := sqliteFixture(t, "wal-more.db"), sqliteFixture(t, "rb.db")
-	d.base = d.commit("vc_base", d.here(d.with("state", 1, old), old), d.here(d.with("gone", 1, old), old), d.here(d.with("page", 1, make([]byte, 512)), make([]byte, 512)))
-	d.head = d.commit("vc_head", d.with("state", 2, head), d.with("page", 2, []byte("text")), d.with("new.db", 2, head))
+	linked := d.with("linked.db", 1, old)
+	linked.Nlink = 2
+	d.base = d.commit("vc_base", d.here(d.with("state", 1, old), old), d.here(d.with("gone", 1, old), old), d.here(linked, old),
+		d.here(d.with("other", 1, old), old), d.here(d.with("page", 1, make([]byte, 512)), make([]byte, 512)))
+	d.head = d.commit("vc_head", d.with("state", 2, head), d.with("linked.db", 2, head), d.with("other", 2, []byte("text")),
+		d.with("page", 2, []byte("text")), d.with("new.db", 2, head))
 	retried := make(chan string, 1)
 	volSyncRetryRun = func(_, m string) { retried <- m }
 
 	caps := []string{vold.GuestCap, volGuestStageCap, volGuestSwapCap, volGuestSQLiteCap}
 	var answer string       // of swap_sqlite: "" does it
 	var dbs, files []string // what it was asked
-	dumb := false           // it does not say its capabilities
+	asked := 0              // for its capabilities, in this sync
+	var dumb *volGuestResp  // what it says instead of them
 	fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
 		var op, path string
 		_ = json.Unmarshal(req["op"], &op)
 		_ = json.Unmarshal(req["path"], &path)
 		switch op {
 		case "agent_info":
-			if dumb {
-				_ = writeJSON(c, volGuestResp{Error: "busy"})
+			if dumb != nil {
+				_ = writeJSON(c, dumb)
 				return
 			}
-			_ = writeJSON(c, volGuestResp{OK: true, Caps: caps})
+			n := len(caps)
+			if asked++; asked > 1 {
+				n = 1
+			}
+			_ = writeJSON(c, volGuestResp{OK: true, Caps: caps[:n]})
 		case "exec":
 			for _, s := range []string{volSQLiteScript, volChunkScript, volGuardScript} {
 				if raw, _ := json.Marshal(s); bytes.Contains(req["cmd"], raw) {
@@ -806,15 +884,17 @@ func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
 		}
 	}
 	for _, answer = range []string{"HELD", "ERR no lease: invalid argument"} {
+		asked = 0
 		r := d.rig.sync(t)
-		if _, at := r["mountedCommitId"]; at || r["behind"] != 2 {
-			t.Fatalf("%s: result %v, want both databases behind", answer, r)
+		if _, at := r["mountedCommitId"]; at || r["behind"] != 4 {
+			t.Fatalf("%s: result %v, want the databases behind", answer, r)
 		}
-		if slices.Sort(dbs); !reflect.DeepEqual(dbs, []string{"gone", "state"}) {
+		if slices.Sort(dbs); !reflect.DeepEqual(dbs, []string{"gone", "linked.db", "other", "state"}) {
 			t.Errorf("%s: asked for the databases %q", answer, dbs)
 		}
-		holds("state", old)
-		holds("gone", old)
+		for _, p := range []string{"state", "gone", "linked.db", "other"} {
+			holds(p, old)
+		}
 		holds("page", []byte("text"))
 		holds("new.db", head)
 		if m, _ := filepath.Glob(d.root + "/.pt-repl.*"); len(m) > 0 {
@@ -831,15 +911,19 @@ func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
 		t.Errorf("as ordinary files: %q", files)
 	}
 
-	answer, dumb = "", true
-	if r := d.rig.sync(t); r["deferred"] != "stalled" {
-		t.Errorf("an agent that does not say what it can do: %v", r)
+	answer = ""
+	for _, dumb = range []*volGuestResp{{Error: "busy"}, {OK: true}} {
+		if r := d.rig.sync(t); r["deferred"] != "stalled" {
+			t.Errorf("an agent that says %+v: %v", dumb, r)
+		}
+		holds("state", old)
 	}
-	holds("state", old)
-	dumb = false
+	dumb, asked = nil, 0
 	if r := d.rig.sync(t); r["mountedCommitId"] != "vc_head" {
 		t.Fatalf("result %v, want the mount at head", r)
 	}
 	holds("state", head)
+	holds("linked.db", head)
+	holds("other", []byte("text"))
 	holds("gone", nil)
 }

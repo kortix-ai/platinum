@@ -934,7 +934,7 @@ func doVolUnmountDisk(r req) resp {
 	// A frozen filesystem cannot be torn down; the unmount is the end of any
 	// freeze, so thaw it here rather than wedge the umount.
 	volThawSerial(r.Serial, mps[0])
-	lockOutEnd()
+	lockOutEnd(d.dev)
 	// Innermost first when the disk is mounted more than once in one tree.
 	for i := len(mps) - 1; i >= 0; i-- {
 		// Never MNT_DETACH: a lazy unmount would report success while a

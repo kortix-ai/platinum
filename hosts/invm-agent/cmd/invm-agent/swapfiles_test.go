@@ -765,6 +765,51 @@ func (g *gapGuest) settle(kept []string) {
 
 func (g *gapGuest) cleaned() { g.settle(g.sweep()) }
 
+// A SQLite database that comes here all the same is never forced: the program
+// that has it open could write to it no more. Nor is one replaced beside its
+// -wal or -journal.
+func TestSwapFilesNeverForcesADatabase(t *testing.T) {
+	db := "SQLite format 3\x00" + strings.Repeat("x", 512-16)
+	for _, tc := range []struct {
+		name, was, sidecar string
+		open               bool
+		want               string
+	}{
+		{"open", db, "", true, "BUSY"},
+		{"closed", db, "", false, "OK"},
+		{"closed, with a -wal", db, "-wal", false, "BUSY"},
+		{"closed, with a -journal", db, "-journal", false, "BUSY"},
+		{"no database, open", "x" + db[1:], "", true, "OK"},
+		{"no database, with a -wal", "x" + db[1:], "-wal", false, "OK"},
+	} {
+		for _, del := range []bool{false, true} {
+			g := newGapGuest(t)
+			s := g.change(tc.was, del)
+			s.Force = true
+			if tc.sidecar != "" {
+				g.put(g.f+tc.sidecar, "frames")
+			}
+			if tc.open {
+				f, err := os.OpenFile(g.f, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { f.Close() })
+			}
+			want := tc.want
+			if del && want == "OK" {
+				want = "DEL"
+				if tc.open {
+					want = "KEPT" // goes back to its path
+				}
+			}
+			if said, _, _ := strings.Cut(g.swap(s), " "); said != want {
+				t.Errorf("%s, removed %v: %s, want %s", tc.name, del, said, want)
+			}
+		}
+	}
+}
+
 func newGapGuest(t *testing.T) *gapGuest {
 	dir := t.TempDir()
 	return &gapGuest{t: t, dir: dir, f: dir + "/f.txt"}

@@ -102,7 +102,8 @@ func (w *fileStamp) is(st unix.Stat_t) bool {
 // fileSwap is one path. Tmp is the staged copy beside it and Staged what the
 // host staged there, without its ctime, which the renames here move; a
 // removal (Del) has neither. Expect nil: no file is at Path. Force: whoever
-// has it open. Kept: Path is a kept name an earlier call left.
+// has it open, unless it is a SQLite database: its program could write to it no
+// more. Kept: Path is a kept name an earlier call left.
 type fileSwap struct {
 	Path   string     `json:"path"`
 	Tmp    string     `json:"tmp,omitempty"`
@@ -113,12 +114,19 @@ type fileSwap struct {
 	Kept   bool       `json:"kept,omitempty"`
 }
 
+func swapRootCheck(r req) error {
+	if r.Root == "" || r.Label == "" || len(r.Label) > 64 || strings.ContainsAny(r.Label, "/()\x00") {
+		return errors.New("root and label are required")
+	}
+	return nil
+}
+
 func swapFilesCheck(r req) error {
 	if len(r.Swaps) == 0 || len(r.Swaps) > swapFilesMax {
 		return fmt.Errorf("1 to %d files", swapFilesMax)
 	}
-	if r.Root == "" || r.Label == "" || len(r.Label) > 64 || strings.ContainsAny(r.Label, "/()\x00") {
-		return errors.New("root and label are required")
+	if err := swapRootCheck(r); err != nil {
+		return err
 	}
 	for _, s := range r.Swaps {
 		ok := s.Kept || s.Del && s.Expect != nil ||
@@ -278,7 +286,7 @@ func (x *swap) displace(w *fileWatch) (said string, err error) {
 	} else if err != nil {
 		return "", err
 	}
-	if !x.Force && x.d.openForWriting(x.Path, x.was) {
+	if db := x.d.isSQLite(x.Path, x.was); (db || !x.Force) && x.d.openForWriting(x.Path, x.was) || db && x.d.hasSidecar(x.Path) {
 		return "BUSY", nil
 	}
 	between("compared", "")
@@ -402,6 +410,34 @@ func (d leafDir) openForWriting(path string, st unix.Stat_t) bool {
 	f, err := d.lease(path, st)
 	f.Close()
 	return err != nil
+}
+
+// isSQLite: the file at path, st being its stat, is a SQLite database. The host
+// has swap_sqlite for those. One comes here when what is to be put in its place
+// is none, and its name does not say it is one.
+func (d leafDir) isSQLite(path string, st unix.Stat_t) bool {
+	const magic = "SQLite format 3\x00"
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size == 0 || st.Size%512 != 0 {
+		return false // whole pages, of 512 bytes at least
+	}
+	f, err := d.open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOATIME, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b := make([]byte, len(magic))
+	_, err = f.ReadAt(b, 0)
+	return err == nil && string(b) == magic
+}
+
+// hasSidecar: there is a -wal or a -journal of the database at path.
+func (d leafDir) hasSidecar(path string) bool {
+	for _, s := range []string{"-wal", "-journal"} {
+		if _, err := d.lstat(path + s); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // lease takes a read lease on the file at path, st being its stat, until the

@@ -9,23 +9,25 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// dbGuest is a database with its sidecars, and another mount's version of it
-// staged: as the guest's own committed content first and head's after it, or,
-// apart, as files that do not read as SQLite.
+// dbGuest is a database with its sidecars, and what another mount did to it:
+// its version staged, or none (remove). Apart: the files do not read as SQLite.
 type dbGuest struct {
 	*gapGuest
 	db    string
 	set   sqliteSet
-	whole []string // what a crash may leave (state)
+	whole []string // what a crash may leave (state), what the step ends with last
 }
 
-func newDBGuest(t *testing.T, apart bool) *dbGuest {
+var dbShapes = []string{"replace", "remove", "apart", "apart, remove"}
+
+func newDBGuest(t *testing.T, shape string) *dbGuest {
 	g := &dbGuest{gapGuest: newGapGuest(t)}
 	g.db = g.dir + "/x.db"
 	for _, s := range []string{"", "-wal", "-journal", "-shm"} {
@@ -45,26 +47,43 @@ func newDBGuest(t *testing.T, apart bool) *dbGuest {
 		}
 		g.set.Acts = append(g.set.Acts, a)
 	}
-	if apart {
+	switch shape {
+	case "replace", "remove":
+		act("", "both") // the guest's own committed content first
+		act("-shm", "")
+		act("-wal", "")
+		g.whole = []string{"old old-wal", "both old-wal", "both ", "head "}
+		if shape == "replace" {
+			act("", "head")
+		} else {
+			act("", "")
+			g.whole[3] = " "
+		}
+	case "apart":
+		act("", "")
+		act("-shm", "")
+		act("-wal", "head-wal")
+		act("", "head")
+		g.whole = []string{"old old-wal", " old-wal", " head-wal", "head head-wal"}
+	case "apart, remove":
 		act("", "")
 		act("-shm", "")
 		act("-wal", "")
-		act("-wal", "head-wal")
-		act("", "head")
-		g.whole = []string{"old old-wal", " old-wal", " ", " head-wal", "head head-wal"}
-	} else {
-		act("", "both")
-		act("-shm", "")
-		act("-wal", "")
-		act("", "head")
-		g.whole = []string{"old old-wal", "both old-wal", "both ", "head "}
+		g.whole = []string{"old old-wal", " old-wal", " "}
 	}
 	return g
 }
 
+func (g *dbGuest) last() string { return g.whole[len(g.whole)-1] }
+
+// done: every act was.
+func (g *dbGuest) done(said []string) bool {
+	return !slices.ContainsFunc(said, func(s string) bool { return s != "OK" && s != "DEL" })
+}
+
 func (g *dbGuest) call() []string {
 	g.t.Helper()
-	r := doSwapSQLite(req{Root: g.dir, Sets: []sqliteSet{g.set}})
+	r := doSwapSQLite(req{Root: g.dir, Label: swapLabel, Sets: []sqliteSet{g.set}})
 	if !r.OK || len(r.Results) != len(g.set.Acts) {
 		g.t.Fatalf("%+v", r)
 	}
@@ -100,53 +119,55 @@ func locked(f *os.File) bool {
 	return errors.Is(err, unix.EAGAIN)
 }
 
+// opener has a program open the database that was at the path so many points
+// ago, by the name it has by now, and gives what it got when it has it.
+func (g *dbGuest) opener(ino uint64) chan *os.File {
+	ents, _ := os.ReadDir(g.dir)
+	for _, e := range ents {
+		p := filepath.Join(g.dir, e.Name())
+		if ino == 0 || inode(p) != ino {
+			continue
+		}
+		opened := make(chan *os.File, 1)
+		go func() {
+			f, err := os.OpenFile(p, os.O_RDWR, 0)
+			if err != nil && !errors.Is(err, unix.ENOENT) {
+				g.t.Errorf("open: %v", err)
+			}
+			opened <- f
+		}()
+		time.Sleep(2 * time.Millisecond) // it waits for the lease by now
+		return opened
+	}
+	return nil
+}
+
 // Whenever a program opens the database, it has the one at the path when the
 // call is over, whole, or one it cannot use. Looked: it had looked the path up
 // that many points before, and opens what was there then.
 func TestSwapSQLiteAndAProgramThatOpensIt(t *testing.T) {
 	lockOutFor = 20 * time.Millisecond
 	t.Cleanup(func() { lockOutFor = time.Second })
-	for _, apart := range []bool{false, true} {
+	for _, shape := range dbShapes {
 		for looked := 0; looked < 4; looked++ {
 			for n, end := 1, false; !end; n++ {
-				g := newDBGuest(t, apart)
+				g := newDBGuest(t, shape)
 				var was []uint64 // the database at each point so far
-				opened := make(chan *os.File, 1)
-				began, points := false, 0
+				var opened chan *os.File
+				points := 0
 				at(t, func(string, string) {
 					points++
-					if was = append(was, inode(g.db)); points != n || points <= looked {
-						return
+					if was = append(was, inode(g.db)); points == n && points > looked {
+						opened = g.opener(was[n-1-looked])
 					}
-					ino, p := was[n-1-looked], ""
-					ents, _ := os.ReadDir(g.dir)
-					for _, e := range ents {
-						if q := filepath.Join(g.dir, e.Name()); ino != 0 && inode(q) == ino {
-							p = q
-						}
-					}
-					if p == "" {
-						return
-					}
-					began = true
-					go func() {
-						f, err := os.OpenFile(p, os.O_RDWR, 0)
-						if err != nil && !errors.Is(err, unix.ENOENT) {
-							t.Errorf("open: %v", err)
-						}
-						opened <- f
-					}()
-					time.Sleep(2 * time.Millisecond) // it waits for the lease by now
 				})
 				said := g.call()
 				end = points < n
-				name := fmt.Sprintf("apart %v, looked %d before, point %d: %v", apart, looked, n, said)
-				if s := g.state(); !slices.Contains(g.whole, s) || strings.HasPrefix(s, " ") {
-					t.Errorf("%s: left as %q", name, s)
-				} else if done := said[len(said)-1] == "OK"; done != strings.HasPrefix(s, "head") {
+				name := fmt.Sprintf("%s, looked %d before, point %d: %v", shape, looked, n, said)
+				if s := g.state(); !slices.Contains(g.whole, s) || g.done(said) != (s == g.last()) || s[0] == ' ' && !g.done(said) {
 					t.Errorf("%s: left as %q", name, s)
 				}
-				if began {
+				if opened != nil {
 					if f := <-opened; f != nil {
 						if inode(g.db) != inodeAt(f) && !locked(f) {
 							t.Errorf("%s: the program has another database than the one at the path", name)
@@ -167,48 +188,99 @@ func inodeAt(f *os.File) uint64 {
 }
 
 // What a program does to the database at any point stands: its file is the one
-// at the path, and nothing of another version is put beside it.
+// at the path, and nothing of another version is put beside it, or left there
+// when the step had taken the database away. So it is when another program has
+// waited for the database since an earlier point.
 func TestSwapSQLiteKeepsWhatAProgramDid(t *testing.T) {
-	for _, apart := range []bool{false, true} {
-		for what, f := range map[string]func(g *dbGuest) bool{ // false: it could not
-			"replaced": func(g *dbGuest) bool {
-				g.put(g.dir+"/mine", "mine")
-				return os.Rename(g.dir+"/mine", g.db) == nil
-			},
-			"made": func(g *dbGuest) bool {
-				f, err := os.OpenFile(g.db, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-				if err == nil {
-					_, _ = f.WriteString("mine")
-					f.Close()
-				}
-				return err == nil
-			},
-			"removed": func(g *dbGuest) bool { return os.Remove(g.db) == nil },
-		} {
-			for n, end := 1, false; !end; n++ {
-				g := newDBGuest(t, apart)
-				points, did := 0, false
-				at(t, func(string, string) {
-					if points++; points == n {
-						did = f(g)
-					}
-				})
-				said := g.call()
-				end = points < n
-				db, wal, _ := strings.Cut(g.state(), " ")
-				name := fmt.Sprintf("apart %v, %s at point %d: %v, left as %q %q", apart, what, n, said, db, wal)
-				switch {
-				case !did:
-					if !slices.Contains(g.whole, db+" "+wal) || db == "" {
-						t.Error(name)
-					}
-				case what == "removed" && db != "" && !(apart && db == "head"):
-					t.Error(name) // apart: head's was not in place yet, or it was the one removed
-				case what != "removed" && (db != "mine" || wal == "head-wal" && said[4] != "OK"):
-					t.Error(name) // said OK: it did that to head's version
-				}
-				g.nothingLeft()
+	lockOutFor = 20 * time.Millisecond
+	t.Cleanup(func() { lockOutFor = time.Second })
+	did := map[string]func(g *dbGuest) bool{ // false: it could not
+		"replaced": func(g *dbGuest) bool {
+			g.put(g.dir+"/mine", "mine")
+			return os.Rename(g.dir+"/mine", g.db) == nil
+		},
+		"made": func(g *dbGuest) bool {
+			f, err := os.OpenFile(g.db, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			if err == nil {
+				_, _ = f.WriteString("mine")
+				f.Close()
 			}
+			return err == nil
+		},
+		"removed": func(g *dbGuest) bool { return os.Remove(g.db) == nil },
+	}
+	for _, shape := range dbShapes {
+		for what, f := range did {
+			for waits := 0; waits < 8; waits++ { // from that point on, 0: none does
+				for n, end := max(waits, 1), false; !end; n++ {
+					g := newDBGuest(t, shape)
+					points, ok, empty := 0, false, false
+					var opened chan *os.File
+					at(t, func(string, string) {
+						if points++; points == waits {
+							opened = g.opener(g.set.Files[0].Was.Ino)
+						}
+						if points == n {
+							empty = inode(g.db) == 0
+							ok = f(g)
+						}
+					})
+					said := g.call()
+					end = points < n
+					if opened != nil {
+						(<-opened).Close()
+					}
+					db, wal, _ := strings.Cut(g.state(), " ")
+					switch {
+					case !ok:
+						ok = slices.Contains(g.whole, db+" "+wal) && (db != "" || g.done(said))
+					case what == "removed":
+						ok = db == "" || shape == "apart" && db == "head" // head's was not in place yet
+					default: // over a database: the -wal of that one is its program's to remove
+						ok = db == "mine" && (wal == "" || g.done(said) || !empty && wal == "old-wal")
+					}
+					if !ok {
+						t.Errorf("%s, %s at point %d, another waits from %d: %v, left as %q %q", shape, what, n, waits, said, db, wal)
+					}
+					g.nothingLeft()
+				}
+			}
+		}
+	}
+}
+
+// A file that a program puts at the path right before a rename takes it from
+// there goes back, or gets a name of its own when there is another by then.
+func TestSwapSQLiteGivesBackWhatIsNotIts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		at   string // what is at the path by now
+		want string // there, and in a conflict copy
+	}{
+		"the staged copy": {"staged", "mine/"},
+		"nothing":         {"", "mine/"},
+		"another":         {"newer", "newer/mine"},
+	} {
+		g := newDBGuest(t, "replace")
+		d, err := beneathDir(g.dir, g.db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := &database{sqliteSet: g.set, d: d, db: g.db, label: swapLabel, at: map[string]*heldFile{}}
+		off := g.set.Acts[0].Tmp
+		g.put(off, "mine")
+		_ = os.Remove(g.db)
+		if tc.at != "" {
+			g.put(g.db, tc.at)
+		}
+		if name == "the staged copy" {
+			x.at[g.db] = &heldFile{ino: inode(g.db)}
+		}
+		x.giveBack(off, g.db)
+		d.close()
+		there, _ := os.ReadFile(g.db)
+		copied, _ := os.ReadFile(g.dir + "/x (" + swapLabel + ").db")
+		if got := string(there) + "/" + string(copied); got != tc.want {
+			t.Errorf("%s at the path: %q, want %q", name, got, tc.want)
 		}
 	}
 }
@@ -218,7 +290,7 @@ func TestSwapSQLiteKeepsWhatAProgramDid(t *testing.T) {
 func TestSwapSQLiteThatEndsHalfWay(t *testing.T) {
 	const child = "PT_SWAP_SQLITE_CHILD"
 	if c := os.Getenv(child); c != "" {
-		apart, n, _ := strings.Cut(c, " ")
+		shape, n, _ := strings.Cut(c, "/")
 		points := 0
 		between = func(string, string) {
 			if points++; strconv.Itoa(points) == n {
@@ -226,17 +298,17 @@ func TestSwapSQLiteThatEndsHalfWay(t *testing.T) {
 				select {}
 			}
 		}
-		g := newDBGuest(t, apart == "true")
+		g := newDBGuest(t, shape)
 		fmt.Printf("dir %s\n", g.dir)
 		g.call()
 		return
 	}
-	for _, apart := range []bool{false, true} {
+	for _, shape := range dbShapes {
 		seen := map[string]bool{}
 		for n, end := 1, false; !end; n++ {
 			tmp := t.TempDir()
 			c := exec.Command(os.Args[0], "-test.run=^TestSwapSQLiteThatEndsHalfWay$")
-			c.Env = append(os.Environ(), fmt.Sprintf("%s=%v %d", child, apart, n), "TMPDIR="+tmp)
+			c.Env = append(os.Environ(), fmt.Sprintf("%s=%s/%d", child, shape, n), "TMPDIR="+tmp)
 			out, err := c.CombinedOutput()
 			if end = err == nil; end {
 				break
@@ -246,19 +318,19 @@ func TestSwapSQLiteThatEndsHalfWay(t *testing.T) {
 			_, dir, _ := strings.Cut(string(out), "dir ")
 			dir, _, _ = strings.Cut(dir, "\n")
 			g := &dbGuest{gapGuest: &gapGuest{t: t, dir: dir}, db: dir + "/x.db"}
-			whole := newDBGuest(t, apart).whole
+			whole := newDBGuest(t, shape).whole
 			if s := g.state(); !slices.Contains(whole, s) {
-				t.Errorf("apart %v, killed at point %d: left as %q", apart, n, s)
+				t.Errorf("%s, killed at point %d: left as %q", shape, n, s)
 			} else {
 				seen[s] = true
 			}
 			if kept := g.sweep(); len(kept) > 0 {
-				t.Errorf("apart %v, killed at point %d: %v is to be settled", apart, n, kept)
+				t.Errorf("%s, killed at point %d: %v is to be settled", shape, n, kept)
 			}
 			g.nothingLeft()
 		}
-		if want := map[bool]int{false: 4, true: 5}[apart]; len(seen) != want {
-			t.Errorf("apart %v: killed in %v, want each of the %d states", apart, seen, want)
+		if want := newDBGuest(t, shape).whole; len(seen) != len(want) {
+			t.Errorf("%s: killed in %v, want each of %q", shape, seen, want)
 		}
 	}
 }
@@ -293,7 +365,7 @@ func TestSwapSQLiteLeavesADatabase(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() { setLease = unix.FcntlInt }()
-			g := newDBGuest(t, false)
+			g := newDBGuest(t, "replace")
 			tc.f(g)
 			was := g.state()
 			for _, s := range g.call() {
@@ -323,7 +395,7 @@ func refuse(ino uint64) func(uintptr, int, int) (int, error) {
 // A call that is held up lets go of the database, however far it has come, and
 // one that found no time left does nothing.
 func TestSwapSQLiteEndsInTime(t *testing.T) {
-	g := newDBGuest(t, false)
+	g := newDBGuest(t, "replace")
 	points := 0
 	at(t, func(step, _ string) {
 		if points++; points == 3 { // the second act
@@ -335,7 +407,7 @@ func TestSwapSQLiteEndsInTime(t *testing.T) {
 	}
 	g.nothingLeft()
 
-	one, two := newDBGuest(t, false), newDBGuest(t, false)
+	one, two := newDBGuest(t, "replace"), newDBGuest(t, "replace")
 	points = 0
 	at(t, func(string, string) {
 		if points++; points == 1 {
@@ -343,13 +415,73 @@ func TestSwapSQLiteEndsInTime(t *testing.T) {
 		}
 	})
 	root := filepath.Dir(filepath.Dir(one.dir))
-	r := doSwapSQLite(req{Root: root, Sets: []sqliteSet{one.set, two.set}})
+	r := doSwapSQLite(req{Root: root, Label: swapLabel, Sets: []sqliteSet{one.set, two.set}})
 	if want := slices.Repeat([]string{"AGAIN"}, 8); !r.OK || !slices.Equal(r.Results, want) {
 		t.Errorf("%+v", r)
 	}
 	for _, g := range []*dbGuest{one, two} {
 		if g.state() != "old old-wal" {
 			t.Errorf("left as %q", g.state())
+		}
+		g.nothingLeft()
+	}
+}
+
+// A program that waits for the database has it once the names in the folder are
+// on the disk, also those of a step that was undone; or in time, if the disk
+// is slow.
+func TestSwapSQLiteWritesTheFolderFirst(t *testing.T) {
+	t.Cleanup(func() { syncFolder = unix.Fsync })
+	for _, tc := range []struct {
+		shape, step string // a program opens the database that was there, at step
+		slow        bool
+		want        int // times the folder is written
+	}{
+		{"replace", "", false, 1},
+		{"replace", "", true, 1},
+		{"remove", "", false, 1},
+		{"apart", "", false, 1},
+		{"replace", "off", false, 1},   // HELD, after a rename
+		{"replace", "first", false, 0}, // HELD, before any
+	} {
+		g := newDBGuest(t, tc.shape)
+		var n atomic.Int32
+		var opened chan *os.File
+		end := make(chan struct{})
+		syncFolder = func(fd int) error {
+			n.Add(1)
+			var st unix.Stat_t
+			if _ = unix.Fstat(fd, &st); st.Ino != inode(g.dir) {
+				t.Errorf("%+v: wrote something else than the folder", tc)
+			}
+			if tc.slow {
+				<-end
+				return nil
+			}
+			if opened == nil {
+				opened = g.opener(inode(g.db))
+			}
+			select {
+			case f := <-opened:
+				t.Errorf("%+v: a program had the database before", tc)
+				opened <- f
+			default:
+			}
+			return unix.Fsync(fd)
+		}
+		at(t, func(step, _ string) {
+			if opened == nil && (step == tc.step || tc.step == "first") {
+				opened = g.opener(g.set.Files[0].Was.Ino)
+			}
+		})
+		t0 := time.Now()
+		said := g.call()
+		if d := time.Since(t0); int(n.Load()) != tc.want || g.done(said) != (tc.step == "") || d > swapFor+500*time.Millisecond {
+			t.Errorf("%+v: %v after %v, the folder was written %d times", tc, said, d, n.Load())
+		}
+		close(end)
+		if opened != nil {
+			(<-opened).Close()
 		}
 		g.nothingLeft()
 	}
@@ -393,7 +525,7 @@ func TestSwapSQLiteLocksOutWhoComesLate(t *testing.T) {
 			}
 		}
 	}
-	f := late(newDBGuest(t, false))
+	f := late(newDBGuest(t, "replace"))
 	time.Sleep(5 * lockOutFor)
 	if !locked(f) {
 		t.Error("the program could use a database that is not there any more")
@@ -401,7 +533,7 @@ func TestSwapSQLiteLocksOutWhoComesLate(t *testing.T) {
 	f.Close()
 	none("closed")
 
-	g := newDBGuest(t, false)
+	g := newDBGuest(t, "replace")
 	if err := os.Link(g.db, g.dir+"/other"); err != nil {
 		t.Fatal(err)
 	}
@@ -411,13 +543,14 @@ func TestSwapSQLiteLocksOutWhoComesLate(t *testing.T) {
 	}
 	f.Close()
 
-	f = late(newDBGuest(t, false))
+	f = late(newDBGuest(t, "replace"))
 	defer f.Close()
-	if kept() == 0 {
-		t.Error("nothing is kept")
+	var st unix.Stat_t
+	_ = unix.Fstat(int(f.Fd()), &st)
+	if lockOutEnd(st.Dev + 1); kept() == 0 || !locked(f) {
+		t.Error("not kept any more when another volume is unmounted")
 	}
-	lockOutEnd()
-	if kept() > 0 || locked(f) {
+	if lockOutEnd(st.Dev); kept() > 0 || locked(f) {
 		t.Error("still kept when the volume is unmounted")
 	}
 	time.Sleep(2 * lockOutFor) // its timer finds it gone
@@ -439,24 +572,25 @@ func TestSwapSQLiteOnlyWhatWasAsked(t *testing.T) {
 			g.set.Files[1].Path = g.dir + "/.pt-repl.sync9.tmp"
 		},
 	} {
-		g := newDBGuest(t, false)
+		g := newDBGuest(t, "replace")
 		f(g)
-		if r := doSwapSQLite(req{Root: g.dir, Sets: []sqliteSet{g.set}}); r.OK || g.state() != "old old-wal" {
+		if r := doSwapSQLite(req{Root: g.dir, Label: swapLabel, Sets: []sqliteSet{g.set}}); r.OK || g.state() != "old old-wal" {
 			t.Errorf("%s: %+v, left as %q", name, r, g.state())
 		}
 	}
-	for _, r := range []req{{}, {Root: "/"}, {Root: "/", Sets: make([]sqliteSet, sqliteSetsMax+1)}} {
+	one := newDBGuest(t, "replace")
+	for _, r := range []req{{}, {Root: "/", Label: swapLabel}, {Root: "/", Label: swapLabel, Sets: make([]sqliteSet, sqliteSetsMax+1)}, {Root: one.dir, Sets: []sqliteSet{one.set}}} {
 		if doSwapSQLite(r).OK {
 			t.Errorf("%d databases under %q were accepted", len(r.Sets), r.Root)
 		}
 	}
 	proc := sqliteSet{Files: []sqliteFile{{Path: "/proc/version"}}, Acts: []sqliteAct{{Path: "/proc/version"}}}
 	outside := sqliteSet{Files: []sqliteFile{{Path: "/etc/hostname"}}, Acts: []sqliteAct{{Path: "/etc/hostname"}}}
-	r := doSwapSQLite(req{Root: "/proc", Sets: []sqliteSet{proc, outside}})
+	r := doSwapSQLite(req{Root: "/proc", Label: swapLabel, Sets: []sqliteSet{proc, outside}})
 	if !r.OK || r.Results[0] != "ERR unsupported filesystem" || !strings.HasPrefix(r.Results[1], "ERR ") {
 		t.Errorf("%+v", r)
 	}
-	gone := newDBGuest(t, false)
+	gone := newDBGuest(t, "replace")
 	_ = os.RemoveAll(gone.dir)
 	if said := gone.call(); said[0] != "KEPT" {
 		t.Errorf("no folder: %v", said)

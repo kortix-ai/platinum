@@ -37,9 +37,9 @@ import (
 //     only what it already holds), and without them as well.
 //  2. Its -wal and -journal go. Removing a hot journal before step 1 would
 //     have committed the transaction it undoes.
-//  3. Head's committed content is renamed over the database. A database
-//     head removed goes first instead, then its sidecars: SQLite discards
-//     the sidecars of a database that is not there.
+//  3. Head's committed content is renamed over the database, or, when head
+//     removed the database, it goes. It goes last: a database that a program
+//     finds missing and puts there again would have the old one's -wal.
 //
 // "-shm" is never written: SQLite rebuilds it when the first connection
 // opens the database (none is open: see below). It is removed with the
@@ -163,51 +163,56 @@ next:
 	return out, nil
 }
 
-// volSQLiteAlone finds the databases among changes by their name or first
-// bytes, whether they have a sidecar or not. Most have none while no
-// transaction runs. As an ordinary file, one that a program keeps open got the
-// new version all the same after volSwapBusyFor, and SQLite then refuses that
-// program every write (its file was moved); and a -wal the guest made since its
-// commit stayed beside a database it does not belong to. m and h are the
-// images of the guest's commit and of head.
+// volSQLiteAlone finds the databases among changes that the guest has, by their
+// name or first bytes, whether they have a sidecar or not. Most have none while
+// no transaction runs. As an ordinary file, one that a program keeps open got
+// the new version all the same after volSwapBusyFor, and SQLite then refuses
+// that program every write (its file was moved); and a -wal the guest made
+// since its commit stayed beside a database it does not belong to. It is one
+// when either side is: m and h are the images of the guest's commit and of head.
+//
+// One that is new to the guest is an ordinary file. It only goes in place where
+// no file is (RENAME_NOREPLACE): a program that made one first keeps that one,
+// and no program can have an older one open. With a sidecar it is a set anyway.
 func volSQLiteAlone(ctx context.Context, gw *volgw.Gateway, org string, changes []volimg.Change, m, h func() (*volimg.ImageMap, error)) (map[string]bool, error) {
 	out := map[string]bool{}
 	var mu sync.Mutex
+	found := func(p string) {
+		mu.Lock()
+		out[p] = true
+		mu.Unlock()
+	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	sem := make(chan struct{}, 16)
 	for _, ch := range changes {
-		// No program has a file open that the guest does not have.
-		e, image := ch.M, h
-		if e == nil {
-			e, image = ch.B, m
-		}
-		if ch.B == nil || ch.B.Type != volimg.TypeFile || e.Type != volimg.TypeFile || ch.B.Nlink > 1 || e.Nlink > 1 {
+		if ch.B == nil || ch.B.Type != volimg.TypeFile || ch.M != nil && ch.M.Type != volimg.TypeFile {
 			continue
 		}
 		if volSQLiteName(ch.Path) {
-			mu.Lock()
-			out[ch.Path] = true
-			mu.Unlock()
+			found(ch.Path)
 			continue
 		}
-		if e.Size == 0 || e.Size%512 != 0 { // whole pages, of 512 bytes at least
-			continue
-		}
-		img, err := image()
-		if err != nil {
-			return nil, err
-		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			if volLogIsSQLite(ctx, gw, org, img, e) {
-				mu.Lock()
-				out[ch.Path] = true
-				mu.Unlock()
+		for _, side := range []struct {
+			e     *volimg.Entry
+			image func() (*volimg.ImageMap, error)
+		}{{ch.B, m}, {ch.M, h}} {
+			if side.e == nil || side.e.Size == 0 || side.e.Size%512 != 0 { // whole pages, of 512 bytes at least
+				continue
 			}
-		}()
+			img, err := side.image()
+			if err != nil {
+				return nil, err
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				if volLogIsSQLite(ctx, gw, org, img, side.e) {
+					found(ch.Path)
+				}
+			}()
+		}
 	}
 	return out, nil
 }
@@ -357,13 +362,6 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
 		}
 	}
-	if f.h[0] == nil {
-		// Head removed the database: it goes first, then its sidecars.
-		rm(0)
-		rm(1)
-		rm(2)
-		return set, false, nil
-	}
 	var oImg *volimg.SQLiteImage
 	if sidecars && l[0].exists {
 		oImg, err = volSQLiteImage(src.m, f.m)
@@ -372,7 +370,7 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		} else if err != nil {
 			return set, false, err
 		}
-		if oImg.Alone && f.m[0].Vid == hv {
+		if oImg.Alone && f.h[0] != nil && f.m[0].Vid == hv {
 			// Head's content already, beside sidecars that add nothing to
 			// it (an empty or zeroed journal): they only go.
 			rm(1)
@@ -380,11 +378,14 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 			return set, false, nil
 		}
 	}
-	hImg, err := volSQLiteImage(src.h, f.h)
-	if errors.Is(err, volimg.ErrNotSQLite) {
-		return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
-	} else if err != nil {
-		return set, false, err
+	var hImg *volimg.SQLiteImage
+	if f.h[0] != nil {
+		hImg, err = volSQLiteImage(src.h, f.h)
+		if errors.Is(err, volimg.ErrNotSQLite) {
+			return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
+		} else if err != nil {
+			return set, false, err
+		}
 	}
 	dbExpect := expect[0]
 	if sidecars {
@@ -400,6 +401,12 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		rm(2)
 	} else {
 		rm(1) // no -wal: only a stale -shm, if any
+	}
+	if f.h[0] == nil {
+		if l[0].exists {
+			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0], expect: dbExpect})
+		}
+		return set, false, nil
 	}
 	var mtime int64
 	for _, e := range f.h {
@@ -419,6 +426,8 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 // SQLite (an encrypted one, or files that only look like one's): head's
 // members exactly, and every sidecar changed while the database file is
 // absent, so no state pairs one version's database with another's sidecar.
+// One that both have is replaced by one rename, so a program that makes a new
+// database meanwhile finds the one or the other, and SQLite then deletes it.
 func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l [3]volLocal, expect [3]string, src volSQLiteSrc) error {
 	mem := volimg.SQLiteMembers(f.key)
 	set.acts = nil
@@ -455,16 +464,19 @@ func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l 
 		set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0], expect: expect[0]})
 	}
 	for i := 1; i < 3; i++ {
-		if l[i].exists && !same(i) {
+		if l[i].exists && f.h[i] == nil {
 			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
 		}
 	}
 	for i := 1; i < 3; i++ {
 		if f.h[i] != nil && !same(i) {
-			if err := stage(i, "MISSING"); err != nil {
+			if err := stage(i, expect[i]); err != nil {
 				return err
 			}
 		}
+	}
+	if f.h[0] == nil {
+		return nil
 	}
 	return stage(0, "MISSING")
 }
@@ -498,15 +510,8 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 	if len(fams) == 0 {
 		return
 	}
-	caps, err := (volGuest{}).nativeCaps(ctx, g.sandboxID)
-	if err != nil {
-		// Whether the agent has swap_sqlite is not known, and one that has it
-		// never gets the script: they wait for a later sync.
-		log.Printf("[host-agent] %s: sync: %d SQLite databases stay at the guest's version until a later sync: %v", g.sandboxID, len(fams), err)
-		return 0, len(fams), nil, nil
-	}
 	swap := g.guardedSets
-	if slices.Contains(caps, volGuestSQLiteCap) {
+	if g.sqlite {
 		swap = g.swapSets
 	}
 	var sets []*volSQLiteSet
@@ -866,7 +871,7 @@ func (g volGuestFS) swapSets(ctx context.Context, sets []*volSQLiteSet) ([][]vol
 			}
 			acts, tmps = acts+len(s.acts), append(tmps, s.tmps()...)
 		}
-		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_sqlite", Sets: req})
+		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_sqlite", Sets: req, Label: volSwapLabel()})
 		if err != nil {
 			return nil, err
 		}

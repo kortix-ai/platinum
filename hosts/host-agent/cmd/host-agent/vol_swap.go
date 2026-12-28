@@ -161,9 +161,7 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 			at := volSwapStateOf(g.mountID, part[j].Path).busySince
 			part[j].Force = !at.IsZero() && time.Since(at) >= volSwapBusyFor
 		}
-		// The label the merge gives a conflict copy (volimg.conflictCopyPath).
-		label := "conflict " + time.Now().UTC().Format("2006-01-02 1504")
-		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: label})
+		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: volSwapLabel()})
 		if err != nil {
 			return nil, err
 		}
@@ -179,6 +177,10 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 	}
 	return out, nil
 }
+
+// volSwapLabel is the label the merge gives a conflict copy
+// (volimg.conflictCopyPath).
+func volSwapLabel() string { return "conflict " + time.Now().UTC().Format("2006-01-02 1504") }
 
 // swapCall asks the agent for a swap, in the time the hold of the commits has
 // left for one.
