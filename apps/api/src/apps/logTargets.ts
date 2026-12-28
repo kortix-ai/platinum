@@ -15,7 +15,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts } from '../db/schema';
 import { decryptWithAad, encryptWithAad } from '../secrets';
-import { LOG_TARGETS, LOG_TARGET_SECRETS, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To } from '../telemetry/logExport';
+import { LOG_TARGETS, LOG_TARGET_SECRETS, type ReadAt, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To } from '../telemetry/logExport';
 import { FEED_EVERY_MS, toProcess } from './logFeed';
 import { appLogTargetState, appLogTargets, apps } from './schema';
 
@@ -75,19 +75,30 @@ export async function ourAddresses(now = Date.now(), find = resolve): Promise<st
 export function __forgetOurAddressesForTests(): void { ours = null; }
 
 // ── what the process is told ───────────────────────────────────────────────────────────────────────────────────────
+/**
+ * When the database saw what a statement read, to tell two lists apart: no clock of a box does, and the one that was read
+ * first can arrive last. Of a snapshot `xmin:xmax:those,that,ran` the xmax only grows. Of two with the same one, whatever
+ * still ran for the later ran for the earlier too, so fewer of them is later, or the same moment.
+ */
+export function readAt(snapshot: string): ReadAt {
+  const [, xmax, ran] = snapshot.split(':');
+  return [Number(xmax), ran ? -ran.split(',').length : 0];
+}
 /** Every target of every organization, whatever region its apps are in: a box has lines only of those that run in its own. */
 export async function targetList(): Promise<TargetList> {
-  const rows = await dbGlobal.select({ id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev })
-    .from(appLogTargets).orderBy(appLogTargets.id);
+  // One row at least, as an empty list has its moment too.
+  const all = await dbGlobal.select({ snapshot: sql<string>`pg_current_snapshot()::text`, id: appLogTargets.id, org: appLogTargets.orgId, app: appLogTargets.appId, format: appLogTargets.format, rev: appLogTargets.rev })
+    .from(sql`(select 1) as one`).leftJoin(appLogTargets, sql`true`).orderBy(appLogTargets.id);
+  const rows = all.flatMap(({ snapshot: _, ...t }) => (t.id === null ? [] : [t as Omit<TargetList['targets'][number], 'off'>]));
   const [off, named, ips] = await Promise.all([
-    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev }).from(appLogTargetState).where(eq(appLogTargetState.status, 'off')),
+    db.select({ id: appLogTargetState.targetId, rev: appLogTargetState.rev }).from(appLogTargetState).where(eq(appLogTargetState.box, NO_BOX)),
     // One that was just deleted still has lines that wait.
     rows.length ? dbGlobal.select({ id: apps.id, slug: apps.slug }).from(apps).where(and(
       inArray(apps.orgId, [...new Set(rows.map((r) => r.org))]), or(isNull(apps.deletedAt), gt(apps.deletedAt, new Date(Date.now() - DAY_MS))))) : [],
     ourAddresses(),
   ]);
   const isOff = new Set(off.map((o) => `${o.id}:${o.rev}`));
-  return { targets: rows.map((r) => ({ ...r, off: isOff.has(`${r.id}:${r.rev}`) })), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
+  return { read: readAt(all[0]!.snapshot), targets: rows.map((r) => ({ ...r, off: isOff.has(`${r.id}:${r.rev}`) })), names: Object.fromEntries(named.map((a) => [a.id, a.slug])), ours: ips };
 }
 async function secretsOf(ids: string[]): Promise<TargetSecrets> {
   const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, rev: appLogTargets.rev, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
@@ -109,9 +120,13 @@ export async function feedTargets(to: Say = say): Promise<{ list: TargetList; an
 // ── how each does ──────────────────────────────────────────────────────────────────────────────────────────────────
 /** The row of a target and box is written once in WRITE_MS at most, and in ALIVE_MS at least; one that was not for GONE_MS is of a target or box that is no more. */
 const WRITE_MS = 60_000, ALIVE_MS = 10 * 60_000, GONE_MS = 2 * DAY_MS;
+/** That a target is off is said once for the region, in the row of no box: the boxes that found it out may be gone by now. */
+export const NO_BOX = '';
+/** What this process wrote, so as not to ask the database each time. Which rows may be written it says itself, as there can be several of us. */
 const wrote = new Map<string, { at: number; text: string }>();
 export function __forgetWrittenForTests(): void { wrote.clear(); }
 
+/** Answers how many rows of the box were written. */
 export async function keepStates({ box, states }: TargetAnswer, now = Date.now()): Promise<number> {
   const texts = new Map(states.map((s) => [s.target, JSON.stringify(s)]));
   for (const id of wrote.keys()) if (!texts.has(id)) wrote.delete(id);
@@ -121,29 +136,34 @@ export async function keepStates({ box, states }: TargetAnswer, now = Date.now()
     const had = wrote.get(s.target);
     return !had || now - had.at >= (had.text === texts.get(s.target) ? ALIVE_MS : WRITE_MS);
   });
-  const date = (iso: string | null) => (iso ? new Date(iso) : null);
+  const date = (iso: string | null) => (iso ? new Date(iso) : null), off = due.filter((s) => s.status === 'off'), newer = sql`excluded.rev > ${appLogTargetState.rev}`;
+  for (let i = 0; i < off.length; i += 1_000) await db.insert(appLogTargetState).values(off.slice(i, i + 1_000).map((s) => ({
+    targetId: s.target, box: NO_BOX, orgId: s.org, rev: s.rev, status: s.status, since: new Date(s.since), httpStatus: s.http_status, error: s.error, seenAt: new Date(now),
+  }))).onConflictDoUpdate({ target: [appLogTargetState.targetId, appLogTargetState.box], set: excluded('rev', 'since', 'http_status', 'error', 'seen_at'), setWhere: newer });
+  let written = 0;
   for (let i = 0; i < due.length; i += 1_000) {
     const part = due.slice(i, i + 1_000);
-    await db.insert(appLogTargetState).values(part.map((s: TargetState) => ({
+    const done = await db.insert(appLogTargetState).values(part.map((s: TargetState) => ({
       targetId: s.target, box, orgId: s.org, rev: s.rev, status: s.status, since: new Date(s.since), httpStatus: s.http_status, error: s.error, sentAt: date(s.sent_at),
       sentLines: s.sent_lines, sentBytes: s.sent_bytes, droppedLines: s.dropped_lines, waitingBytes: s.waiting_bytes, oldestAt: date(s.oldest_at), seenAt: new Date(now),
     }))).onConflictDoUpdate({
       target: [appLogTargetState.targetId, appLogTargetState.box],
-      set: Object.fromEntries(['rev', 'status', 'since', 'http_status', 'error', 'sent_at', 'sent_lines', 'sent_bytes', 'dropped_lines', 'waiting_bytes', 'oldest_at', 'seen_at'].map((c) => [camel(c), sql.raw(`excluded.${c}`)])),
-    });
-    for (const s of part) wrote.set(s.target, { at: now, text: texts.get(s.target)! });
+      set: excluded('rev', 'status', 'since', 'http_status', 'error', 'sent_at', 'sent_lines', 'sent_bytes', 'dropped_lines', 'waiting_bytes', 'oldest_at', 'seen_at'),
+      // Another control plane beside the same process may have been here a moment ago, or knows of a change that this one does not.
+      setWhere: sql`${newer} or (excluded.rev = ${appLogTargetState.rev} and excluded.seen_at >= ${appLogTargetState.seenAt} + ${WRITE_MS}::int * interval '1 millisecond')`,
+    }).returning({ id: appLogTargetState.targetId });
+    for (const { id } of done) wrote.set(id, { at: now, text: texts.get(id)! });
+    written += done.length;
   }
-  return due.length;
+  return written;
 }
-const camel = (c: string) => c.replace(/_(.)/g, (_, x: string) => x.toUpperCase());
+/** These columns as the row has them that would have been inserted. */
+const excluded = (...columns: string[]) => Object.fromEntries(columns.map((c) => [c.replace(/_(.)/g, (_, x: string) => x.toUpperCase()), sql.raw(`excluded.${c}`)]));
 
-/**
- * Deletes the rows nobody writes any more. Not the one that says that a living target is off, as it is now: no box
- * tries it, so none may write of it again, and without the row it would be tried anew.
- */
+/** Deletes the rows nobody writes any more. Not the one of no box that says that a living target is off, as it is now: without it the target would be tried anew. */
 export async function forgetStates(list: TargetList, now = Date.now()): Promise<number> {
   const off = list.targets.filter((t) => t.off).map((t) => `${t.id}:${t.rev}`);
-  const keep = off.length ? not(and(eq(appLogTargetState.status, 'off'), inArray(sql`${appLogTargetState.targetId} || ':' || ${appLogTargetState.rev}`, off))!) : undefined;
+  const keep = off.length ? not(and(eq(appLogTargetState.box, NO_BOX), inArray(sql`${appLogTargetState.targetId} || ':' || ${appLogTargetState.rev}`, off))!) : undefined;
   return (await db.delete(appLogTargetState).where(and(lt(appLogTargetState.seenAt, new Date(now - GONE_MS)), keep)).returning({ id: appLogTargetState.targetId })).length;
 }
 

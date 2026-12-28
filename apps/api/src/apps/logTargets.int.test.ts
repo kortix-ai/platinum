@@ -140,14 +140,62 @@ dbTest('a target that a box switched off is off on every box, until it is change
   expect(c.r.got).toHaveLength(1);
 });
 
+dbTest('of two lists the one the database saw later says so, also where only a transaction ended in between', async () => {
+  const later = (a: [number, number], b: [number, number]) => a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
+  const slow = await pg.reserve(), id = `alt_slow_${process.pid}`;
+  try {
+    await slow`BEGIN`;
+    await slow`INSERT INTO app_log_targets (id, org_id, slot, format, host, secret_enc) VALUES (${id}, ${org}, 3, 'jsonl', 'x.test', '{}'::jsonb)`;
+    // Begins and ends meanwhile.
+    await target();
+    const before = await x.targetList();
+    await slow`COMMIT`;
+    const after = await x.targetList();
+    expect([before, after].map((l) => l.targets.some((t) => t.id === id))).toEqual([false, true]);
+    expect([later(after.read, before.read), later(before.read, after.read)]).toEqual([true, false]);
+  } finally { slow.release(); }
+  expect([x.readAt('10:12:10,11'), x.readAt('10:12:10'), x.readAt('12:12:'), x.readAt('10:13:10,11,12')]).toEqual([[12, -2], [12, -1], [12, 0], [13, -3]]);
+  // With no target at all there is a moment too.
+  await clear();
+  expect((await x.targetList()).read[0]).toBeGreaterThan(0);
+});
+
+dbTest('several control planes beside one process: a row is written once a minute by all of them, and never with what was before a change', async () => {
+  const a = await target(), t0 = Date.now(), other = () => x.__forgetWrittenForTests();
+  const says = (rev: number, sent_lines: number, status: 'ok' | 'off' = 'ok') => ({ box: 'box1', need: [], states: [{ target: a.id, org, rev, status, since: new Date(t0).toISOString(), http_status: 200, error: null, sent_at: null, sent_lines, sent_bytes: 1, dropped_lines: 0, waiting_bytes: 0, oldest_at: null }] });
+  const row = async () => (await kept()).filter((r) => r.box).map((r) => [r.rev, r.sent_lines]);
+  expect(await x.keepStates(says(2, 5), t0)).toBe(1);
+  other(); expect(await x.keepStates(says(2, 6), t0 + 30_000)).toBe(0);
+  // It asks again, as it was not written.
+  expect(await x.keepStates(says(2, 6), t0 + 35_000)).toBe(0);
+  other(); expect(await x.keepStates(says(1, 99, 'off'), t0 + 5 * MIN)).toBe(0);
+  expect(await row()).toEqual([[2, 5]]);
+  expect(await x.keepStates(says(2, 6), t0 + MIN)).toBe(1);
+  // A change is news at once.
+  other(); expect(await x.keepStates(says(3, 6), t0 + MIN + 1)).toBe(1);
+  expect(await row()).toEqual([[3, 6]]);
+  // Two at the same moment: one of them.
+  expect((await Promise.all([7, 7].map((n) => { other(); return x.keepStates(says(3, n), t0 + 3 * MIN); }))).sort()).toEqual([0, 1]);
+});
+
+dbTest('that a target is off is one row for the region, however many boxes come and go, and stays when they are gone', async () => {
+  const a = await target(), long = Date.now() - 9 * DAY;
+  const off = (box: string) => ({ box, need: [], states: [{ target: a.id, org, rev: 1, status: 'off' as const, since: new Date(long).toISOString(), http_status: 503, error: null, sent_at: null, sent_lines: 1, sent_bytes: 1, dropped_lines: 2, waiting_bytes: 0, oldest_at: null }] });
+  for (let i = 0; i < 20; i++) { x.__forgetWrittenForTests(); await x.keepStates(off(`gone${i}`), long + i); }
+  expect((await kept()).length).toBe(21);
+  await x.forgetStates(await x.targetList());
+  expect((await kept()).map((r) => [r.box, r.status, r.http_status])).toEqual([['', 'off', 503]]);
+  expect((await x.targetList()).targets.find((t) => t.id === a.id)!.off).toBe(true);
+});
+
 dbTest('rows nobody writes any more go after two days, but not the one that says that a living target is off', async () => {
   const off = await target(), changed = await target({ slot: 2 }), row = (id: string, box: string, status: string, days: number, rev = 1) =>
     pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since, seen_at) VALUES (${id}, ${box}, ${org}, ${rev}, ${status}, now(), ${new Date(Date.now() - days * DAY)})`;
-  await row(off.id, 'a', 'off', 9); await row(off.id, 'b', 'ok', 2.1); await row(off.id, 'c', 'ok', 1.9);
-  await row(changed.id, 'd', 'off', 9);
-  await row('alt_deleted', 'e', 'off', 9); await row('alt_deleted', 'f', 'failing', 1);
+  await row(off.id, '', 'off', 9); await row(off.id, 'a', 'off', 9); await row(off.id, 'b', 'ok', 2.1); await row(off.id, 'c', 'ok', 1.9);
+  await row(changed.id, '', 'off', 9); await row(changed.id, 'd', 'off', 9);
+  await row('alt_deleted', '', 'off', 9); await row('alt_deleted', 'f', 'failing', 1);
   await pg`UPDATE app_log_targets SET rev = 2 WHERE id = ${changed.id}`;
   await x.forgetStates(await x.targetList());
-  expect((await kept()).map((r) => r.box)).toEqual(['a', 'c', 'f']);
+  expect((await kept()).map((r) => r.box)).toEqual(['', 'c', 'f']);
   expect((await x.targetList()).targets.find((t) => t.id === off.id)!.off).toBe(true);
 });
