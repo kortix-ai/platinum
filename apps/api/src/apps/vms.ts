@@ -295,11 +295,12 @@ export const drainsOf = (d: string) => sql`${appVms.state} = 'draining' AND (${a
  * that drain do not count either.
  *
  * Undefined: it goes where any sandbox would. So does an app's only VM, and one in place of a VM that did not come up
- * (worker.ts again, which marks the row): that may have been for its host, as one that cannot fetch the image.
+ * (worker.ts again, which marks the row): that may have been for its host, as one that cannot fetch the image. So does
+ * the last of the `maxTries` a row has, for the same reason.
  */
-export function keptApart(app: AppRow, d: DeploymentRow, v: VmRow): KeepApart | undefined {
+export function keptApart(app: AppRow, d: DeploymentRow, v: VmRow, maxTries: number): KeepApart | undefined {
   // The rows decide for a live app that was given its second VM since `app` was read.
-  if (v.health === 'unhealthy' || !(v.perVm || replicasOf(app, d) > 1)) return undefined;
+  if (!(v.perVm || replicasOf(app, d) > 1) || v.health === 'unhealthy' || v.restarts >= maxTries - 1) return undefined;
   return { group: d.id, hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d.id} AND v.state <> 'draining'` };
 }
 

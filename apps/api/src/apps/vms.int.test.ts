@@ -562,8 +562,7 @@ describe('a VM given up for another', () => {
     const { TUNING } = await import('./worker');
     const was = TUNING.bootMaxMs;
     let tries = 0;
-    // It ran and ended: in place of one that never ran, another is tried at once (apart.int.test.ts).
-    fake({ createVm: async (...args) => { const vm = await platform.createVm(...args); if (++tries === 1) await pg`UPDATE sandboxes SET state = 'failed-start', started_at = now() WHERE id = ${vm}`; return vm; } });
+    fake({ createVm: async (...args) => { const vm = await platform.createVm(...args); if (++tries === 1) await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${vm}`; return vm; } });
     TUNING.bootMaxMs = 1500;
     try {
       await want(a.id, 2); await monitorPass();

@@ -38,7 +38,7 @@ import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
 import { traceVars } from './traceVars';
-import { firstVmId, keptApart, type VmRow } from './vms';
+import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
 
@@ -379,8 +379,8 @@ export const platform = {
    * Boot the VM of row `v` for its release, or find the one already booted.
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart: keptApart(app, d, v), record: async (tx, sandboxId) => {
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow, keepApart?: KeepApart): Promise<string> {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -433,6 +433,14 @@ export const platform = {
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
     return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost };
   },
+  /**
+   * Whether no host ever said that this VM runs. That is no proof that nothing in it ran: a guest that is not ready in
+   * time, or whose volume cannot be mounted, was started and is reported as a failed start (host-agent main.go).
+   */
+  async neverUp(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({ startedAt: sandboxes.startedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !!s && !s.startedAt;
+  },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {
     const { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } = await import('../migration');
@@ -445,16 +453,19 @@ export const platform = {
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
   },
 
-  /** Whether a VM never ran, however briefly: then what became of it says nothing about what is in it. */
-  async neverRan(sandboxId: string): Promise<boolean> {
-    const [s] = await db.select({ startedAt: sandboxes.startedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-    return !!s && !s.startedAt;
-  },
-
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
   async vmEnded(sandboxId: string): Promise<boolean> {
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !s || s.state === 'deleted';
+  },
+
+  /** Whether a deleted VM's host said that it deleted it, or it is on none. A delete that failed is no word of its host. */
+  async hostEndedVm(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({
+      host: sandboxes.hostId,
+      last: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !s?.host || s.last === 'done';
   },
 
   /** The VM a release made, when its id was never written down. */

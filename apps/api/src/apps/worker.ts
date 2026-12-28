@@ -623,15 +623,12 @@ export function platformSaid(printed: string): string | null {
 type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
 /** One VM after a look at it: what it came to, or why it will not serve. */
 type Look = { v: VmRow } | Lost;
-/** `neverRan`: neither did the app in it, so this says nothing about the app. */
-type Lost = { v: VmRow; failed: Failure; neverRan?: boolean };
 /**
- * Whether its host may be all that was wrong with this VM: it never ran, and was kept apart from the others of its release
- * (vms.ts keptApart), so it can be the first on a host that cannot fetch the image, or is not done in time. Another is
- * made in its place at once, before a deploy fails for it. That one is not kept apart, so this happens once. A VM that
- * ran, whatever came of it, says something about the app, and gets no second one here.
+ * `itsHost`: that may be for its host alone. It was kept apart from the others of its release (vms.ts keptApart), so it can
+ * be the first on a host that cannot fetch the image, and no host ever said that it ran. What did run says something about
+ * the app.
  */
-const forItsHost = (app: AppRow, d: DeploymentRow, { v, neverRan }: Lost): boolean => !!neverRan && !!keptApart(app, d, v);
+type Lost = { v: VmRow; failed: Failure; itsHost?: boolean };
 
 /**
  * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
@@ -659,7 +656,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
   const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
   if (v.state === 'starting') {
-    const late = () => spent() > TUNING.bootMaxMs;
+    const late = () => spent() > TUNING.bootMaxMs, apart = keptApart(app, c.d, v, HEALTH.maxRecoveries);
     if (!v.sandboxId) {
       // No capacity for this long, or a volume that never closed: say so, rather than wait without end.
       const refused = (why: string): Look => ({ v, failed: { code: 'boot_failed', message: why, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } });
@@ -667,7 +664,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
-      try { sandboxId = await on.createVm(app, c.d, cfg, v); }
+      try { sandboxId = await on.createVm(app, c.d, cfg, v, apart); }
       catch (e) {
         if (e instanceof NotYet && waits) throw late() ? new NotYet(e.message, Math.max(e.retryMs, TUNING.roomMs)) : e;
         if (e instanceof NotYet && late()) return refused(e.message);
@@ -681,7 +678,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     const vm = await on.vmState(v.sandboxId!);
     if (vm.state === 'running') return { v: await to({ state: 'checking' }) };
     if (late() || !['provisioning', 'starting'].includes(vm.state)) {
-      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) }, neverRan: await on.neverRan(v.sandboxId!) };
+      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) }, itsHost: !!apart && !late() && await on.neverUp(v.sandboxId!) };
     }
     return { v };
   }
@@ -742,7 +739,7 @@ async function bringUpInTurn(c: Claim, app: AppRow): Promise<Next> {
 
 /**
  * Bring up every VM of a release on its way, beside those that serve. It switches once all of them passed; one that cannot
- * ends it, unless that may be for its host alone (forItsHost).
+ * ends it. If that may be for its host alone (Lost), another is made in its place first, once: that one is not kept apart.
  */
 async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   if (c.d.status === 'booting') { const first = await releaseFirst(c, app); if (first) return first.next; }
@@ -755,19 +752,28 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   const done = looks.flatMap((l) => (l.status === 'fulfilled' ? [l.value] : []));
   if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
   const lost = done.filter((l): l is Lost => 'failed' in l);
-  const over = lost.find((l) => !forItsHost(app, c.d, l));
+  const over = lost.find((l) => !l.itsHost);
   if (over) {
     const { printed, ...why } = over.failed;
     return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
   }
-  for (const l of lost) {
-    await again(c, l, true, 2);
-    // Its row drains until the release is live or over (discard). The VM goes now: it could still come up, or be booted
-    // on another host (reconciler.ts reconcileFailedColdBoots).
-    await on.deleteVm(c.d, l.v.sandboxId!).catch((e) => console.warn(`[apps] ${app.id}: ${e?.message ?? e}`));
+  if (lost.length) await db.transaction((tx) => c.hold(tx));
+  for (const { v, failed } of lost) {
+    const vm = v.sandboxId!;
+    // Not before its host says that it ended: it could still come up, there or on another (reconciler.ts
+    // reconcileFailedColdBoots), and run the app beside the one in its place. Its row says all there is to know until
+    // then, to any worker, and the time it has to start goes on: once that is over the release fails for what was wrong
+    // with it.
+    let ended = false, why = 'its host has not said that it ended';
+    try {
+      if ((await on.vmState(vm)).state !== 'gone') await on.deleteVm(c.d, vm);
+      ended = await on.hostEndedVm(vm);
+    } catch (e: any) { why = e?.message ?? String(e); }
+    if (ended) await again(c, v, failed, true);
+    else thrown.push(new NotYet(`${failed.message}. Another VM is made once this one has ended: ${why}`, TUNING.pollMs));
   }
-  if (lost.length) return 0;
   if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
+  if (lost.length) return 0;
   if (c.d.status === 'booting') {
     if (done.some((l) => l.v.state === 'starting')) return TUNING.pollMs / 2;
     if (stepOf(c.d, 'build')?.status === 'done' && !await mayRun(c, app, done[0]!.v.sandboxId!)) return end(c, 'failed', NOT_WAITING);
@@ -804,7 +810,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     // Whatever else was live was replaced by this, however many switches ago.
     await tx.update(appDeployments).set({ status: 'superseded', runAt: later(TUNING.drainMs), attempts: 0 })
       .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'live'), ne(appDeployments.id, c.d.id)));
-    const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
+    const [row] = await tx.update(appDeployments).set({ status: 'live', sandboxId: first?.sandboxId ?? null, steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
     if (!row) throw new NotOurs();
     // Their VMs keep serving the requests they have until the drain ends. One that a release still waiting has taken
@@ -878,7 +884,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
       if (!(e instanceof Refused)) throw e;
       look = { v, failed: { code: e.code, message: e.message } };
     }
-    if ('failed' in look) { wait.push(await again(c, look, forItsHost(app, c.d, look))); return; }
+    if ('failed' in look) { wait.push(await again(c, look.v, look.failed)); return; }
     if (look.v.state === 'ready') came = await serve(c, look.v) || came;
     wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
   }));
@@ -903,14 +909,14 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
 }
 
 /**
- * A VM did not come up: another is tried in its place, one of `of`, after a wait that grows. How long that is.
+ * A VM did not come up: another is tried in its place, after a wait that grows. How long that is.
  * One whose app we could not ask is no word against the app: another may be on a host we reach, but that never takes
- * the last try. Nor does one that may have failed for its host alone (`host`: forItsHost), and after that there is no wait.
+ * the last try. For a release on its way (`atOnce`, bringUp) there is no wait, and no third.
  */
-async function again(c: Claim, { v, failed }: Lost, host: boolean, of = HEALTH.maxRecoveries): Promise<number> {
-  const why = storable(failed.message, c.d), ms = host ? 0 : backoffMs(v.restarts);
-  // `health` is also what the next VM is placed by (vms.ts keptApart).
-  const next = { restarts: Math.min(v.restarts + 1, HEALTH.maxRecoveries - (host || failed.why === 'unreachable' ? 1 : 0)), nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
+async function again(c: Claim, v: VmRow, failed: Failure, atOnce = false): Promise<number> {
+  const why = storable(failed.message, c.d), ms = atOnce ? 0 : backoffMs(v.restarts), of = atOnce ? 2 : HEALTH.maxRecoveries;
+  // `unhealthy`: it goes where any sandbox would (vms.ts keptApart).
+  const next = { restarts: Math.min(v.restarts + 1, HEALTH.maxRecoveries - (failed.why === 'unreachable' ? 1 : 0)), nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
   const done = await withVms(v.appId, async (tx) => {
     await c.hold(tx);
     return v.sandboxId ? replaceVm(tx, v, next) : !!await setVm(v, next, tx);
