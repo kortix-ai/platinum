@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -133,5 +134,68 @@ func TestVolSyncStatsThatCannotBeRead(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// BusyBox 1.31's stat (Alpine 3.12) gives whole seconds and no time zone. No
+// step can tell then whether a file here is as the last commit has it: the sync
+// fails and says what to do, and does not count the mount as at head with
+// changes left out. With another stat in the sandbox, the next one brings them.
+func TestVolSyncSaysWhenTheGuestsStatIsTooOld(t *testing.T) {
+	const sbx, mount = "sbx_oldstat", "vm_oldstat"
+	real, err := exec.LookPath("stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	for name, script := range map[string]string{
+		"BusyBox 1.31": real + ` "$@" | sed -E 's/(:[0-9]{2})\.[0-9]+ [+-][0-9]{4}/\1.000000000/g'`,
+		"no stat":      "exit 127",
+	} {
+		old := t.TempDir()
+		if err := os.WriteFile(filepath.Join(old, "stat"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, what := range []string{"new", "changed", "deleted"} {
+			t.Run(name+"/"+what, func(t *testing.T) {
+				d := newSwapDrive(t, sbx, mount)
+				other, x := d.has("other"), d.has("x")
+				d.base = d.commit("vc_base", other, x)
+				p, want := "x", "head's"
+				switch what {
+				case "new":
+					p = "n"
+					d.head = d.commit("vc_head", other, x, d.with(p, 2, []byte(want)))
+				case "changed":
+					d.head = d.commit("vc_head", other, d.with(p, 2, []byte(want)))
+				case "deleted":
+					want = ""
+					d.head = d.commit("vc_head", other)
+				}
+				swapGuest(t, sbx, func(files []volSwapReq) (lines []string) {
+					for _, f := range files {
+						if f.Del {
+							_ = os.Remove(f.Path)
+							lines = append(lines, "DEL")
+							continue
+						}
+						_ = os.Rename(f.Tmp, f.Path)
+						lines = append(lines, fmt.Sprintf("OK %d", swapStamp(t, f.Path).CtimeNs))
+					}
+					return lines
+				})
+				t.Setenv("PATH", old+":"+path)
+				if r, msg := d.rig.run(); !strings.Contains(msg, "Install coreutils") || !isVolumeCallerRefusal("volume.sync", r) || r["mountedCommitId"] != nil {
+					t.Errorf("the sync says %v %q, want it to fail, and not to page", r, msg)
+				}
+				t.Setenv("PATH", path)
+				if r, msg := d.rig.run(); msg != "" || r["mountedCommitId"] != "vc_head" {
+					t.Errorf("with another stat the sync says %v %q", r, msg)
+				}
+				if b, _ := os.ReadFile(filepath.Join(d.root, p)); string(b) != want {
+					t.Errorf("%s has %q, want %q", p, b, want)
+				}
+			})
+		}
 	}
 }

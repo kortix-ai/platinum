@@ -503,6 +503,9 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sub_path_too_large: a host before the folder cap left mounts reported a
   // folder over its old limit (a volume.gateway.subimage result).
   //
+  // guest_stat_too_old: a sync into a sandbox whose image has a stat that gives
+  // no exact file times. The mount's error says what to install.
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   //
@@ -512,7 +515,7 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // the fix and the CP refuses that sandbox's next attach up front.
   if (op === 'volume.share.attach' && /^guest vol_share_mount: unknown op\b/.test(msg)) return true;
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|template_lacks_shared_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|template_lacks_shared_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large|guest_stat_too_old)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging

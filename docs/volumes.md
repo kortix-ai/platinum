@@ -379,6 +379,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
 | Stored data of one volume, history included | 4 x its size. A `never_expire` volume: the larger of 400 GiB and 4 x its size, or its `max_stored_bytes` when that is smaller (see [Keep every version](volumes-history.md#keep-every-version)) |
 | Disk mounts per sandbox | 8 |
+| `stat` in a sandbox that shares a Disk | From coreutils, or from BusyBox 1.32 or newer. With an older one, changes from other sandboxes do not arrive, and the `error` of the mount says so |
 | Mounts per sandbox, any type | 64 |
 | Live read/write mounts of one Drive | 10,000 by default |
 
