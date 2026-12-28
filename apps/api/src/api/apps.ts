@@ -245,7 +245,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd, ports: _ports, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -264,6 +264,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     volumes: a.volumes ?? {},
     release_cmd: releaseCmd ?? null,
     start_cmd: startCmd ?? null,
+    // Asks whether the app is well, in place of its health path. With neither: well while its program runs.
+    health_cmd: healthCmd ?? null,
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
@@ -677,14 +679,10 @@ const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; chan
  */
 const NoPortsYetZ = z.null({ message: 'not available yet; the app answers on its main port' }).optional();
 
-/**
- * A release can be asked by a command whether it is well, but not every control plane does that yet, and one that does
- * not would ask over HTTP, and restart an app that is well. Null asks for none, so it is taken.
- */
-const NoHealthCmdYetZ = z.null({ message: 'not available yet; the app is asked for its health path' }).optional();
-
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
+/** What an app with neither an address nor a port is told as its PORT: one that any user may listen on. Nobody asks it. */
+const NO_PORT = 8080;
 /** Upload URLs for static sites, per org: well above any deploy pipeline. */
 const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
 const STATIC_PRESIGN_S = 900;
@@ -702,14 +700,15 @@ const CreateBody = z.object({
     .refine((slug) => !slug.includes('--'), 'no two hyphens in a row: "--" is kept for the other ports of an app'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  // Required unless the source is static.
+  // Required unless the source is static, or the app has no address and is not asked over HTTP.
   port: z.number().int().min(1).max(65535).optional(),
-  health_path: z.string().min(1).max(512).default('/'),
+  // Null and no health_cmd: well while its program runs (apps/health.ts). Left out: '/', or null without a port.
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: ReleaseCmdZ.nullable().optional(),
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -725,7 +724,9 @@ const CreateBody = z.object({
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
-  if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.port !== undefined || b.source?.kind === 'static') return;
+  if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
 });
 
 const PatchBody = z.object({
@@ -737,12 +738,12 @@ const PatchBody = z.object({
   // replace (the default): a plain variable the edit does not name is removed.
   // merge: only the variables it names change (apps/env.ts patchEnv).
   env_mode: z.enum(['replace', 'merge']).optional(),
-  health_path: z.string().min(1).max(512).optional(),
+  health_path: z.string().min(1).max(512).nullable().optional(),
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: NoPortsYetZ,
-  health_cmd: NoHealthCmdYetZ,
+  health_cmd: ReleaseCmdZ.nullable().optional(),
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
@@ -869,6 +870,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const access = accessEdit(PUBLIC, body) ?? PUBLIC;
+    const portless = body.port === undefined && body.source?.kind !== 'static';
     // Its template and its VM are made by this control plane, where the app's
     // releases live; another region's would be asked without this caller's credentials.
     if (body.region && !servedHere(body.region)) {
@@ -925,7 +927,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         source: source ?? { kind: 'image', image: '' },
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
-        port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+        port: body.port ?? (portless ? NO_PORT : STATIC_PORT), healthPath: body.health_path !== undefined ? body.health_path : portless ? null : '/', healthCmd: body.health_cmd ?? null, healthAllowAuth: body.health_allow_auth ?? false,
         releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
@@ -1133,6 +1135,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(source ? { source } : {}),
         ...(body.port !== undefined ? { port: body.port } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
+        ...(body.health_cmd !== undefined ? { healthCmd: body.health_cmd } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.start_cmd !== undefined ? { startCmd: body.start_cmd } : {}),
@@ -1199,7 +1202,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
-      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ, health_cmd: NoHealthCmdYetZ,
+      source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'), ports: NoPortsYetZ, health_cmd: notOnDeploy('asks the app as it is set to'),
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);

@@ -1,6 +1,6 @@
 // An app that is not asked over HTTP: by a command of its own, or only whether its program runs. The real routes, worker
-// and monitor over a real Postgres; what the VM says is made up (the asking itself: health.test.ts). The API takes
-// neither yet, so the tests write it. Run: bun test src/apps/health.int.test.ts
+// and monitor over a real Postgres; what the VM says is made up (the asking itself: health.test.ts).
+// Run: bun test src/apps/health.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -19,6 +19,7 @@ afterEach(() => { rig.inside = WELL; rig.asked.length = 0; });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
 const PROGRAM = { path: null, cmd: null }, READY = { path: '/', cmd: ['pg_isready', '-q'] };
+/** Set without a release. */
 const wants = (id: string, w: { path: string | null; cmd: string[] | null }) => pg`UPDATE apps SET health_path = ${w.path}, health_cmd = ${w.cmd && pg.json(w.cmd)} WHERE id = ${id}`;
 let n = 0;
 /** An edit, which is a new release of what the app now is. */
@@ -110,14 +111,31 @@ dbTest('a health command has to fail for a minute, and a host that cannot be rea
   await remove(a.id);
 });
 
-dbTest('the API takes neither until every control plane asks that way, and shows no command', async () => {
-  const a = await rig.create('web:1', 'x');
-  await rig.ended(a.d);
-  for (const r of [
-    rig.call('POST', '/', { slug: rig.slug(), port: 8080, health_cmd: ['true'] }), rig.call('PATCH', `/${a.id}`, { health_cmd: ['true'] }), rig.call('POST', `/${a.id}/deploy`, { health_cmd: ['true'] }),
-    rig.call('PATCH', `/${a.id}`, { health_path: null }),
-  ]) expect((await r).status).toBe(400);
-  const view = (await rig.call('GET', `/${a.id}`)).body;
-  expect([view.healthPath, 'healthCmd' in view, 'health_cmd' in view]).toEqual(['/', false, false]);
+dbTest('the API takes a command, or no path, and a rollback brings back what that release was asked', async () => {
+  const a = await rig.create('web:1', 'x', { health_cmd: READY.cmd }), first = await rig.ended(a.d);
+  expect([first.status, rig.asked[0]!.health]).toEqual(['live', { by: 'cmd', cmd: READY.cmd }]);
+  const view = async () => { const { healthPath, health_cmd } = (await rig.call('GET', `/${a.id}`)).body; return [healthPath, health_cmd]; };
+  expect(await view()).toEqual(['/', READY.cmd]);
+  const p = await rig.ended((await rig.call('PATCH', `/${a.id}`, { health_cmd: null, health_path: null })).body.deployment.id);
+  expect([p.status, p.template_id, rig.asked.at(-1)!.health, await view()]).toEqual(['live', first.template_id, { by: 'program' }, [null, null]]);
+  await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq })).body.deployment.id);
+  expect(await view()).toEqual(['/', READY.cmd]);
+  for (const bad of [[], [''], 'pg_isready']) expect((await rig.call('PATCH', `/${a.id}`, { health_cmd: bad })).status).toBe(400);
+  const d = await rig.call('POST', `/${a.id}/deploy`, { health_cmd: ['true'] });
+  expect([d.status, JSON.stringify(d.body)]).toEqual([400, expect.stringContaining('change that with PATCH')]);
   await remove(a.id);
+});
+
+dbTest('an app with no address needs no port: it is well while its program runs, and told a port that any user may take', async () => {
+  const make = (extra: object) => rig.call('POST', '/', { slug: rig.slug(), source: { kind: 'image', image: 'web:1' }, ...extra });
+  const w = await make({ access_mode: 'none' });
+  expect(w.status).toBe(201);
+  const d = await rig.ended(w.body.deployment.id);
+  expect([d.status, d.config.port, d.config.health_path, rig.asked[0]!.health]).toEqual(['live', 8080, null, { by: 'program' }]);
+  expect((await rig.call('GET', `/${w.body.id}`)).body).toMatchObject({ state: 'running', url: '', healthPath: null, health_cmd: null });
+  await remove(w.body.id);
+  for (const extra of [{}, { access_mode: 'token', access_secret: 'made-up-token' }, { access_mode: 'none', health_path: '/up' }]) {
+    const no = await make(extra);
+    expect([no.status, no.body.issues[0].path]).toEqual([400, ['port']]);
+  }
 });
