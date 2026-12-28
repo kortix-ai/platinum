@@ -126,6 +126,39 @@ test('memory is bounded, and is free again once lines are written or their targe
   expect([gone.length, (await takeAll(q, 'alt_1')).flat().map((l) => l[0])]).toEqual([1, ['a', 'c']]);
 });
 
+test('the clock of the machine is put back or forward: lines go after a day that went by, and what is there after a restart waits no longer than that', async () => {
+  let ahead = 0;
+  const { q, dir, gone, clock } = rig({ now: () => clock.now + ahead, steady: () => clock.now });
+  q.push('alt_1', [chunk('one')]); await q.flush();
+  ahead = 25 * HOUR; await q.flush();
+  ahead = -25 * HOUR; clock.now += 24 * HOUR; await q.flush();
+  expect([gone, q.used('alt_1').lines]).toEqual([[], 1]);
+  clock.now += 1; await q.flush();
+  expect([gone, q.used('alt_1').lines]).toEqual([[['alt_1', 1, 'old']], 0]);
+  q.push('alt_1', [chunk('two')]); await q.flush();
+  // By the clock of the machine it is of a day that is still to come.
+  const next = rig({ dir, now: () => clock.now + ahead - 24 * HOUR, steady: () => clock.now });
+  clock.now += 24 * HOUR; await next.q.flush(); expect(next.gone).toEqual([]);
+  clock.now += 1; await next.q.flush(); expect(next.gone).toEqual([['alt_1', 1, 'old']]);
+});
+
+test('what is given up while it is written or sent goes as that ends, is counted once, and takes none with it that came after', async () => {
+  let gate = Promise.withResolvers<void>();
+  const { q, dir, gone } = rig({ write: async (path, parts) => { await gate.promise; await writeWhole(path, parts); } });
+  q.push('alt_1', [chunk('one')]);
+  const writing = q.flush(); await Bun.sleep(10);
+  q.empty('alt_1', 'missing'); q.empty('alt_1', 'off'); q.push('alt_1', [chunk('two')]);
+  expect([gone, q.used('alt_1').lines]).toEqual([[], 2]);
+  gate.resolve(); await writing;
+  expect([gone, q.used('alt_1').lines, readdirSync(join(dir, 'alt_1'))]).toEqual([[['alt_1', 1, 'missing']], 1, []]);
+  await q.flush();
+  // The receiver has the first of two, and then the target is given up.
+  q.push('alt_1', [chunk('three')]); await q.flush();
+  const w = q.next('alt_1')!, part = (await q.read(w, 1))!;
+  q.empty('alt_1', 'off'); q.settle(w, part.sizes);
+  expect([gone.slice(1), q.used('alt_1'), q.next('alt_1')]).toEqual([[['alt_1', 1, 'off']], { lines: 0, size: 0, files: 0, at: null }, null]);
+});
+
 test('a target that is no more has nothing left, whether it waited, was being written or was being sent', async () => {
   const { q, dir, gone } = rig();
   for (const t of ['alt_1', 'alt_2', 'alt_3']) q.push(t, [chunk(t)]);

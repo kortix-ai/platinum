@@ -122,9 +122,9 @@ const offs = async (of?: SQL): Promise<(t: Pick<TargetRow, 'id' | 'rev' | 'updat
 };
 /** For whoever looks (telemetry/exportOrder.ts): as each is now, with whether it is off. */
 export async function secretsOf(ids: string[]): Promise<TargetSecrets['targets']> {
-  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, rev: appLogTargets.rev, updatedAt: appLogTargets.updatedAt, version, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
+  const rows = await dbGlobal.select({ id: appLogTargets.id, orgId: appLogTargets.orgId, rev: appLogTargets.rev, updatedAt: appLogTargets.updatedAt, version, change, secretEnc: appLogTargets.secretEnc }).from(appLogTargets).where(inArray(appLogTargets.id, ids));
   const off = await offs(inArray(appLogTargetState.targetId, ids));
-  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, off: off(r), to: openTo(r) }]));
+  return Object.fromEntries(rows.map((r) => [r.id, { version: r.version, change: r.change, off: off(r), to: openTo(r) }]));
 }
 /** Targets whose addresses and headers go at once: each is under 30 KB, and the route takes 1 MiB. */
 const SECRETS = 30;

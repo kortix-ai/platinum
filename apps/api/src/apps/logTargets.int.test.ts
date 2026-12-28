@@ -194,6 +194,19 @@ dbTest('two control planes at once, and one of them read that a target is off a 
   expect([b.r.got, b.e.states().map((s) => [s.status, s.waiting_bytes, s.dropped_lines])]).toEqual([[], [['off', 0, 1]]]);
 });
 
+dbTest('a control plane read the targets, another one all there is, and then it was found out that one is off, which the first read last: no line goes there, though its list is the older one', async () => {
+  const a = await target(), b = box(), early = await x.targetList();
+  await target({ slot: 2, url: 'https://other.example.test/' });
+  await b.feed(); await b.print();
+  expect([b.r.got.length, b.r.got[0]!.url]).toEqual([2, a.to.url]);
+  await pg`INSERT INTO app_log_target_state (target_id, box, org_id, rev, status, since) VALUES (${a.id}, '', ${org}, 1, 'off', now())`;
+  // The first reads what was found out only now.
+  const said = (await x.targetList()).targets.find((t) => t.id === a.id)!.off;
+  await b.say(LOG_TARGETS, { ...early, targets: early.targets.map((t) => (t.id === a.id ? { ...t, off: said } : t)) });
+  await b.print();
+  expect([b.r.got.slice(2).map((g) => g.url), b.e.states().find((s) => s.target === a.id)!.status]).toEqual([['https://other.example.test/'], 'off']);
+});
+
 dbTest('sealed again: a target that is off stays off, and one that is not stays so, on every box', async () => {
   const bad = await target({ url: 'https://bad.example.test/' }), good = await target({ slot: 2, url: 'https://good.example.test/' }), b = box();
   const states = async () => Object.fromEntries((await x.targetList()).targets.filter((t) => [bad.id, good.id].includes(t.id)).map((t) => [t.id, t]));
