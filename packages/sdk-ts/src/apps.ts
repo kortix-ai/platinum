@@ -129,12 +129,15 @@ export interface AppInfo {
   name: string | null;
   source: AppSourceView;
   port: number;
-  healthPath: string;
+  /** null: it is not asked over HTTP. */
+  healthPath: string | null;
   health_allow_auth: boolean;
   /** The command run once for each release before it serves; null: none. */
   release_cmd: string[] | null;
   /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
   start_cmd?: string[] | null;
+  /** What is run in the app to see whether it is well, in place of `healthPath`; null: none. Absent: this API cannot set it yet. */
+  health_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -198,10 +201,14 @@ export interface AppCreateOptions {
   name?: string;
   /** Without a source the app is created but nothing is deployed. */
   source?: AppSource;
-  /** The port the app serves HTTP on. */
-  port: number;
-  /** Default `/`. */
-  health_path?: string;
+  /** The port the app serves HTTP on. Required, unless `access_mode` is `none`: such an app is then not asked over HTTP. */
+  port?: number;
+  /** Default `/`. null: not asked over HTTP; without a `health_cmd` the app is well while its program runs. */
+  health_path?: string | null;
+  /** A command run in the app to see whether it is well, in place of `health_path` (`['pg_isready', '-q']`): the program
+   *  and its arguments, not a shell line. It must exit 0 within 5 s. null: none. An API that cannot set it yet refuses it
+   *  (400, `not available yet`). */
+  health_cmd?: string[] | null;
   /** Let the health path answer 401 or 403 and still pass. */
   health_allow_auth?: boolean;
   /** Deploy on every push to a git app's branch. Default true. */
@@ -234,7 +241,11 @@ export interface AppUpdateOptions {
   port?: number;
   runtime_env?: Record<string, AppEnvEdit>;
   build_env?: Record<string, AppEnvEdit>;
-  health_path?: string;
+  /** null: not asked over HTTP; without a `health_cmd` the app is well while its program runs. */
+  health_path?: string | null;
+  /** A command run in the app to see whether it is well, in place of `health_path`: the program and its arguments, not a
+   *  shell line. It must exit 0 within 5 s. null: none. An API that cannot set it yet refuses it (400, `not available yet`). */
+  health_cmd?: string[] | null;
   health_allow_auth?: boolean;
   auto_deploy?: boolean;
   cpu?: number | null;
@@ -496,7 +507,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'health_cmd',
 ]);
 
 export class AppsClient {
