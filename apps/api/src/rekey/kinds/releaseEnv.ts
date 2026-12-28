@@ -5,8 +5,8 @@ import { kind } from '../rekey';
 import { envAgain } from './appEnv';
 
 type Env = Record<string, AppEnvValue | string>;
-export default kind<{ run: Env | null; build: Env | null }>({
+export default kind<{ run?: Env; build?: Env }>({
   name: 'release-env', places: ['app_deployments.env_snapshot', 'app_deployments.build_env'], scope: 'regional', table: appDeployments, id: appDeployments.id,
   columns: { run: appDeployments.envSnapshot, build: appDeployments.buildEnv }, sealed: ['run', 'build'],
-  again: ({ run, build }, again) => ({ run: run && envAgain(run, again), build: build && envAgain(build, again) }),
+  again: ({ run, build }, again) => ({ run: envAgain(run, again), build: envAgain(build, again) }),
 });

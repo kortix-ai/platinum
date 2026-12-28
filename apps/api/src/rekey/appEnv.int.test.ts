@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { decryptEnv, sealEnv } from '../apps/env';
 import { DB_READY, dbTest } from '../test/integration';
-import { KEYS, RekeyRig, opens } from './testRig';
+import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
@@ -32,6 +32,15 @@ dbTest('the variables of an app and of its previews open under the new key alone
   expect(now.slice(1)).toEqual(was.slice(1));
   await rig.run();
   expect(await rows()).toEqual(now);
+}, 30_000);
+
+dbTest('what is no map, and no value and no secret in one, counts as unreadable, stays, and keeps nothing else from being done', async () => {
+  const odd = [...NOT_SEALED.filter((e) => e === null || typeof e !== 'object').map((e) => [e, env('ok')]), ...NOT_SEALED.map((e) => [{ A: { secret: e } }, env('ok')]), ...[null, 5, false, {}, { value: 5 }].map((e) => [{ A: e }, env('ok')])];
+  const one = await rig.run();
+  for (const [i, [run, build]] of odd.entries()) await pg`INSERT INTO apps (id, org_id, slug, source, port, runtime_env, build_env) VALUES (${id(100 + i)}, ${rig.org}, ${`rke${100 + i}-${process.pid}`}, ${pg.json({ kind: 'image', image: 'x' })}, 80, ${JSON.stringify(run)}::text::jsonb, ${pg.json(build as any)})`;
+  const r = await rig.run(), now = await pg`SELECT runtime_env::text AS run, build_env FROM apps WHERE id = ANY(${odd.map((_, i) => id(100 + i))}) ORDER BY id`;
+  expect([r.code, r.n.unreadable - one.n.unreadable, r.n.previous]).toEqual([1, odd.length, one.n.previous]);
+  expect(now.map((a) => [JSON.parse(a.run), read(a.build_env)])).toEqual(odd.map(([run]) => [run, plain('ok')]));
 }, 30_000);
 
 dbTest('so do those of its releases, where they are, and one that cannot be opened stays beside those that can', async () => {
