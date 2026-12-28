@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-hook-dashboard",
+  "pr": 5298,
+  "commit": "f011369fe306fc4550848dd9b73bf5a5f139e84b",
+  "claim": "An app's settings have a section for its deploy hook: make it, copy the address, which is shown once, replace it and remove it. A release that it started says so.",
+  "metrics": [
+    {
+      "name": "things a user can do with a deploy hook in the dashboard",
+      "unit": "actions",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx, which makes, replaces and removes one and reads the requests. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks 'Create deploy hook'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: 87 pass, 1 fail. There is no such button"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f011369fe306fc4550848dd9b73bf5a5f139e84b",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 53.8 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "making a hook from the browser against a real API",
+      "why": "the unit test covers the requests; the live check apps.deploy_hook covers what the API does with them"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The addresses go on working, and the API can still remove them."
+}
