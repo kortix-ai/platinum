@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AppsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1AppsId"];
+        trace?: never;
+    };
     "/v1/apps/{id}/alerts/{kind}": {
         parameters: {
             query?: never;
@@ -512,16 +528,16 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/apps/{id}": {
+    "/v1/apps": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get: operations["getV1AppsId"];
+        get: operations["getV1Apps"];
         put?: never;
-        post?: never;
+        post: operations["postV1Apps"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5331,6 +5347,179 @@ export interface components {
             used: number;
             cap: number;
         };
+        /** @description What an app is made from. */
+        AppSource: {
+            /** @enum {string} */
+            kind: "image";
+            /** @description With a tag other than `latest`, or a digest. */
+            image: string;
+        } | {
+            /** @enum {string} */
+            kind: "source";
+            /** @description From POST /v1/templates/from-build/presign, of this organization. */
+            context_s3_key: string;
+            dockerfile?: string;
+        } | {
+            /** @enum {string} */
+            kind: "git";
+            /** @description Its http(s) address, with no user, password, query or fragment in it. */
+            repo: string;
+            /** @description A branch, or a tag. Its default branch when it is not set. */
+            ref?: string;
+            /** @description The folder in it that the app is in. */
+            subdir?: string;
+            dockerfile?: string;
+            /** @description For a private repository. It is never shown again. Not sent, the stored one is kept while the repository stays the same; null removes it. */
+            token?: string | null;
+            /** @description A stored connection of the organization to use in place of a token. */
+            connection_id?: string;
+        } | {
+            /** @enum {string} */
+            kind: "static";
+            /** @description From POST /v1/apps/static/presign, of this organization. */
+            bundle_s3_key: string;
+            /** @description A path without a file, and without an extension, answers with index.html. */
+            spa?: boolean;
+        };
+        /** @description What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`. */
+        AppSourceView: {
+            /** @enum {string} */
+            kind: "image";
+            image: string;
+        } | {
+            /** @enum {string} */
+            kind: "source";
+            context_s3_key: string;
+            dockerfile?: string;
+        } | {
+            /** @enum {string} */
+            kind: "git";
+            repo: string;
+            ref?: string;
+            subdir?: string;
+            dockerfile?: string;
+            connection_id?: string;
+            has_token: boolean;
+        } | {
+            /** @enum {string} */
+            kind: "static";
+            bundle_s3_key: string;
+            spa?: boolean;
+        };
+        AppInfo: {
+            id: string;
+            orgId: string;
+            /** @description Its name in its URL. */
+            slug: string;
+            name: string | null;
+            /** @description It stays the same over all releases. Empty where this API serves no apps domain. */
+            url: string;
+            /**
+             * @description `created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.
+             * @enum {string}
+             */
+            state: "created" | "deploying" | "running" | "sleeping" | "degraded" | "stopped" | "failed";
+            /**
+             * @description What was seen last when its health path was asked.
+             * @enum {string}
+             */
+            health: "healthy" | "unhealthy" | "sleeping" | "unknown";
+            source: components["schemas"]["AppSourceView"];
+            port: number;
+            healthPath: string;
+            health_allow_auth: boolean;
+            release_cmd: string[] | null;
+            start_cmd: string[] | null;
+            runtime_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            build_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /**
+             * @deprecated
+             * @description The values of `build_env` that are not secret.
+             */
+            buildEnv: {
+                [key: string]: string;
+            };
+            /** @description null: the usual size, as for the two after it. */
+            cpu: number | null;
+            ramMb: number | null;
+            diskGb: number | null;
+            /** @description How many VMs it is to run on. */
+            replicas: number;
+            region: string | null;
+            /** @description By the path in the app. */
+            volumes: {
+                [key: string]: {
+                    /** @description Its id. */
+                    volume: string;
+                    read_only?: boolean;
+                    subdir?: string;
+                };
+            };
+            /** @enum {string} */
+            access_mode: "public" | "password" | "token";
+            /** @description A password or a token is stored. */
+            has_access_secret: boolean;
+            /** @description A push deploys it now: that is turned on, and not paused. */
+            auto_deploy: boolean;
+            /** @description `rollback`: a rollback paused it, until the next deploy by hand. */
+            auto_deploy_paused_by: string | null;
+            /** @description null: it is always on. */
+            sleep_after_minutes: number | null;
+            /**
+             * Format: date-time
+             * @description Since when it is stopped by hand.
+             */
+            stopped_at: string | null;
+            /** @description The release that serves. */
+            currentDeploymentId: string | null;
+            /** @description A VM of it. */
+            currentSandboxId: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string | null;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: date-time */
+            deletedAt: string | null;
+        };
+        /** @description A release that was queued. */
+        AppDeploymentRef: {
+            id: string;
+            /** @description Its number: 1, 2, 3 and so on. */
+            seq: number;
+            /** @enum {string} */
+            status: "queued" | "building" | "booting" | "checking" | "live" | "superseded" | "failed" | "cancelled";
+            /** @description Only of one that was waited for: why it did not go live. */
+            error?: string | null;
+            /**
+             * @description It ended without going live after its release command was sent, which may have run.
+             * @enum {boolean}
+             */
+            release_cmd_may_have_run?: true;
+        };
+        AppMutation: components["schemas"]["AppInfo"] & {
+            /** @description The release that this queued. Absent when there is none. */
+            deployment?: components["schemas"]["AppDeploymentRef"];
+            /** @description Of a change: it queued a release. */
+            redeploy_queued?: boolean;
+            /**
+             * @description Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.
+             * @enum {boolean}
+             */
+            redeployed?: true;
+        };
         /** @description What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute. */
         AppGithubAccess: {
             /** @description The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say. */
@@ -5481,6 +5670,296 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1AppsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @description Its name in its URL. */
+                        slug: string;
+                        /** @description Absent for an app that is not built from a repository on GitHub. */
+                        github_access?: components["schemas"]["AppGithubAccess"];
+                        /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
+                        preview_of?: {
+                            app_id: string;
+                            /** @description Null once that app is gone. */
+                            app_slug: string | null;
+                            /** @description Its number on GitHub. */
+                            pull_request: number;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deleteV1AppsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        state: "deleted";
+                        /**
+                         * @description A release was ended by this after its release command was sent, which may have run.
+                         * @enum {boolean}
+                         */
+                        release_cmd_may_have_run?: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+        };
+    };
+    patchV1AppsId: {
+        parameters: {
+            query?: {
+                wait_for_state?: "live";
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string | null;
+                    source?: components["schemas"]["AppSource"];
+                    /** @description Where the app listens for HTTP. */
+                    port?: number;
+                    /** @description A release is asked this before it serves, and has to answer 2xx or 3xx. */
+                    health_path?: string;
+                    /** @description Its health path may also answer 401 or 403: for an app that asks for a login on every path. */
+                    health_allow_auth?: boolean;
+                    /** @description A command that is run once for each release before it serves, in a VM of its own: a database migration, say. The program and its arguments, not a shell line. If it fails, the release does not go live. null: none. */
+                    release_cmd?: string[] | null;
+                    /** @description What the app is started with in place of its image's command: the program and its arguments, not a shell line. null: the image's own. */
+                    start_cmd?: string[] | null;
+                    /** @description A push to the branch of an app that is built from a repository deploys it. */
+                    auto_deploy?: boolean;
+                    /** @description The variables that the app runs with. */
+                    runtime_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description It is stored encrypted and never shown again. */
+                            secret?: boolean;
+                        } | {
+                            /** @enum {boolean} */
+                            keep: true;
+                        } | null;
+                    };
+                    /** @description The variables that it is built with. */
+                    build_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description It is stored encrypted and never shown again. */
+                            secret?: boolean;
+                        } | {
+                            /** @enum {boolean} */
+                            keep: true;
+                        } | null;
+                    };
+                    /** @description vCPUs of each VM. 1 when it is not set. */
+                    cpu?: number | null;
+                    /** @description Memory of each VM. 512 when it is not set. */
+                    ram_mb?: number | null;
+                    /** @description Disk of each VM. 2 when it is not set. */
+                    disk_gb?: number | null;
+                    /** @description After so long without a visit it sleeps, and the next visit wakes it. 0 or null: it is always on. */
+                    sleep_after_minutes?: number | null;
+                    /** @description How many VMs it runs on, each of the whole size. A change of this alone deploys nothing. */
+                    replicas?: number;
+                    /**
+                     * @description Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release.
+                     * @enum {string}
+                     */
+                    access_mode?: "public" | "password" | "token";
+                    /** @description The password or the token. It is never shown again. */
+                    access_secret?: string | null;
+                    /** @description By the path in the app: a volume, or one with options. One that is mounted writable must be a shared volume. null or {}: none. */
+                    volumes?: {
+                        [key: string]: string | {
+                            /** @description Its name or id. */
+                            volume: string;
+                            read_only?: boolean;
+                            /** @description The folder in the volume that is mounted, in place of all of it. */
+                            subdir?: string;
+                        };
+                    } | null;
+                    /**
+                     * @description How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change.
+                     * @default replace
+                     * @enum {string}
+                     */
+                    env_mode?: "replace" | "merge";
+                    /** @description Of its pull requests: whether they get one, and the variables that one is given. */
+                    previews?: {
+                        enabled?: boolean;
+                        /** @description What a preview runs with. */
+                        runtime_env?: {
+                            [key: string]: {
+                                value: string;
+                                /** @description It is stored encrypted and never shown again. */
+                                secret?: boolean;
+                            } | {
+                                /** @enum {boolean} */
+                                keep: true;
+                            } | null;
+                        };
+                        /** @description What it is built with. */
+                        build_env?: {
+                            [key: string]: {
+                                value: string;
+                                /** @description It is stored encrypted and never shown again. */
+                                secret?: boolean;
+                            } | {
+                                /** @enum {boolean} */
+                                keep: true;
+                            } | null;
+                        };
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppMutation"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     putV1AppsIdAlertsKind: {
         parameters: {
             query?: never;
@@ -7768,13 +8247,11 @@ export interface operations {
             };
         };
     };
-    getV1AppsId: {
+    getV1Apps: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                id: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -7785,21 +8262,121 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        id: string;
-                        /** @description Its name in its URL. */
-                        slug: string;
-                        /** @description Absent for an app that is not built from a repository on GitHub. */
-                        github_access?: components["schemas"]["AppGithubAccess"];
-                        /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
-                        preview_of?: {
-                            app_id: string;
-                            /** @description Null once that app is gone. */
-                            app_slug: string | null;
-                            /** @description Its number on GitHub. */
-                            pull_request: number;
+                    "application/json": components["schemas"]["AppInfo"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Apps: {
+        parameters: {
+            query?: {
+                wait_for_state?: "live";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Its name in its URL, which nobody else can have. No two hyphens in a row, and no end like -pr-12-1a2b3c4d. */
+                    slug: string;
+                    /** @description Only one that this API serves itself, which it is without this. */
+                    region?: string;
+                    name?: string;
+                    source?: components["schemas"]["AppSource"];
+                    /** @description Where the app listens for HTTP. Required, but for a static site. */
+                    port?: number;
+                    /**
+                     * @description A release is asked this before it serves, and has to answer 2xx or 3xx.
+                     * @default /
+                     */
+                    health_path?: string;
+                    /** @description Its health path may also answer 401 or 403: for an app that asks for a login on every path. */
+                    health_allow_auth?: boolean;
+                    /** @description A command that is run once for each release before it serves, in a VM of its own: a database migration, say. The program and its arguments, not a shell line. If it fails, the release does not go live. null: none. */
+                    release_cmd?: string[] | null;
+                    /** @description What the app is started with in place of its image's command: the program and its arguments, not a shell line. null: the image's own. */
+                    start_cmd?: string[] | null;
+                    /**
+                     * @description A push to the branch of an app that is built from a repository deploys it.
+                     * @default true
+                     */
+                    auto_deploy?: boolean;
+                    /** @description The variables that the app runs with. */
+                    runtime_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description It is stored encrypted and never shown again. */
+                            secret?: boolean;
                         };
                     };
+                    /** @description The variables that it is built with. */
+                    build_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description It is stored encrypted and never shown again. */
+                            secret?: boolean;
+                        };
+                    };
+                    /** @description vCPUs of each VM. 1 when it is not set. */
+                    cpu?: number;
+                    /** @description Memory of each VM. 512 when it is not set. */
+                    ram_mb?: number;
+                    /** @description Disk of each VM. 2 when it is not set. */
+                    disk_gb?: number;
+                    /** @description After so long without a visit it sleeps, and the next visit wakes it. 0 or null: it is always on. */
+                    sleep_after_minutes?: number | null;
+                    /**
+                     * @description How many VMs it runs on, each of the whole size.
+                     * @default 1
+                     */
+                    replicas?: number;
+                    /**
+                     * @description Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release.
+                     * @default public
+                     * @enum {string}
+                     */
+                    access_mode?: "public" | "password" | "token";
+                    /** @description The password or the token. It is never shown again. */
+                    access_secret?: string | null;
+                    /** @description By the path in the app: a volume, or one with options. One that is mounted writable must be a shared volume. null or {}: none. */
+                    volumes?: {
+                        [key: string]: string | {
+                            /** @description Its name or id. */
+                            volume: string;
+                            read_only?: boolean;
+                            /** @description The folder in the volume that is mounted, in place of all of it. */
+                            subdir?: string;
+                        };
+                    } | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppMutation"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -7810,12 +8387,51 @@ export interface operations {
                 content?: never;
             };
             /** @description OK */
-            404: {
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppMutation"] | components["schemas"]["ApiError"];
                 };
             };
         };

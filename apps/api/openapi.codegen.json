@@ -7675,6 +7675,582 @@
           "cap"
         ]
       },
+      "AppSource": {
+        "description": "What an app is made from.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "image"
+                ]
+              },
+              "image": {
+                "type": "string",
+                "description": "With a tag other than `latest`, or a digest."
+              }
+            },
+            "required": [
+              "kind",
+              "image"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "An uploaded folder, built from its Dockerfile, or without one by what is in it.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "source"
+                ]
+              },
+              "context_s3_key": {
+                "type": "string",
+                "description": "From POST /v1/templates/from-build/presign, of this organization."
+              },
+              "dockerfile": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "kind",
+              "context_s3_key"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "A git repository, built in the same way.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "git"
+                ]
+              },
+              "repo": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "Its http(s) address, with no user, password, query or fragment in it."
+              },
+              "ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "A branch, or a tag. Its default branch when it is not set."
+              },
+              "subdir": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "The folder in it that the app is in."
+              },
+              "dockerfile": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "For a private repository. It is never shown again. Not sent, the stored one is kept while the repository stays the same; null removes it."
+              },
+              "connection_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "A stored connection of the organization to use in place of a token."
+              }
+            },
+            "required": [
+              "kind",
+              "repo"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "A static site: files that are served as they are, without a VM.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              },
+              "bundle_s3_key": {
+                "type": "string",
+                "description": "From POST /v1/apps/static/presign, of this organization."
+              },
+              "spa": {
+                "type": "boolean",
+                "description": "A path without a file, and without an extension, answers with index.html."
+              }
+            },
+            "required": [
+              "kind",
+              "bundle_s3_key"
+            ]
+          }
+        ]
+      },
+      "AppSourceView": {
+        "description": "What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "image"
+                ]
+              },
+              "image": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "image"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "source"
+                ]
+              },
+              "context_s3_key": {
+                "type": "string"
+              },
+              "dockerfile": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "context_s3_key"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "git"
+                ]
+              },
+              "repo": {
+                "type": "string"
+              },
+              "ref": {
+                "type": "string"
+              },
+              "subdir": {
+                "type": "string"
+              },
+              "dockerfile": {
+                "type": "string"
+              },
+              "connection_id": {
+                "type": "string"
+              },
+              "has_token": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "repo",
+              "has_token"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              },
+              "bundle_s3_key": {
+                "type": "string"
+              },
+              "spa": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "bundle_s3_key"
+            ]
+          }
+        ]
+      },
+      "AppInfo": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "orgId": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string",
+            "description": "Its name in its URL."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "It stays the same over all releases. Empty where this API serves no apps domain."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "created",
+              "deploying",
+              "running",
+              "sleeping",
+              "degraded",
+              "stopped",
+              "failed"
+            ],
+            "description": "`created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed."
+          },
+          "health": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "unhealthy",
+              "sleeping",
+              "unknown"
+            ],
+            "description": "What was seen last when its health path was asked."
+          },
+          "source": {
+            "$ref": "#/components/schemas/AppSourceView"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "healthPath": {
+            "type": "string"
+          },
+          "health_allow_auth": {
+            "type": "boolean"
+          },
+          "release_cmd": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "start_cmd": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "runtime_env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "secret": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Absent for a secret."
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            }
+          },
+          "build_env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "secret": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Absent for a secret."
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            }
+          },
+          "buildEnv": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "deprecated": true,
+            "description": "The values of `build_env` that are not secret."
+          },
+          "cpu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "null: the usual size, as for the two after it."
+          },
+          "ramMb": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "diskGb": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "replicas": {
+            "type": "integer",
+            "description": "How many VMs it is to run on."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "volumes": {
+            "type": "object",
+            "description": "By the path in the app.",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "volume": {
+                  "type": "string",
+                  "description": "Its id."
+                },
+                "read_only": {
+                  "type": "boolean"
+                },
+                "subdir": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "volume"
+              ]
+            }
+          },
+          "access_mode": {
+            "type": "string",
+            "enum": [
+              "public",
+              "password",
+              "token"
+            ]
+          },
+          "has_access_secret": {
+            "type": "boolean",
+            "description": "A password or a token is stored."
+          },
+          "auto_deploy": {
+            "type": "boolean",
+            "description": "A push deploys it now: that is turned on, and not paused."
+          },
+          "auto_deploy_paused_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rollback`: a rollback paused it, until the next deploy by hand."
+          },
+          "sleep_after_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "null: it is always on."
+          },
+          "stopped_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when it is stopped by hand."
+          },
+          "currentDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release that serves."
+          },
+          "currentSandboxId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A VM of it."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deletedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "orgId",
+          "slug",
+          "name",
+          "url",
+          "state",
+          "health",
+          "source",
+          "port",
+          "healthPath",
+          "health_allow_auth",
+          "release_cmd",
+          "start_cmd",
+          "runtime_env",
+          "build_env",
+          "buildEnv",
+          "cpu",
+          "ramMb",
+          "diskGb",
+          "replicas",
+          "region",
+          "volumes",
+          "access_mode",
+          "has_access_secret",
+          "auto_deploy",
+          "auto_deploy_paused_by",
+          "sleep_after_minutes",
+          "stopped_at",
+          "currentDeploymentId",
+          "currentSandboxId",
+          "createdAt",
+          "createdBy",
+          "updatedAt",
+          "deletedAt"
+        ]
+      },
+      "AppDeploymentRef": {
+        "type": "object",
+        "description": "A release that was queued.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "description": "Its number: 1, 2, 3 and so on."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "building",
+              "booting",
+              "checking",
+              "live",
+              "superseded",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only of one that was waited for: why it did not go live."
+          },
+          "release_cmd_may_have_run": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "It ended without going live after its release command was sent, which may have run."
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "status"
+        ]
+      },
+      "AppMutation": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AppInfo"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "deployment": {
+                "$ref": "#/components/schemas/AppDeploymentRef",
+                "description": "The release that this queued. Absent when there is none."
+              },
+              "redeploy_queued": {
+                "type": "boolean",
+                "description": "Of a change: it queued a release."
+              },
+              "redeployed": {
+                "type": "boolean",
+                "enum": [
+                  true
+                ],
+                "description": "Of a change with `wait_for_state=live`: its release ended, and `deployment` says how."
+              }
+            }
+          }
+        ]
+      },
       "AppGithubAccess": {
         "type": "object",
         "description": "What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.",
@@ -8111,6 +8687,666 @@
     }
   },
   "paths": {
+    "/v1/apps/{id}": {
+      "delete": {
+        "operationId": "deleteV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "It serves nobody from now on, and its VMs go. Its slug stays with the organization for 30 days.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "deleted"
+                      ]
+                    },
+                    "release_cmd_may_have_run": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ],
+                      "description": "A release was ended by this after its release command was sent, which may have run."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "state"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string",
+                      "description": "Its name in its URL."
+                    },
+                    "github_access": {
+                      "$ref": "#/components/schemas/AppGithubAccess",
+                      "description": "Absent for an app that is not built from a repository on GitHub."
+                    },
+                    "preview_of": {
+                      "type": "object",
+                      "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",
+                      "properties": {
+                        "app_id": {
+                          "type": "string"
+                        },
+                        "app_slug": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Null once that app is gone."
+                        },
+                        "pull_request": {
+                          "type": "integer",
+                          "description": "Its number on GitHub."
+                        }
+                      },
+                      "required": [
+                        "app_id",
+                        "app_slug",
+                        "pull_request"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "slug"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_for_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live"
+              ],
+              "description": "Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "What is left out stays as it is. A change to what a release is made of queues one, and the release that serves is not touched. Not for an app that was never deployed, or is stopped: there the change waits for its deploy, or its start.",
+                "properties": {
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 128
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/AppSource"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Where the app listens for HTTP."
+                  },
+                  "health_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx."
+                  },
+                  "health_allow_auth": {
+                    "type": "boolean",
+                    "description": "Its health path may also answer 401 or 403: for an app that asks for a login on every path."
+                  },
+                  "release_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "A command that is run once for each release before it serves, in a VM of its own: a database migration, say. The program and its arguments, not a shell line. If it fails, the release does not go live. null: none."
+                  },
+                  "start_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "What the app is started with in place of its image's command: the program and its arguments, not a shell line. null: the image's own."
+                  },
+                  "auto_deploy": {
+                    "type": "boolean",
+                    "description": "A push to the branch of an app that is built from a repository deploys it."
+                  },
+                  "runtime_env": {
+                    "type": "object",
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                      "maxLength": 256
+                    },
+                    "description": "The variables that the app runs with.",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "value": {
+                              "type": "string",
+                              "maxLength": 65536
+                            },
+                            "secret": {
+                              "type": "boolean",
+                              "description": "It is stored encrypted and never shown again."
+                            }
+                          },
+                          "required": [
+                            "value"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "description": "Leaves it as it is stored.",
+                          "properties": {
+                            "keep": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            }
+                          },
+                          "required": [
+                            "keep"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null",
+                          "description": "Removes it."
+                        }
+                      ]
+                    }
+                  },
+                  "build_env": {
+                    "type": "object",
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                      "maxLength": 256
+                    },
+                    "description": "The variables that it is built with.",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "value": {
+                              "type": "string",
+                              "maxLength": 65536
+                            },
+                            "secret": {
+                              "type": "boolean",
+                              "description": "It is stored encrypted and never shown again."
+                            }
+                          },
+                          "required": [
+                            "value"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "description": "Leaves it as it is stored.",
+                          "properties": {
+                            "keep": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            }
+                          },
+                          "required": [
+                            "keep"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null",
+                          "description": "Removes it."
+                        }
+                      ]
+                    }
+                  },
+                  "cpu": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "maximum": 16,
+                    "description": "vCPUs of each VM. 1 when it is not set."
+                  },
+                  "ram_mb": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "maximum": 32768,
+                    "description": "Memory of each VM. 512 when it is not set."
+                  },
+                  "disk_gb": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "maximum": 100,
+                    "description": "Disk of each VM. 2 when it is not set."
+                  },
+                  "sleep_after_minutes": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 1440,
+                    "description": "After so long without a visit it sleeps, and the next visit wakes it. 0 or null: it is always on."
+                  },
+                  "replicas": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "How many VMs it runs on, each of the whole size. A change of this alone deploys nothing."
+                  },
+                  "access_mode": {
+                    "type": "string",
+                    "enum": [
+                      "public",
+                      "password",
+                      "token"
+                    ],
+                    "description": "Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release."
+                  },
+                  "access_secret": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 8,
+                    "maxLength": 512,
+                    "description": "The password or the token. It is never shown again."
+                  },
+                  "volumes": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "description": "By the path in the app: a volume, or one with options. One that is mounted writable must be a shared volume. null or {}: none.",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "description": "Its name or id."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "volume": {
+                              "type": "string",
+                              "description": "Its name or id."
+                            },
+                            "read_only": {
+                              "type": "boolean"
+                            },
+                            "subdir": {
+                              "type": "string",
+                              "description": "The folder in the volume that is mounted, in place of all of it."
+                            }
+                          },
+                          "required": [
+                            "volume"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "env_mode": {
+                    "type": "string",
+                    "enum": [
+                      "replace",
+                      "merge"
+                    ],
+                    "default": "replace",
+                    "description": "How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change."
+                  },
+                  "previews": {
+                    "type": "object",
+                    "description": "Of its pull requests: whether they get one, and the variables that one is given.",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "runtime_env": {
+                        "type": "object",
+                        "propertyNames": {
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                          "maxLength": 256
+                        },
+                        "description": "What a preview runs with.",
+                        "additionalProperties": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "maxLength": 65536
+                                },
+                                "secret": {
+                                  "type": "boolean",
+                                  "description": "It is stored encrypted and never shown again."
+                                }
+                              },
+                              "required": [
+                                "value"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "Leaves it as it is stored.",
+                              "properties": {
+                                "keep": {
+                                  "type": "boolean",
+                                  "enum": [
+                                    true
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "keep"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "null",
+                              "description": "Removes it."
+                            }
+                          ]
+                        }
+                      },
+                      "build_env": {
+                        "type": "object",
+                        "propertyNames": {
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                          "maxLength": 256
+                        },
+                        "description": "What it is built with.",
+                        "additionalProperties": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "maxLength": 65536
+                                },
+                                "secret": {
+                                  "type": "boolean",
+                                  "description": "It is stored encrypted and never shown again."
+                                }
+                              },
+                              "required": [
+                                "value"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "Leaves it as it is stored.",
+                              "properties": {
+                                "keep": {
+                                  "type": "boolean",
+                                  "enum": [
+                                    true
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "keep"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "null",
+                              "description": "Removes it."
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppMutation",
+                  "description": "Also when it was waited for a release that did not go live: `deployment` says so."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "As for a new app. `env_key_not_stored`: a variable to keep is not there."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such app, or volume that it names.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`app_is_preview`: it follows its pull request. `app_stopped`: it was stopped meanwhile. `source_changed`: its source was, again and again. `previews_unavailable`: it cannot have previews, and `reason` says why. `region_unsupported`: there are none in this region yet. `upload_expired`, `update_in_progress`, `several_vms_unsupported`: as for a new app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`pool_exceeded`: the organization has no room for so many VMs."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`git_unreachable`"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/alerts/{kind}": {
       "delete": {
         "operationId": "deleteV1AppsIdAlertsKind",
@@ -11681,19 +12917,9 @@
         }
       }
     },
-    "/v1/apps/{id}": {
+    "/v1/apps": {
       "get": {
-        "operationId": "getV1AppsId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "operationId": "getV1Apps",
         "security": [
           {
             "bearerAuth": []
@@ -11705,50 +12931,277 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "slug": {
+                  "type": "array",
+                  "maxItems": 200,
+                  "items": {
+                    "$ref": "#/components/schemas/AppInfo"
+                  },
+                  "description": "The newest first. Without previews of pull requests: those are in GET /v1/apps/{id}/previews."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1Apps",
+        "parameters": [
+          {
+            "name": "wait_for_state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "live"
+              ],
+              "description": "Answer when the release that this queues has ended, or after 20 minutes. Without it the answer comes at once."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Without a `source` the app is made and nothing is deployed.",
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                    "description": "Its name in its URL, which nobody else can have. No two hyphens in a row, and no end like -pr-12-1a2b3c4d."
+                  },
+                  "region": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Only one that this API serves itself, which it is without this."
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 128
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/AppSource"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Where the app listens for HTTP. Required, but for a static site."
+                  },
+                  "health_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "default": "/",
+                    "description": "A release is asked this before it serves, and has to answer 2xx or 3xx."
+                  },
+                  "health_allow_auth": {
+                    "type": "boolean",
+                    "description": "Its health path may also answer 401 or 403: for an app that asks for a login on every path."
+                  },
+                  "release_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
                       "type": "string",
-                      "description": "Its name in its URL."
+                      "minLength": 1,
+                      "maxLength": 4096
                     },
-                    "github_access": {
-                      "$ref": "#/components/schemas/AppGithubAccess",
-                      "description": "Absent for an app that is not built from a repository on GitHub."
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "A command that is run once for each release before it serves, in a VM of its own: a database migration, say. The program and its arguments, not a shell line. If it fails, the release does not go live. null: none."
+                  },
+                  "start_cmd": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
                     },
-                    "preview_of": {
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "description": "What the app is started with in place of its image's command: the program and its arguments, not a shell line. null: the image's own."
+                  },
+                  "auto_deploy": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "A push to the branch of an app that is built from a repository deploys it."
+                  },
+                  "runtime_env": {
+                    "type": "object",
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                      "maxLength": 256
+                    },
+                    "description": "The variables that the app runs with.",
+                    "additionalProperties": {
                       "type": "object",
-                      "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",
                       "properties": {
-                        "app_id": {
-                          "type": "string"
+                        "value": {
+                          "type": "string",
+                          "maxLength": 65536
                         },
-                        "app_slug": {
-                          "type": [
-                            "string",
-                            "null"
-                          ],
-                          "description": "Null once that app is gone."
-                        },
-                        "pull_request": {
-                          "type": "integer",
-                          "description": "Its number on GitHub."
+                        "secret": {
+                          "type": "boolean",
+                          "description": "It is stored encrypted and never shown again."
                         }
                       },
                       "required": [
-                        "app_id",
-                        "app_slug",
-                        "pull_request"
+                        "value"
                       ]
                     }
                   },
-                  "required": [
-                    "id",
-                    "slug"
-                  ]
+                  "build_env": {
+                    "type": "object",
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                      "maxLength": 256
+                    },
+                    "description": "The variables that it is built with.",
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "maxLength": 65536
+                        },
+                        "secret": {
+                          "type": "boolean",
+                          "description": "It is stored encrypted and never shown again."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ]
+                    }
+                  },
+                  "cpu": {
+                    "type": "integer",
+                    "maximum": 16,
+                    "description": "vCPUs of each VM. 1 when it is not set."
+                  },
+                  "ram_mb": {
+                    "type": "integer",
+                    "maximum": 32768,
+                    "description": "Memory of each VM. 512 when it is not set."
+                  },
+                  "disk_gb": {
+                    "type": "integer",
+                    "maximum": 100,
+                    "description": "Disk of each VM. 2 when it is not set."
+                  },
+                  "sleep_after_minutes": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 1440,
+                    "description": "After so long without a visit it sleeps, and the next visit wakes it. 0 or null: it is always on."
+                  },
+                  "replicas": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 1,
+                    "description": "How many VMs it runs on, each of the whole size."
+                  },
+                  "access_mode": {
+                    "type": "string",
+                    "enum": [
+                      "public",
+                      "password",
+                      "token"
+                    ],
+                    "default": "public",
+                    "description": "Who may open its URL: anyone, or who has its password or token. A change applies at once, without a release."
+                  },
+                  "access_secret": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 8,
+                    "maxLength": 512,
+                    "description": "The password or the token. It is never shown again."
+                  },
+                  "volumes": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "description": "By the path in the app: a volume, or one with options. One that is mounted writable must be a shared volume. null or {}: none.",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "description": "Its name or id."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "volume": {
+                              "type": "string",
+                              "description": "Its name or id."
+                            },
+                            "read_only": {
+                              "type": "boolean"
+                            },
+                            "subdir": {
+                              "type": "string",
+                              "description": "The folder in the volume that is mounted, in place of all of it."
+                            }
+                          },
+                          "required": [
+                            "volume"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "slug"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppMutation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "Among others: `bad_source`, `repo_not_found`, `ref_not_found`, `region_unsupported`, `spec_below_minimum`, `access_secret_required`."
                 }
               }
             }
@@ -11756,12 +13209,74 @@
           "401": {
             "description": "Unauthorized"
           },
-          "404": {
+          "403": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "There is no such volume that it names.",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`slug_taken`, also by an app that another organization deleted in the last 30 days. `upload_expired`: upload it again. `update_in_progress`: several VMs cannot be had for some minutes. `several_vms_unsupported`: nor ever, on this installation."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`org_app_quota_exceeded`, or `pool_exceeded` when the organization has no room for so many VMs."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/AppMutation"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiError"
+                    }
+                  ],
+                  "description": "The app of a `wait_for_state=live` whose first release did not go live, or `git_unreachable`: then there is no app."
                 }
               }
             }

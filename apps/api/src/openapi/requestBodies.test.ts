@@ -117,3 +117,13 @@ test('POST /v1/volumes/{v}/redactions publishes the fields parseRedactBody reads
   expect(fields).toEqual(read);
   expect(required.sort()).toEqual(['commits', 'reason']);
 });
+
+test('an app\'s create and change publish every field they take, and none they drop', () => {
+  const apps = src('api/apps.ts');
+  for (const [op, marker, required] of [['POST /v1/apps', 'const CreateBody = z.object({', ['slug']], ['PATCH /v1/apps/{id}', 'const PatchBody = z.object({', []]] as const) {
+    // `ports` takes null alone so far, which asks for nothing.
+    const accepted = zodKeys(apps, marker).filter((k) => k !== 'ports');
+    expect(accepted).toContain('start_cmd');
+    expect({ op, ...published(op) }).toEqual({ op, fields: accepted.sort(), required: [...required] });
+  }
+});

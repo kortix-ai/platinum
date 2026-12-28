@@ -2440,6 +2440,248 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class Kind4(Enum):
+    image = 'image'
+
+
+class AppSource1(BaseModel):
+    """
+    What an app is made from.
+    """
+    kind: Kind4
+    image: str = Field(..., description='With a tag other than `latest`, or a digest.')
+
+
+class Kind5(Enum):
+    source = 'source'
+
+
+class AppSource2(BaseModel):
+    """
+    An uploaded folder, built from its Dockerfile, or without one by what is in it.
+    """
+    kind: Kind5
+    context_s3_key: str = Field(..., description='From POST /v1/templates/from-build/presign, of this organization.')
+    dockerfile: constr(min_length=1, max_length=256) | None = None
+
+
+class Kind6(Enum):
+    git = 'git'
+
+
+class AppSource3(BaseModel):
+    """
+    A git repository, built in the same way.
+    """
+    kind: Kind6
+    repo: constr(max_length=512) = Field(..., description='Its http(s) address, with no user, password, query or fragment in it.')
+    ref: constr(min_length=1, max_length=200) | None = Field(None, description='A branch, or a tag. Its default branch when it is not set.')
+    subdir: constr(max_length=200) | None = Field(None, description='The folder in it that the app is in.')
+    dockerfile: constr(min_length=1, max_length=256) | None = None
+    token: str | None = Field(None, description='For a private repository. It is never shown again. Not sent, the stored one is kept while the repository stays the same; null removes it.')
+    connection_id: constr(min_length=1, max_length=64) | None = Field(None, description='A stored connection of the organization to use in place of a token.')
+
+
+class Kind7(Enum):
+    static = 'static'
+
+
+class AppSource4(BaseModel):
+    """
+    A static site: files that are served as they are, without a VM.
+    """
+    kind: Kind7
+    bundle_s3_key: str = Field(..., description='From POST /v1/apps/static/presign, of this organization.')
+    spa: bool | None = Field(None, description='A path without a file, and without an extension, answers with index.html.')
+
+
+class AppSource(RootModel[AppSource1 | AppSource2 | AppSource3 | AppSource4]):
+    root: AppSource1 | AppSource2 | AppSource3 | AppSource4 = Field(..., description='What an app is made from.')
+
+
+class Kind8(Enum):
+    image = 'image'
+
+
+class AppSourceView1(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind8
+    image: str
+
+
+class Kind9(Enum):
+    source = 'source'
+
+
+class AppSourceView2(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind9
+    context_s3_key: str
+    dockerfile: str | None = None
+
+
+class Kind10(Enum):
+    git = 'git'
+
+
+class AppSourceView3(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind10
+    repo: str
+    ref: str | None = None
+    subdir: str | None = None
+    dockerfile: str | None = None
+    connection_id: str | None = None
+    has_token: bool
+
+
+class Kind11(Enum):
+    static = 'static'
+
+
+class AppSourceView4(BaseModel):
+    """
+    What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.
+    """
+    kind: Kind11
+    bundle_s3_key: str
+    spa: bool | None = None
+
+
+class AppSourceView(RootModel[AppSourceView1 | AppSourceView2 | AppSourceView3 | AppSourceView4]):
+    root: AppSourceView1 | AppSourceView2 | AppSourceView3 | AppSourceView4 = Field(..., description='What an app is made from, as it is shown: of a token only whether there is one. Before the app is given a source: the kind `image` with an empty `image`.')
+
+
+class State13(Enum):
+    """
+    `created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.
+    """
+    created = 'created'
+    deploying = 'deploying'
+    running = 'running'
+    sleeping = 'sleeping'
+    degraded = 'degraded'
+    stopped = 'stopped'
+    failed = 'failed'
+
+
+class Health1(Enum):
+    """
+    What was seen last when its health path was asked.
+    """
+    healthy = 'healthy'
+    unhealthy = 'unhealthy'
+    sleeping = 'sleeping'
+    unknown = 'unknown'
+
+
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Volumes(BaseModel):
+    volume: str = Field(..., description='Its id.')
+    read_only: bool | None = None
+    subdir: str | None = None
+
+
+class AccessMode(Enum):
+    public = 'public'
+    password = 'password'
+    token = 'token'
+
+
+class AppInfo(BaseModel):
+    id: str
+    orgId: str
+    slug: str = Field(..., description='Its name in its URL.')
+    name: str | None
+    url: str = Field(..., description='It stays the same over all releases. Empty where this API serves no apps domain.')
+    state: State13 = Field(..., description='`created`: nothing was deployed yet. `degraded`: not all of it that should serve does. `failed`: none of its releases ever served, and the newest failed.')
+    health: Health1 = Field(..., description='What was seen last when its health path was asked.')
+    source: AppSourceView
+    port: int
+    healthPath: str
+    health_allow_auth: bool
+    release_cmd: list[str] | None
+    start_cmd: list[str] | None
+    runtime_env: dict[str, RuntimeEnv]
+    build_env: dict[str, BuildEnv]
+    buildEnv: dict[str, str] = Field(..., deprecated=True, description='The values of `build_env` that are not secret.')
+    cpu: int | None = Field(..., description='null: the usual size, as for the two after it.')
+    ramMb: int | None
+    diskGb: int | None
+    replicas: int = Field(..., description='How many VMs it is to run on.')
+    region: str | None
+    volumes: dict[str, Volumes] = Field(..., description='By the path in the app.')
+    access_mode: AccessMode
+    has_access_secret: bool = Field(..., description='A password or a token is stored.')
+    auto_deploy: bool = Field(..., description='A push deploys it now: that is turned on, and not paused.')
+    auto_deploy_paused_by: str | None = Field(..., description='`rollback`: a rollback paused it, until the next deploy by hand.')
+    sleep_after_minutes: int | None = Field(..., description='null: it is always on.')
+    stopped_at: AwareDatetime | None = Field(..., description='Since when it is stopped by hand.')
+    currentDeploymentId: str | None = Field(..., description='The release that serves.')
+    currentSandboxId: str | None = Field(..., description='A VM of it.')
+    createdAt: AwareDatetime
+    createdBy: str | None
+    updatedAt: AwareDatetime
+    deletedAt: AwareDatetime | None
+
+
+class Status7(Enum):
+    queued = 'queued'
+    building = 'building'
+    booting = 'booting'
+    checking = 'checking'
+    live = 'live'
+    superseded = 'superseded'
+    failed = 'failed'
+    cancelled = 'cancelled'
+
+
+class ReleaseCmdMayHaveRun(Enum):
+    """
+    It ended without going live after its release command was sent, which may have run.
+    """
+    boolean_True = True
+
+
+class AppDeploymentRef(BaseModel):
+    """
+    A release that was queued.
+    """
+    id: str
+    seq: int = Field(..., description='Its number: 1, 2, 3 and so on.')
+    status: Status7
+    error: str | None = Field(None, description='Only of one that was waited for: why it did not go live.')
+    release_cmd_may_have_run: ReleaseCmdMayHaveRun | None = Field(None, description='It ended without going live after its release command was sent, which may have run.')
+
+
+class Redeployed(Enum):
+    """
+    Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.
+    """
+    boolean_True = True
+
+
+class AppMutation(AppInfo):
+    deployment: AppDeploymentRef | None = Field(None, description='The release that this queued. Absent when there is none.')
+    redeploy_queued: bool | None = Field(None, description='Of a change: it queued a release.')
+    redeployed: Redeployed | None = Field(None, description='Of a change with `wait_for_state=live`: its release ended, and `deployment` says how.')
+
+
 class GithubAllowed(Enum):
     yes = 'yes'
     no = 'no'
@@ -2453,16 +2695,6 @@ class PausedBy(Enum):
     moved = 'moved'
     disconnected = 'disconnected'
     NoneType_None = None
-
-
-class RuntimeEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
-
-
-class BuildEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
 
 
 class Missing(BaseModel):
