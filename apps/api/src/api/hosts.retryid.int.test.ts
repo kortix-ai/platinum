@@ -276,6 +276,26 @@ describe('the final build retry', () => {
     expect(await rowOf(last.tpl)).toEqual(moved);
   });
 
+  // jsonb refuses half an emoji: the move was undone, at every resend, and the
+  // build stayed where it was until it was given up as stalled.
+  dbTest('moves also when what is kept of the error ends inside an emoji', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await isolate(src, other);
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2);
+    const said = `podman build: exit status 1: ${'x'.repeat(270)}`;
+    const res = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: `${said}😀 and more` });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1 });
+    const moved = await rowOf(last.tpl);
+    expect(moved.host_id).toBe(other);
+    const [row] = await pg!`SELECT payload->'retryMovedFrom' AS moved, error_message FROM host_commands WHERE id = ${moved.id}`;
+    expect(row).toEqual({ moved: { hostId: src, err: `${said}\ufffd` }, error_message: `${said}😀 and more` });
+    // The retry's own line in the timeline keeps the same cut.
+    let told: any;
+    for (let i = 0; !told && i < 100; i++, await Bun.sleep(20)) [told] = await pg!`SELECT context->>'reason' AS reason FROM host_events WHERE host_id = ${src} AND kind = 'build_retry'`;
+    expect(told?.reason).toBe(`${said}\ufffd`);
+  });
+
   dbTest('stays on the source when no other host has a free slot', async () => {
     const src = await readyHost();
     await isolate();
