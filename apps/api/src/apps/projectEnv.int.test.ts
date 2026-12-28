@@ -261,3 +261,63 @@ dbTest('an organization out of credits deploys none of them', async () => {
   expect((await rig.call('GET', `/${a.id}/deployments`)).body.length).toBe(1);
   await done(a.id);
 });
+
+/** Runs `then` in the database for each release made of these apps while `work` runs. */
+const onRelease = async (ids: string[], then: string, work: () => Promise<void>, when = 'BEFORE') => {
+  const deferred = when === 'AT COMMIT';
+  await pg.unsafe(`CREATE FUNCTION on_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${then}; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE ${deferred ? 'CONSTRAINT ' : ''}TRIGGER on_release ${deferred ? 'AFTER' : 'BEFORE'} INSERT ON app_deployments ${deferred ? 'DEFERRABLE INITIALLY DEFERRED' : ''} FOR EACH ROW WHEN (NEW.app_id IN (${ids.map((i) => `'${i}'`).join()})) EXECUTE FUNCTION on_release()`);
+  try { await work(); } finally { await pg.unsafe('DROP TRIGGER on_release ON app_deployments; DROP FUNCTION on_release()'); }
+};
+const threeWaiting = async () => {
+  const p = await project(), made = [];
+  for (let i = 0; i < 3; i++) made.push(await rig.create('web:1', 'one', { project_id: p }));
+  for (const x of made) await live(x.d);
+  await share(p, { K: { value: '1' } });
+  // As they are asked.
+  made.sort((x, y) => (x.slug < y.slug ? -1 : 1));
+  return { p, made, ids: made.map((x) => x.id), deploy: () => rig.call('POST', `/projects/${p}/deploy`) };
+};
+const audited = async (p: string) => (await pg`SELECT resource_id FROM audit_events WHERE action = 'app.deploy' AND metadata->>'project' = ${p}`).map((x: any) => x.resource_id).sort();
+
+for (const when of ['BEFORE', 'AT COMMIT']) dbTest(`one app that fails for no reason of its own, ${when.toLowerCase()} its release, keeps none of the others from it`, async () => {
+  const { p, made, ids, deploy } = await threeWaiting();
+  await onRelease([ids[1]!], "RAISE EXCEPTION 'internals'", async () => {
+    const r = await deploy();
+    expect([r.status, r.body.deployments.map((x: any) => x.app_id)]).toEqual([202, [ids[0], ids[2]]]);
+    expect(r.body.refused).toEqual([{ app_id: ids[1], slug: made[1]!.slug, code: 'internal', error: expect.not.stringContaining('internals') }]);
+    for (const x of r.body.deployments) await live(x.deployment.id);
+  }, when);
+  // Those that were queued are in the audit log, and only they.
+  expect(await audited(p)).toEqual([ids[0]!, ids[2]!].sort());
+  const r = await deploy();
+  expect(r.body.deployments.map((x: any) => x.app_id)).toEqual([ids[1]]);
+  await live(r.body.deployments[0].deployment.id);
+  for (const id of ids) await done(id);
+});
+
+dbTest('credits that run out on the way stop the apps after that, and one call deploys no more than its limit', async () => {
+  const { ids, deploy } = await threeWaiting();
+  const { K, resetConfig, setConfig } = await import('../config');
+  await setConfig(K.BILLING_ENFORCED, true, 'project-env');
+  try {
+    await onRelease([ids[0]!], `UPDATE credit_accounts SET balance_micros = 0 WHERE org_id = '${rig.org}'`, async () => {
+      const r = await deploy();
+      expect([r.status, r.body.deployments.map((x: any) => x.app_id), r.body.refused.map((x: any) => [x.app_id, x.code])])
+        .toEqual([202, [ids[0]], [[ids[1], 'insufficient_credits'], [ids[2], 'insufficient_credits']]]);
+      await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`;
+      await live(r.body.deployments[0].deployment.id);
+    });
+  } finally {
+    await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`;
+    await resetConfig(K.BILLING_ENFORCED, 'project-env');
+  }
+  const { DEPLOY } = await import('../api/appProjects'), { atOnce } = DEPLOY;
+  DEPLOY.atOnce = 1;
+  try {
+    const [one, two] = [await deploy(), await deploy()];
+    expect([one, two].map((r) => [r.body.deployments.map((x: any) => x.app_id), r.body.not_asked])).toEqual([[[ids[1]], 1], [[ids[2]], undefined]]);
+    for (const r of [one, two]) await live(r.body.deployments[0].deployment.id);
+  } finally { DEPLOY.atOnce = atOnce; }
+  for (const id of ids) await done(id);
+});

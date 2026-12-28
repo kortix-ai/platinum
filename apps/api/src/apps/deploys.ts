@@ -381,6 +381,8 @@ export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<Deplo
   return base && editedSince(base, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null) : null;
 }
 
+export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;
+
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);
