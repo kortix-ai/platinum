@@ -1989,6 +1989,13 @@
       "when": 1798415330218,
       "tag": "0295_app_ports",
       "breakpoints": true
+    },
+    {
+      "idx": 300,
+      "version": "7",
+      "when": 1798428791625,
+      "tag": "0300_app_port_auto",
+      "breakpoints": true
     }
   ]
 }

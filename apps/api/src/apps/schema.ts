@@ -159,6 +159,8 @@ export const apps = pgTable('apps', {
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
+  // The owner gave no port: it is what the Dockerfile of the last build exposes (apps/expose.ts), until they set one.
+  portAuto: boolean('port_auto').notNull().default(false),
   healthPath: text('health_path').notNull().default('/'),
   // The health path may answer 401 or 403 and still pass: for an app whose every
   // path asks for a login. Off, only 2xx and 3xx pass.
