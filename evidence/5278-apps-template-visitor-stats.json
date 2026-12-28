@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-template-visitor-stats",
+  "pr": 5278,
+  "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
+  "claim": "1 more template, visitor statistics on a Postgres of the user, ran as a real app behind a password, on a host that has the fix of #5270.",
+  "metrics": [
+    {
+      "name": "templates the API lists to an organization that has Apps",
+      "unit": "templates",
+      "before": 5,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "apps.templates_list on a control plane of this commit and a host with real VMs, both on a build machine; before: the files in the base commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_templates.py::apps.templates_list",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/templates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/templates.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the new files the test that says who may open each template, and what it asks for, fails"
+    },
+    {
+      "id": "apps/api/src/api/apps.templates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.templates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
+      "result": "pass",
+      "detail": "apps.templates_list passed once, in 70.2 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list"
+    },
+    {
+      "kind": "bench",
+      "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
+      "result": "pass",
+      "detail": "Live in 63 to 70 s in 4 of 4 runs on an empty Postgres 17, on a host with the fix of #5270; without the fix it stayed at checking in 3 of 3. A stranger got 401; with the password the first login worked.",
+      "source": "a script that deploys each template through POST /v1/apps/templates/:id/deploy, visits it and deletes it; the template files were these, on a control plane of the last commit of this stack"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "on a host without the fix of #5270 as a finished release",
+      "why": "it does not start there: 3 runs were ended while they were at checking"
+    },
+    {
+      "what": "the same on Development",
+      "why": "Apps is switched off there for the test organization"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: the list no longer has them. Apps that were made from them stay."
+}
