@@ -2,7 +2,7 @@
 //
 // Postgres is the queue. Everything here only writes rows; apps/worker.ts does
 // the work, on any control plane, and picks up where a dead one stopped.
-import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -110,13 +110,18 @@ const madeOfApp = (a: AppRow, shared: Shared): Made => {
   };
 };
 /**
- * The app's own variables again, for a rollback to `d`: all that `d` ran with but those its project gave it. One of
- * these that the project does not share any more becomes the app's own, or the next release would be without it.
+ * For a rollback to `d`. `own`: all that `d` ran with but those a project gave it, which are never the app's own: the
+ * project may have dropped or rotated one since. `gone`: the names of those that no project gives the app now. `d` still
+ * runs with them, and the release after it does not.
  */
-export const ownEnvOf = (d: DeploymentRow, a: AppRow, shared: Shared): Pick<AppRow, 'runtimeEnv' | 'buildEnv'> => {
-  const from = d.config?.project_env;
-  const own = <V>(env: Record<string, V>, given: string[] = [], now: object) => Object.fromEntries(Object.entries(env).filter(([k]) => !given.includes(k) || !Object.hasOwn(now, k)));
-  return { runtimeEnv: own(d.envSnapshot ?? a.runtimeEnv, from?.runtime_env, shared.runtimeEnv), buildEnv: own(d.buildEnv ?? a.buildEnv, from?.build_env, shared.buildEnv) };
+export const envBackTo = (d: DeploymentRow, a: AppRow, shared: Shared) => {
+  const from = d.config?.project_env ?? { runtime_env: [], build_env: [] };
+  const own = <V>(env: Record<string, V>, given: string[]) => Object.fromEntries(Object.entries(env).filter(([k]) => !given.includes(k)));
+  const gone = (given: string[], now: object) => given.filter((k) => !Object.hasOwn(now, k));
+  return {
+    own: { runtimeEnv: own(d.envSnapshot ?? a.runtimeEnv, from.runtime_env), buildEnv: own(d.buildEnv ?? a.buildEnv, from.build_env) },
+    gone: { runtime_env: gone(from.runtime_env, shared.runtimeEnv), build_env: gone(from.build_env, shared.buildEnv) },
+  };
 };
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
@@ -348,6 +353,19 @@ export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | nu
 export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boolean> {
   const last = await newestRelease(x.app.id, x.tx);
   return last?.commit?.sha === commit.sha && ['live', ...PENDING].includes(last.status) && !editedSince(last, x.app, x.shared);
+}
+
+/**
+ * Which of these apps, all of one project or of none, say something else than what they run, or are about to: that waits
+ * for their next release. Not one that was never deployed: its first has it all.
+ */
+export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<string>> {
+  if (!of.length) return new Set();
+  const live = of.flatMap((a) => a.currentDeploymentId ?? []);
+  const newest = await db.selectDistinctOn([appDeployments.appId]).from(appDeployments)
+    .where(and(inArray(appDeployments.appId, of.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
+    .orderBy(appDeployments.appId, desc(appDeployments.seq));
+  return new Set(newest.flatMap((d) => (editedSince(d, of.find((a) => a.id === d.appId)!, shared) ? [d.appId] : [])));
 }
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */

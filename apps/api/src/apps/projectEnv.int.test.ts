@@ -93,17 +93,49 @@ dbTest('a rollback runs what the release was made with, and leaves the app its o
   const second = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'two' } } });
   expect(await inVm(await live(second.body.deployment.id))).toEqual({ RELEASE: 'two', KEPT: 'new', LATER: 'l' });
 
-  const back = await live((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+  const waits = async () => (await rig.call('GET', `/${a.id}`)).body.changes_not_deployed;
+  expect(await waits()).toBe(false);
+
+  const r = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body;
+  const back = await live(r.deployment.id);
   expect(await inVm(back)).toEqual({ RELEASE: 'one', KEPT: 'old', DROPPED: 'was shared' });
-  // What the project still shares is the project's; what it does not any more is now the app's, or it would be lost.
-  expect(await own(a.id)).toEqual([{ RELEASE: 'one', DROPPED: 'was shared' }, { OWN: 'b' }]);
-  // Back to where it was: the rollback itself can be gone back to as well.
+  // What came from the project is never the app's own, or a secret that was dropped on purpose would live on in it.
+  // That the next release is without it is told, and so is that one is due.
+  expect(await own(a.id)).toEqual([{ RELEASE: 'one' }, { OWN: 'b' }]);
+  expect([r.no_longer_shared, await waits()]).toEqual([{ runtime_env: ['DROPPED'], build_env: [] }, true]);
   const next = await live(await rig.deploy(a.id, 'web:1'));
-  expect(await inVm(next)).toEqual({ RELEASE: 'one', KEPT: 'new', LATER: 'l', DROPPED: 'was shared' });
+  expect(await inVm(next)).toEqual({ RELEASE: 'one', KEPT: 'new', LATER: 'l' });
   expect(decryptEnv(next.build_env)).toEqual({ OWN: 'b', ARG: 'new' });
+  expect(await waits()).toBe(false);
+  // The rollback itself can be gone back to as well.
   const again = await live((await rig.call('POST', `/${a.id}/rollback`, { to_release: back.seq })).body.deployment.id);
   expect(await inVm(again)).toEqual({ RELEASE: 'one', KEPT: 'old', DROPPED: 'was shared' });
-  expect((await own(a.id))[0]).toEqual({ RELEASE: 'one', DROPPED: 'was shared' });
+  expect((await own(a.id))[0]).toEqual({ RELEASE: 'one' });
+  // To one that has nothing the project dropped: nothing to tell.
+  expect((await rig.call('POST', `/${a.id}/rollback`, { to_release: next.seq })).body.no_longer_shared).toBeUndefined();
+  await done(a.id);
+});
+
+dbTest('a rollback after a move to another project, or out of any, gives the app nothing of the first', async () => {
+  const [first, other] = [await project(), await project()];
+  await share(first, { BOTH: { value: 'first' }, ONLY: { value: 'secret of the first', secret: true } }, { ARG: { value: 'first' } });
+  await share(other, { BOTH: { value: 'other' } });
+  const a = await rig.create('web:1', 'one', { project_id: first });
+  await live(a.d);
+  await rig.call('PATCH', `/${a.id}`, { project_id: other });
+  await live(await rig.deploy(a.id, 'web:1'));
+
+  const back = async () => { const r = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body; return { told: r.no_longer_shared, vm: await inVm(await live(r.deployment.id)) }; };
+  const ran = { RELEASE: 'one', BOTH: 'first', ONLY: 'secret of the first' };
+  expect(await back()).toEqual({ told: { runtime_env: ['ONLY'], build_env: ['ARG'] }, vm: ran });
+  expect(await own(a.id)).toEqual([{ RELEASE: 'one' }, {}]);
+  expect(await inVm(await live(await rig.deploy(a.id, 'web:1')))).toEqual({ RELEASE: 'one', BOTH: 'other' });
+
+  await rig.call('PATCH', `/${a.id}`, { project_id: null });
+  await live(await rig.deploy(a.id, 'web:1'));
+  expect(await back()).toEqual({ told: { runtime_env: ['BOTH', 'ONLY'], build_env: ['ARG'] }, vm: ran });
+  expect((await rig.call('GET', `/${a.id}`)).body.changes_not_deployed).toBe(true);
+  expect(await inVm(await live(await rig.deploy(a.id, 'web:1')))).toEqual({ RELEASE: 'one' });
   await done(a.id);
 });
 
