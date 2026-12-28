@@ -17,6 +17,8 @@
   `client.apps.github_install`: hostnames of your own, and saved git credentials.
 - `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
 - `client.apps.alerts` (`list`, `set`, `reset`): what an app's owner is alerted about, from which value on and how they are told.
+- `client.apps.log_targets` (`list`, `create`, `update`, `delete`, `test`): send the log lines of your apps, or of one, to a service of
+  yours, and see how that goes. The address and the headers can hold a token, so no answer has them.
 
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
