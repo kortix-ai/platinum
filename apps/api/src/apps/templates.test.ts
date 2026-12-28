@@ -91,5 +91,7 @@ test('who may open each one, and what it asks for, is decided here', () => {
     excalidraw: 'public',
     gotenberg: 'token',
     searxng: 'password',
+    hasura: 'public HASURA_GRAPHQL_DATABASE_URL',
+    miniflux: 'public DATABASE_URL',
   });
 });
