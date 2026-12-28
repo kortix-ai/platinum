@@ -540,7 +540,7 @@ test('the create path asks the org setting, passes the spread to both placements
   expect(src).toContain("settleBurstSpread(burstSpread, outcome?.kind === 'cold' ? outcome.placement.hostId : null);");
   expect(src).toContain('settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));');
   const scheduler = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
-  expect(scheduler).toContain('const picked = await reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);');
+  expect(scheduler).toContain('if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);');
   // No other caller passes it, and only an app's VM is kept apart from others.
   const naming = (word: string) => [...new Bun.Glob('**/*.ts').scanSync(import.meta.dir)]
     .filter((f) => !/\.test\.ts$|^test\//.test(f))

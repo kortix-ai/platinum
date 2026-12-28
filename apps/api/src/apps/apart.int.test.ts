@@ -13,6 +13,7 @@ setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 let hosts: string[] = [];
+let TUNING: typeof import('./worker').TUNING;
 let monitorPass: typeof import('./monitor').monitorPass;
 let reconciler: typeof import('../reconciler');
 
@@ -20,13 +21,15 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   hosts = [rig.host, await rig.addHost(), await rig.addHost()];
-  Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 200, healthMaxMs: 1500, leaseMs: 3000 });
+  ({ TUNING } = await import('./worker'));
+  Object.assign(TUNING, { pollMs: 60, drainMs: 200, healthMaxMs: 1500, leaseMs: 3000 });
   ({ monitorPass } = await import('./monitor'));
   reconciler = await import('../reconciler');
   rig.builds.set('*', { ms: 500 });
 });
 afterEach(async () => {
-  rig.full.clear(); rig.dark.clear();
+  rig.full.clear(); rig.dark.clear(); rig.answers.clear();
+  rig.boot = () => 'runs';
   if (!DB_READY) return;
   for (const { id } of await pg`SELECT id FROM apps WHERE org_id = ${rig.org} AND deleted_at IS NULL`) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
   await pg`UPDATE hosts SET disk_total_gb = 10000000 WHERE id = ANY(${hosts})`;
@@ -124,6 +127,71 @@ dbTest('a host is lost: the VM made in place of the one there goes to the host t
   await monitorPass();
   await rig.until('another VM', async () => { const v = await vms(a.id); return v.length === 2 && v.every((x) => x.vm !== lost.vm); });
   expect((await vms(a.id)).map((v) => v.host).sort()).toEqual([stays, hosts.find((h) => h !== stays && h !== lost.host)!].sort());
+});
+
+/** Every VM that was made for release `d`, the oldest first: the host it was given, and whether it is deleted. */
+const made = (d: string) => pg`SELECT s.host_id AS host, s.deleted_at IS NOT NULL AS gone FROM app_deployments d JOIN sandboxes s ON s.template_id = d.template_id WHERE d.id = ${d} ORDER BY s.created_at` as Promise<any[]>;
+/** A deploy, and what becomes of its VMs on the host that built the image and on every other. */
+async function deployed(replicas: number, home: ReturnType<Rig['boot']>, others: ReturnType<Rig['boot']>): Promise<{ id: string; d: string; home: string }> {
+  const a = await rig.create('web:1', 'x', { replicas });
+  const at = await image(a.d);
+  rig.boot = (h) => (h === at ? home : others);
+  return { ...a, home: at };
+}
+
+for (const [why, others] of [['cannot fetch the image', 'no image'], ['have not fetched it in time', 'fetching']] as const) describe(`the other hosts ${why}`, () => {
+  let was = 0;
+  beforeAll(() => { was = TUNING?.bootMaxMs; if (DB_READY && others === 'fetching') TUNING.bootMaxMs = 3000; });
+  afterAll(() => { if (DB_READY) TUNING.bootMaxMs = was; });
+
+  dbTest('a deploy goes live all the same: the VM that was to be apart is made once more, where any sandbox goes', async () => {
+    const a = await deployed(2, 'runs', others);
+    expect((await rig.ended(a.d)).status).toBe('live');
+    expect(await spread(a.id, 2)).toEqual([2, 0, 0]);
+    await rig.settled(a.id);
+    expect((await made(a.d)).filter((v) => v.host !== a.home).map((v) => v.gone)).toEqual([true]);
+    expect(await made(a.d)).toHaveLength(3);
+    expect(await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id}`).toHaveLength(2);
+  });
+
+  dbTest('a live app gets its second VM all the same, and another when that is lost, though it has one try left', async () => {
+    const a = await deployed(1, 'runs', others);
+    expect((await rig.ended(a.d)).status).toBe('live');
+    await rig.call('PATCH', `/${a.id}`, { replicas: 2 });
+    expect(await spread(a.id, 2)).toEqual([2, 0, 0]);
+    const { vm } = (await vms(a.id))[1];
+    await pg`UPDATE app_vms SET restarts = 3 WHERE sandbox_id = ${vm}`;
+    expect((await rig.sandbox('DELETE', `/${vm}`)).status).toBeLessThan(300);
+    await monitorPass();
+    await rig.until('another VM', async () => { const v = await vms(a.id); return v.length === 2 && v.every((x) => x.vm !== vm); });
+    expect(await spread(a.id, 2)).toEqual([2, 0, 0]);
+    await rig.settled(a.id);
+    expect((await made(a.d)).filter((v) => v.host !== a.home).map((v) => v.gone)).toEqual([true, true]);
+  });
+});
+
+dbTest('a VM a deploy gives up on is deleted before the next is made, not once the deploy is over', async () => {
+  const a = await deployed(2, 'fetching', 'no image');
+  await rig.until('the second try', async () => (await made(a.d)).length === 3);
+  expect((await made(a.d)).map((v) => [v.host === a.home, v.gone])).toEqual(expect.arrayContaining([[true, false], [true, false], [false, true]]));
+  expect((await rig.release(a.d)).status).toBe('booting');
+  rig.boot = () => 'runs';
+  expect((await rig.ended(a.d)).status).toBe('live');
+});
+
+for (const [what, replicas, boot, answers, code, times] of [
+  ['no host can fetch the image: no VM is made more than twice', 2, 'no image', {}, 'boot_failed', 2],
+  ['its VMs ran, and ended: none is made again', 2, 'ran', {}, 'boot_failed', 1],
+  ['the app does not answer: none is made again', 2, 'runs', { down: true }, 'health_failed', 1],
+  ['the only VM of an app: it is not made again', 1, 'no image', {}, 'boot_failed', 1],
+] as const) dbTest(`a deploy fails, and what it made is deleted. ${what}`, async () => {
+  rig.answers.set('*', answers);
+  const a = await deployed(replicas, boot, boot);
+  expect(await rig.ended(a.d)).toMatchObject({ status: 'failed', error: { code } });
+  await rig.settled(a.id);
+  const all = await made(a.d);
+  expect(all).toHaveLength(replicas * times);
+  expect(all.every((v) => v.gone)).toBe(true);
 });
 
 dbTest('every other sandbox is placed as ever, where the image is: an app\'s only VM, the VM of a release command, one somebody makes', async () => {

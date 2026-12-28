@@ -289,12 +289,19 @@ export const orphansOf = (d: string) => sql`${appVms.deploymentId} <> ${d}
 export const drainsOf = (d: string) => sql`${appVms.state} = 'draining' AND (${appVms.deploymentId} = ${d} OR (${orphansOf(d)}))`;
 
 /**
- * The VMs of release `d`, for the next one that is made: it goes to the host with the fewest of them, one with none if
- * that has room (scheduler.ts KEPT APART). Only this release's: another's are deleted once this one serves, and until
- * then would take the free hosts away from it, so that two of its own share one. Those that drain do not count either.
+ * What the VM made for row `v` of release `d` is kept apart from: the release's others. It goes to the host with the
+ * fewest of them, one with none if that has room (scheduler.ts KEPT APART). Only this release's: another's are deleted
+ * once this one serves, and until then would take the free hosts away from it, so that two of its own share one. Those
+ * that drain do not count either.
+ *
+ * Undefined: it goes where any sandbox would. So does an app's only VM, and one in place of a VM that did not come up
+ * (worker.ts again, which marks the row): that may have been for its host, as one that cannot fetch the image.
  */
-export const keptApart = (d: string): KeepApart => ({ group: d,
-  hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d} AND v.state <> 'draining'` });
+export function keptApart(app: AppRow, d: DeploymentRow, v: VmRow): KeepApart | undefined {
+  // The rows decide for a live app that was given its second VM since `app` was read.
+  if (v.health === 'unhealthy' || !(v.perVm || replicasOf(app, d) > 1)) return undefined;
+  return { group: d.id, hosts: sql`SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.deployment_id = ${d.id} AND v.state <> 'draining'` };
+}
 
 /** Whether the live release has VMs to add, to finish or to delete: work for the deploy worker. */
 export async function unsettled(app: AppRow, live: DeploymentRow, rows: VmRow[], maxTries: number): Promise<boolean> {

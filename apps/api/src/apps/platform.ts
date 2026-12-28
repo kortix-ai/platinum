@@ -19,10 +19,10 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import type { KeepApart } from '../scheduler';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { chargedTo } from './charges';
@@ -36,7 +36,7 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
-import { replicasOf, type AppRow, type DeploymentRow } from './state';
+import type { AppRow, DeploymentRow } from './state';
 import { traceVars } from './traceVars';
 import { firstVmId, keptApart, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
@@ -380,9 +380,7 @@ export const platform = {
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
   createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    // The rows decide for a live app that was given its second VM since `app` was read.
-    const keepApart = v.perVm || replicasOf(app, d) > 1 ? keptApart(d.id) : undefined;
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart: keptApart(app, d, v), record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -445,6 +443,12 @@ export const platform = {
       snapRefsMemSize: sandboxes.snapRefsMemSize, snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !!s && snapRefsFreshForCurrentStop(s) && hasCompleteImmutableResumeRefs(s);
+  },
+
+  /** Whether a VM never ran, however briefly: then what became of it says nothing about what is in it. */
+  async neverRan(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({ startedAt: sandboxes.startedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !!s && !s.startedAt;
   },
 
   /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */

@@ -42,6 +42,8 @@ export class Rig {
   holdBoots = false;
   /** Deleted VMs do not end while this is set. */
   holdDeletes = false;
+  /** What becomes of a new VM on a host: it runs, or never does, as the image cannot be fetched there or never is; or it ran, and ended before anybody looked. */
+  boot: (host: string) => 'runs' | 'no image' | 'fetching' | 'ran' = () => 'runs';
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
@@ -180,6 +182,8 @@ export class Rig {
         if (plan.fail) await pg`UPDATE templates SET state = 'failed', build_logs = ${`${plan.log ?? ''}\n\n[build failed] ${plan.fail}`} WHERE id = ${p.templateId} AND state = 'building'`;
         else await pg`UPDATE templates SET state = 'ready', manifest_s3_key = ${`templates/${p.templateId}/manifest.json`}, build_logs = build_logs || 'done' || chr(10) WHERE id = ${p.templateId} AND state = 'building'`;
         await done();
+      } else if (c.op === 'sandbox.create' && !this.holdBoots && this.boot(host) !== 'runs') {
+        await this.bootsNot(host, c.id, c.sandbox_id);
       } else if (c.op === 'sandbox.create') {
         if (this.holdBoots) continue;
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
@@ -197,6 +201,24 @@ export class Rig {
         await done();
       } else await done();
     }
+  }
+
+  /** A new VM that does not come to run on this host, as `boot` says. */
+  private async bootsNot(host: string, commandId: string, sandboxId: string): Promise<void> {
+    const what = this.boot(host);
+    if (what === 'ran') {
+      await this.pg`UPDATE sandboxes SET state = 'failed-start', started_at = now() WHERE id = ${sandboxId} AND state = 'provisioning'`;
+      await this.pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${commandId}`;
+    }
+    if (what !== 'no image') return;
+    // What a real host posts when it cannot fetch the image (hosts/host-agent/cmd/host-agent/main.go), to the route it posts it to.
+    const errorMessage = 'template materialize failed: manifest: 403 Forbidden';
+    await this.pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${commandId}`;
+    const { hostsRoute } = await import('../api/hosts');
+    const { loopback } = await import('./loopback');
+    const r = await loopback(hostsRoute, { role: 'host', hostId: host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, 'POST', `/${host}/commands/complete`,
+      { body: { commandId, status: 'failed', errorMessage, sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage } } });
+    if (r.status >= 400) throw new Error(`the host's answer: ${r.status} ${JSON.stringify(r.body)}`);
   }
 
   // ── the guest agent, for the release command ────────────────────────────

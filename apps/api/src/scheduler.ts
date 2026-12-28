@@ -2114,7 +2114,7 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
  * is placing right now are in its notes, so creates of one moment see each other.
  *
  * A REORDER, never a filter: the candidates are the same, and what the pick does not place is placed as any other
- * create is (reserveHost). The key is below noGpuRank, as a GPU host stays the last resort, and above the locality
+ * create is (reserveSpread). The key is below noGpuRank, as a GPU host stays the last resort, and above the locality
  * keys, which bring the group together: a host without the image fetches it, so the VM there boots later. Within a pool
  * tier, as every key. A create that is in no group reads none of this, and its statements stay as they are.
  */
@@ -2282,9 +2282,15 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
 /**
  * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
  * the pick. Outside a transaction a pick that lost its race moves on to the next
- * best candidate. Inside one it moves on to the next pool tier, as
- * allocationStatement's path does: Postgres keeps the row lock of a host whose
- * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ * best candidate. Inside one it moves on to the next pool tier: Postgres keeps
+ * the row lock of a host whose re-check failed, so walking on would hold two
+ * hosts' locks to COMMIT.
+ *
+ * A create kept apart from others (KeepApart) is refused, and leaves a pool, only
+ * where any other create is: what the pick did not place in a tier,
+ * allocationStatement places there, before the next tier. In a transaction that can
+ * lock a second host. It is what that statement does by itself when it waits for its
+ * first choice and loses it: it locks the next best, and keeps both.
  */
 /** The reservation a batched burst create sends for `hostId` (reserveSpread's, outside a transaction). For tests. */
 export function burstReservationFor(req: ScheduleRequest, hostId: string, pool: string): Reservation {
@@ -2297,6 +2303,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
   // The reservation of the chosen host ranks nothing (pinnedPickArgs): with
   // placement.reserve_pick_once a batch of that host's reservations picks once.
   const pinned = cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a;
+  const placed = (r: any, pool: string) => ({ id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) });
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
     const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool, spread.apart)) as any[]).map(spreadCandidate);
@@ -2312,12 +2319,18 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
           : await runReservation(reservation, inTx ? dbOrTx : undefined);
       }
       catch (e) { forgetSpawn(spread, note); throw e; }
-      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
+      if (r) return placed(r, pool);
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
       if (inTx) break;
       left.splice(left.indexOf(pick), 1);
     }
+    if (!spread.apart) continue;
+    const r = await runReservation(allocationFor(req, a, pool, undefined, false, null, !inTx), inTx ? dbOrTx : undefined);
+    if (!r) continue;
+    // Noted as a pick is: the next one of this moment is to stay clear of it.
+    noteSpawn(spread, r.id);
+    return placed(r, pool);
   }
   return undefined;
 }
@@ -2325,11 +2338,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
 export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | null> {
   const dbOrTx = tx ?? db;
   const tryTiers = async (): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> => {
-    if (req.burstSpread) {
-      const picked = await reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
-      // A create kept apart from others is refused only where any other is: what the pick did not place is placed as they are.
-      if (picked || !req.burstSpread.apart) return picked;
-    }
+    if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
     for (const { pool, reservation } of reserveHostStatements(req, undefined, false, tx === undefined)) {
       const r = await runReservation(reservation, tx);
       if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
