@@ -13,6 +13,7 @@
 //   1. PT_SECRETS_PREVIOUS_KEY = the old key, PT_SECRETS_KEY = a new one. Deploy.
 //   2. Re-seal the stored rows. webhooks.secret_enc:
 //      scripts/backfill-webhook-enc.ts (it re-keys every row the old key opens).
+//      app_log_targets.secret_enc: scripts/rekey-log-targets.ts.
 //   3. Remove PT_SECRETS_PREVIOUS_KEY once nothing opens only under it. Deploy.
 // The name is not PT_SECRETS_KEY_<x>: that prefix is the v2 org-secret keyring's
 // (orgSecrets/crypto.ts parseKeyring), which would load it as a kid.

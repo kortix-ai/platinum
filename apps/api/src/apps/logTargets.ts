@@ -14,7 +14,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts } from '../db/schema';
-import { decryptWithAad, encryptWithAad } from '../secrets';
+import { decryptWithAad, encryptWithAad, sealedUnder } from '../secrets';
 import { LOG_TARGETS, LOG_TARGET_SECRETS, LOG_TARGET_TEST, type TargetAnswer, type TargetList, type TargetSecrets, type TargetState, type To, type Tried } from '../telemetry/logExport';
 import { EXPORT_REQUEST_MS } from '../telemetry/limits';
 import { FEED_EVERY_MS, toProcess } from './logFeed';
@@ -30,6 +30,8 @@ function aad(t: Pick<TargetRow, 'id' | 'orgId'>): Buffer {
   return Buffer.concat(['pt.app_log_target.v1', 'AES-256-GCM', t.orgId, t.id].flatMap((s) => { const body = Buffer.from(s), size = Buffer.alloc(4); size.writeUInt32BE(body.length); return [size, body]; }));
 }
 export const sealTo = (to: To, t: Pick<TargetRow, 'id' | 'orgId'>) => encryptWithAad(JSON.stringify({ url: to.url, headers: to.headers }), aad(t));
+/** Which key opens it: PT_SECRETS_KEY, the one before it, or null for neither. For scripts/rekey-log-targets.ts. */
+export const sealedWith = (t: Pick<TargetRow, 'id' | 'orgId' | 'secretEnc'>) => sealedUnder(t.secretEnc, aad(t));
 
 const unreadable = new Set<string>();
 /** null: this control plane has not the key it was sealed with, or it is another row's. */
