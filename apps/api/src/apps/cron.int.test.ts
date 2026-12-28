@@ -394,4 +394,53 @@ describe('a cron job', () => {
     expect((await pg`SELECT id FROM app_crons WHERE id IN (${left}, ${kept})`).map((r) => r.id)).toEqual([kept]);
     await remove(b.id);
   });
+
+  dbTest('the next run waits for the word of the host, or for the time limit, and not at all for a command that was never sent', async () => {
+    const a = await live(), { reconcileDriftedTombstones } = await import('../reconciler');
+    /** A run that is over, whose VM is to be deleted by a host that does not answer. */
+    const over = async () => {
+      const id = await job(a.id, { timeoutS: 60 });
+      rig.holdDeletes = true;
+      await cron.startDue();
+      cron.CRON.closeMs = 0;
+      await cron.driveRuns();
+      await rig.until('its VM to be deleted', async () => { await look(id); return (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${(await runs(id))[0].sandbox_id} AND op = 'sandbox.delete'`).length; });
+      return id;
+    };
+    const look = async (id: string) => { await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id} AND look_at IS NOT NULL`; await cron.driveRuns(); };
+    const waits = async (id: string) => { await look(id); await dueAgain(id); await cron.startDue(); return (await runs(id)).at(-1); };
+
+    // Its delete fails. The row says deleted from the next pass of the reconciler on, and its VM can still run.
+    const failed = await over(), vm = (await runs(failed))[0].sandbox_id;
+    expect((await runs(failed))[0].status).toBe('succeeded');
+    await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${vm} AND op = 'sandbox.delete'`;
+    await reconcileDriftedTombstones();
+    expect((await gone(vm)).state).toBe('deleted');
+    expect(await waits(failed)).toMatchObject({ status: 'skipped', error: 'the run before it had not ended' });
+    // The second delete works.
+    rig.holdDeletes = false;
+    await rig.until('the second delete', async () => (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' AND status = 'done'`).length);
+    expect(await waits(failed)).toMatchObject({ status: 'running' });
+
+    // A host that never answers: until the limit of the command and the grace have passed.
+    const silent = await over();
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '170 seconds' WHERE cron_id = ${silent}`;
+    expect(await waits(silent)).toMatchObject({ status: 'skipped' });
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '181 seconds' WHERE cron_id = ${silent} AND sent_at IS NOT NULL`;
+    expect(await waits(silent)).toMatchObject({ status: 'running' });
+
+    // Cancelled while its VM starts: nothing was sent, so there is nothing to wait for.
+    rig.holdBoots = true;
+    const never = await job(a.id);
+    await cron.startDue();
+    await rig.until('its VM to be made', async () => { await look(never); return (await runs(never))[0].sandbox_id; });
+    await pg`UPDATE app_cron_runs SET status = 'cancelled' WHERE cron_id = ${never}`;
+    expect(await waits(never)).toMatchObject({ status: 'running', sent_at: null });
+    expect((await runs(never))[0]).toMatchObject({ status: 'cancelled', sent_at: null, look_at: null });
+
+    rig.holdBoots = false; rig.holdDeletes = false;
+    Object.assign(cron.CRON, TUNED);
+    for (const id of [failed, silent, never]) await look(id);
+    await remove(a.id);
+  });
 });
