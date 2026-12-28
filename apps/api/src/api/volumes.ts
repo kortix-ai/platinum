@@ -75,6 +75,7 @@ import { regionalCreate } from '../regionalCreate';
 import { defaultVolumeRegionFor, followsPlacement, placementCallerOf } from '../vol/defaultRegion';
 import { apiOriginForRegion } from '../regions';
 import { forwardCreateToRegion, servedHere } from '../crossRegionProxy';
+import { isSealed, openSealedFolders } from '../vol/sealedFolders';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
@@ -2748,6 +2749,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // a stop parking it) must not be overwritten by a decision made on the
     // state before it.
     const changed = () => new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
+    // The folder it was mounted on takes files again before the caller hears that the mount is gone.
+    const openFolder = async () => { if (isSealed(sbx.metadata, m.mountPath)) await openSealedFolders(sbx.id).catch((e) => console.warn(`[vol] ${sbx.id}: ${m.mountPath} not opened: ${e?.message ?? e}`)); };
     if (sbx.state !== 'running' || !sbx.hostId || !attached) {
       const ended = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
@@ -2756,6 +2759,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         if (now && !now.ended) throw changed();
       }
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
+      await openFolder();
       return c.json({ commit: null });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
@@ -2789,6 +2793,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // the bound the answer is the same, the row just has not caught up.
     await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    await openFolder();
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))

@@ -212,6 +212,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
+import { SEALED_FOLDERS_KEY } from '../vol/sealedFolders';
 import { requiredPrivateMount, terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -828,8 +829,9 @@ const GPU_RAM_MAX_MB = 262144;
 // browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
 // is handed out (billingHold.ts): a caller's would buy unbilled compute. APP_VM_KEY and APP_PREVIEW_KEY are the
 // app a sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill.
+// SEALED_FOLDERS_KEY names the folders the platform asks a sandbox to open (vol/sealedFolders.ts).
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, [APP_PREVIEW_KEY]: _appPr, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, [APP_PREVIEW_KEY]: _appPr, [SEALED_FOLDERS_KEY]: _sf, ...rest } = m;
   return rest;
 }
 

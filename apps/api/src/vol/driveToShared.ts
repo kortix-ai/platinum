@@ -38,10 +38,9 @@
 // guest exec, as the guest agent seals a share's mount point): in the pause a
 // create there fails (EPERM) instead of vanishing. A mount whose directory
 // cannot be sealed (no chattr in the image, exec refused) is not switched
-// live: the volume waits for that sandbox to stop. The guest agent unseals a
-// share's directory when the share comes off. Where the volume is a block one
-// at the end (the move did not go through, or went back), the move unseals
-// the directories itself, once the mounts are back (reconcileMove).
+// live: the volume waits for that sandbox to stop. However the move ends, the
+// directory stays sealed under the mount and is unsealed once the mount is
+// gone (vol/sealedFolders.ts).
 //
 // Back to block (rollbackDrive): the same steps the other way, for a volume
 // converted from block and for one created shared (which gets a new block
@@ -64,7 +63,6 @@ import { sandboxes, volumeMounts, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { waitForCommand } from '../api/_helpers';
-import { execInvm } from '../invmAgent';
 import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { factsSql } from './convertSyncMode';
 import { diffCommits, filePieces, mutateFiles, readFile, statFile, type MutateOp } from './files';
@@ -74,6 +72,7 @@ import { hostVolV } from './fastack';
 import { assertMountedImagesCurrent, mountedImages, prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
+import { noteSeal } from './sealedFolders';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsConversionFence, call as callSharedFiles, sfsAdopt, sfsFiles, sfsMeter, sharedfsFilesConfigured, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { sfsChanges } from './sharedfsHistory';
@@ -671,56 +670,15 @@ async function enqueue(hostId: string, sandboxId: string, op: string, payload: u
   return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
 }
 
-/**
- * Make the directory under a live mount immutable, in the guest: a bind of the
- * parent's file system (no submounts) shows it, and chattr +i seals it. Under
- * the mount nothing sees it; once the mount comes off, creates there fail.
- * `on` false unseals it the same way (unsealMounts).
- */
-// FS_IOC_GETFLAGS / FS_IOC_SETFLAGS and FS_IMMUTABLE_FL, as the guest agent
-// seals a share's mount point; chattr, else python3, else perl (images differ).
-const SEAL_PY = 'import fcntl,os,struct,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\non=sys.argv[2]=="+i"\nb=bytearray(8)\nfcntl.ioctl(fd,0x80086601,b)\n'
-  + 'v=struct.unpack("<q",b)[0]\nfcntl.ioctl(fd,0x40086602,struct.pack("<q",v|0x10 if on else v&~0x10))\nb=bytearray(8)\nfcntl.ioctl(fd,0x80086601,b)\nassert bool(struct.unpack("<q",b)[0]&0x10)==on';
-const SEAL_PL = 'use Fcntl; sysopen(my $f,$ARGV[0],O_RDONLY) or die; my $on=$ARGV[1] eq "+i"; my $b=pack("q",0); ioctl($f,0x80086601,$b) or die; my $v=unpack("q",$b); '
-  + 'ioctl($f,0x40086602,pack("q",$on ? $v|0x10 : $v&~0x10)) or die; $b=pack("q",0); ioctl($f,0x80086601,$b) or die; die if !(unpack("q",$b)&0x10)==$on';
-const SEAL_SH = 'set -e; MP="$1"; T=/run/pt-d2s-seal-$$; mkdir -p "$T"; mount --bind "$(dirname "$MP")" "$T"; '
-  + 'trap \'umount "$T"; rmdir "$T"\' EXIT; D="$T/$(basename "$MP")"; test -d "$D"; '
-  + 'if command -v chattr >/dev/null; then chattr "$4" "$D"; elif command -v python3 >/dev/null; then python3 -c "$2" "$D" "$4"; '
-  + 'elif command -v perl >/dev/null; then perl -e "$3" "$D" "$4"; else echo "no chattr, python3 or perl" >&2; exit 127; fi';
-
-async function seal(sandboxId: string, mountPath: string, on = true): Promise<string | null> {
-  const what = on ? 'seal' : 'unseal';
-  try {
-    const r = await execInvm(sandboxId, ['sh', '-c', SEAL_SH, 'sh', mountPath, SEAL_PY, SEAL_PL, on ? '+i' : '-i'], 15_000);
-    return r.ok && Number(r.exit_code ?? 0) === 0 ? null : `${what} failed: exit ${r.exit_code ?? '?'} ${(r.stderr ?? r.error ?? '').trim().slice(0, 200)}`;
-  } catch (e: any) {
-    return `${what} failed: ${e?.message ?? e}`;
-  }
-}
-
-/**
- * Unseal the directories under a block volume's mounts: nothing else does, and
- * a sealed one takes no file, not even from root, once its mount is detached.
- * A mount that waits for the volume has its directory as any waiting mount
- * does. One that does not answer is logged: its mount works all the same.
- */
-async function unsealMounts(volumeId: string): Promise<void> {
-  const rows = (await liveRows(volumeId)).filter((r) => r.sandbox_state === 'running' && (r.state === 'mounted' || r.retry_at != null));
-  await pool(rows, 8, async (r) => {
-    const why = await seal(r.sandbox_id, r.mount_path, false);
-    if (why) console.warn(`[drive-to-shared] ${volumeId}: ${r.sandbox_id}:${r.mount_path}: ${why}`);
-  });
-}
-
 // Keep the interrupted move recoverable even if no API run exists (admin batches).
 // Journal each slot atomically with the detach command. A rollback nested inside a
 // forward conversion can encounter the same slot again.
-async function journalMove(tx: any, volumeId: string, lease: MoveLease, slot?: Slot, frozen = !slot) {
+async function journalMove(tx: any, volumeId: string, lease: MoveLease, slot?: Slot) {
   const [held] = await tx.execute(sql`SELECT 1 FROM leader_lease WHERE scope = ${moveScope(volumeId)}
     AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`);
   if (!held) throw new Error('lost move lease before fence');
   await tx.execute(sql`INSERT INTO volume_move_recovery AS r (volume_id, slots, frozen)
-    VALUES (${volumeId}, ${JSON.stringify(slot ? [slot] : [])}::jsonb, ${frozen})
+    VALUES (${volumeId}, ${JSON.stringify(slot ? [slot] : [])}::jsonb, ${!slot})
     ON CONFLICT (volume_id) DO UPDATE SET slots = r.slots || EXCLUDED.slots, frozen = r.frozen OR EXCLUDED.frozen`);
 }
 
@@ -763,7 +721,6 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
       failures.push(`${s.sandboxId}:${s.mountPath}: ${e.message}`);
     }
   }
-  if (vol?.fsType === 'block') await unsealMounts(volumeId);
   if (failures.length) throw new Error(failures.join('; '));
   const deleted = await db.execute(sql`DELETE FROM volume_move_recovery WHERE volume_id = ${volumeId}
     AND EXISTS (SELECT 1 FROM leader_lease WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder}
@@ -1154,13 +1111,12 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   const other = rows.filter((r) => !deviceless(r) && !switchable(r));
   if (other.length) return leave('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
   const live = rows.filter(switchable);
-  // On the journal before the first seal: however this run ends, reconcileMove unseals.
-  if (live.length) await db.transaction((tx: any) => journalMove(tx, volumeId, lease, undefined, false));
   const unsealed: string[] = [];
   for (const r of live) {
     const gone = lease.lost();
     if (gone) return leave('failed', 'seal', leaseLost(gone).message);
-    const why = await seal(r.sandbox_id, r.mount_path);
+    const seal = await noteSeal(r.sandbox_id, r.mount_path);
+    const why = await seal();
     if (why) unsealed.push(`${r.sandbox_id}:${r.mount_path}: ${why}`);
   }
   if (unsealed.length) return leave('busy', 'seal', `not switched live, converts once its sandbox stops: ${unsealed.join('; ')}`);
@@ -1688,13 +1644,14 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   const detached: Slot[] = [];
   const refusals: string[] = [];
   for (const r of rows.filter(switchable)) {
+    const seal = await noteSeal(r.sandbox_id, r.mount_path);
     const d = await detach(r, volumeId, lease);
     if (!d.ok) { refusals.push(`${r.sandbox_id}:${r.mount_path}: ${d.code} ${d.detail}`); continue; }
     detached.push(slotOf(r));
     // The guest agent unseals a share's mount point as it comes off: sealed
     // again at once, so the pause until the block mount is back refuses
     // writes (the gap between the two is the one window a move back has).
-    const why = await seal(r.sandbox_id, r.mount_path);
+    const why = await seal();
     if (why) refusals.push(`${r.sandbox_id}:${r.mount_path}: ${why}`);
   }
   if (refusals.length) {

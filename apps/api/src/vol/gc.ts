@@ -2678,6 +2678,8 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.
   every(5_000, 'optional-mounts', async () => { await (await import('./optionalMounts')).retryHeldMounts(); });
+  // Folders a move between block and shared closed in a sandbox: opened once no mount covers them.
+  every(60_000, 'sealed-folders', async () => { await (await import('./sealedFolders')).openSealedFolders(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();

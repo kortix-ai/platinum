@@ -55,9 +55,12 @@ lists the shared commits made since the flip and then the drive's block commits,
    mounted. Once the drive comes off, a create at the mount path fails with `EPERM` instead of
    landing on the root disk, where the shared mount would later hide it. The guest agent does the
    same for its own share mount points (`invm-agent volshare.go volShareSeal`) and unseals when a
-   share comes off. Where the volume is a block one at the end (refused, failed, or moved back),
-   the move unseals them itself once the mounts are back (`unsealMounts`). **A mount that cannot be
-   sealed is not switched live**: the volume answers `busy` and converts when that sandbox stops.
+   share comes off. **A mount that cannot be sealed is not switched live**: the volume answers
+   `busy` and converts when that sandbox stops. However the move ends, the directory stays sealed
+   under the mount. The sandbox's row remembers it (`metadata.platinum_sealed_folders`, about 60
+   bytes for each path, dropped once the guest unsealed it), and it is unsealed when no mount
+   covers it any more: before a detach answers, else by a pass of the leader every minute
+   (`vol/sealedFolders.ts`).
 4. **Fence.** `volume.unmount` with its final commit for each of those mounts (the same op the
    detach API sends). Busy (a process holds a file or its cwd there) refuses: the mounts that did
    come off are put back as block mounts and the volume answers `busy`.

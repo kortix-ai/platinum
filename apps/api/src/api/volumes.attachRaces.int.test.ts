@@ -16,7 +16,7 @@
 //
 // Drives the real routes against real Postgres; a stand-in host claims and
 // completes commands through the real host endpoints when it is let run.
-import { afterAll, beforeAll, expect, mock } from 'bun:test';
+import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
@@ -26,9 +26,6 @@ import { hostsRoute } from './hosts';
 import { objectStorageForFile } from '../test/objectStorage';
 // Volumes follow object storage; a placeholder bucket turns them on.
 objectStorageForFile();
-// The sandboxes here have no guest: whatever one is asked works.
-const realInvm = await import('../invmAgent');
-mock.module('../invmAgent', () => ({ ...realInvm, execInvm: async () => ({ ok: true, exit_code: 0 }) }));
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);

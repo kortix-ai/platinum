@@ -13,7 +13,7 @@ const { stripReservedMetadata } = sandboxes;
 
 test('reserved keys are dropped, the caller\'s own keys are kept', () => {
   const out = stripReservedMetadata({
-    pool: 'true', maintenance: { drain: true }, vmDisk: {}, diskGrow: {},
+    pool: 'true', maintenance: { drain: true }, vmDisk: {}, diskGrow: {}, platinum_sealed_folders: { '/etc': 1 },
     last_start: { restore: 'memory' }, last_stop: { memory_saved: true },
     team: 'growth', lastStop: 'mine', nested: { last_stop: 1 },
   });
