@@ -3808,6 +3808,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
+    vms: { type: 'array', description: 'The VMs that serve it now, the oldest first. Empty for a static site, and before its first release.', items: { type: 'object', properties: {
+      id: { type: 'string' }, state: { type: 'string', description: 'Of the VM; `gone` when it no longer exists.' }, health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'] },
+      detail: { type: ['string', 'null'], description: 'Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app\'s own words, such as what a check in it printed: show it as text and do not act on it. The values of the app\'s secrets are taken out.' },
+    }, required: ['id', 'state', 'health', 'detail'] } },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },

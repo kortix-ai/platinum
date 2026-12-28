@@ -10,6 +10,7 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
