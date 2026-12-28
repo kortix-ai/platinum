@@ -1,13 +1,13 @@
 // The rule by which the platform moves an app's number of VMs (autoscale.ts decide): alone, and over load curves with
 // the delays there are: a sample every 30 s, averaged over them, a look every 10 s, VMs that take time to come.
 import { describe, expect, test } from 'bun:test';
-import { SCALE, averageOf, decide, type Look } from './autoscale';
+import { SCALE, cpuNow, decide, type Look } from './autoscale';
 import type { AppAutoscale, AppAutoscaleNote, AppMetricPoint } from './schema';
 
 const NOW = Date.parse('2026-12-28T12:00:00Z'), MIN = 60_000;
 const iso = (agoMs: number) => new Date(NOW - agoMs).toISOString();
 const calm = (cpu: number, vms: number, n = 10): AppMetricPoint[] => Array.from({ length: n }, (_, i) => ({ t: NOW / 1000 - 30 - i * 60, cpu_pct: cpu, mem_mb: 1, vms }));
-const look = (x: Partial<Look>): Look => ({ rule: { min: 1, max: 5, cpu: 70 }, replicas: 2, serving: 2, cpu: 50, well: true, points: [], note: {}, now: NOW, ...x });
+const look = (x: Partial<Look>): Look => ({ rule: { min: 1, max: 5, cpu: 70 }, replicas: 2, serving: 2, cpu: 50, silent: 0, well: true, points: [], note: {}, now: NOW, ...x });
 const to = (x: Partial<Look>) => decide(look(x))?.to ?? null;
 
 describe('one decision', () => {
@@ -23,9 +23,12 @@ describe('one decision', () => {
     }
   });
   test('a sample from before the newest VM served does not count, for any of them', () => {
-    const at = (up: number, agoMs: number, cpu: number | null = 50) => ({ up: NOW - up, at: NOW - agoMs, cpu });
-    expect([averageOf([at(60 * MIN, 5_000, 100), at(MIN, 5_000, 0)]), averageOf([at(60 * MIN, 40_000, 100), at(MIN, 5_000, 0)])]).toEqual([50, null]);
-    expect([averageOf([]), averageOf([at(MIN, 0, null)]), averageOf([at(MIN, 20_000)])]).toEqual([null, null, null]);
+    const at = (up: number, agoMs: number, cpu: number | null = 50, lasts = 30_000) => ({ up: NOW - up, since: NOW - agoMs - lasts, at: NOW - agoMs, cpu });
+    const cpu = (...vms: ReturnType<typeof at>[]) => cpuNow(vms, NOW).cpu;
+    expect([cpu(at(60 * MIN, 5_000, 100), at(MIN, 5_000, 0)), cpu(at(60 * MIN, 40_000, 100), at(MIN, 5_000, 0))]).toEqual([50, null]);
+    // A report was missed: the average since the one before, in which the newest was not there.
+    expect(cpu(at(60 * MIN, 5_000, 100, 60_000), at(MIN, 5_000, 0))).toBeNull();
+    expect([cpu(), cpu(at(MIN, 0, null)), cpu(at(MIN, 20_000))]).toEqual([null, null, null]);
   });
   test('nothing without a sample of every VM, or while one is missing', () => {
     expect(to({ cpu: null, points: calm(1, 2) })).toBeNull();
@@ -45,6 +48,16 @@ describe('one decision', () => {
     const after = (ms: number, from: number) => to({ cpu: 5, points: calm(5, 2), note: { last: { at: iso(ms), from, to: 2, reason: '' } } });
     expect([after(9 * MIN, 1), after(10 * MIN, 1), after(MIN, 3), after(2 * MIN, 3)]).toEqual([null, 1, null, 1]);
   });
+  test('one that nobody has heard of for five minutes is decided without: up by what the others do, never down', () => {
+    const now = 1e9, vm = (x: object) => ({ up: now - 60 * MIN, since: now - 40_000, at: now - 10_000, cpu: 90, ...x }), quiet = (ms: number) => vm({ since: now - ms - 30_000, at: now - ms, cpu: null });
+    expect(cpuNow([vm({}), quiet(5 * MIN - 1)], now)).toEqual({ cpu: null, silent: 0 });
+    expect(cpuNow([vm({}), quiet(5 * MIN)], now)).toEqual({ cpu: 90, silent: 1 });
+    // One that never said anything is waited for from when it, and the newest, began to serve.
+    expect(cpuNow([vm({}), vm({ up: now - 4 * MIN, since: 0, at: 0, cpu: null })], now)).toEqual({ cpu: null, silent: 0 });
+    expect(cpuNow([quiet(6 * MIN), quiet(7 * MIN)], now)).toEqual({ cpu: null, silent: 2 });
+    expect(decide(look({ cpu: 90, silent: 1 }))).toEqual({ to: 3, reason: 'CPU was at 90 % on 1 of 2 VMs' });
+    expect(to({ cpu: 1, silent: 1, points: calm(1, 2) })).toBeNull();
+  });
   test('VMs that never came are given back, but not below the least, and the next step waits', () => {
     const late = (ms: number, serving: number, min = 1) => to({ replicas: 4, serving, note: { adding: iso(ms) }, rule: { min, max: 5, cpu: 70 } });
     expect([late(4 * MIN, 2), late(5 * MIN, 2), late(5 * MIN, 1, 3), late(5 * MIN, 4)]).toEqual([null, 2, 3, null]);
@@ -55,7 +68,7 @@ describe('one decision', () => {
 /** The app under `load` (100 = what one VM can do) for `minutes`: how many VMs there are, look by look, and every change. `late`: at that second the report of VM `i` does not arrive. */
 function run(load: (minute: number) => number, minutes: number, rule: AppAutoscale = { min: 1, max: 10, cpu: 70 }, bootS = 25, late: (s: number, i: number) => boolean = () => false) {
   let n = rule.min, note: AppAutoscaleNote = {}, busy = 0, over = 0;
-  let vms = Array.from({ length: n }, () => ({ up: -3600, used: [] as number[], cpu: null as number | null, at: -Infinity }));
+  let vms = Array.from({ length: n }, () => ({ up: -3600, used: [] as number[], cpu: null as number | null, since: -Infinity, at: -Infinity }));
   const points: AppMetricPoint[] = [], changes: { s: number; from: number; to: number }[] = [];
   for (let s = 0; s < minutes * 60; s++) {
     const up = vms.filter((v) => v.up <= s), each = Math.min(100, load(s / 60) / up.length);
@@ -63,20 +76,20 @@ function run(load: (minute: number) => number, minutes: number, rule: AppAutosca
     busy += vms.length;
     for (const v of up) v.used.push(each);
     if (s % 30 === 7) up.forEach((v, i) => {
-      if (v.used.length && !late(s, i)) { v.cpu = v.used.reduce((a, b) => a + b, 0) / v.used.length; v.at = s; }
-      v.used = [];
+      // The host counts on: a report after one that was missed is the average since the last that was not.
+      if (v.used.length && !late(s, i)) { v.cpu = v.used.reduce((a, b) => a + b, 0) / v.used.length; v.since = s - v.used.length; v.at = s; v.used = []; }
       if (s - v.at > 95) v.cpu = null; // as liveUtil
     });
     if (s % 10) continue;
     const said = up.filter((v) => v.cpu !== null), now = NOW + s * 1000;
     if (s % 60 === 0 && said.length) points.push({ t: now / 1000, cpu_pct: said.reduce((a, v) => a + v.cpu!, 0) / said.length, mem_mb: 1, vms: said.length });
     if (note.adding && up.length >= n) delete note.adding;
-    const step = decide({ rule, replicas: n, serving: up.length, cpu: averageOf(up.map((v) => ({ up: v.up * 1000, at: v.at * 1000, cpu: v.cpu }))), well: true, points: points.slice(-60), note, now });
+    const step = decide({ rule, replicas: n, serving: up.length, ...cpuNow(up.map((v) => ({ up: v.up * 1000, since: v.since * 1000, at: v.at * 1000, cpu: v.cpu })), s * 1000), well: true, points: points.slice(-60), note, now });
     if (!step) continue;
     changes.push({ s, from: n, to: step.to });
     const at = new Date(now).toISOString();
     note = { last: { at, from: n, to: step.to, reason: step.reason }, ...(step.to > n ? { adding: at } : {}) };
-    vms = step.to > n ? [...vms, ...Array.from({ length: step.to - n }, () => ({ up: s + bootS, used: [], cpu: null, at: -Infinity }))] : vms.slice(0, step.to);
+    vms = step.to > n ? [...vms, ...Array.from({ length: step.to - n }, () => ({ up: s + bootS, used: [], cpu: null, since: -Infinity, at: -Infinity }))] : vms.slice(0, step.to);
     n = step.to;
   }
   const turns = changes.filter((c, i) => i > 0 && (c.to > c.from) !== (changes[i - 1]!.to > changes[i - 1]!.from)).length;
@@ -102,6 +115,10 @@ describe('over a load curve', () => {
   test('a spike whose VM is heard of late again: what it did before it had help does not add another', () => {
     const rule = { min: 1, max: 5, cpu: 40 }, silent = (s: number, i: number) => i === 0 && s > 660 && s < 750;
     expect(ups(run((m) => (m >= 10 && m < 11 ? 100 : 5), 30, rule, 25, silent)).map((c) => c.to)).toEqual([2]);
+  });
+  test('a report that was missed: the next one, long after the new VM came, still has the spike in it and does not add another', () => {
+    const rule = { min: 1, max: 5, cpu: 20 }, missed = (s: number, i: number) => i === 0 && s > 640 && s < 720;
+    expect(ups(run((m) => (m >= 10 && m < 11 ? 100 : 5), 30, rule, 25, missed)).map((c) => c.to)).toEqual([2]);
   });
   test('a slow ramp up and down: always enough VMs, one step at a time, and one turn', () => {
     const r = run((m) => (m < 90 ? 30 + m * 5 : 480 - (m - 90) * 5), 190);

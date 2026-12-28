@@ -36,7 +36,7 @@ const serving = async (id: string) => (await pg`SELECT 1 FROM app_vms WHERE app_
 const cpu = async (id: string, pct: number, agoS = 0, upS = 600) => {
   await pg`UPDATE app_vms SET state_at = now() - ${`${upS} seconds`}::interval WHERE app_id = ${id} AND state = 'serving'`;
   await pg`UPDATE sandboxes SET started_at = now() - ${`${upS} seconds`}::interval,
-    metadata = metadata || ${pg.json({ res: { cpuPct: pct, memCurrentBytes: 1e8, at: new Date(Date.now() - agoS * 1000).toISOString() } })} WHERE id IN (SELECT sandbox_id FROM app_vms WHERE app_id = ${id})`;
+    metadata = metadata || ${pg.json({ res: { cpuPct: pct, memCurrentBytes: 1e8, since: new Date(Date.now() - agoS * 1000 - 30_000).toISOString(), at: new Date(Date.now() - agoS * 1000).toISOString() } })} WHERE id IN (SELECT sandbox_id FROM app_vms WHERE app_id = ${id})`;
 };
 /** Ten minutes in which the app used `pct` on `vms` VMs. */
 const quiet = (id: string, pct: number, vms: number) => pg`UPDATE app_runtime SET metrics = ${pg.json(Array.from({ length: 10 }, (_, i) => ({ t: Math.floor(Date.now() / 1000) - 595 + i * 60, cpu_pct: pct, mem_mb: 1, vms })))} WHERE app_id = ${id}`;
@@ -180,6 +180,48 @@ dbTest('a number outside the range, as a control plane that does not know of ran
   await pg`UPDATE apps SET replicas = 5 WHERE id = ${a.id}`;
   await monitorPass();
   expect(await wants(a.id)).toBe(3);
+  await remove(a.id);
+});
+
+dbTest('a number over the range, written while a release is on its way: that comes up with no more than the range allows, and the number is brought back at once', async () => {
+  const a = await live();
+  await range(a.id, { min: 1, max: 3, cpu: 70 });
+  const release = async (image: string) => {
+    rig.builds.set(`docker.io/library/${image}:1`, { ms: 1500 });
+    return (await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `${image}:1` } })).body.deployment.id as string;
+  };
+  // Nobody looks at the app before the release is there.
+  const d = await release('one');
+  await pg`UPDATE apps SET replicas = 5 WHERE id = ${a.id}`;
+  let most = 0;
+  await rig.until('it to be live', async () => { most = Math.max(most, (await pg`SELECT 1 FROM app_vms WHERE deployment_id = ${d}`).length); return (await rig.app(a.id)).current_deployment_id === d; });
+  await rig.settled(a.id);
+  expect([most, await wants(a.id), await serving(a.id)]).toEqual([3, 5, 3]);
+  // The health pass looks while one is on its way.
+  await release('two');
+  await monitorPass();
+  expect(await wants(a.id)).toBe(3);
+  await range(a.id, { min: 4, max: 5, cpu: 70 });
+  await monitorPass();
+  expect(await wants(a.id)).toBe(4);
+  await rig.settled(a.id);
+  await remove(a.id);
+});
+
+dbTest('a VM whose CPU nobody reports: the others still bring one more, none is taken away, and the owner is told until it is heard of', async () => {
+  const a = await live({ replicas: 2 });
+  await rig.until('two VMs', async () => await serving(a.id) === 2);
+  const [v] = await rig.vms(), told = async () => (await note(a.id))?.waits;
+  const mute = () => pg`UPDATE sandboxes SET metadata = metadata - 'res' WHERE id = ${v!.id as string}`;
+  await cpu(a.id, 5); await quiet(a.id, 5, 2); await mute();
+  await monitorPass();
+  expect([await wants(a.id), await told()]).toEqual([2, 'the CPU of 1 VM was not reported for 5 minutes; until it is, none is taken away']);
+  await cpu(a.id, 95); await mute();
+  await monitorPass();
+  expect([await wants(a.id), (await note(a.id)).last.reason]).toEqual([3, 'CPU was at 95 % on 1 of 2 VMs']);
+  await rig.until('three VMs', async () => await serving(a.id) === 3);
+  await cpu(a.id, 50); await monitorPass();
+  expect(await told()).toBeUndefined();
   await remove(a.id);
 });
 

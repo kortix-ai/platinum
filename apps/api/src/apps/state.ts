@@ -140,9 +140,12 @@ export const COLD_RESTART = 'restarting without its memory';
 /** The VM is still to be stopped or started for it. */
 export const isRestarting = (r: VmRestart | null | undefined): boolean => r === 'cold' || r === 'start';
 
-/** How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. */
-export const replicasOf = (a: Pick<AppRow, 'replicas'>, d: Pick<DeploymentRow, 'source'>): number =>
-  (d.source.kind === 'static' ? 0 : Math.min(MAX_REPLICAS, Math.max(1, a.replicas)));
+/**
+ * How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. Never more
+ * than its range allows, whoever wrote the number. One under the range stays: going up is asked for first (autoscale.ts).
+ */
+export const replicasOf = (a: Pick<AppRow, 'replicas' | 'autoscale'>, d: Pick<DeploymentRow, 'source'>): number =>
+  (d.source.kind === 'static' ? 0 : Math.min(MAX_REPLICAS, a.autoscale?.max ?? MAX_REPLICAS, Math.max(1, a.replicas)));
 
 /** The live VM's state as appStateOf reads it. */
 export async function liveVmState(sandboxId: string | null): Promise<string | null> {

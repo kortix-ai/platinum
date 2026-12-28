@@ -9,9 +9,11 @@
 // THE RULE. Load = average CPU x VMs: the same work on more VMs is the same load, so up and down go by one number.
 //   up    the newest sample of every VM, together over the target: at once to what the load needs, at most to double
 //   down  one VM at a time, once the highest load of ten minutes would leave the others well under the target
-// A sample counts if it is not old and began after the newest of the VMs served: a program's own start is not load, and
-// what a VM did before it had help says nothing about how it is now, however late its host reports. So a step up is
-// judged only once every VM, old and new, was seen with all of them there: it does not go up twice for one spike.
+// A sample counts if it is not old and all of its time is after the newest of the VMs served: a program's own start is
+// not load, and what a VM did before it had help says nothing about how it is now, however late its host reports. So a
+// step up is judged only once every VM, old and new, was seen with all of them there: not twice for one spike.
+// A VM nobody has heard of for five minutes is waited for no longer: the others can bring one more, but none is taken
+// away for as long as that lasts, and the owner is told.
 // A number outside the range is brought into it whatever the CPU: whoever wrote it may not have known of the range.
 //
 // It moves apps.replicas and nothing else. The deploy worker makes and drains the VMs, as for a number set by hand.
@@ -25,8 +27,8 @@ import { isRestarting, type AppRow, type DeploymentRow } from './state';
 import { vmsNow, type VmRow } from './vms';
 
 export const SCALE = {
-  /** A sample is the average of the 30 s before it: one taken this long after a VM began to serve has no start in it. */
-  warmMs: 45_000,
+  /** A sample whose time begins this long after a VM began to serve has no start in it. */
+  warmMs: 15_000,
   /** A load has to have been low for this long, by one point a minute, of which this many are there. */
   calmMs: 10 * 60_000,
   calmPoints: 8,
@@ -36,12 +38,14 @@ export const SCALE = {
   spare: 0.85,
   /** VMs that do not serve this long after a step up are given back, and the next step waits as long. */
   arriveMs: 5 * 60_000,
+  /** A VM whose CPU was not reported for this long is decided without. */
+  silentMs: 5 * 60_000,
 };
 
 export type Look = {
   rule: AppAutoscale;
-  /** How many there are to be now, and the average CPU of those that serve, if each has a sample that counts. */
-  replicas: number; serving: number; cpu: number | null;
+  /** How many there are to be now, how many serve, and what is known of their CPU (cpuNow). */
+  replicas: number; serving: number; cpu: number | null; silent: number;
   /** All of them pass their checks. */
   well: boolean;
   points: AppMetricPoint[];
@@ -69,9 +73,9 @@ export function decide(x: Look): Step | null {
   const load = cpu * n;
   if (cpu > target) {
     if (n >= max || ago(note.gave_up, now) < SCALE.arriveMs) return null;
-    return { to: Math.min(max, 2 * n, Math.max(n + 1, Math.ceil(load / target))), reason: `CPU was at ${Math.round(cpu)} % on ${vmsOf(n)}` };
+    return { to: Math.min(max, 2 * n, Math.max(n + 1, Math.ceil(load / target))), reason: `CPU was at ${Math.round(cpu)} % on ${x.silent ? `${n - x.silent} of ` : ''}${vmsOf(n)}` };
   }
-  if (n <= min || !x.well) return null;
+  if (n <= min || !x.well || x.silent) return null;
   const last = note.last, since = ago(last?.at, now);
   if (since < SCALE.downMs || (last && last.to > last.from && since < SCALE.calmMs)) return null;
   const loads = x.points.flatMap((p) => (p.cpu_pct !== null && p.t * 1000 > now - SCALE.calmMs ? [p.cpu_pct * (p.vms || 1)] : []));
@@ -80,20 +84,28 @@ export function decide(x: Look): Step | null {
   return { to: n - 1, reason: `CPU would have stayed under ${target} % on ${vmsOf(n - 1)} for ${SCALE.calmMs / 60_000} minutes` };
 }
 
-/** The average CPU of VMs that serve since `up`, or null while one of them has no sample (`at`, both in ms) that counts. */
-export function averageOf(vms: { up: number; at: number; cpu: number | null }[]): number | null {
+/** A VM that serves since `up`, and the last its host said of its CPU: the average from `since` to `at`. All in ms, 0 = never. */
+export type Heard = { up: number; since: number; at: number; cpu: number | null };
+/**
+ * The average CPU of these VMs, null while one that can still be waited for has no sample that counts. `silent`: how
+ * many are not in it, as nobody has heard of them for too long.
+ */
+export function cpuNow(vms: Heard[], now: number): { cpu: number | null; silent: number } {
   const all = Math.max(...vms.map((v) => v.up));
-  return vms.length && vms.every((v) => v.cpu !== null && v.at - all >= SCALE.warmMs) ? vms.reduce((sum, v) => sum + v.cpu!, 0) / vms.length : null;
+  const told = vms.filter((v) => v.cpu !== null && v.since - all >= SCALE.warmMs);
+  const silent = vms.filter((v) => !told.includes(v) && now - Math.max(all, v.at) >= SCALE.silentMs).length;
+  return { cpu: told.length && told.length + silent === vms.length ? told.reduce((sum, v) => sum + v.cpu!, 0) / told.length : null, silent };
 }
 
-async function cpuOf(vms: VmRow[], now: number): Promise<number | null> {
+async function cpuOf(vms: VmRow[], now: number): Promise<{ cpu: number | null; silent: number }> {
   const { liveUtil } = await import('../api/sandboxes');
   const rows = await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, startedAt: sandboxes.startedAt }).from(sandboxes)
     .where(inArray(sandboxes.id, vms.map((v) => v.sandboxId!)));
-  return averageOf(vms.map((v) => {
-    const s = rows.find((r) => r.id === v.sandboxId), u = s && liveUtil(s), at = u ? Date.parse(u.at) : 0;
-    return { up: Math.max(v.stateAt.getTime(), s?.startedAt?.getTime() ?? 0), at, cpu: u && at <= now + 5_000 ? u.cpu_pct : null };
-  }));
+  return cpuNow(vms.map((v) => {
+    const s = rows.find((r) => r.id === v.sandboxId), res = (s?.metadata as any)?.res, ms = (t: unknown) => (typeof t === 'string' && Date.parse(t)) || 0;
+    const at = ms(res?.at) <= now + 5_000 ? ms(res?.at) : 0;
+    return { up: Math.max(v.stateAt.getTime(), s?.startedAt?.getTime() ?? 0), since: ms(res?.since), at, cpu: at && s ? liveUtil(s)?.cpu_pct ?? null : null };
+  }), now);
 }
 
 const noted = (appId: string, autoscale: AppAutoscaleNote, ex: Tx | typeof db = db) => ex.update(appRuntime).set({ autoscale }).where(eq(appRuntime.appId, appId));
@@ -113,16 +125,20 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   // On its way down or up, or being brought back: what it uses says nothing. One that fails its check for the first
   // time may do so because it has too much to do, and that is when another is needed.
   if (!outside(rule, app.replicas) && vms.some((v) => isRestarting(v.restart) || (v.health !== 'healthy' && v.restarts > 0))) return;
-  if (await pendingRelease(app.id, db)) return;
+  // A release on its way is not disturbed, but a number outside the range is one it would come up with.
+  const busy = async (ex: Tx | typeof db) => !outside(rule, app.replicas) && !!await pendingRelease(app.id, ex);
+  if (await busy(db)) return;
   const [rt] = await db.select({ points: appRuntime.metrics, note: appRuntime.autoscale }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   if (!rt) return;
   const now = clock().getTime(), note = rt.note ?? {}, n = app.replicas;
   const well = vms.every((v) => v.health === 'healthy' && v.unhealthySince === null);
-  const step = decide({ rule, replicas: n, serving: vms.length, cpu: await cpuOf(vms, now), well, points: rt.points, note, now });
+  const known = await cpuOf(vms, now);
+  const step = decide({ rule, replicas: n, serving: vms.length, ...known, well, points: rt.points, note, now });
   const { adding, waits, ...kept } = note;
   if (!step) {
     // Those it added are here, or none is wanted any more.
-    if (adding ? vms.length >= n : waits) await noted(app.id, kept);
+    const says = known.silent ? `the CPU of ${vmsOf(known.silent)} was not reported for ${SCALE.silentMs / 60_000} minutes; until it is, none is taken away` : undefined;
+    if (adding ? vms.length >= n : waits !== says) await noted(app.id, says ? { ...kept, waits: says } : kept);
     return;
   }
   let to = step.to;
@@ -140,7 +156,7 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   const moved = await act(app.id, async (x) => {
     const a = x.app, r = a.autoscale;
     // Changed by its owner, or by a deploy, since it was read.
-    if (a.replicas !== n || a.stoppedAt || a.currentDeploymentId !== d.id || !r || r.min !== rule.min || r.max !== rule.max || r.cpu !== rule.cpu || await pendingRelease(app.id, x.tx)) return false;
+    if (a.replicas !== n || a.stoppedAt || a.currentDeploymentId !== d.id || !r || r.min !== rule.min || r.max !== rule.max || r.cpu !== rule.cpu || await busy(x.tx)) return false;
     await x.save({ replicas: to });
     await noted(app.id, { ...kept, last: { at, from: n, to, reason: step.reason }, ...(to > n ? { adding: at } : {}), ...(step.late ? { gave_up: at } : {}) }, x.tx);
     return true;
