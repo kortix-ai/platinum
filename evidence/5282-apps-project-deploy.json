@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-project-deploy",
+  "pr": 5282,
+  "commit": "cdcc5d1bd310d87d79057f95097bdd404c265fa2",
+  "claim": "One call deploys the apps of a project that an edit waits for, and names those it was refused for. It leaves every other app of the project alone.",
+  "metrics": [
+    {
+      "name": "new tests of deploying a project that pass",
+      "unit": "tests",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/projectEnv.int.test.ts, on a real Postgres. Before: the same file with the code of #5281, where 6 pass and these 2 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.project_deploy",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_deploy",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane of #5281: 404, no such route"
+    },
+    {
+      "id": "apps/api/src/apps/projectEnv.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5281: 6 pass, and the 2 tests of deploying a project fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "cdcc5d1bd310d87d79057f95097bdd404c265fa2",
+      "result": "pass",
+      "detail": "apps.project_deploy passed once, in 0.1 s. It shows that nothing is deployed when no app waits.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_deploy, on a control plane of this commit on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release made by this call in a real VM",
+      "why": "the build machine has no VM host. The call makes a release through the same function as any deploy, which is not changed"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored, and apps can be deployed one by one."
+}
