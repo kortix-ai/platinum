@@ -6,7 +6,7 @@ import { KEYS, RekeyRig, opens } from './testRig';
 
 const rig = new RekeyRig('cloud-providers'), { pg } = rig, id = `cp_rk_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM cloud_providers WHERE id = ${id}`; await rig.down(); } });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM cloud_providers WHERE id = ${id}`; await rig.down(); } }, 30_000);
 const row = async () => (await pg`SELECT * FROM cloud_providers WHERE id = ${id}`)[0]!;
 
 dbTest('the credentials of a provider open under the new key alone after a run, and nothing else changes', async () => {
