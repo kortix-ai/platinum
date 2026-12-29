@@ -894,7 +894,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	token, err := repoTok.get()
+	token, err := repoTok.get(ctx, templateID)
 	if err != nil {
 		return err.Error(), err
 	}
