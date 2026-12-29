@@ -283,7 +283,7 @@ describe('app tools: errors by code, never the API text', () => {
     ]);
     const r = await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' } });
     expect(r.isError).toBe(true);
-    expect(r.text).toBe('Error: Error (400 bad_source): the source cannot be built: check the image, repository, branch or build context.');
+    expect(r.text).toBe('Error: Error (400 bad_source): the source cannot be built: check the image and its login, repository, branch or build context.');
     expect(errorOf(r)).toEqual({ status: 400, code: 'bad_source' });
     expect(leaks(r)).toEqual([]);
     await close();
