@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-sdk-py",
+  "pr": 5438,
+  "commit": "af6cdda6073590231771bc698948e36d3358e9fc",
+  "claim": "The Python SDK sets, changes and clears an app's second port, sync and async: 4 of 4 steps, where the parent's SDK has no such argument, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps of an app's second port with the SDK, on each of its two clients: create, change, the main port refused, clear",
+      "unit": "steps",
+      "before": 0,
+      "after": 4,
+      "n": 8,
+      "where": "local",
+      "source": "apps_sdk_py_ports_sync_steps and apps_sdk_py_ports_async_steps of apps.sdk_py_ports, 4 each, on a control plane with the change of #5433 on a build machine, with Postgres and no VM host; before: the same check with packages/sdk-py of the parent commit, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_sdk_py.py::apps.sdk_py_ports",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_ports",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's SDK: TypeError, create() got an unexpected keyword argument 'ports'"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_apps.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_apps.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's SDK: 276 pass, 14 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "af6cdda6073590231771bc698948e36d3358e9fc",
+      "result": "pass",
+      "detail": "apps.sdk_py_ports passed once, in 45.4 s. The port and its address were read back after each step, on both clients.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_py_ports, on a control plane with the change of #5433 on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app answering on a port set this way",
+      "why": "the build machine has no VM host; apps.second_port of #5433 visits one on a real VM"
+    },
+    {
+      "what": "the published Python package",
+      "why": "this is in the source; the next release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have, and the API still takes one."
+}
