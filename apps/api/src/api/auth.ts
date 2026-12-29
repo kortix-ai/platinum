@@ -223,8 +223,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let orgs: any[] = [];
     let providers: string[] = [];   // linked auth providers: 'google' / 'github' / 'credential'
     let hasPassword = false;         // true iff a credential (password) account exists
-    // A key bound to an app says which organization it is of. Who made it, and what else they are in, is not its to tell.
-    const bound = !!boundApp(auth.scopes), userId = bound ? null : auth.userId;
+    // A key bound to an app says which app and organization it is of. Who made it, and what else they are in, is not its to tell.
+    const bound = boundApp(auth.scopes), userId = bound ? null : auth.userId;
     if (userId) {
       const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
       if (u) user = { id: u.id, email: u.email, name: u.name, image: u.image, role: u.role, emailVerified: u.emailVerified };
@@ -338,6 +338,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgs,
       orgLimit,
       features,
+      // The one app that this key is for, and whether it may change it.
+      ...(bound ? { app: bound } : {}),
     });
   })
 
