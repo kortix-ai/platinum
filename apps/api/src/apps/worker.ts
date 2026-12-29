@@ -334,9 +334,11 @@ async function step(c: Claim): Promise<Next> {
 async function begin(c: Claim, app: AppRow): Promise<Next> {
   const site = c.d.source.kind === 'static';
   const ready = site ? null : await reusableTemplate(c.d, app);
-  // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
-  if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
-    return end(c, 'failed', { code: 'release_failed', message: new RestoreRefused().message });
+  // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command, nor
+  // from an image's name. One queued without a template is to be built again, as its image starts the app too early.
+  const cmd = !!releaseConfig(c.d, app).release_cmd?.length;
+  if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && (cmd || (c.d.source.kind === 'image' && c.d.templateId))) {
+    return end(c, 'failed', { code: cmd ? 'release_failed' : 'build_failed', message: new RestoreRefused().message });
   }
   return db.transaction(async (tx) => {
     await lockApp(tx, app.id);

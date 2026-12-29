@@ -123,19 +123,20 @@ export class SourceMoving extends Error { constructor() { super('the app was giv
 /** A release that is not to be restored: why, and what to do instead. */
 export class RestoreRefused extends Error {
   constructor(why = 'neither its VM nor its image is left') {
-    super(`this release has a release command, and ${why}. Built again it could be other code, which the command never ran for. Deploy the app again: that builds it and runs the command.`);
+    super(`this release cannot be brought back: ${why}, and built again it could be other code. Deploy the app again: that builds it, and runs its release command if it has one.`);
   }
 }
 /**
- * Whether going back to `d` would have to build it again though it has a release
- * command. A restore does not run the command, and what a tag, a branch or a
- * base image names can have moved since: only what was built then is known to
- * be what the command ran for. Without a command there is nothing to have missed,
- * and a static site's files are never built again: they are there, or it says so.
+ * Whether going back to `d` would have to build it again though that could bring
+ * something else. An image's tag can have moved since, or the image be gone. A
+ * release command is not run by a restore, and a branch or a base image can have
+ * moved too: only what was built then is known to be what the command ran for.
+ * Code from a repository or a folder, without a command, is built again as it was,
+ * and a static site's files never are: they are there, or it says so.
  * Inside an action, `ex` is its transaction.
  */
 export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
-  if (d.source.kind === 'static' || !releaseConfig(d, a).release_cmd?.length) return false;
+  if (d.source.kind === 'static' || (d.source.kind !== 'image' && !releaseConfig(d, a).release_cmd?.length)) return false;
   if (d.templateId && !d.templateDeletedAt) {
     const [t] = await ex.select({ state: templates.state }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
     if (t?.state === 'ready') return false;
