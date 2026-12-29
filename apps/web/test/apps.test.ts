@@ -309,8 +309,8 @@ describe('the dev tools mock', () => {
 
 test('an image with a login: what is saved, kept, changed and removed, and what is asked for', () => {
   const image = 'r.example.com/acme/web:1', blank = { ...formOf(), kind: 'image' as const, image }, kept = formOf({ kind: 'image', image, username: 'robot', has_token: true });
-  expect(kept).toMatchObject({ user: 'robot', password: '', stored: 'robot' });
-  expect(sourceOf(blank)).toEqual({ kind: 'image', image });
+  assert.deepEqual([kept.user, kept.password, kept.stored], ['robot', '', 'robot']);
+  assert.deepEqual(sourceOf(blank), { kind: 'image', image });
   for (const [form, source, problem] of [
     [{ ...blank, user: ' robot ', password: ' p ' }, { kind: 'image', image, username: 'robot', token: ' p ' }, null],
     [kept, { kind: 'image', image, username: 'robot' }, null],
@@ -319,7 +319,7 @@ test('an image with a login: what is saved, kept, changed and removed, and what 
     [{ ...kept, user: 'eve' }, { kind: 'image', image, username: 'eve' }, 'Enter the password or access token.'],
     [{ ...blank, password: 'p' }, { kind: 'image', image }, 'Enter the user name.'],
     [{ ...blank, user: 'a:b', password: 'p' }, { kind: 'image', image, username: 'a:b', token: 'p' }, 'A user name has no colon.'],
-  ] as const) expect([sourceOf(form), sourceProblem(form)]).toEqual([source, problem] as any);
+  ] as const) assert.deepEqual([sourceOf(form), sourceProblem(form)], [source, problem]);
   // A token typed for a repository is not sent to a registry, nor the other way round.
-  expect(JSON.stringify([sourceOf({ ...blank, token: 'git' }), sourceOf({ ...formOf(), repo: 'https://github.com/a/b', user: 'u', password: 'reg' })])).not.toMatch(/"git"|reg"/);
+  assert.doesNotMatch(JSON.stringify([sourceOf({ ...blank, token: 'of-the-repository' }), sourceOf({ ...formOf(), repo: 'https://github.com/a/b', user: 'u', password: 'of-the-registry' })]), /of-the-/);
 });
