@@ -3078,8 +3078,8 @@ func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool
 			volHoldForTeardown(sandboxID)
 		}
 	}
-	if !reapStaleVM(sandboxID, reported) {
-		log.Printf("[host-agent] %s: booted or torn down during its stale reap; left as it is", sandboxID)
+	if err := reapStaleVM(sandboxID, reported); err != nil {
+		log.Printf("[host-agent] %s: not reaped, its volumes stay open: %v", sandboxID, err)
 		return
 	}
 	if mounts {

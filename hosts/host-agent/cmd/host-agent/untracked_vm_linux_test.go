@@ -153,8 +153,8 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 			}
 		},
 		"stale reap": func(t *testing.T, v untrackedVM) {
-			if !reapStaleVM(v.id, beat()[v.id]) {
-				t.Fatal("not reaped")
+			if err := reapStaleVM(v.id, beat()[v.id]); err != nil {
+				t.Fatal(err)
 			}
 		},
 		"unanswering for too long": func(t *testing.T, v untrackedVM) {
@@ -225,8 +225,9 @@ func TestDeleteOfAHeldVMThatEndedByItself(t *testing.T) {
 	}
 }
 
-// unreadable makes the VM's process one whose argv cannot be read.
-func (v untrackedVM) unreadable(t *testing.T) {
+// unreadable makes the VM's process one whose argv cannot be read, until readable
+// is called.
+func (v untrackedVM) unreadable(t *testing.T) (readable func()) {
 	t.Helper()
 	prev, wait := procReadFile, chKillVerifyTimeout
 	procReadFile = func(path string) ([]byte, error) {
@@ -236,7 +237,16 @@ func (v untrackedVM) unreadable(t *testing.T) {
 		return prev(path)
 	}
 	chKillVerifyTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { procReadFile, chKillVerifyTimeout = prev, wait })
+	readable = func() { procReadFile, chKillVerifyTimeout = prev, wait }
+	t.Cleanup(readable)
+	return readable
+}
+
+// retryPass is one pass of the retry loop, with the reaps it starts.
+func (v untrackedVM) retryPass(t *testing.T) {
+	t.Helper()
+	pendingRetryOnce(time.Second)
+	waitReaped(t, v.id)
 }
 
 func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
@@ -246,15 +256,14 @@ func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
 			if tracked { // as recovery rebuilds one: no process of this agent
 				track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
 			}
-			v.unreadable(t)
+			readable := v.unreadable(t)
 			if done, why := deleteAnswer(t, v.id); done || !strings.HasPrefix(why, "sandbox.delete deferred: ") {
 				t.Fatalf("done=%v, %q", done, why)
 			}
-			if !tracked {
-				v.wantKept(t)
-			} else if v.ended() || !isReserved(untrackedIP) || strings.Contains(strings.Join(v.calls(), ","), "close") {
-				t.Fatalf("ended=%v address reserved=%v volume calls %v", v.ended(), isReserved(untrackedIP), v.calls())
-			}
+			v.wantKept(t)
+			readable()
+			v.retryPass(t)
+			v.wantEnded(t)
 		})
 	}
 }
@@ -402,16 +411,38 @@ func TestDeleteOfATrackedVMStuckInItsExitIsDone(t *testing.T) {
 	}
 }
 
-func TestDeleteOfATrackedVMThatOutlivesTheKillIsNotDone(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_trackeddeaf", false)
-	track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
-	quickDeafKill(t)
-	done, why := deleteAnswer(t, v.id)
-	if v.ended() {
-		t.Skip("another process killed the decoy")
-	}
-	if done || !strings.Contains(why, "survived SIGKILL") || strings.Contains(strings.Join(v.calls(), ","), "close") {
-		t.Fatalf("done=%v, %q, volume calls %v", done, why, v.calls())
+// Once the control plane has asked for the last time, the sandbox is gone for its
+// owner and nobody names the VM again. The host ends it at its next pass, and
+// gives back what it ran on only then.
+func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
+	for _, known := range []string{"held for recovery", "tracked", "not known at all"} {
+		t.Run(known, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedlast", known == "held for recovery")
+			if known == "tracked" {
+				track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
+			}
+			alerts, kill := initWithCapture(t), killPid
+			quickDeafKill(t)
+			for try := 1; try <= 2; try++ {
+				if done, why := deleteAnswer(t, v.id); done || !strings.Contains(why, "survived SIGKILL") {
+					t.Fatalf("try %d: done=%v, %q", try, done, why)
+				}
+			}
+			v.retryPass(t)
+			if v.ended() {
+				t.Skip("another process killed the decoy")
+			}
+			v.wantKept(t)
+			if _, told := beat()[v.id]; told {
+				t.Fatal("the control plane still hears of a VM that is being ended")
+			}
+			if len(alerts.events) > 1 {
+				t.Fatalf("%d alerts about one VM", len(alerts.events))
+			}
+			killPid = kill
+			v.retryPass(t)
+			v.wantEnded(t)
+		})
 	}
 }
 

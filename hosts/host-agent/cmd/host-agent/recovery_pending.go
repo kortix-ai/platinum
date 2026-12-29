@@ -17,10 +17,11 @@ package main
 // alive; keep the socket, keep its IP slot reserved, keep advertising it to
 // the control plane, and re-probe in the background until it answers. The
 // control plane stays the only authority on deletion (via the heartbeat's
-// stale list). This file kills only two things: a hypervisor that has failed
-// every re-probe for 30 minutes, which is genuinely wedged, and one that DID
-// answer and proved itself the leftover of a stop (recovery.IsGhost). A failed
-// probe alone never kills anything.
+// stale list). This file kills only three things: a hypervisor that has failed
+// every re-probe for 30 minutes, which is genuinely wedged, one that DID
+// answer and proved itself the leftover of a stop (recovery.IsGhost), and one
+// that somebody already tried to end (endLater). A failed probe alone never
+// kills anything.
 //
 // The pure decision logic lives in internal/recovery so it is unit-testable
 // on a developer Mac (this package does not build for darwin).
@@ -69,6 +70,7 @@ type pendingVM struct {
 	ipOct     int    // (hi<<8)|lo, 0 when the address could not be recovered
 	firstSeen time.Time
 	attempts  int
+	ending    bool // endLater
 }
 
 var (
@@ -112,6 +114,22 @@ func takePending(sandboxID string) *pendingVM {
 	adoptMu.Lock()
 	defer adoptMu.Unlock()
 	return dropPending(sandboxID)
+}
+
+// heldFrom is the held entry of a VM that was tracked.
+func heldFrom(v *vmEntry) *pendingVM {
+	p := &pendingVM{apiSock: v.apiSock, jailDir: v.jailDir, tap: v.tapName, ip: v.ip, mac: v.mac}
+	p.ipOct, _ = recovery.IPOct(v.ip)
+	return p
+}
+
+// endLater holds a VM that its kill did not end, or may not have. It is not
+// adopted any more, and the control plane does not hear of it: the retry loop
+// ends it again at every pass, and only once it is gone do its address, its TAP
+// and its volumes go back.
+func endLater(sandboxID string, p *pendingVM) {
+	p.ending = true
+	addPending(sandboxID, p)
 }
 
 // release gives back what a held VM had, once its hypervisor is gone. Only the
@@ -276,8 +294,7 @@ func vmMayRun(sandboxID string) bool {
 }
 
 // endUntrackedVM is teardownVM for a sandbox that is not in vms[]; held is the
-// entry it had here. nil says that no hypervisor of it is left. After an error
-// the VM is held again, so that the retry loop and the heartbeat keep it.
+// entry it had here. nil says that no hypervisor of it is left.
 func endUntrackedVM(sandboxID string, held *pendingVM) error {
 	if !jailMayHaveCH(jailDirFor(sandboxID)) {
 		if held != nil {
@@ -286,11 +303,7 @@ func endUntrackedVM(sandboxID string, held *pendingVM) error {
 		return nil
 	}
 	log.Printf("[host-agent] sandbox %s: ending a VM this agent had not adopted (held=%v)", sandboxID, held != nil)
-	err := forceKillUntracked(sandboxID, held)
-	if err != nil && held != nil {
-		addPending(sandboxID, held)
-	}
-	return err
+	return forceKillUntracked(sandboxID, held)
 }
 
 // --- recovery failure handling -------------------------------------------
@@ -518,14 +531,18 @@ func pendingRetryOnce(budget time.Duration) {
 		// already. Then it is a normal tracked VM and nothing here applies:
 		// left held, it would eventually be force-killed while healthy.
 		vmsMu.Lock()
-		_, tracked := vms[id]
+		now := reportedVMLocked(id)
 		vmsMu.Unlock()
-		if tracked {
+		if now.vm != nil {
 			dropPending(id)
 			return
 		}
 		p := pendingCopy(id)
 		if p == nil {
+			return
+		}
+		if p.ending {
+			staleReap(id, now)
 			return
 		}
 		pid := sockIdx[p.apiSock]
@@ -577,10 +594,7 @@ func pendingRetryOnce(budget time.Duration) {
 		// place that should free an address on an unverified kill.
 		if err := forceKillUntracked(id, q); err != nil {
 			// Held, not leaked: the address stays reserved for as long as the
-			// hypervisor is alive. Stop retrying anyway — the retry budget is
-			// already spent and re-killing an uninterruptible task every tick
-			// only pages repeatedly. The next agent start re-derives the
-			// reservation from the live hypervisor itself.
+			// hypervisor is alive (endLater).
 			log.Printf("[recover-retry] %s: %v", id, err)
 		}
 	}

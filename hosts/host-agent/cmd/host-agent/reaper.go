@@ -111,7 +111,9 @@ func sweepOrphanCH() {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", dir, id)
 			if unlock, ok := staleReapFence(id); ok {
-				reapStaleVM(id, seen)
+				if err := reapStaleVM(id, seen); err != nil {
+					log.Printf("[host-agent] sweepOrphanCH: %s: %v", id, err)
+				}
 				unlock()
 			}
 		}

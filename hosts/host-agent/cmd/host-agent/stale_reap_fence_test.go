@@ -68,7 +68,7 @@ func TestStaleReapSparesAVMAStartWasJustAnsweredWith(t *testing.T) {
 	r.releaseLifecycle()
 	volReapStaleVM(id, reported) // the start is still running
 	waitReaped(t, id)
-	if reapStaleVM(id, reported) || !isTracked(id) {
+	if reapStaleVM(id, reported) == nil || !isTracked(id) {
 		t.Fatal("reaped the VM a start still running was answered with")
 	}
 	release()

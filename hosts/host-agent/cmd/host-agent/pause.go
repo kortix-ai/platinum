@@ -1106,7 +1106,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// But refusing outright failed the stop (sandbox.stop runs once), so give
 	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
 	// that still does not answer gets the refusal.
-	if !ok && isPendingRecovery(sandboxID) {
+	//
+	// Not for one that a kill has already failed on: that one is killed again.
+	if held := pendingCopy(sandboxID); !ok && held != nil && !held.ending {
 		pv, perr := entryFromDiskT(sandboxID, 10*time.Second)
 		if perr != nil {
 			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
@@ -1876,7 +1878,12 @@ func forceKillUntracked(sandboxID string, held *pendingVM) error {
 		// stop that says "stopped" here is the lie the whole incident rests on:
 		// the control plane converges the row, capacity is released, and the
 		// next create is handed an address a live VM is answering ARP for.
-		holdGuestIPForSurvivingCH(sandboxID, vm.ip, survivors, "force-kill")
+		where := "force-kill"
+		if vm.ending {
+			where = "repeated force-kill" // the first one raised the alert
+		}
+		holdGuestIPForSurvivingCH(sandboxID, vm.ip, survivors, where)
+		endLater(sandboxID, &vm)
 		return fmt.Errorf("sandbox %s: %w; guest IP %q and tap %q NOT released", sandboxID, alive, vm.ip, vm.tap)
 	}
 	releaseGPUs(gpuClaim)
