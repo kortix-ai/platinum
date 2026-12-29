@@ -293,3 +293,44 @@ func TestSaveAfterAnUnansweredAppendBringsOnlyItsOwn(t *testing.T) {
 		})
 	}
 }
+
+// A write or a truncate that fails changes nothing: bytes appended before it
+// still go to the end of the file, wherever that is by then. They used to be
+// saved where they lay here, over what another mount appended meanwhile.
+func TestAppendStaysOneWhenAChangeAfterItFails(t *testing.T) {
+	for _, then := range []string{"write", "truncate"} {
+		t.Run(then, func(t *testing.T) {
+			a, _, mk := realPair(t, nil)
+			b, store := mkAway(t, mk, "appender")
+			b.noMerge.Store(true) // a write into a piece that is not here fetches it first
+			ino := create(t, a, "f")
+			base := rnd(int(cs) + 5000)
+			writeAll(t, a, ino, 0, base)
+			waitFor(t, func() bool { in, errno := b.getattr(ino, true); return errno == 0 && in.Size == int64(len(base)) })
+			fb, _ := b.file(ino)
+			ours, theirs := rnd(100), rnd(300)
+			if _, err := fb.appendWrite(ours); err != nil {
+				t.Fatal(err)
+			}
+			store.on.Store(true)
+			var err error
+			if then == "write" {
+				_, err = fb.write([]byte("x"), 10)
+			} else {
+				err = fb.truncate(10)
+			}
+			if err == nil {
+				t.Fatal("it went through: the test did not make it fail")
+			}
+			store.on.Store(false)
+			writeAll(t, a, ino, int64(len(base)), theirs)
+			if errno := fb.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
+			want := bytes.Join([][]byte{base, theirs, ours}, nil)
+			for _, c := range []*Client{mk("c"), a, b} {
+				waitFor(t, func() bool { return bytes.Equal(readAll(t, c, "f"), want) })
+			}
+		})
+	}
+}
