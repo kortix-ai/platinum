@@ -1,7 +1,7 @@
 // The guest leg of a preview WebSocket (guestWebSocket.ts), against real guests:
 // Bun.serve where a well-behaved server does, a raw Bun.listen socket where the
 // guest has to misbehave in ways Bun.serve will not.
-import { test, expect, afterAll } from 'bun:test';
+import { test, expect, afterAll, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -366,16 +366,21 @@ test('a guest that never closes its side and sends for ever: its memory is given
   const half = frame(2, new Uint8Array(60_000)).subarray(0, 30_000), flood = new Uint8Array(MiB);
   const pour = (s: Raw) => { while (s.write(flood) === flood.byteLength); };
   const legs = await Promise.all([false, true].map((tls) => lateGuest(tls, { allowHalfOpen: true, first: half, pour })));
+  // One that never reads either: what it did not get is in the log, with the name of its sandbox.
+  const stuck = await lateGuest(false, { allowHalfOpen: true, pour(s) { s.pause(); } }), warn = spyOn(console, 'warn').mockImplementation(() => {});
   try {
+    (stuck.client.data.upstream as WebSocket).send(new Uint8Array(MiB));
+    stuck.p.close(1000, 'client closed');
     for (const l of legs) {
       await until(() => l.budget.diagnostics().heldBytes > 0);   // the first half of a message
       l.p.close(1000, 'client closed');
       expect(l.budget.diagnostics().heldBytes).toBe(0);
     }
     const t0 = performance.now();
-    await until(() => legs.every((l) => l.leg.gone), 14_000);
+    await until(() => [...legs, stuck].every((l) => l.leg.gone), 14_000);
     for (const l of legs) expect([l.leg.gone, l.leg.read / (performance.now() - t0) < 100_000]).toEqual([true, true]);   // bytes per ms
-  } finally { for (const l of legs) l.guest.stop(true); }
+    expect(warn.mock.calls.flat().join('\n')).toMatch(/^\[end-socket\] sandbox s at 127\.0\.0\.1:\d+: closed with .+ bytes not delivered yet/m);
+  } finally { warn.mockRestore(); for (const l of [...legs, stuck]) l.guest.stop(true); }
 }, 20_000);
 
 test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
