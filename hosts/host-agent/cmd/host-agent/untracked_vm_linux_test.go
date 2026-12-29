@@ -58,6 +58,14 @@ func newUntrackedVM(t *testing.T, id string, held bool) untrackedVM {
 	return v
 }
 
+// track makes it a VM of this agent, as recovery rebuilds one: its process is no
+// child of ours.
+func (v untrackedVM) track(t *testing.T) {
+	t.Helper()
+	dropPending(v.id)
+	track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
+}
+
 // ended: the process is gone, or a zombie of this test.
 func (v untrackedVM) ended() bool { return decoyKilledByOthers(v.pid) }
 
@@ -114,6 +122,9 @@ func deleteAnswer(t *testing.T, id string) (done bool, errorMessage string) {
 	update, _ := got[0]["sandboxStateUpdate"].(map[string]any)
 	if (got[0]["status"] == "done") != (update["state"] == "deleted") {
 		t.Fatalf("completion %v", got[0])
+	}
+	if got[0]["status"] != "done" && !isDeferredNotFailed("sandbox.delete", errorMessage) {
+		t.Fatalf("%q counts as a failure and raises an alert", errorMessage)
 	}
 	return got[0]["status"] == "done", errorMessage
 }
@@ -189,7 +200,7 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 			// The next sandbox gets the address as soon as it is free.
 			givenAway := false
 			log.SetOutput(writerFunc(func(b []byte) (int, error) {
-				if !isReserved(untrackedIP) {
+				if !givenAway && !isReserved(untrackedIP) {
 					givenAway = true
 					ipMu.Lock()
 					usedIPs[1<<8|7] = true
@@ -258,8 +269,8 @@ func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
 	for name, tracked := range map[string]bool{"held for recovery": false, "tracked": true} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackedproc", !tracked)
-			if tracked { // as recovery rebuilds one: no process of this agent
-				track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
+			if tracked {
+				v.track(t)
 			}
 			readable := v.unreadable(t)
 			if done, why := deleteAnswer(t, v.id); done || !strings.HasPrefix(why, "sandbox.delete deferred: ") {
@@ -331,30 +342,38 @@ func TestALongStoppedSandboxCostsNoWalkOfProc(t *testing.T) {
 // only begins the same, and not whoever has the number by now.
 func TestTheKillHitsOnlyItsOwnHypervisor(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedown", true)
+	prev, killed := killPid, 0
+	killPid = func(*os.Process) error { killed++; return nil }
+	t.Cleanup(func() { killPid = prev })
 	other := v.jail[:len(v.jail)-1]
-	if survivors, alive := killCHForJailVerified(other); len(survivors) != 0 || alive != nil || v.ended() {
-		t.Fatalf("survivors %v, %v; the other VM ended=%v", survivors, alive, v.ended())
+	if survivors, alive := killCHForJailVerified(other); len(survivors) != 0 || alive != nil || killed != 0 {
+		t.Fatalf("survivors %v, %v; %d of another sandbox killed", survivors, alive, killed)
 	}
-	if killJailCH(v.pid, other); v.ended() {
+	if killJailCH(v.pid, other); killed != 0 {
 		t.Fatal("killed by its number alone")
 	}
-	killJailCH(v.pid, v.jail)
-	for end := time.Now().Add(5 * time.Second); !v.ended() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-	}
-	if !v.ended() {
+	if killJailCH(v.pid, v.jail); killed != 1 {
 		t.Fatal("not killed")
 	}
 }
 
 // A stop asks for the process too: with its socket's name gone it cannot be
-// paused, and it is not stopped already either.
+// paused, and it is not stopped already either. One that a kill has failed on
+// does not wait for recovery any more.
 func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackedstop", false)
-	v.loseSocket(t)
-	if err := pauseAndSave(v.id, "tok"); err != nil {
-		t.Fatalf("stop: %v", err)
+	for name, ending := range map[string]bool{"not known at all": false, "being ended": true} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedstop", ending)
+			v.loseSocket(t)
+			if ending {
+				endLater(v.id, dropPending(v.id))
+			}
+			if err := pauseAndSave(v.id, "tok"); err != nil {
+				t.Fatalf("stop: %v", err)
+			}
+			v.wantGone(t)
+		})
 	}
-	v.wantGone(t)
 }
 
 // A kill that has not worked yet: none of these may say that the VM has ended.
@@ -388,6 +407,14 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 			_, err := restoreVM(v.id, "snap_none", 3, false, "", "", "", 0, nil)
 			if err == nil {
 				t.Fatal("restored")
+			}
+			return err.Error()
+		},
+		"stale reap of a tracked one": func(t *testing.T, v untrackedVM) string {
+			v.track(t)
+			err := reapStaleVM(v.id, beat()[v.id])
+			if err == nil {
+				t.Fatal("reaped")
 			}
 			return err.Error()
 		},
@@ -443,7 +470,7 @@ func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
 		t.Run(known, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackedlast", known == "held for recovery")
 			if known == "tracked" {
-				track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
+				v.track(t)
 			}
 			alerts, kill := initWithCapture(t), killPid
 			quickDeafKill(t)
