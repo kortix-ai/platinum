@@ -1420,6 +1420,12 @@ func (fd *fileData) publishLocked() syscall.Errno {
 		// the classic publish hashes whole chunks: complete the unfilled ones
 		if err := fd.fillAll(); err != nil {
 			fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
+			// the version they lie on may be gone by now, its chunks with it:
+			// a newer one does as well
+			r, errno := fd.c.call(wire2.Req{Op: wire2.OGetattr, Ino: fd.ino})
+			if errno == 0 && r.Inode.Ver > fd.ver && !fd.appendOnly && try < 100 && fd.rebase(r.Inode) == nil {
+				continue
+			}
 			return syscall.EIO
 		}
 		errno := fd.publishOnce()
@@ -1896,6 +1902,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		// the lease was taken after another writer's version, which our
 		// bytes do not lie on yet
 		fd.staleIn, fd.patchStale = in, !fd.appendOnly
+		c.stats.patchStale.Add(1)
 		return lerr
 	case handled && lerr != 0:
 		return lerr // not applied (e.g. ETIMEDOUT on a fenced lease): data stays dirty

@@ -36,6 +36,7 @@ package client2
 // uses the classic publish for good.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sort"
@@ -192,7 +193,10 @@ func (fd *fileData) lay(i int, base []byte) error {
 		return nil
 	}
 	f := fd.fhFor(fd.size)
-	buf := make([]byte, l)
+	old, buf := make([]byte, l), make([]byte, l)
+	if _, err := f.ReadAt(old, off); err != nil && err != io.EOF {
+		return err
+	}
 	copy(buf, base)
 	ours := [][]span{fd.spans[i]}
 	for _, fl := range fd.flights {
@@ -200,16 +204,15 @@ func (fd *fileData) lay(i int, base []byte) error {
 	}
 	for _, ss := range ours {
 		for _, s := range ss {
-			if s.a >= l {
-				continue
-			}
-			if _, err := f.ReadAt(buf[s.a:min(s.b, l)], off+s.a); err != nil && err != io.EOF {
-				return err
+			if s.a < l {
+				copy(buf[s.a:min(s.b, l)], old[s.a:])
 			}
 		}
 	}
-	if _, err := f.WriteAt(buf, off); err != nil {
-		return err
+	if !bytes.Equal(buf, old) { // zeros past the end of the file take no room
+		if _, err := f.WriteAt(buf, off); err != nil {
+			return err
+		}
 	}
 	delete(fd.unfilled, i)
 	return nil

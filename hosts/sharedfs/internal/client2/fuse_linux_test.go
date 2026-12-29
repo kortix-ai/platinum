@@ -6,6 +6,8 @@ package client2
 // Needs root (allow_other) and /dev/fuse: SFS_FUSE_TEST=1 sudo -E ./client2.test -test.run FUSE
 
 import (
+	"bytes"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -249,4 +251,63 @@ func TestFUSELocksAcrossMounts(t *testing.T) {
 		t.Fatalf("flock after the holder closed: %v", ferr)
 	}
 	f2.Close()
+}
+
+// A save here that is laid on another mount's save: what a program reads
+// after it has both. The pages the kernel read in between are of the version
+// before.
+func TestFUSEReadAfterASaveOnAnotherMountsSave(t *testing.T) {
+	ms := fuseMounts(t, 2)
+	for _, size := range []int{4000, 3 << 20} {
+		name := fmt.Sprint("f", size)
+		if err := os.WriteFile(filepath.Join(ms[0], name), bytes.Repeat([]byte("."), size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		open := func(m string) *os.File {
+			f, err := os.OpenFile(filepath.Join(m, name), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+		at := func(f *os.File, off int64) string {
+			b := make([]byte, 6)
+			if _, err := f.ReadAt(b, off); err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+		here := open(ms[1])
+		if _, err := here.WriteAt([]byte("ours.."), 0); err != nil {
+			t.Fatal(err)
+		}
+		there := open(ms[0])
+		if _, err := there.WriteAt([]byte("theirs"), 2000); err != nil {
+			t.Fatal(err)
+		}
+		if err := there.Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond) // this mount knows of it, and its pages are gone
+		if got := at(here, 2000); got != "......" {
+			t.Logf("size %d: the other mount's save is read before ours is saved: %q", size, got)
+		}
+		if err := here.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		again := open(ms[1])
+		if a, b := at(again, 0), at(again, 2000); a != "ours.." || b != "theirs" {
+			t.Errorf("size %d: a file opened after both saves reads %q and %q", size, a, b)
+		}
+		again.Close()
+		for try := 0; at(here, 2000) != "theirs"; try++ {
+			if try == 40 {
+				t.Errorf("size %d: the open file still reads %q", size, at(here, 2000))
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		here.Close()
+	}
 }

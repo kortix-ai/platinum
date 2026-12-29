@@ -544,14 +544,14 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 				if err == nil {
 					return reqs
 				}
-				min := tr.least(steps)
-				_, merr := tr.run(min)
+				few := tr.least(steps)
+				_, ferr := tr.run(few)
 				key := ""
-				for _, s := range min {
+				for _, s := range few {
 					key += "\n    " + s.String()
 				}
 				if failed[key]++; failed[key] == 1 && len(failed) <= 40 {
-					t.Errorf("seed %d, whole chunks %v: %v%s\n  first seen as: %v", seed, tr.w[0].c.noMerge.Load(), merr, key, err)
+					t.Errorf("seed %d, whole chunks %v: %v%s\n  first seen as: %v", seed, tr.w[0].c.noMerge.Load(), ferr, key, err)
 				}
 				return nil
 			}
