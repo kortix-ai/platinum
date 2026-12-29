@@ -21,7 +21,7 @@ import type { Socket } from 'bun';
 export const END_STALL_MS = 5_000;
 /** And after this long in any case: the last 4 MB can be taken in crumbs. */
 export const END_MAX_MS = 10 * 60_000;
-/** Sockets of this process that may wait at a time, and those of them for one and the same `who`. One past that is closed at once. */
+/** Sockets of this process that may wait at a time, and those of them of one sandbox. One past that is closed at once. */
 export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
 /** How often the kernel is asked, once for all sockets that wait: less often where its table is long, so that it takes a
  *  twentieth of the time at most. Most ends are over before the first time: then it is not asked. */
@@ -29,48 +29,66 @@ const LOOK_MS = 500;
 /** A program that cannot get rid of its answers may not read either, so they are read for nobody. But it may also send for
  *  ever, so there are turns of half a second. In each a socket may take what its kernel and ours can hold together (4 and
  *  6 MB): a program that has closed by then is done with. All of them together may take `ALL_AT_ONCE`, as many can end at
- *  the same moment, and from there on `TURN_ALL` in each turn. One that is past either is paused until the next. */
+ *  the same moment, and from there on `TURN_ALL` in each turn. A socket that is past its own limit is paused until the next
+ *  turn. Past the limit of all, so is one of a sandbox that had more than an equal part of it: no sandbox pays for another. */
 const TURN_MS = 500;
 export const TURN_EACH = 10 << 20, TURN_ALL = 160 << 20, ALL_AT_ONCE = 1280 << 20;
-/** So many may be paused at a time, as the kernel keeps up to 6 MB for each. For one more, the one that has sent most is closed. */
+/** So many may be paused at a time, as the kernel keeps up to 6 MB for each. For one more, the sandbox that had most pays:
+ *  of its sockets the one that has sent most is closed. */
 export const PAUSED_MAX = 64;
+
+/** Tests put their own here. */
+export const clock = { now: () => performance.now(), later: (run: () => void, ms: number): unknown => setTimeout(run, ms) };
 
 /** What the socket's own `data` and `close` handlers have to call from now on. */
 export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 
+/** What a sandbox has here: how many sockets, and its part of `readAll`. */
+type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `sent`: what was read for
  *  nobody since the end, `turn`: in this turn. */
-type Waiting = { who: string; inode: string; began: number; movedAt: number; left: number; stallMs: number; maxMs: number; sent: number; turn: number };
-const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>();
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; stallMs: number; maxMs: number; sent: number; turn: number };
+const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
 
-/** Done with it, whatever happens here: the others that wait must not notice. A paused TLS socket does not close. */
-function close(socket: Socket<any>) {
+const tidy = (s: Share) => { if (!s.waiting && !s.read) shares.delete(s.sandbox); };
+
+function forget(socket: Socket<any>) {
+  const w = waiting.get(socket);
+  if (!w) return;
   waiting.delete(socket);
   paused.delete(socket);
+  w.of.waiting--;
+  tidy(w.of);
+}
+
+/** Done with it, whatever happens here: the others that wait must not notice. A paused TLS socket does not close. */
+function close(socket: Socket<any>) {
+  forget(socket);
   try { socket.resume(); socket.end(); } catch { try { socket.terminate(); } catch {} }
 }
 
-let timer: ReturnType<typeof setTimeout> | undefined;
+let timer: unknown;
 let askedAt: number | undefined, askAt = 0;
 
 function look() {
-  timer = waiting.size ? setTimeout(look, LOOK_MS) : undefined;   // first, so that nothing below can lose it
-  if (askedAt !== undefined) return letGo();   // no answer yet: the limits hold without it
-  if (!timer || performance.now() < askAt) return;
-  askedAt = performance.now();
-  ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(); });
+  timer = waiting.size ? clock.later(look, LOOK_MS) : undefined;   // first, so that nothing below can lose it
+  const now = clock.now();
+  letGo(askedAt !== undefined && now - askedAt >= END_STALL_MS);   // no answer for so long: the limits hold without it
+  if (!waiting.size || askedAt !== undefined || now < askAt) return;
+  askedAt = now;
+  ask().catch(() => {}).finally(() => { askedAt = undefined; letGo(true); });
 }
 
 async function ask() {
-  const began = performance.now(), table = new Map<string, number>();
+  const began = clock.now(), table = new Map<string, number>();
   for (const half of ['tcp', 'tcp6']) {
     const rows = await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '');   // not Linux
     // ` 0: 0100007F:1F90 0100007F:B3C2 04 0027BD07:00000000 01:00000014 00000000  1000        0 48213 ...`: state, to deliver:to read, ..., inode.
     for (const [, bytes, inode] of rows.matchAll(/ (?!06)[0-9A-F]{2} ([0-9A-F]{8}):\S+ \S+ \S+ +\d+ +\d+ (\d+) /g)) table.set(inode!, parseInt(bytes!, 16));   // 06: closed long ago
   }
-  const now = performance.now();
+  const now = clock.now();
   askAt = now + Math.min(END_STALL_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
   for (const w of waiting.values()) {
     const left = table.get(w.inode) ?? Infinity;
@@ -78,48 +96,58 @@ async function ask() {
   }
 }
 
-/** Closes those whose time is over. An answer that is still to come may know of progress, but not for ever. */
-function letGo() {
-  const now = performance.now(), asking = askedAt !== undefined && now - askedAt < END_STALL_MS;
-  const secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
+/** Closes those whose time is over. `stalled`: also those without progress. The kernel must have been asked for that just now. */
+function letGo(stalled: boolean) {
+  const now = clock.now(), secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
   for (const [socket, w] of waiting) {
-    if ((asking || now - w.movedAt < w.stallMs) && now - w.began < w.maxMs) continue;
-    if (w.left > 1) console.warn(`[end-socket] ${w.who}: closed with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress, ${secs(w.began)} after its end`);
+    if (now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
+    if (w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress, ${secs(w.began)} after its end`);
     close(socket);
   }
 }
 
-let turn: ReturnType<typeof setTimeout> | undefined, readAll = 0;
+let turn: unknown, readAll = 0;
 
 function nextTurn() {
-  readAll = Math.max(0, readAll - TURN_ALL);
-  turn = readAll ? setTimeout(nextTurn, TURN_MS) : undefined;
+  const rest = Math.max(0, 1 - TURN_ALL / readAll);
+  readAll *= rest;
+  turn = readAll ? clock.later(nextTurn, TURN_MS) : undefined;
+  for (const s of shares.values()) { s.read = Math.floor(s.read * rest); tidy(s); }
   for (const w of waiting.values()) w.turn = 0;
   const all = [...paused];
   paused.clear();
   for (const socket of all) try { socket.resume(); } catch { close(socket); }
 }
 
+/** All together are past their limit, and this sandbox had more than an equal part of it. */
+function pays(s: Share) {
+  if (readAll <= ALL_AT_ONCE) return false;
+  let parts = 0;
+  for (const { read } of shares.values()) if (read) parts++;
+  return s.read > ALL_AT_ONCE / parts;
+}
+
 let fullAt = -Infinity;
 /** No place for one more: said once a minute. */
 function full(who: string) {
-  if (performance.now() - fullAt < 60_000) return;
-  fullAt = performance.now();
+  if (clock.now() - fullAt < 60_000) return;
+  fullAt = clock.now();
   console.warn(`[end-socket] ${who} wait for their end: more are closed at once and can lose their last bytes`);
 }
 
-/** End a socket that all bytes were written to. `who` is the other side, for the log and its share of the places. */
-export function endAfterDelivery(socket: Socket<any>, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS }: { stallMs?: number; maxMs?: number } = {}): Ending {
-  const began = performance.now();
-  let same = 0;
-  for (const w of waiting.values()) if (w.who === who) same++;
-  if (waiting.size >= ENDING_MAX || same >= ENDING_MAX_EACH) {
-    full(same >= ENDING_MAX_EACH ? `${same} sockets to ${who}` : `${ENDING_MAX} sockets`);
+/** End a socket that all bytes were written to. `sandbox` is the id of the sandbox it belongs to: the places and what may be
+ *  read for nobody are shared out by it. `who` is the other side, for the log. */
+export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: string, { stallMs = END_STALL_MS, maxMs = END_MAX_MS }: { stallMs?: number; maxMs?: number } = {}): Ending {
+  const began = clock.now(), of = shares.get(sandbox) ?? { sandbox, waiting: 0, read: 0 };
+  if (waiting.size >= ENDING_MAX || of.waiting >= ENDING_MAX_EACH) {
+    full(of.waiting >= ENDING_MAX_EACH ? `${of.waiting} sockets of sandbox ${sandbox}` : `${ENDING_MAX} sockets`);
     close(socket);
   } else try {
     const { fd = -1 } = socket as Socket<any> & { fd?: number };   // not in Bun's types
-    waiting.set(socket, { who, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, stallMs, maxMs, sent: 0, turn: 0 });
-    timer ??= setTimeout(look, LOOK_MS);
+    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, stallMs, maxMs, sent: 0, turn: 0 });
+    of.waiting++;
+    shares.set(sandbox, of);
+    timer ??= clock.later(look, LOOK_MS);
     socket.shutdown();   // without an argument: our side only
     socket.resume();
   } catch { close(socket); }
@@ -127,15 +155,16 @@ export function endAfterDelivery(socket: Socket<any>, who: string, { stallMs = E
     drop({ byteLength }) {
       const w = waiting.get(socket);
       if (!w) return;   // closed, and that is final
-      turn ??= setTimeout(nextTurn, TURN_MS);
-      readAll += byteLength; w.turn += byteLength; w.sent += byteLength;
-      if (readAll <= ALL_AT_ONCE && w.turn <= TURN_EACH) return;
+      turn ??= clock.later(nextTurn, TURN_MS);
+      readAll += byteLength; w.of.read += byteLength; w.turn += byteLength; w.sent += byteLength;
+      if (w.turn <= TURN_EACH && !pays(w.of)) return;
       socket.pause();
       paused.add(socket);
       if (paused.size <= PAUSED_MAX) return;
       full(`${PAUSED_MAX} sockets whose other side sends on and on`);
-      close([...paused].reduce((a, b) => (waiting.get(b)!.sent > waiting.get(a)!.sent ? b : a)));
+      const more = (a: Waiting, b: Waiting) => (a.of === b.of ? a.sent > b.sent : a.of.read > b.of.read);
+      close([...paused].reduce((a, b) => (more(waiting.get(b)!, waiting.get(a)!) ? b : a)));
     },
-    closed() { waiting.delete(socket); paused.delete(socket); },
+    closed() { forget(socket); },
   };
 }
