@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-address",
+  "pr": 5449,
+  "commit": "6212d14beeec554b4fa51b275fb00c1cff55cb04",
+  "claim": "A program in an app reads the address of its second port in PT_APP_URL_NAME: right in 3 of 3 steps on a real VM, where the branch below tells it nothing, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps in the life of a second port in which the program was told the right address",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "apps_second_port_told_steps of apps.second_port_told on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: first release, the owner's own variable, the port taken off. Before: the same installation with the control plane of #5433 at a432f39ddb, where the program is told nothing"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_ports.py::apps.second_port_told",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.second_port_told",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of #5433 at a432f39ddb: after its first release the program says it was told nothing"
+    },
+    {
+      "id": "apps/api/src/api/apps.ports.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/apps.ports.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the platform.ts of #5433: 5 pass, 1 fail; the VM has no such variable"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6212d14beeec554b4fa51b275fb00c1cff55cb04",
+      "result": "pass",
+      "detail": "apps.second_port_told passed once, in 100.2 s, of which 45 s is switching Apps on and off: 3 of 3 steps.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.second_port_told, in the installation named above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a preview of a pull request on a real VM",
+      "why": "the installation has no GitHub App; its address is in previewRelease.int.test.ts, against Postgres"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. VMs made after that are told no second address; those that run keep it. Nothing is stored."
+}
