@@ -80,6 +80,67 @@ dbTest('a VM that starts again has that time as well: until then it is not taken
   await remove(a.id);
 });
 
+dbTest('that time ends with its first good answer: an app that crashes after that is sick as soon as any other', async () => {
+  const { HEALTH, monitorPass } = await import('./monitor');
+  const a = await rig.create('web:crash', 'crash');
+  await rig.ended(a.d);
+  await limit(a.id, LIMITS.start.max, null);
+  const d = await rig.ended(await rig.deploy(a.id, 'web:crash'));
+  await rig.settled(a.id);
+  const now = async () => (await pg`SELECT restarts, health FROM app_runtime WHERE app_id = ${a.id}`)[0]!;
+  let at = 0;
+  const look = (ms: number) => monitorPass(new Date(Date.now() + (at += ms)));
+  const running = () => rig.until('its VM to run again', async () => { await look(1); return (await pg`SELECT 1 FROM sandboxes WHERE id = ${d.sandbox_id} AND state = 'running'`).length; });
+  // Its first start went live, so it answered. Then a start that answers once, and one that never does.
+  for (const [n, start] of ['first', 'answers', 'never'].entries()) {
+    if (n) {
+      rig.answers.clear();
+      await running();
+      // Its clock is ahead of the database's by `at`: so is the start.
+      await pg`UPDATE sandboxes SET started_at = now() + ${`${at} milliseconds`}::interval WHERE id = ${d.sandbox_id}`;
+      if (start === 'answers') await look(10);
+    }
+    const had = (await now()).restarts;
+    rig.answers.set('crash', { status: 503 });
+    await look(10);
+    await look(HEALTH.unhealthyMs / 2);
+    expect([start, (await now()).restarts - had]).toEqual([start, 0]);
+    await look(HEALTH.unhealthyMs);
+    expect([start, (await now()).restarts - had]).toEqual([start, start === 'never' ? 0 : 1]);
+    // The wait before the next recovery is not what this is about.
+    await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+  }
+  expect((await now()).health).toBe('unknown');
+  await remove(a.id);
+});
+
+dbTest('its last health check is asked for as its time ends: a good answer to that one goes live, and none is asked later', async () => {
+  const a = await rig.create('web:last', 'last');
+  await rig.ended(a.d);
+  const { platform } = await import('./platform');
+  const was = worker.TUNING.pollMs;
+  // Asked every 450 ms of the 600: the next would be at 900.
+  worker.TUNING.pollMs = 450;
+  try {
+    for (const [last, status] of [[503, 'failed'], [200, 'live']] as const) {
+      const asked: number[] = [];
+      worker.__setAppsPlatformForTests({ probe: async (id, at) => {
+        const [v] = await pg`SELECT extract(epoch FROM clock_timestamp() - state_at) * 1000 AS ms FROM app_vms WHERE sandbox_id = ${id} AND state = 'checking'`;
+        if (!v) return platform.probe(id, at);
+        asked.push(Number(v.ms));
+        const end = Number(v.ms) > 550;
+        // It answers after the time is over.
+        if (end) await Bun.sleep(300);
+        return { kind: 'answered', status: end ? last : 503 };
+      } });
+      expect([last, (await rig.ended(await rig.deploy(a.id, 'web:last'))).status]).toEqual([last, status]);
+      expect(asked.filter((ms) => ms > 550).length).toBe(1);
+      expect(asked.at(-1)!).toBeLessThan(800);
+    }
+  } finally { worker.TUNING.pollMs = was; worker.__setAppsPlatformForTests({ probe: platform.probe }); }
+  await remove(a.id);
+});
+
 dbTest('they are of a release: changed they deploy nothing, and a rollback brings back those of that release', async () => {
   const { editedSince } = await import('./deploys');
   const a = await rig.create('web:of', 'of'), first = await rig.ended(a.d);

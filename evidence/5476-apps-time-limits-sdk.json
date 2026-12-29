@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits-sdk",
+  "pr": 5476,
+  "commit": "1b7d2735503df03452fb89197deeddb554d92eab",
+  "claim": "The TypeScript SDK sets how long an app may take to start, and its release command to run, on create and update: 4 of 4 steps, where the SDK before did 1 of 4.",
+  "metrics": [
+    {
+      "name": "steps: set on create, set on update with no deploy, too many minutes refused, null as the usual time",
+      "unit": "steps",
+      "before": 1,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "apps.sdk_ts_time_limits on a control plane of the API branch (35508c8218) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_time_limits_sdk.py::apps.sdk_ts_time_limits",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK from before the create passes the fields on, and the update throws: apps.update needs at least one field to change"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-time-limits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-time-limits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 of 2 fail: apps.update needs at least one field to change"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1b7d2735503df03452fb89197deeddb554d92eab",
+      "result": "pass",
+      "detail": "Passed once, in 46.0 s, of which most is switching Apps on and off. A refused number gave a 400 and left both limits as they were; the update queued no deploy.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release on a real VM that these fields let run longer",
+      "why": "the build machine has no VM host; apps.time_limits (#5474) drives both limits on real VMs"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Limits that were set stay on their apps."
+}

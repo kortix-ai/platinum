@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits",
+  "pr": 5474,
+  "commit": "35508c8218abc80b402556c4594ef1dd43c7e65d",
+  "claim": "An app says how many minutes it may take to start and how long its release command may run: with 1 minute each, a hung command ends after 63.7 s and a hung start after 61.4 s on real VMs.",
+  "metrics": [
+    {
+      "name": "how long a release command that hangs runs in an app that has 1 minute",
+      "unit": "s",
+      "before": 300,
+      "after": 63.7,
+      "n": 1,
+      "source": "apps.time_limits on a single-machine install with real VMs, control plane at 35508c8218; before: the fixed limit of 5 minutes in the code, not waited out, because the check with the code of the commit before ends when the fields are refused",
+      "where": "local"
+    },
+    {
+      "name": "how long a start that hangs is waited for in an app that has 1 minute",
+      "unit": "s",
+      "before": 180,
+      "after": 61.4,
+      "n": 1,
+      "source": "the same run; before: the fixed limit of 3 minutes in the code, not waited out",
+      "where": "local"
+    },
+    {
+      "name": "time from deploy to live of a release whose command takes 5 minutes 30, in an app that has 7",
+      "unit": "s",
+      "after": 351.2,
+      "n": 1,
+      "source": "the same install at 35508c8218, an app created with release_timeout_minutes 7 and the command sleep 330; before: the fixed limit of 5 minutes in the code ends such a command, not waited out",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_time_limits.py::apps.time_limits",
+      "without_change": "control plane of the commit before: PATCH /v1/apps/:id -> HTTP 400, start_timeout_minutes: not available yet; an app has 3 minutes to start, and a release command 5",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/apps/limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/apps/limits.int.test.ts",
+      "without_change": "3 of 3 fail: the API refuses the fields, and no hint names one",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "35508c8218abc80b402556c4594ef1dd43c7e65d",
+      "result": "pass",
+      "detail": "Passed twice, in 204.4 s and 186.9 s, on a single-machine install with real VMs: the hung command ended after 63.7 and 61.8 s, the hung start after 61.4 and 60.5 s. 16 and 31 minutes were refused, setting both deployed nothing, both hung releases failed with a hint that names the field, and the first release served on after each. By hand on the same install: a release command of 5 minutes 30 went live in an app that has 7 minutes.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the longest limits, 15 and 30 minutes, waited out on a real VM",
+      "why": "a run would take most of an hour; what is over five minutes was run once with a command of 5 minutes 30"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: the API refuses the fields again, and an app that has a limit keeps it."
+}
