@@ -426,7 +426,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, "", railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, repoToken{}, railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
 		}
 		done()
 		if err == nil {

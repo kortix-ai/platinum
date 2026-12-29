@@ -1807,6 +1807,8 @@ func register() (string, error) {
 			"ownStoreV": ownStoreCapability(),
 			// An image pulled with a login (registry_login.go).
 			"registryLoginV": registryLoginCapability(),
+			// A repository's token, asked for when the build starts (repo_token.go).
+			"repoTokenV": repoTokenWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -5706,6 +5708,8 @@ func handle(ctx context.Context, c hostCommand) {
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
 			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
+
+			TokenSealed json.RawMessage `json:"tokenSealed"` // the token is asked for (repo_token.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
@@ -5716,7 +5720,7 @@ func handle(ctx context.Context, c hostCommand) {
 			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
 		}
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoTokenOf(c.ID, p.Token, p.TokenSealed), railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
