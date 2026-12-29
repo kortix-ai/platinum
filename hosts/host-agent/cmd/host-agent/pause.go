@@ -2023,6 +2023,10 @@ func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
 		return -1, nil
 	}
 	idx := (hi << 8) | lo
+	if isBuildVMAddress(idx) {
+		// Not a conflict another host could solve: it is the same on every one.
+		return -1, fmt.Errorf("resume %s: guest IP %s is kept for template builds on every host, so this memory image cannot be resumed", sandboxID, ip)
+	}
 	ipMu.Lock()
 	baked := templateIPClaims[idx]
 	ipMu.Unlock()
