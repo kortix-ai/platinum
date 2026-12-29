@@ -135,6 +135,10 @@ export interface AppInfo {
   release_cmd: string[] | null;
   /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
   start_cmd?: string[] | null;
+  /** How many minutes the app may take to start; null: the usual 3. Absent: this API cannot set it yet. */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run; null: the usual 5. Absent: this API cannot set it yet. */
+  release_timeout_minutes?: number | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -226,6 +230,11 @@ export interface AppCreateOptions {
   /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
    *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** How many minutes the app may take to start, 1 to 15, before a release is given up. null: the usual 3.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run, 1 to 30. null: the usual 5. */
+  release_timeout_minutes?: number | null;
 }
 
 export interface AppUpdateOptions {
@@ -256,6 +265,13 @@ export interface AppUpdateOptions {
    *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
    *  yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** How many minutes the app may take to start, 1 to 15, before a release is given up. Setting it deploys nothing: the next deploy has it.
+   *  null: the usual 3.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_timeout_minutes?: number | null;
+  /** How many minutes the release command may run, 1 to 30. Setting it deploys nothing: the next deploy has it.
+   *  null: the usual 5. */
+  release_timeout_minutes?: number | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -496,7 +512,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'start_timeout_minutes', 'release_timeout_minutes',
 ]);
 
 export class AppsClient {
