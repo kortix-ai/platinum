@@ -24,6 +24,10 @@
 ### Changed
 - `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
 
+### Fixed
+- `pt vol detach` says `detached` once the volume is out of the sandbox. It said so after 20 s, also when the detach was still
+  saving or failed later.
+
 ## 0.12.0
 
 ### Added

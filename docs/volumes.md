@@ -211,7 +211,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fscratch" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes.
+Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes. The SDKs and the CLI return once the volume is out of the sandbox. The API answers `202` when that takes longer than 20 seconds: read the mount by its `id` until it answers `404`. A mount that is there and no longer `unmounting` was not detached. Send the request again.
 
 ## Share a volume across sandboxes
 

@@ -228,6 +228,85 @@ def test_async_pull_202_is_polled_by_command_id():
     assert [b for b, _ in reqs] == [{}, {"command_id": "cmd_9"}]
 
 
+_LEAVING = {"id": "vm_1", "volume_id": VOL["id"], "state": "unmounting"}
+_DETACHING = (202, {"commit": None, "mount": _LEAVING, "command_id": "cmd_7"})
+_GONE = (404, {"code": "mount_not_found", "error": "mount not found"})
+#: Newest first: another sandbox's commit on the head, this mount's beside it, and an older one of this mount.
+_HISTORY = (200, {"next_cursor": None, "commits": [
+    {"id": i, "on_head": on_head, "author": {"kind": "sandbox", "id": "sbx_1", "mount_id": mount},
+     "overwritten_count": 0, "stats": {"duration_ms": 30_000}}
+    for i, on_head, mount in (("vc_4", True, "vm_2"), ("vc_3", False, "vm_1"), ("vc_2", True, "vm_1"))]})
+
+
+@pytest.fixture(params=["sync", "async"])
+def detach(request, monkeypatch):
+    """``detach(answers, **options)``: what ``/data``'s detach returned or raised, and the requests it
+    made. Each gets the next answer: a mount state, or a status and a body."""
+    async def no_wait(_s):
+        pass
+
+    monkeypatch.setattr("platinum._volumes.time.sleep", lambda s: None)
+    monkeypatch.setattr("platinum._volumes.asyncio.sleep", no_wait)
+
+    def run(answers, **options):
+        left, calls = list(answers), []
+
+        def h(r):
+            calls.append(f"{r.method} {r.url.raw_path.decode().replace('/v1/', '')}")
+            a = left.pop(0) if len(left) > 1 else left[0]
+            status, body = (200, {**_LEAVING, "state": a}) if isinstance(a, str) else a
+            return httpx.Response(status, json=body)
+
+        async def go():
+            async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+                return await AsyncSandbox(dn, "sbx_1").volumes.detach("/data", **options)
+
+        try:
+            if request.param == "async":
+                return asyncio.run(go()), calls
+            dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+            return Sandbox(dn, "sbx_1").volumes.detach("/data", **options), calls
+        except Exception as e:
+            return e, calls
+
+    return run
+
+
+def test_detach_202_is_followed_until_the_volume_is_out(detach):
+    r, calls = detach([_DETACHING, "unmounting", "unmounting", _GONE, _HISTORY])
+    assert r == {"commit": {"commit_id": "vc_3", "outcome": "queued", "head_commit_id": "vc_4", "overwritten": [],
+                            "skipped": [], "overwritten_count": 0, "duration_ms": 30_000}}
+    look = "GET sandboxes/sbx_1/volumes/vm_1"
+    assert calls == ["DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true", look, look, look,
+                     f"GET volumes/{VOL['id']}/commits?limit=200&include_side=true"]
+
+
+def test_detach_of_a_mount_that_says_mounted_meanwhile_still_names_the_commit(detach):
+    r, calls = detach([_DETACHING, "mounted", _DETACHING, "mounted", (200, {"commit": None}), _HISTORY])
+    assert r["commit"]["commit_id"] == "vc_3" and len([c for c in calls if c.startswith("DELETE")]) == 3
+    merged = {"commit": {"commit_id": "vc_5", "outcome": "merged"}}
+    assert detach([_DETACHING, "mounted", (200, merged)])[0] == merged
+
+
+def test_detach_that_did_not_go_through_is_sent_once_more_and_says_why(detach):
+    busy = (409, {"code": "volume_busy", "holders": [{"pid": 7, "comm": "vim", "kind": "fd", "path": "/data/a"}]})
+    e, calls = detach([_DETACHING, "unmounting", "mounted", busy])
+    assert isinstance(e, VolumeBusyError) and e.holders[0]["pid"] == 7
+    assert [c for c in calls if c.startswith("DELETE")] == [
+        "DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true", "DELETE sandboxes/sbx_1/volumes/vm_1?commit=true"]
+
+
+def test_detach_202_respects_the_callers_timeout(detach):
+    e, _ = detach([_DETACHING, "unmounting"], timeout=0.05)
+    assert isinstance(e, PlatinumTimeoutError) and e.body == {"command_id": "cmd_7"}
+
+
+def test_detach_names_no_commit_without_one_asked_for_or_a_history_it_can_read(detach):
+    r, calls = detach([_DETACHING, _GONE], commit=False)
+    assert r == {"commit": None} and len(calls) == 2
+    assert detach([_DETACHING, _GONE, (403, {"code": "forbidden"})])[0] == {"commit": None}
+
+
 _PUBLISH = {"commit_id": "vc_3", "head_commit_id": "vc_3",
             "commits": [{"mount_id": "vm_1", "sandbox_id": "sbx_1", "commit_id": "vc_3", "outcome": "fast"}]}
 

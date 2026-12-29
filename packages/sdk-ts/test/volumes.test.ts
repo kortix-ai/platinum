@@ -1,6 +1,6 @@
 // Volumes: the upload protocol (a wrong block offset or a skipped missing block
 // is silent data loss), the mount-spec wire shape, and the typed errors.
-import { describe, test, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, test, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -415,6 +415,71 @@ describe('pull still running', () => {
     expect(e).toBeInstanceOf(PlatinumTimeoutError);
     expect(e.body.command_id).toBe('cmd_9');
     expect(reqs[0].prefer).toBe('respond-async, wait=1');
+  });
+});
+
+describe('detach still running', () => {
+  const RUNNING = { commit: null, mount: { id: 'vm_1', volume_id: VOL.id, state: 'unmounting' }, command_id: 'cmd_7' };
+  const GONE = json(404, { code: 'mount_not_found', error: 'mount not found' });
+  // Newest first: another sandbox's commit on the head, this mount's beside it, and an older one of this mount.
+  const HISTORY = [['vc_4', true, 'vm_2'], ['vc_3', false, 'vm_1'], ['vc_2', true, 'vm_1']].map(([id, on_head, mount_id]) => (
+    { id, on_head, author: { kind: 'sandbox', id: 'sbx_1', mount_id }, overwritten_count: 0, stats: { duration_ms: 30_000 } }));
+  /** Answers each request with the next of `answers`: a mount state, or a whole answer. */
+  function fake(...answers: Array<string | Response>) {
+    const calls: string[] = [];
+    const fetch = (async (u: any, init?: any) => {
+      calls.push(`${init?.method ?? 'GET'} ${String(u).replace('http://t/v1/', '')}`);
+      const a = answers.length > 1 ? answers.shift()! : answers[0]!;
+      return typeof a === 'string' ? json(200, { ...RUNNING.mount, state: a }) : a.clone();
+    }) as typeof fetch;
+    return { mount: new Sandbox(new Platinum({ token: 't', apiUrl: 'http://t', fetch }), 'sbx_1').volumes, calls };
+  }
+  // The 2 s between two looks at the mount take no time here.
+  const real = globalThis.setTimeout;
+  beforeAll(() => { globalThis.setTimeout = ((f: any, ms?: number) => real(f, ms === 2_000 ? 0 : ms)) as any; });
+  afterAll(() => { globalThis.setTimeout = real; });
+
+  test('a 202 is followed until the volume is out, with one DELETE, and names the last commit', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'unmounting', GONE, json(200, { commits: HISTORY, next_cursor: null }));
+    expect(await mount.detach('/data')).toEqual({ commit: {
+      commit_id: 'vc_3', outcome: 'queued', head_commit_id: 'vc_4', overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 30_000 } });
+    expect(calls).toEqual([
+      'DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true',
+      'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1',
+      `GET volumes/${VOL.id}/commits?limit=200&include_side=true`]);
+  });
+
+  test('a mount that says mounted meanwhile: the DELETE sent for it ends the detach, and the commit is still named', async () => {
+    const history = json(200, { commits: HISTORY, next_cursor: null });
+    const { mount, calls } = fake(json(202, RUNNING), 'mounted', json(202, RUNNING), 'mounted', json(200, { commit: null }), history);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(3);
+    const merged = { commit_id: 'vc_5', outcome: 'merged' };
+    expect(await fake(json(202, RUNNING), 'mounted', json(200, { commit: merged })).mount.detach('/data')).toEqual({ commit: merged } as any);
+  });
+
+  test('one that did not go through is sent once more, and says why', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'mounted',
+      json(409, { code: 'volume_busy', holders: [{ pid: 7, comm: 'vim', kind: 'fd', path: '/data/a' }] }));
+    const e: any = await mount.detach('/data').catch((x) => x);
+    expect(e).toBeInstanceOf(VolumeBusyError);
+    expect(e.holders[0].pid).toBe(7);
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toEqual([
+      'DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true', 'DELETE sandboxes/sbx_1/volumes/vm_1?commit=true']);
+  });
+
+  test("the caller's timeout ends the wait with the command id", async () => {
+    const { mount } = fake(json(202, RUNNING), 'unmounting');
+    const e: any = await mount.detach('/data', { timeoutMs: 300 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_7');
+  });
+
+  test('no commit is named without one asked for, or when the history cannot be read', async () => {
+    const quiet = fake(json(202, RUNNING), GONE);
+    expect(await quiet.mount.detach('/data', { commit: false })).toEqual({ commit: null });
+    expect(quiet.calls).toHaveLength(2);
+    expect(await fake(json(202, RUNNING), GONE, json(403, { code: 'forbidden' })).mount.detach('/data')).toEqual({ commit: null });
   });
 });
 

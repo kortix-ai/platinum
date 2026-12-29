@@ -607,6 +607,8 @@ const COMMIT_WAIT_BUDGET_MS = 15 * 60_000;
 const COMMIT_POLL_WAIT_S = 20;
 /** One publish request: a server that does not answer 202 holds it up to 55 s. */
 const PUBLISH_CALL_MS = 70_000;
+/** Between two looks at a mount whose detach outlived its request. */
+const DETACH_POLL_MS = 2_000;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1996,10 +1998,58 @@ export class SandboxVolume {
     });
   }
 
-  /** Unmount, committing first unless `commit: false`. */
-  async detach(opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
-    return this.client.request('DELETE', this.base, undefined,
-      { query: { commit: opts?.commit === false ? 'false' : 'true' }, timeoutMs: LONG_CALL_MS });
+  /**
+   * Unmount, committing first unless `commit: false`, and wait until the
+   * volume is out of the sandbox. A detach still running after 20 s is
+   * followed until it is over, for up to `timeoutMs` (default 15 min) in all;
+   * past that a `PlatinumTimeoutError` names its `command_id`, and the detach
+   * carries on. `commit` is then the newest commit this mount made. Throws
+   * `VolumeBusyError` (with `holders`) while a process holds a file open.
+   */
+  async detach(opts?: { commit?: boolean; timeoutMs?: number }): Promise<{ commit: CommitResult | null }> {
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    const commit = opts?.commit !== false;
+    const send = (m: SandboxVolume) => this.client.request<Response>('DELETE', m.base, undefined,
+      { query: { commit: String(commit) }, timeoutMs: LONG_CALL_MS, rawResponse: true });
+    let res = await send(this);
+    if (res.status !== 202) return await res.json() as { commit: CommitResult | null };
+    // A 202 is the detach still running, and the mount says when it is over.
+    // The DELETE is not repeated meanwhile: an older API answers that one by
+    // ending the mount with its last writes still on their way.
+    let mount!: VolumeMount;
+    try {
+      do {
+        const running = await res.json() as { mount: VolumeMount; command_id: string };
+        mount = running.mount;
+        const m = new SandboxVolume(this.client, this.sandboxId, mount.id);
+        do {
+          const left = deadline - Date.now();
+          if (left <= 0) {
+            throw new PlatinumTimeoutError({ command_id: running.command_id }, `DELETE ${this.base}: the detach is still running after the caller's timeout (command ${running.command_id}); it continues on the host`);
+          }
+          await sleep(Math.min(DETACH_POLL_MS, left));
+        } while ((await m.info()).state === 'unmounting');
+        // Mounted again: once more, to finish it or to say why.
+        res = await send(m);
+      } while (res.status === 202);
+      const { commit: c } = await res.json() as { commit: CommitResult | null };
+      if (c) return { commit: c };
+    } catch (e) {
+      if (!(e instanceof NotFoundError)) throw e;
+    }
+    return { commit: commit ? await this.newestCommit(mount) : null };
+  }
+
+  /** The newest commit a mount made: null when it made none or the key cannot read the volume. */
+  private async newestCommit(m: VolumeMount): Promise<CommitResult | null> {
+    const { commits } = await new Volume(this.client, { id: m.volume_id } as VolumeData)
+      .history({ limit: 200, includeSide: true }).catch(() => ({ commits: [] as VolumeCommit[] }));
+    const c = commits.find((x) => x.author.mount_id === m.id);
+    if (!c) return null;
+    return {
+      commit_id: c.id, outcome: c.on_head ? 'fast' : 'queued', head_commit_id: (commits.find((x) => x.on_head) ?? c).id,
+      overwritten: [], skipped: [], overwritten_count: c.overwritten_count, duration_ms: c.stats?.duration_ms ?? 0,
+    };
   }
 }
 
@@ -2027,7 +2077,8 @@ export class SandboxVolumes {
       { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) }), ATTACH_RETRY_BUDGET_MS, undefined, 3);
   }
 
-  async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
+  /** Unmount the volume at `path`; see `SandboxVolume.detach`. */
+  async detach(path: string, opts?: { commit?: boolean; timeoutMs?: number }): Promise<{ commit: CommitResult | null }> {
     return new SandboxVolume(this.client, this.sandboxId, path).detach(opts);
   }
 

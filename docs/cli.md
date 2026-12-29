@@ -210,7 +210,7 @@ pt vol log data                              # history, newest first
 | `pt vol source show\|test\|runs\|disconnect <name>` | Shows, tests or disconnects the bucket, or lists its syncs |
 | `pt vol source sync <name> [--export]` | Imports changes from the bucket, or exports changes to it |
 | `pt vol attach <sandbox> NAME:/mount[:ro][:subdir=/path]` | Mounts a volume on a running sandbox |
-| `pt vol detach <sandbox>:/mount [--no-commit]` | Unmounts a volume. It commits first unless you pass `--no-commit` |
+| `pt vol detach <sandbox>:/mount [--no-commit]` | Unmounts a volume and waits until it is out of the sandbox. It commits first unless you pass `--no-commit` |
 | `pt vol commit\|pull\|status <sandbox>:/mount` | Commits a mount, pulls the latest head into it, or shows its state |
 | `pt vol publish <name> [--mount id]` / `pt vol wait <name> <commit>` | Commits every read-write mount / waits until the mounts show a commit |
 

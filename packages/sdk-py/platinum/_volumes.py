@@ -77,6 +77,8 @@ _COMMIT_WAIT_BUDGET_S = 15 * 60.0
 _COMMIT_POLL_WAIT_S = 20
 #: One publish request: a server that does not answer 202 holds it up to 55 s.
 _PUBLISH_CALL_S = 70.0
+#: Between two looks at a mount whose detach outlived its request.
+_DETACH_POLL_S = 2.0
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -1319,6 +1321,32 @@ def _pull_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[D
     return body, {"prefer": f"respond-async, wait={wait_s}"}
 
 
+def _detach_poll(deadline: float, command_id: Optional[str], path: str) -> float:
+    """The seconds until the next look at a mount whose detach still runs. The
+    DELETE is not repeated meanwhile: an older API answers that one by ending
+    the mount with its last writes still on their way."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"DELETE {path}: the detach is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    return min(_DETACH_POLL_S, left)
+
+
+def _newest_commit(commits: List[Dict[str, Any]], mount_id: str) -> Optional[Dict[str, Any]]:
+    """The newest commit a mount made, as a detach answers it."""
+    c = next((x for x in commits if x["author"].get("mount_id") == mount_id), None)
+    if c is None:
+        return None
+    return {
+        "commit_id": c["id"], "outcome": "fast" if c["on_head"] else "queued",
+        "head_commit_id": next((x for x in commits if x["on_head"]), c)["id"],
+        "overwritten": [], "skipped": [], "overwritten_count": c["overwritten_count"],
+        "duration_ms": (c.get("stats") or {}).get("duration_ms", 0),
+    }
+
+
 def _publish_poll(deadline: float, command_ids: Optional[List[str]], mount_id: Optional[str],
                   path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """The next publish request: its body and its ``Prefer`` header. A 202 is a
@@ -1552,10 +1580,43 @@ class SandboxVolume:
 
         return dict(_sync_commit_retry(attempt))
 
-    def detach(self, *, commit: bool = True) -> Dict[str, Any]:
-        """Unmount, committing first unless ``commit=False``."""
-        return dict(self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
-                                    timeout=_LONG_CALL_S))
+    def detach(self, *, commit: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Unmount, committing first unless ``commit=False``, and wait until the
+        volume is out of the sandbox. A detach still running after 20 s is
+        followed until it is over, for up to ``timeout`` seconds (default 15
+        min) in all; past that a :class:`PlatinumTimeoutError` names its
+        ``command_id``, and the detach carries on. ``commit`` is then the newest
+        commit this mount made. Raises :class:`VolumeBusyError` (with
+        ``holders``) while a process holds a file open."""
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def send(m: SandboxVolume) -> Any:
+            return self._c.request("DELETE", m._base, query={"commit": "true" if commit else "false"},
+                                   raw_response=True, timeout=_LONG_CALL_S)
+
+        r = send(self)
+        if r.status_code != 202:
+            return dict(r.json())
+        try:
+            while r.status_code == 202:
+                running = r.json()
+                m = SandboxVolume(self._c, self.sandbox_id, running["mount"]["id"])
+                time.sleep(_detach_poll(deadline, running["command_id"], self._base))
+                while m.info()["state"] == "unmounting":
+                    time.sleep(_detach_poll(deadline, running["command_id"], self._base))
+                r = send(m)  # mounted again: once more, to finish it or to say why
+            if r.json()["commit"]:
+                return dict(r.json())
+        except NotFoundError:
+            pass
+        return {"commit": self._newest_commit(running["mount"]) if commit else None}
+
+    def _newest_commit(self, mount: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            page = Volume(self._c, {"id": mount["volume_id"]}).history(limit=200, include_side=True)
+        except PlatinumError:  # a key that cannot read the volume
+            return None
+        return _newest_commit(page["commits"], mount["id"])
 
 
 class _SandboxVolumes:
@@ -1586,8 +1647,9 @@ class _SandboxVolumes:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
-    def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
-        return self.get(path).detach(commit=commit)
+    def detach(self, path: str, *, commit: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Unmount the volume at ``path``; see :meth:`SandboxVolume.detach`."""
+        return self.get(path).detach(commit=commit, timeout=timeout)
 
     def list(self) -> List[Dict[str, Any]]:
         r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes")
@@ -2186,9 +2248,36 @@ class AsyncSandboxVolume(SandboxVolume):
 
         return dict(await _async_commit_retry(attempt))
 
-    async def detach(self, *, commit: bool = True) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
-                                          timeout=_LONG_CALL_S))
+    async def detach(self, *, commit: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def send(m: SandboxVolume) -> Any:
+            return await self._c.request("DELETE", m._base, query={"commit": "true" if commit else "false"},
+                                         raw_response=True, timeout=_LONG_CALL_S)
+
+        r = await send(self)
+        if r.status_code != 202:
+            return dict(r.json())
+        try:
+            while r.status_code == 202:
+                running = r.json()
+                m = AsyncSandboxVolume(self._c, self.sandbox_id, running["mount"]["id"])
+                await asyncio.sleep(_detach_poll(deadline, running["command_id"], self._base))
+                while (await m.info())["state"] == "unmounting":
+                    await asyncio.sleep(_detach_poll(deadline, running["command_id"], self._base))
+                r = await send(m)
+            if r.json()["commit"]:
+                return dict(r.json())
+        except NotFoundError:
+            pass
+        return {"commit": await self._newest_commit(running["mount"]) if commit else None}
+
+    async def _newest_commit(self, mount: Dict[str, Any]) -> Optional[Dict[str, Any]]:  # type: ignore[override]
+        try:
+            page = await AsyncVolume(self._c, {"id": mount["volume_id"]}).history(limit=200, include_side=True)
+        except PlatinumError:
+            return None
+        return _newest_commit(page["commits"], mount["id"])
 
 
 class _AsyncSandboxVolumes:
@@ -2203,8 +2292,8 @@ class _AsyncSandboxVolumes:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
-    async def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
-        return await self.get(path).detach(commit=commit)
+    async def detach(self, path: str, *, commit: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await self.get(path).detach(commit=commit, timeout=timeout)
 
     async def list(self) -> List[Dict[str, Any]]:
         r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes")

@@ -6806,6 +6806,19 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        commit: null;
+                        mount: components["schemas"]["VolumeMount"];
+                        command_id: string;
+                    };
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
@@ -6815,6 +6828,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

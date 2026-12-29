@@ -4400,6 +4400,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': {
     '200': { type: 'object', properties: { commit: { oneOf: [ref('CommitResult'), { type: 'null' }] } }, required: ['commit'] },
     '409': ref('ApiError'),
+    '202': { type: 'object', description: 'The detach is still running after 20 s, and goes on. GET the mount by its id until it is no longer unmounting: a 404 means that the volume is out of the sandbox; any other state that the detach did not go through, so send the DELETE again to finish it or for the reason.', properties: { commit: { type: 'null' }, mount: ref('VolumeMount'), command_id: { type: 'string' } }, required: ['commit', 'mount', 'command_id'] },
+    '503': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
     '200': ref('CommitResult'),
