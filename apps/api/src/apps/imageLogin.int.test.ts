@@ -73,11 +73,15 @@ dbTest('it stays with its repository: a new tag keeps it, another repository los
   await rig.ended((await rig.call('PATCH', `/${a.id}`, image('acme/web:3'))).body.deployment.id);
   expect(await held(a.id)).toEqual([null, null]);
 
-  // A release that needed a login says so after a rollback too, but the login is gone.
+  // Back to a release that needed a login: it says so, and the app has none. What a client reads there it can send back.
   const r = await rig.call('POST', `/${a.id}/rollback`, { to_release: v2.seq });
   expect(r.status).toBe(202);
-  await rig.ended(r.body.deployment.id);
-  expect(await held(a.id)).toEqual(['robot', null]);
+  expect((await rig.ended(r.body.deployment.id)).source).toEqual({ kind: 'image', image: 'docker.io/acme/web:2', username: 'robot' });
+  expect(await held(a.id)).toEqual([null, null]);
+  const { source } = (await rig.call('GET', `/${a.id}`)).body;
+  expect(source).toEqual({ kind: 'image', image: 'docker.io/acme/web:2' });
+  const same = await rig.call('PATCH', `/${a.id}`, { source });
+  expect([same.status, same.body.deployment ?? null]).toEqual([200, null]);
   await noneInReleases(a.id);
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
 });
