@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_SITE_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -832,4 +832,17 @@ describe('a build with a store of its own', () => {
     // Ours, wherever it is judged: retried where it can, never billed.
     for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
   });
+});
+
+test('a folder that is no site is the owner\'s mistake on every host; a site a host cannot build is not', () => {
+  const said = 'The site was not published: "assets/app.js" is larger than 50 MiB', site = { staticDir: 'dist' };
+  expect([isTenantBuildFault(said), isTerminalBuildFailure(said), isDeterministicInputFailure(said)]).toEqual([true, true, true]);
+  // A step of the build that prints the words is no verdict of the host's.
+  expect(isTenantBuildFault('site folder: upload the site: the storage answered 503', said)).toBe(false);
+  for (const ours of ['site folder: open the image: exit status 125', 'the address for the site could not be asked for: the answer has none'])
+    expect([isTenantBuildFault(ours), isTerminalBuildFailure(ours)], ours).toEqual([false, false]);
+  const fence = 'dockerfile "/a/this-host-agent-cannot-keep-a-folder-of-a-build/Dockerfile" escapes the build context';
+  for (const words of ['this host cannot keep a folder of a build: it needs PT_BUILD_ROOTLESS=1', fence]) {
+    expect([hostRefusal(site, words), hostRefusal({}, words), isTenantBuildFault(NO_SITE_HOST), isTerminalBuildFailure(NO_SITE_HOST)], words).toEqual([NO_SITE_HOST, null, false, false]);
+  }
 });

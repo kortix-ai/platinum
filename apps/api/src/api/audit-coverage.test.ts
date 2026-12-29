@@ -57,6 +57,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/runner-cache/binding': 'machine channel — a read-only query (which org, repository and job a runner VM at this guest address serves, for the host\'s cache); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/runner-cache/git-source': 'machine channel — a read-only query (a repository\'s name and a short-lived contents:read token for the host\'s git warm cache); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
+  'hosts.ts:POST:/:id/build-folder': 'machine channel — the host asks where the site it built goes, once per run of the build; recorded on the command, and the release that asked for the build is audited',
   'hosts.ts:POST:/:id/build-login': 'machine channel — the host asks for the login of the image it is pulling, once per run of the build; recorded on the command, and the release that asked for the build is audited',
   'hosts.ts:POST:/:id/cell-state': 'machine channel: every running cell\'s celld /state summary every 30 s, replacing the host\'s previous report (cellStates.ts)',
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',

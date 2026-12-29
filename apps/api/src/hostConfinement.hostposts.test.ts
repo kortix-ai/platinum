@@ -96,6 +96,11 @@ describe('the allowlist is still a deny-by-default list', () => {
     expect(hostConfinementDenial(HOST_AUTH, 'POST', '/v1/orgs')).not.toBeNull();
   });
 
+  test('a host may ask where the site it built goes, by POST only', () => {
+    expect(hostConfinementDenial(HOST_AUTH, 'POST', '/internal/hosts/host_abc/build-folder')).toBeNull();
+    expect(hostConfinementDenial(HOST_AUTH, 'GET', '/internal/hosts/host_abc/build-folder')).not.toBeNull();
+  });
+
   test('the volume routes vold builds from a prefix are allowed, each for its one method', () => {
     // vol_cp.go joins "/internal/hosts/%s/vol/" with a format per call, so the
     // literal scan above never sees these paths.

@@ -25,7 +25,7 @@ import { dbGlobal } from './db/global';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
-import { isDeterministicInputFailure, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
+import { isDeterministicInputFailure, keepsFolder, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
 
 // How long a build waits as `pending` on a full host before it may move. It
 // only moves to a host with a free slot now, so moving early never delays it;
@@ -152,12 +152,13 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
  * what they must have, and those to avoid because they had no room for it (afterRefusal).
  */
 export function hostNeeds(payload: unknown) {
-  const p = (payload ?? {}) as { builder?: unknown; store?: unknown; login?: unknown; tokenSealed?: unknown; noRoomOn?: unknown };
+  const p = (payload ?? {}) as { builder?: unknown; store?: unknown; login?: unknown; tokenSealed?: unknown; staticDir?: unknown; noRoomOn?: unknown };
   return {
     railpack: p.builder === 'railpack' ? 'require' as const : undefined,
     ownStore: p.store === 'own',
     login: p.login === true,
     asksToken: !!p.tokenSealed,
+    siteFolder: keepsFolder(p),
     avoidHostIds: Array.isArray(p.noRoomOn) ? p.noRoomOn as string[] : [],
   };
 }
