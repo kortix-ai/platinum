@@ -74,6 +74,8 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
   if (args.volume) body.volumes = appVolumes(args.volume);
   for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
+  // 0: the usual time, which the API calls null.
+  for (const [flag, field] of [['start-timeout', 'start_timeout_minutes'], ['release-timeout', 'release_timeout_minutes']] as const) if (args[flag] !== undefined) body[field] = digits(args[flag]) || (/^0+$/.test(args[flag]) ? null : NaN);
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
@@ -135,6 +137,8 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 384, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
+  start_timeout_minutes: (v) => (v === null ? null : whole('--start-timeout', 0, 15)(v)),
+  release_timeout_minutes: (v) => (v === null ? null : whole('--release-timeout', 0, 30)(v)),
   region: upTo('the region', 64),
   release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
