@@ -25,6 +25,7 @@ import { GitHubError } from '../github/client';
 import { APP_ACCESS_CHANGED } from './access';
 import { accessChanged } from './accessChange';
 import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type Tx } from './deploys';
+import { sameSealed } from './env';
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
 import { writeComments } from './previewComment';
 import {
@@ -320,6 +321,9 @@ async function startInLine(): Promise<void> {
 // ── all the previews there are ──────────────────────────────────────────────
 
 const accessOf = (t: typeof apps) => ({ accessMode: t.accessMode, accessSecretEnc: t.accessSecretEnc });
+type Access = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
+/** By the secret itself: one that was sealed again is the same, and who has the preview open is not cut off for it. */
+const sameAccess = (a: Access, b: Access) => a.accessMode === b.accessMode && (a.accessSecretEnc && b.accessSecretEnc ? sameSealed(a.accessSecretEnc, b.accessSecretEnc) : !a.accessSecretEnc === !b.accessSecretEnc);
 /** Each with the app it is of, its pull request's row and its newest release, all read at once. */
 function allThere() {
   const of = alias(apps, 'of') as unknown as typeof apps;
@@ -358,7 +362,7 @@ export async function cleanUp(): Promise<void> {
       try {
         // What GitHub said is for a look to act on: a message that came since can say otherwise.
         if (pr?.apps[of.id]?.preview === id && !noPreview({ of, pr: { ...pr, said: null }, disconnected, last })) {
-          if (!sameAs(access, ofAccess)) await openAsItsApp(id);
+          if (!sameAccess(access, ofAccess)) await openAsItsApp(id);
           continue;
         }
         // Only who has taken that row deletes a preview. One whose row is gone gets another, whatever the limits say.
