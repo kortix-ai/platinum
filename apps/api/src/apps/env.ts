@@ -85,10 +85,10 @@ export function patchEnv<V extends AppEnvValue | string>(stored: Record<string, 
   return out;
 }
 
-/** For a response: a secret's value is never echoed. */
-export function maskEnv(env: StoredEnv): Record<string, { secret: boolean; value?: string }> {
+/** For a response: a secret's value is never echoed, and no value to a caller that sees only the names (`values` false). */
+export function maskEnv(env: StoredEnv, values = true): Record<string, { secret: boolean; value?: string }> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
-    [k, 'secret' in v ? { secret: true } : { secret: false, value: v.value }]));
+    [k, 'secret' in v ? { secret: true } : { secret: false, ...(values ? { value: v.value } : {}) }]));
 }
 
 /** The plain KEY=VALUE map a VM or a build gets. */

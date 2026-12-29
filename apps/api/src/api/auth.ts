@@ -32,6 +32,7 @@ import type { AuthCtx } from '../auth';
 import { refuseOAuth, refuseScopedKey } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { resolveVolumeScopes } from '../volumeScope';
+import { scopedApps } from '../appScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
@@ -222,14 +223,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let orgs: any[] = [];
     let providers: string[] = [];   // linked auth providers: 'google' / 'github' / 'credential'
     let hasPassword = false;         // true iff a credential (password) account exists
-    if (auth.userId) {
-      const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+    // A key bound to an app says which organization it is of. Who made it, and what else they are in, is not its to tell.
+    const bound = !!scopedApps(auth.scopes), userId = bound ? null : auth.userId;
+    if (userId) {
+      const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
       if (u) user = { id: u.id, email: u.email, name: u.name, image: u.image, role: u.role, emailVerified: u.emailVerified };
       // Linked accounts → let the account page show "Connected with Google" and
       // only offer "change password" when the user actually has a password.
       const accts = await db.execute<any>(sql`
         SELECT provider_id, (password IS NOT NULL) AS has_pw
-          FROM bauth_account WHERE user_id = ${auth.userId}`);
+          FROM bauth_account WHERE user_id = ${userId}`);
       providers = [...new Set((accts as any[]).map(r => r.provider_id).filter(Boolean))];
       hasPassword = (accts as any[]).some(r => r.provider_id === 'credential' && r.has_pw);
       // Every org the caller is a member of — one round-trip so the sidebar
@@ -242,7 +245,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           JOIN bauth_member m ON m.organization_id = o.id
           JOIN bauth_user u ON u.id = m.user_id
           LEFT JOIN org_tombstones t ON t.org_id = o.id
-         WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
+         WHERE m.user_id = ${userId} AND t.org_id IS NULL
          ORDER BY o.created_at`);
       orgs = (rows as any[]).map(r => ({
         id: r.id, name: r.name, slug: r.slug, role: r.role,
@@ -318,15 +321,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // state and the server's answer cannot drift apart. Admins are exempt there,
     // and report as exempt here. API-key callers (no userId) can't create orgs at
     // all, so they get null rather than a meaningless zero.
-    const orgLimit = auth.userId
-      ? { owned: await ownedOrgCount(auth.userId), cap: cfgNumber(K.MAX_ORGS_PER_USER), exempt: auth.role === 'admin' }
+    const orgLimit = userId
+      ? { owned: await ownedOrgCount(userId), cap: cfgNumber(K.MAX_ORGS_PER_USER), exempt: auth.role === 'admin' }
       : null;
     return c.json({
-      userId:       auth.userId ?? null,
+      userId:       userId ?? null,
       orgId:        auth.orgId,
       activeOrgId:  auth.orgId,         // alias — sidebar reads this name
       role:         auth.role,
-      orgRole:      auth.orgRole,
+      orgRole:      bound ? null : auth.orgRole,
       apiKeyId:     auth.apiKeyId,
       user,
       providers,

@@ -65,7 +65,7 @@ import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
-import { scopedApps } from '../appScope';
+import { editRefusal, mayChangeApp, scopedApps, seesValues, sourceOutOfScope } from '../appScope';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
@@ -245,18 +245,19 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
-function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
+function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[]; values?: boolean } = {}) {
   const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, ports: _ports, alerts: _alerts,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
+  const values = x.values ?? true;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
     // Plain values only, as this field always was; build_env says which are secret.
-    buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
-    build_env: maskEnv(buildEnv),
+    buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv, values)).flatMap(([k, v]) => v.value === undefined ? [] : [[k, v.value]])),
+    build_env: maskEnv(buildEnv, values),
     source: maskSource(a.source),
     url: appUrl(a.slug),
-    runtime_env: maskEnv(runtimeEnv),
+    runtime_env: maskEnv(runtimeEnv, values),
     health_allow_auth: healthAllowAuth,
     // The secret is write-only: whether one is set, never it or its ciphertext.
     access_mode: accessMode,
@@ -271,7 +272,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     // Idle minutes before the VM sleeps until the next request; null = always on.
     sleep_after_minutes: sleepAfterMinutes ?? null,
     health: x.health ?? 'unknown',
-    ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
+    ...(x.deployments ? { deployments: x.deployments.map((d) => deploymentView(d, values)) } : {}),
   };
 }
 
@@ -299,17 +300,17 @@ async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise
   return out;
 }
 
-/** Apps as the API shows them: stored state, health, and whether each sleeps now. */
-export async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
+/** Apps as the API shows them to `to`: stored state, health, and whether each sleeps now. */
+export async function viewsOf(rows: AppRow[], to: AuthCtx, deployments?: DeploymentRow[]) {
   const health = await healthOf(rows.map((a) => a.id));
   const asleep = await sleepStates(rows, health);
-  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
+  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}), values: seesValues(to, a.id) }));
 }
 
 /** The app as it is now, for a mutation's response. */
-async function currentView(id: string) {
+async function currentView(id: string, to: AuthCtx) {
   const [a] = await dbGlobal.select().from(apps).where(eq(apps.id, id)).limit(1);
-  return (await viewsOf([a!]))[0]!;
+  return (await viewsOf([a!], to))[0]!;
 }
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>) {
@@ -932,10 +933,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'app.create', id, c);
     // ?wait_for_state=live holds the answer until it ended.
-    if (!d) return c.json(await currentView(id), 201);
-    if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d) }, 201);
+    if (!d) return c.json(await currentView(id, auth), 201);
+    if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id, auth), deployment: deploymentRef(d) }, 201);
     const end = await waitForEnd(d.id);
-    return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage } }, end.status === 'live' ? 201 : 502);
+    return c.json({ ...await currentView(id, auth), deployment: { ...deploymentRef(end), error: end.errorMessage } }, end.status === 'live' ? 201 : 502);
   }))
 
   .get('/', async (c) => {
@@ -945,7 +946,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const only = scopedApps(auth.scopes);
     const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf), only ? inArray(apps.id, [...only.keys()]) : undefined))
       .orderBy(desc(apps.createdAt)).limit(200);
-    return c.json(await viewsOf(rows));
+    return c.json(await viewsOf(rows, auth));
   })
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
@@ -1085,7 +1086,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
-    const [view] = await viewsOf([app], deployments);
+    const [view] = await viewsOf([app], auth, deployments);
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
     return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
@@ -1096,7 +1097,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
-    const body = PatchBody.parse(await c.req.json());
+    const body = PatchBody.parse(await c.req.json()), closed = editRefusal(auth, body);
+    if (closed) return c.json(closed, 403);
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
@@ -1110,8 +1112,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const done = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
-      const bad = repoRefusal(source ?? app.source);
+      const bad = repoRefusal(source ?? app.source), outside = source && sourceOutOfScope(auth, app.source, source);
       if (bad) return c.json(bad, 400);
+      if (outside) return c.json(outside, 403);
       const moved = !!source && !sameAs(source, app.source);
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const access = accessEdit(app, body);
@@ -1167,12 +1170,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
     if (resized) await makeDue(resized);
-    if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
+    if (!d) return c.json({ ...await currentView(found.id, auth), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
-      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+      return c.json({ ...await currentView(found.id, auth), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
     }
-    return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
+    return c.json({ ...await currentView(found.id, auth), redeploy_queued: true, deployment: deploymentRef(d) });
   }))
 
   .delete('/:id', (c) => refusals(c, async () => {
@@ -1197,8 +1200,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const d = await act(app.id, async (x) => {
       notStoppedSince(app, x.app);
       const source = body.source ? sealSource(body.source, x.app.source) : x.app.source;
-      const bad = repoRefusal(source);
+      const bad = repoRefusal(source), outside = sourceOutOfScope(auth, x.app.source, source);
       if (bad) return c.json(bad, 400);
+      if (outside) return c.json(outside, 403);
       if (source.kind === 'image' && !source.image) return null;
       if (await uploadGone(x.app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const commit = await x.commitOf(source);
@@ -1214,18 +1218,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:id/deployments', async (c) => {
     const g = gate(c); if (g) return g;
-    const { app } = await loadApp(c);
+    const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
       .orderBy(desc(appDeployments.seq)).limit(200);
-    return c.json(rows.map(deploymentView));
+    return c.json(rows.map((d) => deploymentView(d, seesValues(auth, app.id))));
   })
 
   .get('/:id/deployments/:d', async (c) => {
     const g = gate(c); if (g) return g;
-    const { d } = await loadRelease(c);
+    const { d, auth } = await loadRelease(c);
     if (!d) return c.json({ error: 'deployment not found' }, 404);
-    return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
+    return c.json({ ...deploymentView(d, seesValues(auth, d.appId)), build_logs: await buildLogOf(d) });
   })
 
   // Its previews, the pull requests that wait for one, and what one costs.
@@ -1275,6 +1279,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
       if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (target.source.kind === 'static' ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+      // The app would be built from what that release was from now on.
+      const outside = sourceOutOfScope(auth, app.source, target.source, true);
+      if (outside) return c.json(outside, 403);
       if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);
@@ -1506,7 +1513,7 @@ async function appExec(c: any, named?: string): Promise<Response> {
   const g = gate(c); if (g) return g;
   const { app: found, auth } = await loadApp(c);
   if (!found) return c.json({ error: 'app not found' }, 404);
-  if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
+  if (!mayChangeApp(auth, found.id)) {
     return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
   }
   const body = ExecBody.parse(await c.req.json());

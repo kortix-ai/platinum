@@ -523,11 +523,12 @@ function commitView(c: DeployCommit | null): Omit<DeployCommit, 'repo'> | null {
   return shown;
 }
 
-export function deploymentView(d: DeploymentRow) {
+/** `values`: with those of its plain variables (appScope.ts seesValues). */
+export function deploymentView(d: DeploymentRow, values = true) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
-    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
+    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot, values),
     trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
