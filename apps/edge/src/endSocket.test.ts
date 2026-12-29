@@ -4,7 +4,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { promises as files } from 'node:fs';
 import type { Socket } from 'bun';
-import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, TURN_ALL, type Ending } from './endSocket';
+import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, READ_MAX, STEP_MS, type Ending } from './endSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
@@ -155,7 +155,7 @@ onLinux('a program that does not close is let go after the wait, and one that se
   expect(sent / (b!.gone - t0)).toBeLessThan(100_000);   // bytes per ms
 });
 
-onLinux('a socket that sends more than it may is paused until the next turn, and once it is closed nothing is done to it any more', async () => {
+onLinux('a socket that sends more than it may is paused for a while, and once it is closed nothing is done to it any more', async () => {
   const [a, b] = await ended(2);
   a!.e.drop(mib(6)); a!.e.drop(mib(4));
   expect(a!.log).toBe('');
@@ -199,36 +199,45 @@ onLinux('one sandbox has used all that may be read at once: the other one is not
   expect(await saw()).toEqual([{ paused: 128, closed: 128 - PAUSED_MAX }, { paused: 0, closed: 0 }]);
 });
 
-onLinux('two sandboxes over several turns, the reads in any order: one floods and gets what is left, the other gets all it sends and keeps its sockets', async () => {
+onLinux('two sandboxes for some seconds, the reads in any order: one floods and gets what is left, the other gets all it sends and keeps its sockets', async () => {
   const { by, forward } = await byHand(), a = await ended(100, { by }), b = await ended(10, { by, sandbox: 'b' });
-  const piece = mib(.5), open = (x: (typeof a)[number]) => !x.gone && !x.log.endsWith('p');
-  let seed = 1, all = 0;
+  const open = (x: (typeof a)[number]) => !x.gone && !x.log.endsWith('p'), got = new Map([...a, ...b].map((x) => [x, 0]));
+  let seed = 1;
   const any = () => (seed = (seed * 48271) % 2147483647);
-  const turn = async (bPieces: number) => {
-    const got = new Map([...a, ...b].map((x) => [x, 0]));
-    // In each turn 15 MiB for every socket of A, `bPieces` for one of B, shuffled.
-    const reads = [...a.flatMap((x) => Array(30).fill(x)), ...b.flatMap((x) => Array(bPieces).fill(x))].map((x) => [any(), x] as const).sort(([x], [y]) => x - y);
-    for (const [, x] of reads) if (open(x)) { x.e.drop(piece); got.set(x, got.get(x)! + .5); }
-    await Bun.sleep(20);   // those that were closed say so
-    all += [...got.values()].reduce((x, y) => x + y);
-    const left = a.filter((x) => !x.gone);
-    await forward(500);
-    return { left: left.length, least: Math.min(...left.map((x) => got.get(x)!)), a: a.reduce((n, x) => n + got.get(x)!, 0), b: b.map((x) => got.get(x)!) };
+  /** Every 10 ms each socket of A that is not paused has eight more reads for us, and in the first of them each of B has `reads`. */
+  const second = async (reads: number) => {
+    const before = new Map(got);
+    let most = 0;
+    for (let i = 0; i < 100; i++) {
+      const now = new Set<unknown>();
+      for (const [, x] of [...a.flatMap((x) => Array<typeof x>(8).fill(x)), ...b.flatMap((x) => Array<typeof x>(i ? 0 : reads).fill(x))].map((x) => [any(), x] as const).sort(([x], [y]) => x - y)) {
+        if (!open(x)) continue;
+        x.e.drop({ byteLength: READ_MAX } as Uint8Array); got.set(x, got.get(x)! + 1); now.add(x);
+      }
+      most = Math.max(most, now.size);
+      await forward(10);
+    }
+    const left = a.filter((x) => !x.gone), since = (x: (typeof a)[number]) => got.get(x)! - before.get(x)!;
+    return { left: left.length, least: Math.min(...left.map(since)), most, b: b.map(since) };
   };
-  const turns = [];
-  for (let i = 0; i < 10; i++) turns.push(await turn(8));
-  for (const t of turns) expect(t).toMatchObject({ left: PAUSED_MAX, b: b.map(() => 4) });   // all of B, in every turn
+  expect(await second(1)).toMatchObject({ left: PAUSED_MAX, b: b.map(() => 1) });
+  for (let i = 0; i < 4; i++) {
+    const { most, least, ...rest } = await second(1);
+    expect(rest).toEqual({ left: PAUSED_MAX, b: b.map(() => 1) });
+    expect(least).toBeGreaterThan(0);   // each of A goes on in every second,
+    expect(most).toBeLessThanOrEqual(b.length + 4);   // but never many of them at the same moment
+  }
   expect(b.map((x) => x.log + (x.gone ? 'closed' : '')).join('')).toBe('');
-  expect(Math.min(...turns.map((t) => t.least))).toBeGreaterThan(0);
-  expect(all * (1 << 20)).toBeGreaterThan(ALL_AT_ONCE);
-  expect(all * (1 << 20)).toBeLessThanOrEqual(ALL_AT_ONCE + (turns.length - 1) * TURN_ALL + (PAUSED_MAX * .5 + 40) * (1 << 20));   // A had 9.4 GiB for us
+  const all = [...got.values()].reduce((x, y) => x + y) * READ_MAX;
+  expect(all).toBeGreaterThan(ALL_AT_ONCE);
+  expect(all).toBeLessThanOrEqual(ALL_AT_ONCE + (2 * 5000 / STEP_MS + a.length + 5 * b.length) * READ_MAX);   // A had 200 GiB for us
   // Sockets of B that are past their own share are paused too. For the places they need, A pays.
-  const { left, b: gotB } = await turn(30);
-  expect({ left, gotB }).toEqual({ left: PAUSED_MAX - b.length, gotB: b.map(() => 10.5) });
+  const { left, b: gotB } = await second(30);
+  expect({ left, gotB }).toEqual({ left: PAUSED_MAX - b.length, gotB: b.map(() => 21) });
   expect(b.map((x) => x.log + (x.gone ? 'closed' : ''))).toEqual(b.map(() => 'pr'));
 });
 
-onLinux('only so many are paused at a time: for one more the one that has sent most is closed, and the next turn has room again', async () => {
+onLinux('only so many are paused at a time: for one more the one that has sent most is closed, and there is room again when they have gone on', async () => {
   const warn = spyOn(console, 'warn').mockImplementation(() => {});
   cleanups.push(() => warn.mockRestore());
   const all = await ended(PAUSED_MAX + 2), [most, left, one, ...others] = all, gone = () => all.filter((x) => x.gone);
