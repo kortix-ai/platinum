@@ -3,7 +3,7 @@
   "feature": "apps-env-file-cli",
   "pr": 5465,
   "commit": "59a8af9cc73eeac8b8e7f6554d0295a8647caed7",
-  "claim": "pt app env --env-file sets the variables of a .env file on an app, each a secret but those named with --plain, and refuses a file with a broken line by its number: 2 of 2 steps on a running control plane, where main's pt has no such flag.",
+  "claim": "pt app env --env-file sets the variables of a .env file on an app, each a secret but those named with --plain, and refuses a broken line by its number: 2 of 2 steps, where main's pt has no such flag.",
   "metrics": [
     {
       "name": "steps with a .env file on an app: a good file is set, a file with a broken line is refused and changes nothing",
