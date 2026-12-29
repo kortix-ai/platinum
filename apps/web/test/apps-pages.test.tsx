@@ -146,6 +146,23 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
 });
+
+test('a deployment that failed on the wrong port offers the one the app listens on, and only where that still helps', async () => {
+  const failed = { id: 'dpl_2', seq: 2, status: 'failed', trigger: 'manual', steps: [], error: { code: 'health_failed', message: 'the app listens on port 80, but it is set to 3000', hint: null, listens_on: 80 } };
+  const sent: any[] = [];
+  const show = (app: Partial<App>, d: any, look: (offered: boolean, press: (what: RegExp) => Promise<void>) => Promise<void> | void) => mount({
+    get: async (p: string) => (p === '/v1/apps/app_1' ? { ...APP, port: 3000, deployments: [failed], ...app } : p.endsWith('/logs?cursor=0') ? { text: '', cursor: 0, done: true } : p.endsWith(`/deployments/${d.id}`) ? d : []),
+    patch: async (p: string, body: any) => { sent.push([p, body]); return { ...APP, port: 80, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } }; },
+  }, <AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} />, async ({ text, press }) => {
+    assert.match(text(), /The app listens on port 80, but it is set to 3000/);
+    await look(/Use port 80/.test(text()), press);
+  });
+  await show({}, failed, async (offered, press) => { assert.equal(offered, true); await press(/^Use port 80$/); assert.match((globalThis as any).window.location.hash, /dpl_3/); });
+  assert.deepEqual(sent, [['/v1/apps/app_1', { port: 80 }]]);
+  for (const [app, d] of [[{ port: 80 }, failed], [{ deployments: [{ ...failed, id: 'dpl_9', seq: 9 }, failed] }, failed], [{ preview_of: { app_id: 'app_0', pull_request: 7 } }, failed],
+    [{}, { ...failed, error: { ...failed.error, listens_on: undefined } }]] as any[]) await show(app, d, (offered) => assert.equal(offered, false, JSON.stringify(app)));
+});
+
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
@@ -662,11 +679,20 @@ test('history says who was told that an alert fired, or why nobody was', async (
   });
 });
 
+test('the list of apps has those of every page', async () => {
+  const many = Array.from({ length: 201 }, (_, i) => ({ ...APP, id: `app_${i}`, slug: `shop-${i}`, name: null }));
+  const get = async (p: string) => (p === '/v1/apps?limit=200' ? { apps: many.slice(0, 200), next_cursor: 'at~200' } : p === '/v1/apps?limit=200&cursor=at~200' ? { apps: many.slice(200), next_cursor: null } : []);
+  await mount({ get }, <AppsTab api={{ get }} ui={{ confirm: null, toast: {}, fmtDate: String, SearchInput: () => null } as any} login="" />, async ({ node, settle }) => {
+    window.location.hash = '#apps'; await settle();
+    assert.equal(node.querySelectorAll('.ap-row-app').length, 201);
+  });
+});
+
 test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
   const late = held(), asked: string[] = []; let org = 'org_a';
   const api = { get: async (p: string) => {
     asked.push(`${org} ${p}`);
-    if (p === '/v1/apps') return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
+    if (p.startsWith('/v1/apps?')) return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
     return p === '/v1/apps/app_1' ? (asked.length > 1 ? late.promise : APP) : p.includes('/metrics') ? { points: [] } : [];
   } };
   const ui: any = { confirm: null, toast: {}, fmtDate: String, SearchInput: () => null };
@@ -681,6 +707,6 @@ test('after a switch of organization nothing of the last one stays, nor does a r
     assert.match(text(), /blog/); assert.doesNotMatch(text(), /shop/);
     await late.answer(APP); await settle();
     assert.doesNotMatch(text(), /shop/);
-    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps'], 'the old app is not asked for again');
+    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps?limit=200'], 'the old app is not asked for again');
   });
 });

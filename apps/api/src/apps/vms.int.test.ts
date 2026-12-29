@@ -641,17 +641,14 @@ describe('several VMs that sleep when idle', () => {
     // Both.
     await asleep(...vms);
     expect(await shown()).toEqual(['sleeping', 'sleeping']);
-    const real = Math.random, woken = new Set<string>();
-    try {
-      for (const i of [0, 1]) {
-        await asleep(...vms);
-        Math.random = () => (new Error().stack!.includes('spread.ts') ? (i + 0.5) / 2 : real());
-        const r = await rig.visit(a.slug);
-        expect(r.status).toBe(200);
-        woken.add(r.body.replace('sandbox ', ''));
-      }
-    } finally { Math.random = real; }
-    expect([...woken].sort()).toEqual([...vms].sort());
+    const { shun, __forgetShunnedForTests } = await import('./spread');
+    for (const to of vms) {
+      await asleep(...vms);
+      // Sent to `to` as the other could not be reached just now. Not by its place in the route's list: that has no order.
+      __forgetShunnedForTests(); shun(vms.find((v) => v !== to)!);
+      expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${to}` });
+    }
+    __forgetShunnedForTests();
     expect((await shown())[0]).toBe('running');
     // Not one that no longer serves, nor any of a stopped app.
     await asleep(...vms);

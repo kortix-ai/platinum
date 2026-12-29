@@ -496,9 +496,10 @@ jobs:
       - name: Start ClickHouse (a real telemetry store, src/telemetry/testStore.ts)
         run: |
           # Host networking, as MinIO above; a user who may make users, as the owner login of a real store is.
+          # The digest is the linux/amd64 image's: by the index's, docker fetches the attestation too, which the mirror misses at times.
           docker run -d --name telemetry --label platinum.ci.service=1 --network host --memory 3g \
             -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=platinum-int-telemetry -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
-            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4 \
+            mirror.gcr.io/clickhouse/clickhouse-server:26.3@sha256:e174e418f7f4cfe3d95e3fbd19d86da00bb985c525172300d0de7ae07ae55aa7 \
             -- --http_port=18123 --tcp_port=19010 >/dev/null
           for _ in $(seq 120); do curl -sf http://localhost:18123/ping >/dev/null && break; sleep 0.5; done
           curl -sf "$PT_INT_TELEMETRY_URL/?query=SELECT%201" >/dev/null || { docker logs telemetry 2>&1 | tail -20; exit 1; }
@@ -1360,7 +1361,9 @@ jobs:
             --summary "$RUNNER_TEMP/cov/summary.md" \
             --all-sources src \
             --parts \
-            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-unit-1.info" \
+            "$RUNNER_TEMP/parts/api-unit-2.info" \
+            "$RUNNER_TEMP/parts/api-unit-3.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
             "$RUNNER_TEMP/parts/api-int-2.info" ||
             { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
