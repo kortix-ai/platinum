@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port",
+  "pr": 5433,
+  "commit": "05cb16a5e02b7d7e0a06755f89b0422604e06e0c",
+  "claim": "An app given a second port answers on it at an address of its own: 7 of 7 steps on a real VM, where main refuses the create, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps in the life of a second port at which both addresses answered as they should",
+      "unit": "steps",
+      "before": 0,
+      "after": 7,
+      "n": 2,
+      "where": "local",
+      "source": "the steps: first release, token, password, port moved, port closed, rollback, taken off. apps_second_port_steps of apps.second_port on a whole installation in a virtual machine with nested KVM, the app in a VM of its own; 2 runs, 7 steps in each; before: the same installation with the control plane of main 011ec326ce0a, where the create is a 400"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_ports.py::apps.second_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.second_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 011ec326ce0a: POST /v1/apps -> HTTP 400, ports: not available yet; the app answers on its main port"
+    },
+    {
+      "id": "apps/api/src/api/apps.ports.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/apps.ports.int.test.ts src/apps/ports.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's api/apps.ts: 1 pass, 6 fail in the two files; the one that passes is the rule for names with -- that main has"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "05cb16a5e02b7d7e0a06755f89b0422604e06e0c",
+      "result": "pass",
+      "detail": "apps.second_port passed twice, in 101.4 s and 79.6 s, of which 45 s is switching Apps on and off. 5 of 5 visitors of the second address without the token or the password got a 401, a WebSocket among them.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.second_port, in the installation named above"
+    },
+    {
+      "kind": "giga",
+      "commit": "05cb16a5e02b7d7e0a06755f89b0422604e06e0c",
+      "result": "pass",
+      "detail": "apps.port_names passed in 45.3 s: 9 of 9 requests were refused with a 400 and the reason, and no release was made by them.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_names, on a control plane of this commit with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a preview of a pull request with a second port on a VM",
+      "why": "the installation has no GitHub App; the name of its address and the one that is too long are in apps.ports.int.test.ts"
+    },
+    {
+      "what": "this control plane beside one from before #5234",
+      "why": "that one answers 404 on the second address, which is why this waits a release"
+    },
+    {
+      "what": "numbers from production",
+      "why": "no app there can have a second port yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. An app that has a second port keeps it and answers on it; it can then not be changed until the API takes ports again."
+}
