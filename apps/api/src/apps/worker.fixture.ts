@@ -4,8 +4,8 @@
 // APPS_FIXTURE_RAN, when set, is a file each release command run is written to,
 // in place of a guest: a line that outlives this process. `release:ran` is the
 // point just after, before its VM has named it, and `release:named` the one after
-// that. A command that has its name already is over when it is asked for.
-import { appendFileSync } from 'node:fs';
+// that. A command that was run before is over when it is asked for.
+import { appendFileSync, readFileSync } from 'node:fs';
 import { loadConfig } from '../config';
 import { TUNING, __setAppsPauseForTests, __setAppsPlatformForTests, kickApps } from './worker';
 
@@ -17,7 +17,11 @@ const stopAt = async (point: string) => {
 const ran = process.env.APPS_FIXTURE_RAN;
 if (ran) {
   __setAppsPlatformForTests({ runReleaseCmd: async (id, cmd, _ms, run) => {
-    if (run.process) return { exitCode: 0, stdout: `${run.process} ended meanwhile\n`, stderr: '', error: null };
+    // Whoever sent it is gone: its VM has it if it was run, and nothing is run for this.
+    if (run.before) {
+      if (!run.process && !readFileSync(ran, 'utf8').includes(id)) return { exitCode: null, stdout: '', stderr: '', error: 'its VM does not have it' };
+      return { exitCode: 0, stdout: `${run.process ?? 'found by its name,'} ended meanwhile\n`, stderr: '', error: null };
+    }
     appendFileSync(ran, `${id} ${cmd.join(' ')}\n`);
     await stopAt('release:ran');
     await run.started('p_fixture');
