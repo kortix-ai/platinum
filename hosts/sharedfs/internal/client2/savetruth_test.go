@@ -543,7 +543,7 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 	}
 	var out []step
 	size := int64(3*cs + 5000)
-	inside := r.Intn(3) == 0 // changes inside a longer file only
+	inside := r.Intn(3) == 0 // changes inside a longer file, which stays one of several chunks
 	if inside {
 		out = []step{{do: "write", n: size}, {do: "save"}, {who: 1, do: "read", n: 1 << 30}}
 	}
@@ -558,8 +558,11 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			}
 		case k < 8:
 			s.do, s.n = "append", []int64{70, 5000, appendChunkMax + 500}[r.Intn(3)]
-		case k < 11 && !inside:
+		case k < 9 || k < 11 && !inside:
 			s.do, s.n = "truncate", at()
+			if inside {
+				s.n = max(s.n, cs+100)
+			}
 		case k < 17:
 			s.do, s.more = "save", r.Intn(4) == 0
 		case k < 19 || !leases:
