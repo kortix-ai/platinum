@@ -36,12 +36,16 @@ func fuseMounts(t *testing.T, n int) []string {
 	hl, _ := net.Listen("tcp", "127.0.0.1:0")
 	s.Serve(ol, hl)
 	var mnts []string
+	ended := make(chan struct{}, n)
 	for i := 0; i < n; i++ {
 		m := filepath.Join(t.TempDir(), "m")
 		os.MkdirAll(m, 0o755)
 		c := Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "fv", Cache: t.TempDir(),
 			ID: "fuse" + string(rune('a'+i)), Mountpoint: m, ReqTimeout: 5 * time.Second}
-		go Mount(c)
+		go func() {
+			Mount(c)
+			ended <- struct{}{}
+		}()
 		for k := 0; k < 100; k++ {
 			var st syscall.Statfs_t
 			if syscall.Statfs(m, &st) == nil && st.Type == 0x65735546 { // FUSE_SUPER_MAGIC
@@ -54,6 +58,12 @@ func fuseMounts(t *testing.T, n int) []string {
 	t.Cleanup(func() {
 		for _, m := range mnts {
 			syscall.Unmount(m, 2)
+		}
+		for range mnts { // they still write to their cache folders until then
+			select {
+			case <-ended:
+			case <-time.After(10 * time.Second):
+			}
 		}
 		s.Close()
 	})
