@@ -18,7 +18,7 @@ const list = defineCommand({
 });
 
 /** What a key bound to an app can do that its scope does not say. The dashboard's key form says the same. */
-export const APP_KEY_CAN = 'it can read all variables of the app, secret ones too, as it can run commands in it; and it can raise the app\'s machine size and number of VMs, within the organization\'s limits';
+export const APP_KEY_CAN = 'it can run commands in the app, so it can read all its variables, secret ones too, and all that is on its disks; and it can raise the app\'s machine size and number of VMs, within the organization\'s limits';
 
 const create = defineCommand({
   meta: { name: 'create', description: 'Mint an API key (the secret is shown once).' },
