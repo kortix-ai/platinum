@@ -10,6 +10,9 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
+  asks for one. It is kept while the image stays in its repository, and `token: null` removes it. `apps.get` shows `username`
+  and `has_token`, never the token.
 
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at

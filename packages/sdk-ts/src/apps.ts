@@ -27,18 +27,20 @@ export type AppHealth = typeof APP_HEALTHS[number];
 export type AppDeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
 /** Where a release is built from. An image must be pinned (a tag other than
- *  `latest`, or a digest). `source` is a build context uploaded through
+ *  `latest`, or a digest). When its registry asks for a login, give `username`
+ *  and `token`, its password or access token (write-only). Without them the app
+ *  keeps the login it has for that repository; `token: null` removes it. `source` is a build context uploaded through
  *  /v1/templates/from-build/presign. `git` clones `repo` at `ref` (its default
  *  branch when omitted); a private repository needs `token` (write-only) or a
  *  `connection_id` from `apps.connections`. */
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; token?: string | null }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token?: string | null; connection_id?: string };
 
-/** A source as the API shows it: a git token is never returned, only whether one is stored. */
+/** A source as the API shows it: a token is never returned, only whether one is stored. */
 export type AppSourceView =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean };
 
