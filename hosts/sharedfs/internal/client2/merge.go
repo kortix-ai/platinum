@@ -524,7 +524,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	// fetched when something needs it (ensureShas keeps the chunks whose
 	// names did not change against the list our cache holds)
 	if fd.shasKnown {
-		fd.oldShas, fd.oldLeaves = fd.shas, fd.leaves
+		fd.oldShas, fd.oldLeaves, fd.others = fd.shas, fd.leaves, false
 	}
 	fd.shas, fd.leaves, fd.shasKnown = nil, nil, false
 	// other writers' versions came in between: the merged chunks hold
@@ -536,6 +536,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	// lays our ranges over the new version's chunk).
 	mixed := in.Ver != fd.ver+1
 	if mixed {
+		fd.others = true
 		c.notif.content(fd.ino)
 		for i := range fd.dirty {
 			if !fd.spanFull(i) {
