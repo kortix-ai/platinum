@@ -64,6 +64,7 @@ func volGatewayInit() {
 		Store:       st,
 		Helper:      volHelperPath,
 		ScratchDir:  filepath.Join(volDataDir(), "gw"),
+		ImageTool:   volImageTool,
 		Parallelism: par,
 		CP:          volGWCP{},
 		Logf:        log.Printf,
