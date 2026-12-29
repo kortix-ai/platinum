@@ -190,7 +190,7 @@ say('atOnce', [await cut, (await Bun.sleep(1_000), both)]);
 const h = await liveApp(), at = `/v1/apps/${h.id}/shell`, { acquireSandboxHold } = await import('../sandboxHolds'), taken: (() => void)[] = [];
 for (;;) { const one = acquireSandboxHold(h.vm, 'terminal', { orgId: ORG, role: 'org' } as any); if (!one.ok) break; taken.push(one.release); }
 const full32 = await refused(at, full); taken.forEach((release) => release());
-const malformed = await refused(at, full, { 'sec-websocket-version': '1' }), rows = async () => { await flushAudit(); return Number((await pg`SELECT count(*) AS n FROM audit_events WHERE action = 'app.shell' AND resource_id = ${h.id}`)[0]!.n); };
+const malformed = await refused(at, full, { 'sec-websocket-key': 'none' }), rows = async () => { await flushAudit(); return Number((await pg`SELECT count(*) AS n FROM audit_events WHERE action = 'app.shell' AND resource_id = ${h.id}`)[0]!.n); };
 const none = await rows(); await shell(at, full, () => lastTunnel().end()); await Bun.sleep(300);
 say('onRecord', [taken.length, full32.status, malformed.status, none, await rows()]);
 // An organization that is suspended: as with a command, no new one, and an open one ends.
