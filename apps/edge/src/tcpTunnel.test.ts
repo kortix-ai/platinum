@@ -46,7 +46,7 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   prepared.attach(client);
   const body = new Uint8Array(4 << 20).map((_, i) => i & 0xff);
   (client.data.upstream as unknown as { send(b: Uint8Array): void }).send(body);
-  prepared.close();
+  prepared.close(1000, 'client closed');
   for (let i = 0; i < 200 && !ended; i++) await Bun.sleep(25);
   const got = Buffer.concat(chunks);
   expect(got.subarray(0, 38).toString()).toBe('PROXY TCP4 1.2.3.4 5.6.7.8 1111 2222\r\n');
@@ -268,7 +268,7 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     for (let i = 0; i < 48 && budget.diagnostics().heldBytes === 0; i++) { ws.data.upstream.send(chunk); await Bun.sleep(1); }
     expect(budget.diagnostics().heldBytes).toBeGreaterThan(0);   // the guest's kernel buffers are full; the rest is queued
     const leftAt = Date.now();
-    prepared.close();   // the client left (wsProxy close)
+    prepared.close(1000, 'client closed');   // the client left (wsProxy close)
     // Whether the guest leg is still open inside the window depends on the
     // platform (an empty edge queue ends it at once; Linux then closes sooner
     // than macOS); the tail a reading guest still takes is the slow-guest test
@@ -377,10 +377,12 @@ test('a tunnel that loses bytes ends with a reset, never like a complete stream'
   const unread = await tunnel(1, { reads: false });
   for (let i = 0; i < 128 && !unread.saw.client; i++) { unread.toGuest(new Uint8Array(1 << 20)); await Bun.sleep(1); }
   expect(await unread.end()).toEqual({ guest: 'ECONNRESET', client: [1011, 'guest not reading'] });
-  // The control plane is gone without a close frame; then one whose player finished.
-  const broke = await tunnel(1);
-  broke.prepared.close(1006, '');
-  expect((await broke.end()).guest).toBe('ECONNRESET');
+  // The control plane is gone without a close frame, or nobody says why it ended; then one whose player finished.
+  for (const code of [1006, undefined]) {
+    const broke = await tunnel(1);
+    broke.prepared.close(code);
+    expect((await broke.end()).guest).toBe('ECONNRESET');
+  }
   const finished = await tunnel(1);
   finished.prepared.close(1000, 'client closed');
   expect((await finished.end()).guest).toBe('normal end');

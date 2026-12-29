@@ -304,8 +304,8 @@ export function prepareTcpTunnel(
               } as unknown as WebSocket;
               if (ended) endClient(ended.code, ended.reason); else guest.resume();
             },
-            // 1000 (or none): the client finished. Any other code: its leg broke.
-            close(code) { try { if (code === undefined || code === 1000) endGuest(); else guest.terminate(); } catch {} },
+            // Only 1000 says that the client finished. Any other code, or none: its leg broke or never opened.
+            close(code) { try { if (code === 1000) endGuest(); else guest.terminate(); } catch {} },
             // Bun calls this on every flush, however small, and one read brings up to 512 KiB.
             // So read the guest again only once nothing is queued for the client: the buffer
             // otherwise grows to the limit (PREVIEW_WS_BACKPRESSURE_BYTES) at which send() drops.
