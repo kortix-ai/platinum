@@ -94,8 +94,12 @@ type Config struct {
 	DormantTTL time.Duration
 	// MaxInFlight bounds the requests of one session being served at once,
 	// so one guest cannot take every server thread from the others on the
-	// same root. Zero means 64.
+	// same root. Zero means 64. Requests waiting for a lock do not count.
 	MaxInFlight int
+	// MaxLockWaits bounds the requests waiting for a lock on this host, each
+	// of which takes a thread, and MaxLockWaitsPerPeer those of one guest:
+	// more get ENOLCK at once. Zero means 4096 and 256.
+	MaxLockWaits, MaxLockWaitsPerPeer int
 	// MaxQueued bounds the bytes of requests a session holds beyond
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
@@ -153,6 +157,10 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+	// waits: peer -> *atomic.Int64, the requests of its sessions that wait for
+	// a lock (Config.MaxLockWaitsPerPeer); lockWaits is all of them
+	waits     sync.Map
+	lockWaits atomic.Int64
 	// retained: peer -> *peerRetained, the reply bytes its sessions keep
 	// unacknowledged (Config.MaxRetainedPerPeer)
 	retained sync.Map
@@ -166,11 +174,13 @@ type Hub struct {
 }
 
 // peerHandles is the open-handle count of peer's sessions.
-func (h *Hub) peerHandles(peer string) *atomic.Int64 {
-	if v, ok := h.handles.Load(peer); ok {
+func (h *Hub) peerHandles(peer string) *atomic.Int64 { return peerCount(&h.handles, peer) }
+
+func peerCount(m *sync.Map, peer string) *atomic.Int64 {
+	if v, ok := m.Load(peer); ok {
 		return v.(*atomic.Int64)
 	}
-	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	v, _ := m.LoadOrStore(peer, new(atomic.Int64))
 	return v.(*atomic.Int64)
 }
 
@@ -237,6 +247,12 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxInFlight <= 0 {
 		cfg.MaxInFlight = 64
+	}
+	if cfg.MaxLockWaits <= 0 {
+		cfg.MaxLockWaits = 4096
+	}
+	if cfg.MaxLockWaitsPerPeer <= 0 {
+		cfg.MaxLockWaitsPerPeer = 256
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
@@ -845,7 +861,27 @@ func (r *rawFS) SetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 }
 
 func (r *rawFS) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	if in.Lk.Typ != syscall.F_UNLCK {
+		over := r.s.lockWait()
+		if over == nil {
+			return fuse.Status(syscall.ENOLCK)
+		}
+		defer over()
+	}
 	return r.setLk(cancel, in, r.RawFileSystem.SetLkw)
+}
+
+// lockWait counts a request that may wait for a lock until over is called, or
+// returns nil if the guest or the host has too many of them already.
+func (s *Session) lockWait() (over func()) {
+	mine, all := peerCount(&s.hub.waits, s.peer), &s.hub.lockWaits
+	over = func() { mine.Add(-1); all.Add(-1) }
+	m, a := mine.Add(1), all.Add(1)
+	if m > int64(s.hub.cfg.MaxLockWaitsPerPeer) || a > int64(s.hub.cfg.MaxLockWaits) {
+		over()
+		return nil
+	}
+	return over
 }
 
 func (r *rawFS) setLk(cancel <-chan struct{}, in *fuse.LkIn, set func(<-chan struct{}, *fuse.LkIn) fuse.Status) fuse.Status {

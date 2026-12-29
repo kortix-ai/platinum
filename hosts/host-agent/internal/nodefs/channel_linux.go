@@ -47,7 +47,10 @@ import (
 // Fairness: at most Config.MaxInFlight requests of a session are with
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
-// occupy every server thread of a root other guests share. FORGETs and
+// occupy every server thread of a root other guests share. A request that waits
+// for a lock takes no place and never queues (waitsForLock): what ends the wait
+// may be a request of the same guest, and that must not queue behind it. So the
+// ones that have a place all end by themselves. FORGETs and
 // INTERRUPTs skip the queue; an INTERRUPT of a request still queued
 // answers that request EINTR on the spot.
 type channel struct {
@@ -90,7 +93,8 @@ type channel struct {
 	queue       []queuedReq
 	queuedBytes int
 	queued      map[uint64]bool // uniques waiting in queue
-	inflight    map[uint64]bool // uniques with go-fuse
+	inflight    map[uint64]bool // uniques with go-fuse; true: it has a place
+	placed      int             // those that have one
 	recvSeq     uint64
 	peak        int
 	qclosed     bool // the session ended: nothing more is queued or dispatched
@@ -562,7 +566,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		return true, ""
 	}
 
-	if c.queued[unique] || c.inflight[unique] {
+	if _, out := c.inflight[unique]; out || c.queued[unique] {
 		c.qmu.Unlock()
 		putBuf(p)
 		return false, "duplicate FUSE unique"
@@ -584,6 +588,15 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		c.behind[unique] = behindReq{seq: seq, node: binary.LittleEndian.Uint64(p[16:])}
 		c.behindN.Add(1)
 		c.inflight[unique] = true
+		c.placed++
+		c.received(seq)
+		c.qmu.Unlock()
+		c.toFuse(p)
+		putBuf(p)
+		return true, ""
+	}
+	if waitsForLock(p) {
+		c.take(unique, false)
 		c.received(seq)
 		c.qmu.Unlock()
 		c.toFuse(p)
@@ -598,13 +611,10 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, ""
 	}
-	if len(c.inflight) < c.s.hub.cfg.MaxInFlight && !c.behindFence(p, seq) && !c.ready() {
+	if c.placed < c.s.hub.cfg.MaxInFlight && !c.behindFence(p, seq) && !c.ready() {
 		// Fast path: a free slot and nobody waiting, so straight to go-fuse
 		// from here, without a hand-off to the dispatcher.
-		c.inflight[unique] = true
-		if len(c.inflight) > c.peak {
-			c.peak = len(c.inflight)
-		}
+		c.take(unique, true)
 		c.received(seq)
 		c.qmu.Unlock()
 		c.toFuse(p)
@@ -624,6 +634,23 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 func (c *channel) received(seq uint64) {
 	c.recvSeq = seq
 	c.recvSeqA.Store(seq)
+}
+
+// take notes that a request goes to go-fuse. qmu is held.
+func (c *channel) take(unique uint64, place bool) {
+	c.inflight[unique] = place
+	if place {
+		c.placed++
+		c.peak = max(c.peak, c.placed)
+	}
+}
+
+// waitsForLock: request p is a SETLKW that takes a lock (an unlock never
+// waits), and may wait for as long as another program has it.
+func waitsForLock(p []byte) bool {
+	const typ = nodefswire.FuseInHeaderLen + 32 // fuse_lk_in: fh, owner, lk{start, end, type}
+	return binary.LittleEndian.Uint32(p[4:]) == 33 && len(p) >= typ+4 &&
+		binary.LittleEndian.Uint32(p[typ:]) != syscall.F_UNLCK
 }
 
 // removeQueued drops a queued request. qmu is held.
@@ -730,7 +757,7 @@ func (c *channel) dispatcher() {
 		c.qmu.Lock()
 		i := -1
 		for !c.qclosed {
-			if len(c.inflight) < max {
+			if c.placed < max {
 				if i = c.next(); i >= 0 {
 					break
 				}
@@ -749,10 +776,7 @@ func (c *channel) dispatcher() {
 		c.queue = append(c.queue[:i], c.queue[i+1:]...)
 		delete(c.queued, q.unique)
 		c.queuedBytes -= len(q.msg)
-		c.inflight[q.unique] = true
-		if len(c.inflight) > c.peak {
-			c.peak = len(c.inflight)
-		}
+		c.take(q.unique, true)
 		c.qcond.Broadcast()
 		c.qmu.Unlock()
 		c.toFuse(q.msg)
@@ -807,8 +831,11 @@ func (c *channel) pump() {
 		c.qmu.Lock()
 		lock := c.grants[unique]
 		delete(c.grants, unique)
-		if c.inflight[unique] {
+		if place, ok := c.inflight[unique]; ok {
 			delete(c.inflight, unique)
+			if place {
+				c.placed--
+			}
 			c.qcond.Broadcast()
 		}
 		var freed []queuedReq
@@ -885,7 +912,7 @@ func (c *channel) takeRead(unique uint64) []byte {
 // the in-flight bound. qmu held.
 func (c *channel) takeReady() []queuedReq {
 	var out []queuedReq
-	for len(c.inflight) < c.s.hub.cfg.MaxInFlight {
+	for c.placed < c.s.hub.cfg.MaxInFlight {
 		i := c.next()
 		if i < 0 {
 			break
@@ -894,10 +921,7 @@ func (c *channel) takeReady() []queuedReq {
 		c.queue = append(c.queue[:i], c.queue[i+1:]...)
 		delete(c.queued, q.unique)
 		c.queuedBytes -= len(q.msg)
-		c.inflight[q.unique] = true
-		if len(c.inflight) > c.peak {
-			c.peak = len(c.inflight)
-		}
+		c.take(q.unique, true)
 		out = append(out, q)
 	}
 	if len(out) > 0 {
