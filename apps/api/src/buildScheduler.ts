@@ -152,10 +152,11 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
  * what they must have, and those to avoid because they had no room for it (afterRefusal).
  */
 export function hostNeeds(payload: unknown) {
-  const p = (payload ?? {}) as { builder?: unknown; store?: unknown; noRoomOn?: unknown };
+  const p = (payload ?? {}) as { builder?: unknown; store?: unknown; login?: unknown; noRoomOn?: unknown };
   return {
     railpack: p.builder === 'railpack' ? 'require' as const : undefined,
     ownStore: p.store === 'own',
+    login: p.login === true,
     avoidHostIds: Array.isArray(p.noRoomOn) ? p.noRoomOn as string[] : [],
   };
 }

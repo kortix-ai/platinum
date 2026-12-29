@@ -149,8 +149,10 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 const hostHas = (key: string) => sqlExpr.raw(`(CASE WHEN jsonb_typeof(hosts.metadata->'${key}') = 'number' THEN (hosts.metadata->>'${key}')::numeric >= 1 ELSE false END)`);
 /** It builds an app without a Dockerfile (host-agent build_railpack.go). */
 const HOST_HAS_RAILPACK_SQL = hostHas('railpackV');
-/** It can give a git or a context build a store of its own (host-agent build_store.go). */
+/** It can give a build a store of its own (host-agent build_store.go). */
 const HOST_HAS_OWN_STORE_SQL = hostHas('ownStoreV');
+/** It can pull an image with a login (host-agent registry_login.go). */
+const HOST_HAS_LOGIN_SQL = hostHas('registryLoginV');
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -166,8 +168,9 @@ export async function pickHealthyBuildHost(
   // the answer may still be one that cannot. `require` is for a build whose command
   // says Railpack already: it runs on no other host.
   // `ownStore`: a build that must have a store of its own. A host without such
-  // stores is never the answer, not at the first pick either.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean } = {},
+  // stores is never the answer, not at the first pick either. `login`, an image
+  // that is pulled with one, is the same.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -247,6 +250,7 @@ export async function pickHealthyBuildHost(
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
+         ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
@@ -357,7 +361,7 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
 // Returns either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
-  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean },
+  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean; login?: boolean },
   c?: Context,
 ): Promise<{ id: string; region: string | null; railpack: boolean } | Response> {
   if (c) {
@@ -410,12 +414,13 @@ async function pickBuildHost(
     avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
     railpack: args.railpack ? 'prefer' : undefined,
     ownStore: args.ownStore,
+    login: args.login,
   });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
     return Response.json(
-      { error: `no healthy host available for ${args.ownStore ? 'a build with a store of its own' : 'build'}`, region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
+      { error: `no healthy host available for ${args.login ? 'an image that needs a login' : args.ownStore ? 'a build with a store of its own' : 'build'}`, region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
       { status: 503, headers: { 'Retry-After': '30' } });
   }
   return host;
@@ -1053,9 +1058,10 @@ export function templateDirName(orgId: string | null, name: string): string {
  * request only: no request body can set it. `env` reaches the build's RUN steps
  * and is never in the image; `envKey` changes whenever it does (host-agent
  * build_env.go) and `secrets` the names marked so. `railpack`: the app names no Dockerfile, so its source may have none.
- * `ownStore`: a git or a context build runs in a store of its own, deleted with it, or not at all.
+ * `ownStore`: the build runs in a store of its own, deleted with it, or not at all. `login`: the image is pulled with the
+ * login the app has when the pull starts (apps/imageLogin.ts), which goes with a store of its own.
  */
-export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean; ownStore?: boolean };
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean; ownStore?: boolean; login?: boolean };
 const appBuildPayload = (b: AppBuild | undefined) => (b
   ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey, buildSecrets: b.secrets } : {}),
     ...(b.railpack ? { noDockerfile: true } : {}) } : {});
@@ -1082,12 +1088,16 @@ export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-
  * What the Dockerfile path begins with in the command of a build that must have a store
  * of its own; the path it means follows. A host agent that has such stores takes it off.
  * An older one skips the `store` it does not know, and would build in the store all builds
- * share: it refuses this path instead, as it does RAILPACK_FENCE.
+ * share: it refuses this path instead, as it does RAILPACK_FENCE. An image's reference
+ * begins with it for the same reason: it names no image.
  */
 export const OWN_STORE_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-give-a-build-its-own-store/`;
 /** A git or a context build's command, with a store of its own if its app asks for one. The host takes neither field without the other. */
 const inOwnStore = <P extends { dockerfile: string }>(b: AppBuild | undefined, payload: P) =>
   (b?.ownStore ? { ...payload, store: 'own', dockerfile: `${OWN_STORE_FENCE}${payload.dockerfile}` } : payload);
+/** The same for an image. */
+const imageInOwnStore = <P extends { image: string }>(b: AppBuild | undefined, payload: P) =>
+  (b?.ownStore ? { ...payload, store: 'own', image: `${OWN_STORE_FENCE}${payload.image}`, ...(b.login ? { login: true } : {}) } : payload);
 
 /** What changes in an app's build command when a host refused it for want of Railpack (buildScheduler.ts afterRefusal). */
 export const railpackRetry = (op: string, payload: { store?: unknown }): Record<string, string> =>
@@ -1427,6 +1437,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
+      ownStore: c.get('appBuild')?.ownStore, login: c.get('appBuild')?.login,
     }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
@@ -1473,7 +1484,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       hostId: host.id,
       sandboxId: null,
       op: 'template.build_from_image',
-      payload: {
+      payload: imageInOwnStore(c.get('appBuild'), {
+        ...(c.get('appBuild')?.login ? { appId: c.get('appBuild')!.appId } : {}),
         templateId: tplId,
         // templateName here = the on-disk dir name (under /var/platinum/data/templates/),
         // which is org-prefixed for non-admin builds to avoid name collisions.
@@ -1487,7 +1499,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         // cap. 0 = unlimited for admins (cluster-wide images). See /from-build.
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
-      },
+      }),
     });
 
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,

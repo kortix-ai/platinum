@@ -76,7 +76,7 @@ func TestRailpackE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer done()
-		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, env, 0, 0, rootfs)
+		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, nil, env, 0, 0, rootfs)
 		if err == nil {
 			if st, serr := os.Stat(rootfs); serr != nil || st.Size() == 0 {
 				t.Errorf("%s: no rootfs: %v", id, serr)

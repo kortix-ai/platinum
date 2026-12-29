@@ -73,6 +73,8 @@ if [ -n "${1:-}" ] && [ $((first + count)) -le "$1" ] && [ "$first" -ge $((10000
   pass "pt-builder's ids [$first, $((first + count))) overlap neither ubuntu's nor root's build range"
 else bad "range $line overlaps another (root starts at ${1:-?})"; fi
 sc="$T/etc/pt-builder/storage.conf"; cc="$T/etc/pt-builder/containers.conf"
+grep -qx 'lock_type = "file"' "$T/etc/pt-builder/own-store.conf" \
+  && pass "own-store.conf: a build's own store keeps its locks in it" || bad "own-store.conf: $(cat "$T/etc/pt-builder/own-store.conf" 2>/dev/null)"
 unit="$T/systemd/var-lib-pt\\x2dbuilder.mount"
 grep -qx 'rootless_storage_path = "/var/lib/pt-builder/storage"' "$sc" && grep -qx 'driver = "overlay"' "$sc" \
   && pass "storage.conf: overlay, rootless_storage_path on the bind-mounted store" || bad "storage.conf: $(cat "$sc" 2>/dev/null)"
@@ -275,6 +277,9 @@ on=$(PATH="$S:$PATH" bash -c "$fn"'
 _PT_SCRIPTS='"$T/w"' ROOTLESS=1 _podman create img:1')
 [ "$off" = "podman create img:1" ] && [ "$on" = "launcher create img:1" ] \
   && pass "_podman is plain podman off and pt-builder-podman.sh with --rootless" || bad "_podman: off='$off' on='$on'"
+own=$(PATH="$S:$PATH" bash -c "$fn"'
+_PT_SCRIPTS='"$T/w"' ROOTLESS=1 STORE=r-1-2 _podman create img:1')
+[ "$own" = "launcher --store r-1-2 create img:1" ] && pass "_podman takes the build's own store with it" || bad "_podman --store: '$own'"
 
 [ "$fail" = 0 ] && echo "  build rootless: all passed"
 exit "$fail"
