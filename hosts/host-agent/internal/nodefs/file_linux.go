@@ -67,19 +67,11 @@ type hostFile struct {
 	// found by path on the new one). Under file.mu.
 	root *rootRef
 	kept bool
-	// onVolume: the fd is on a volume client's mount, not on a local file
-	// system. Asked of the client the first time.
-	onVolume func() bool
 }
 
 func newHostFile(fd int, root *rootRef) *hostFile {
 	f := os.NewFile(uintptr(fd), "")
-	h := &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
-	h.onVolume = sync.OnceValue(func() bool {
-		var st unix.Statfs_t
-		return h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(unix.Fstatfs(fd, &st)) }) == 0 && st.Type == unix.FUSE_SUPER_MAGIC
-	})
-	return h
+	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
 }
 
 func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
@@ -331,13 +323,27 @@ func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) s
 	if lk.Typ == syscall.F_UNLCK {
 		return op()
 	}
-	lease := func() uint64 { return f.n.s.soleLease(parentOf(f.n.volPath())) }
-	a := f.n.lock.asking(lease())
+	asked := f.sole(h)
 	if errno := op(); errno != 0 {
 		return errno
 	}
-	f.n.lock.granted(a, lease(), h, func() { f.n.NotifyContent(0, 0) })
+	f.n.lock.granted(asked, f.sole(h), func() { f.n.NotifyContent(0, 0) })
 	return 0
+}
+
+// sole is the lease under which nobody but the guest changes f, and the guest
+// only through its pages; 0 = none. It is the one on f's directory, if f has no
+// name in another.
+func (f *file) sole(h *hostFile) uint64 {
+	lease := f.n.s.soleLease(parentOf(f.n.volPath()))
+	if lease == 0 || f.n.cache.bypassed() {
+		return 0
+	}
+	var st syscall.Stat_t
+	if h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) }) != 0 || st.Nlink != 1 {
+		return 0
+	}
+	return lease
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {

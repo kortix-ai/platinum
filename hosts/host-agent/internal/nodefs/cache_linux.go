@@ -2,10 +2,8 @@ package nodefs
 
 import (
 	"sync"
-	"sync/atomic"
 	"syscall"
 
-	"github.com/hanwen/go-fuse/v2/fs"
 	"golang.org/x/sys/unix"
 )
 
@@ -163,6 +161,13 @@ func (c *cacheState) usedBy() {
 	c.mu.Unlock()
 }
 
+// bypassed: the guest has a way past its pages to the object (usedBy).
+func (c *cacheState) bypassed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.around
+}
+
 // spoiled: a write of the guest failed here, so its pages may hold bytes
 // the object does not.
 func (c *cacheState) spoiled() {
@@ -204,103 +209,36 @@ func (h *cacheHold) release() {
 // write it back, under one lock) never reopens it, so the open-time check
 // above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
 // change may come late or, for a change made on another host, not at all.
-// So the host drops the guest's pages before it answers a grant, unless they
-// are known to be the file's. The relay delivers that invalidation before the
-// reply (nodefsrelay lockReply). They are known to be if
+// So the host drops the guest's pages before it answers a grant. The relay
+// delivers that invalidation before the reply (nodefsrelay lockReply).
 //
-//   - nobody but the guest can have changed the file since: it holds the same
-//     lease on the directory as at the last grant (soleLease). Its own changes
-//     are in its pages;
-//   - or nobody at all has: the file's stamp is still the one they are of.
+// They stay only if nobody but the guest can have changed the file since they
+// were dropped the last time: if it has held one and the same lease on the
+// directory (soleLease) from before that lock was asked for until now. Its own
+// changes are in its pages.
 //
-// Neither says so at the grant that first finds it. The volume client on this
-// host learns of another host's change in steps: for a moment it may answer
-// the new times and still the old bytes. But a lock is only granted once it has
-// every change made before the lock was asked for (client2 lockBarrier). So
-// pages dropped at a grant are of a stamp, or the file's under a lease, if that
-// was found before this lock was asked for (lockAsk) and still is.
-//
-// A local file system's lock is no such barrier, and a write there sets the
-// file's times before its bytes are in: its stamps count for nothing here.
-//
-// Nor would a stamp taken when the guest unlocks do, though it would keep the
-// pages over the guest's own changes without a lease: another writer that
-// holds a lock on another part of the file may have changed it meanwhile, and
-// then that change is in the stamp and not in the guest's pages.
+// Nothing the file says about itself may keep them, not its size and times
+// either. The volume client on this host shows its own unsaved bytes under its
+// own clock, and lays them over another host's change without a trace of that
+// in the times. And of another host's change it may for a moment show the times
+// and not yet the bytes, until a lock is granted that was asked for after it.
 type lockCache struct {
-	mu    sync.Mutex
-	stamp stamp         // the file's at the last grant that looked
-	nth   atomic.Uint64 // counts the stamps found
-	kept  bool          // the guest's pages are of stamp
-	sole  uint64        // they are the file's under this lease; 0 = none
+	mu   sync.Mutex
+	sole uint64 // the lease the guest's pages are the file's under; 0 = none
 }
 
-// lockAsk is what is known of a file as a lock on it is asked for.
-type lockAsk struct {
-	sole uint64 // the lease held on its directory
-	nth  uint64 // the last stamp found (lockCache.nth)
-}
-
-func (l *lockCache) asking(sole uint64) lockAsk { return lockAsk{sole, l.nth.Load()} }
-
-// granted calls drop if the guest's pages may be stale now that it holds the
-// lock asked for at a. sole is the lease held now, read before the file is
-// looked at. A second grant waits here meanwhile: it finds the new stamp only
-// once the pages from before it are on their way out.
-func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
+// granted calls drop if the guest's pages may be stale now that it holds a
+// lock. asked and now are the leases under which nobody else changes the file,
+// as the lock was asked for and since it is granted (file.sole). A second grant
+// waits here until the pages the first one drops are on their way out.
+func (l *lockCache) granted(asked, now uint64, drop func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if sole != a.sole {
-		sole = 0
+	if now != asked {
+		now = 0
 	}
-	if sole != 0 && sole == l.sole {
-		if st, errno := f.stat(); errno == 0 && st.Nlink == 1 {
-			return
-		}
-	}
-	st, errno := f.statNow()
-	if errno != 0 || st.Nlink != 1 {
-		sole = 0 // another name is under another directory's lease
-	}
-	now := stampOf(&st)
-	same := errno == 0 && l.stamp == now && f.isVolume()
-	if !same || !l.kept {
+	if now == 0 || now != l.sole {
 		drop()
-		l.kept = same && a.nth == l.nth.Load()
 	}
-	if !same {
-		l.stamp = now
-		l.nth.Add(1)
-	}
-	l.sole = sole
-}
-
-// lockedFile is the host's file, as lockCache looks at it.
-type lockedFile interface {
-	stat() (syscall.Stat_t, syscall.Errno)
-	statNow() (syscall.Stat_t, syscall.Errno)
-	isVolume() bool // it is on a volume client's mount
-}
-
-func (h *hostFile) isVolume() bool { return h.onVolume() }
-
-func (h *hostFile) stat() (st syscall.Stat_t, errno syscall.Errno) {
-	errno = h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) })
-	return st, errno
-}
-
-// statNow is fstat, but never from the host kernel's cache: on a shared volume
-// that kernel may still hold the attributes from before another host's change.
-func (h *hostFile) statNow() (st syscall.Stat_t, errno syscall.Errno) {
-	errno = h.withHostFd(func(fd int) syscall.Errno {
-		var x unix.Statx_t
-		err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_FORCE_SYNC, unix.STATX_BASIC_STATS, &x)
-		st = syscall.Stat_t{
-			Size: int64(x.Size), Nlink: uint64(x.Nlink),
-			Mtim: syscall.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
-			Ctim: syscall.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
-		}
-		return fs.ToErrno(err)
-	})
-	return st, errno
+	l.sole = now
 }
