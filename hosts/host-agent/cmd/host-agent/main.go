@@ -8458,11 +8458,15 @@ var cpTransport = func() *http.Transport {
 }()
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
+	return postJSONTimeoutCtx(context.Background(), path, body, out, timeout)
+}
+
+func postJSONTimeoutCtx(ctx context.Context, path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	req, err := http.NewRequestWithContext(ctx, "POST", cpURL+path, &buf)
 	if err != nil {
 		return err
 	}

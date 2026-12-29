@@ -331,13 +331,15 @@ func buildTemplateFromImage(ctx context.Context, templateID, templateName, image
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	if err := store.make(maxSizeMb); err != nil {
 		return err.Error(), err
 	}
 	if loginOf != "" {
-		if err := pullWithLogin(ctx, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+		if err := pullWithLogin(asking, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
 			return err.Error(), err
 		}
 	}
@@ -885,6 +887,8 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if store == nil {
 		defer prunePodmanImages()
 	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	defer store.end()
@@ -894,7 +898,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	token, err := repoTok.get(ctx, templateID)
+	token, err := repoTok.get(asking, templateID)
 	if err != nil {
 		return err.Error(), err
 	}

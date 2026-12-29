@@ -182,11 +182,11 @@ func TestAskRegistryLogin(t *testing.T) {
 			t.Errorf("%s: %v ms are billed", c.name, built["buildActiveMs"])
 		}
 	}
-	// A host agent that is stopped does not wait.
+	// One that is stopped does not ask.
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
 	unknown, asks = 9, 0
-	if _, err := askRegistryLogin(ctx, "tpl_ask", "cmd_1"); err == nil || asks != 1 {
+	if _, err := askRegistryLogin(ctx, "tpl_ask", "cmd_1"); err == nil || asks != 0 {
 		t.Errorf("stopped: %v after %d asks", err, asks)
 	}
 }
@@ -231,5 +231,42 @@ func TestNoPullWithoutItsLogin(t *testing.T) {
 		if b, _ := os.ReadFile(ran); strings.Contains(string(b), "pull") || strings.Contains(string(b), "template-from-docker.sh") {
 			t.Errorf("%s: ran %s", c.name, b)
 		}
+	}
+}
+
+// A cancel ends the wait for the login, and the slot is free for the next build.
+func TestCancelEndsTheWaitForALogin(t *testing.T) {
+	free := int64(500)
+	withStores(t, &free)
+	launcherDir(t)
+	oldConf, oldURL, oldHost, oldGate := ownStoreConf, cpURL, hostID, buildGate
+	t.Cleanup(func() { ownStoreConf, cpURL, hostID, buildGate = oldConf, oldURL, oldHost, oldGate })
+	ownStoreConf, hostID, buildGate = "/dev/null", "host_t", make(chan struct{}, 1)
+	withAgentUID(t, 0)
+	asked, ended := make(chan struct{}, 8), make(chan struct{})
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		http.Error(w, `{"error":"no such build"}`, http.StatusNotFound)
+	}))
+	defer cp.Close()
+	cpURL = cp.URL
+	s, image, err := startBuildStore(ownStore, ownStoreFence+"r.test/a:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(ended)
+		_, err = buildTemplateFromImage(context.Background(), "tpl_w", "t", image, "", "cmd_1", s, 0, 0, "/nowhere")
+	}()
+	<-asked
+	time.Sleep(50 * time.Millisecond)
+	cancelTemplateBuild("tpl_w")
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the build still waits, and has its slot")
+	}
+	if !errors.Is(err, context.Canceled) || len(buildGate) != 0 {
+		t.Errorf("it ended with %v, and %d slots are taken", err, len(buildGate))
 	}
 }

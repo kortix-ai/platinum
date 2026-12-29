@@ -19,13 +19,16 @@ var buildAskWait, buildAskEvery = 5 * time.Minute, 10 * time.Second
 // being updated, one that does not know the question can get it. So the only refusal that
 // counts is a 409, which is said as it is: after any other failure it is asked again for
 // buildAskWait. The time all this takes is not the build's: it is not billed
-// (stampBuildActive).
+// (stampBuildActive). It ends with ctx (cancellableWait).
 func askForBuild(ctx context.Context, templateID, commandID, what string, answer any) error {
 	defer func() { buildSlotAt.Store(templateID, time.Now()) }()
 	for until := time.Now().Add(buildAskWait); ; {
-		err := postJSONTimeout("/internal/hosts/"+hostID+"/build-login", map[string]any{"commandId": commandID}, answer, 15*time.Second)
+		err := postJSONTimeoutCtx(ctx, "/internal/hosts/"+hostID+"/build-login", map[string]any{"commandId": commandID}, answer, 15*time.Second)
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		var refused *httpStatusError
 		if errors.As(err, &refused) && refused.status == 409 {
