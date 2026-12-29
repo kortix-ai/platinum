@@ -11721,6 +11721,52 @@
                       "$ref": "#/components/schemas/AppGithubAccess",
                       "description": "Absent for an app that is not built from a repository on GitHub."
                     },
+                    "watch_paths": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The folders and files of its repository that a push has to touch to be deployed. Empty: every push is."
+                    },
+                    "skipped_push": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "The last push since its newest release that was not deployed, as it touched none of `watch_paths`.",
+                      "properties": {
+                        "sha": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "author": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "files": {
+                          "type": "integer",
+                          "description": "How many files it changed."
+                        },
+                        "at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "sha",
+                        "message",
+                        "author",
+                        "files",
+                        "at"
+                      ]
+                    },
                     "preview_of": {
                       "type": "object",
                       "description": "Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.",

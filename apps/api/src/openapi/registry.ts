@@ -3808,6 +3808,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
+    watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
+    skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
+      sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
+    }, required: ['sha', 'message', 'author', 'files', 'at'] },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },

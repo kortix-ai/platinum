@@ -52,6 +52,7 @@ import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeS
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { spendRefusal } from '../apps/spend';
+import { WatchPathsZ, skips } from '../apps/watchPaths';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
@@ -251,7 +252,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts, projectId: _project, portTaken: _portTaken,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, healthCmd: _healthCmd, ports: _ports, alerts: _alerts, projectId: _project, portTaken: _portTaken, watchPaths, skippedPush: _skipped,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -273,6 +274,8 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
+    // What a push has to touch to be deployed; none = every push is.
+    watch_paths: watchPaths ?? [],
     stopped_at: stoppedAt,
     // Idle minutes before the VM sleeps until the next request; null = always on.
     sleep_after_minutes: sleepAfterMinutes ?? null,
@@ -536,8 +539,14 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean,
         // Its signature covers the mounts the app had, and no others.
         if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
         if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        const last = await newestRelease(app.id, x.tx);
         // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
-        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        if (last?.id !== seen) return null;
+        const skipped = last && ['live', ...PENDING].includes(last.status) ? skips(x.app, payload, commit, last.commit?.sha) : null;
+        if (skipped) {
+          await x.save({ skippedPush: skipped });
+          return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} changes nothing in the paths that this app watches` });
+        }
         return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
       });
       if (answer) return answer;
@@ -723,6 +732,7 @@ const CreateBody = z.object({
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
   auto_deploy: z.boolean().optional(),
+  watch_paths: WatchPathsZ,
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
   // The least of each is tooSmall's to say (apps/size.ts).
@@ -738,6 +748,7 @@ const CreateBody = z.object({
   volumes: z.unknown().optional(),
 }).superRefine((b, ctx) => {
   if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+  if (b.watch_paths?.length && b.source?.kind !== 'git') ctx.addIssue({ code: 'custom', path: ['watch_paths'], message: 'only an app from a git repository is deployed by a push' });
 });
 
 /** What a deploy of a template takes. Everything else is the template's, and the app's own to change afterwards. */
@@ -767,6 +778,7 @@ const PatchBody = z.object({
   project_id: NoProjectYetZ,
   health_cmd: NoHealthCmdYetZ,
   auto_deploy: z.boolean().optional(),
+  watch_paths: WatchPathsZ,
   cpu: z.number().int().max(16).nullable().optional(),
   ram_mb: z.number().int().max(32768).nullable().optional(),
   disk_gb: z.number().int().max(100).nullable().optional(),
@@ -788,7 +800,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret', 'previews']);
 
 /** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
 async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
@@ -947,7 +959,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       runtimeEnv: sealEnv(body.runtime_env),
       port: body.port ?? (source?.kind === 'git' ? GIT_PORT : STATIC_PORT), portTaken: body.port === undefined && source?.kind === 'git' ? GIT_PORT : null, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
       releaseCmd: body.release_cmd ?? null, startCmd: body.start_cmd ?? null,
-      autoDeploy: body.auto_deploy ?? true,
+      autoDeploy: body.auto_deploy ?? true, watchPaths: body.watch_paths?.length ? body.watch_paths : null,
       cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
       region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
       ...access,
@@ -1148,8 +1160,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
+    // Of the newest release only: a deploy since then may have brought it.
+    const { release, ...skipped } = app.skippedPush ?? {};
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
+    return c.json({ ...view!, skipped_push: release && deployments[0]?.commit?.sha === release ? skipped : null, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -1174,6 +1188,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const source = body.source && sealSource(body.source, app.source);
       const bad = repoRefusal(source ?? app.source);
       if (bad) return c.json(bad, 400);
+      if (body.watch_paths?.length && (source ?? app.source).kind !== 'git') return c.json({ error: 'watch_paths: only an app from a git repository is deployed by a push', code: 'bad_request' }, 400);
       const moved = !!source && !sameSource(source, app.source);
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const access = accessEdit(app, body);
@@ -1188,6 +1203,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
         ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
+        // What was left out was by the paths it had: the next push is looked at anew.
+        ...(body.watch_paths && !sameAs(body.watch_paths, app.watchPaths ?? []) ? { watchPaths: body.watch_paths.length ? body.watch_paths : null, skippedPush: null } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
         ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),

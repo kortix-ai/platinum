@@ -164,6 +164,9 @@ export const appProjects = pgTable('app_projects', {
   nameUniq: uniqueIndex('app_projects_org_name_uniq').on(t.orgId, sql`lower(${t.name})`),
 }));
 
+/** The last push that was not deployed, as none of its files is in the app's watch paths (apps/watchPaths.ts). `release`: the commit of the release it came after. */
+export type SkippedPush = { sha: string; message: string | null; author: string | null; files: number; at: string; release: string };
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -220,6 +223,9 @@ export const apps = pgTable('apps', {
   // turned it off ('rollback'): the next manual deploy lifts it.
   autoDeploy: boolean('auto_deploy').notNull().default(true),
   autoDeployHold: text('auto_deploy_hold'),
+  // The folders and files of the repository that a push has to touch to be deployed. Null = every push is.
+  watchPaths: jsonb('watch_paths').$type<string[] | null>(),
+  skippedPush: jsonb('skipped_push').$type<SkippedPush | null>(),
   // Scale to zero: idle this many minutes, the VM stops with its memory and the
   // next request wakes it. Null = always on. Changing it rebuilds nothing.
   sleepAfterMinutes: integer('sleep_after_minutes'),

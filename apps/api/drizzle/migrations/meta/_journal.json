@@ -2017,6 +2017,13 @@
       "when": 1798471165403,
       "tag": "0299_app_port_taken",
       "breakpoints": true
+    },
+    {
+      "idx": 300,
+      "version": "7",
+      "when": 1798471225403,
+      "tag": "0300_app_watch_paths",
+      "breakpoints": true
     }
   ]
 }
