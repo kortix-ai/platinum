@@ -94,9 +94,12 @@ type Config struct {
 	DormantTTL time.Duration
 	// MaxInFlight bounds the requests of one session being served at once,
 	// so one guest cannot take every server thread from the others on the
-	// same root. Zero means 64. Requests waiting for a lock never leave the
-	// others less than a quarter of it.
+	// same root. Zero means 64. Requests waiting for a lock do not count.
 	MaxInFlight int
+	// MaxLockWaits bounds the requests waiting for a lock on this host, each
+	// of which takes a thread, and MaxLockWaitsPerPeer those of one guest:
+	// more get ENOLCK at once. Zero means 4096 and 256.
+	MaxLockWaits, MaxLockWaitsPerPeer int
 	// MaxQueued bounds the bytes of requests a session holds beyond
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
@@ -154,6 +157,10 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+	// waits: peer -> *atomic.Int64, the requests of its sessions that wait for
+	// a lock (Config.MaxLockWaitsPerPeer); lockWaits is all of them
+	waits     sync.Map
+	lockWaits atomic.Int64
 	// retained: peer -> *peerRetained, the reply bytes its sessions keep
 	// unacknowledged (Config.MaxRetainedPerPeer)
 	retained sync.Map
@@ -167,11 +174,13 @@ type Hub struct {
 }
 
 // peerHandles is the open-handle count of peer's sessions.
-func (h *Hub) peerHandles(peer string) *atomic.Int64 {
-	if v, ok := h.handles.Load(peer); ok {
+func (h *Hub) peerHandles(peer string) *atomic.Int64 { return peerCount(&h.handles, peer) }
+
+func peerCount(m *sync.Map, peer string) *atomic.Int64 {
+	if v, ok := m.Load(peer); ok {
 		return v.(*atomic.Int64)
 	}
-	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	v, _ := m.LoadOrStore(peer, new(atomic.Int64))
 	return v.(*atomic.Int64)
 }
 
@@ -238,6 +247,12 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxInFlight <= 0 {
 		cfg.MaxInFlight = 64
+	}
+	if cfg.MaxLockWaits <= 0 {
+		cfg.MaxLockWaits = 4096
+	}
+	if cfg.MaxLockWaitsPerPeer <= 0 {
+		cfg.MaxLockWaitsPerPeer = 256
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
@@ -345,6 +360,7 @@ type Session struct {
 	attrSeq   atomic.Uint64
 	plusSeen  atomic.Bool
 	openID    sync.Map
+	locking   sync.Map // cancel channel of a SETLK or SETLKW -> *lockGrant
 	attrSkips atomic.Uint64
 	attrStale atomic.Uint64
 
@@ -839,6 +855,49 @@ func (r *rawFS) Forget(nodeid, nlookup uint64) {
 	r.RawFileSystem.Forget(nodeid, nlookup)
 }
 
+// SetLk and SetLkw keep what they grant with the reply (lockGrant).
+func (r *rawFS) SetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	return r.setLk(cancel, in, r.RawFileSystem.SetLk)
+}
+
+func (r *rawFS) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	if in.Lk.Typ != syscall.F_UNLCK {
+		over := r.s.lockWait()
+		if over == nil {
+			return fuse.Status(syscall.ENOLCK)
+		}
+		defer over()
+	}
+	return r.setLk(cancel, in, r.RawFileSystem.SetLkw)
+}
+
+// lockWait counts a request that may wait for a lock until over is called, or
+// returns nil if the guest or the host has too many of them already.
+func (s *Session) lockWait() (over func()) {
+	mine, all := peerCount(&s.hub.waits, s.peer), &s.hub.lockWaits
+	over = func() { mine.Add(-1); all.Add(-1) }
+	m, a := mine.Add(1), all.Add(1)
+	if m > int64(s.hub.cfg.MaxLockWaitsPerPeer) || a > int64(s.hub.cfg.MaxLockWaits) {
+		over()
+		return nil
+	}
+	return over
+}
+
+func (r *rawFS) setLk(cancel <-chan struct{}, in *fuse.LkIn, set func(<-chan struct{}, *fuse.LkIn) fuse.Status) fuse.Status {
+	var g lockGrant
+	r.s.locking.Store(cancel, &g)
+	defer r.s.locking.Delete(cancel)
+	st := set(cancel, in)
+	if st == fuse.OK && g.h != nil {
+		c := &r.s.ch
+		c.qmu.Lock()
+		c.grants[in.Unique] = &g
+		c.qmu.Unlock()
+	}
+	return st
+}
+
 // Open makes the open's node id known to the node (openNodeID).
 func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
 	r.s.openID.Store(cancel, in.NodeId)
@@ -1180,8 +1239,12 @@ func (s *Session) removeDir(d *dirStream) {
 }
 
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and directory, and leaves each to be reopened by path on its next use.
-func (s *Session) suspendFiles() {
+// and directory, and leaves each to be reopened by path on its next use. freed
+// is called as soon as no file has a lock of before, which is known sooner than
+// its host fd is closed: that can take as long as publishing what was written.
+// An op running on an old fd keeps it open until it returns (os.File defers the
+// close), so no op ever lands on a reused fd number.
+func (s *Session) suspendFiles(freed func()) {
 	s.filesMu.Lock()
 	files := make([]*file, 0, len(s.files))
 	for f := range s.files {
@@ -1192,8 +1255,16 @@ func (s *Session) suspendFiles() {
 		dirs = append(dirs, d)
 	}
 	s.filesMu.Unlock()
-	for _, f := range files {
-		f.suspend()
+	old := make([]*hostFile, len(files))
+	for i, f := range files {
+		old[i] = f.cur.Swap(nil)
+	}
+	freed()
+	for i, f := range files {
+		if h := old[i]; h != nil {
+			h.lf.Release(context.Background())
+		}
+		f.gateLeave() // the guest's locks on the file are gone with the fd
 	}
 	for _, d := range dirs {
 		d.suspend()

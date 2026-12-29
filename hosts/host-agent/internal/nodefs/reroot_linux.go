@@ -466,7 +466,10 @@ func (f *file) rehome(r *rootRef) int {
 		f.n.s.opts.Logger.Printf("nodefs: session %x: reroot: %q stays on the old mount (%v)", f.n.s.id, f.n.rel(), errno)
 		return rehomeKept
 	}
-	f.cur.Store(nil)
+	if !f.cur.CompareAndSwap(h, nil) {
+		f.mu.Unlock()
+		return rehomeNone // the session went dormant meanwhile
+	}
 	f.mu.Unlock()
 	h.lf.Release(context.Background())
 	return rehomeMoved

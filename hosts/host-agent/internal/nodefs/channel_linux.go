@@ -34,6 +34,8 @@ import (
 //     after the last Seq the relay reports in HELLO. A request in flight
 //     when the connection dropped is answered when it completes, to
 //     whichever connection is current;
+//   - a kept reply that a lock is granted says ENOLCK once that lock is gone
+//     (lockGrant): the guest was away for so long that its locks were freed;
 //   - notifications (unique 0) carry Seq 0 and are never kept: they only
 //     speed up cache expiry, and a disconnected guest misses them.
 //
@@ -45,10 +47,10 @@ import (
 // Fairness: at most Config.MaxInFlight requests of a session are with
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
-// occupy every server thread of a root other guests share. Requests for a
-// lock wait as long as another has it, and if that is the same guest's
-// program, what it does until it unlocks must not queue behind them: once
-// they have taken the places, a few more are open to the rest. FORGETs and
+// occupy every server thread of a root other guests share. A request that waits
+// for a lock takes no place and never queues (waitsForLock): what ends the wait
+// may be a request of the same guest, and that must not queue behind it. So the
+// ones that have a place all end by themselves. FORGETs and
 // INTERRUPTs skip the queue; an INTERRUPT of a request still queued
 // answers that request EINTR on the spot.
 type channel struct {
@@ -67,6 +69,7 @@ type channel struct {
 	linger      *time.Timer
 	expiry      *time.Timer
 	dormant     bool
+	freed       chan struct{} // closed once the locks of a session gone dormant are free
 
 	// wmu serializes writes to the connection and reply numbering.
 	wmu     sync.Mutex
@@ -90,9 +93,8 @@ type channel struct {
 	queue       []queuedReq
 	queuedBytes int
 	queued      map[uint64]bool // uniques waiting in queue
-	inflight    map[uint64]bool // uniques with go-fuse; true: it asks for a lock
-	locksOut    int             // those of inflight
-	locksQueued int             // those of queue
+	inflight    map[uint64]bool // uniques with go-fuse; true: it has a place
+	placed      int             // those that have one
 	recvSeq     uint64
 	peak        int
 	qclosed     bool // the session ended: nothing more is queued or dispatched
@@ -110,6 +112,8 @@ type channel struct {
 	// the bytes of the WRITEs with go-fuse until rawFS.Write takes them.
 	reads  map[uint64][]byte
 	writes map[uint64][]byte
+	// grants holds what the replies to come say was granted, by unique.
+	grants map[uint64]*lockGrant
 
 	recvSeqA  atomic.Uint64 // copy of recvSeq for writers
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
@@ -122,8 +126,9 @@ type channel struct {
 }
 
 type retainedReply struct {
-	seq uint64
-	msg []byte // a bufPool buffer, sliced
+	seq  uint64
+	msg  []byte     // a bufPool buffer, sliced
+	lock *lockGrant // msg says that this lock is granted
 }
 
 type queuedReq struct {
@@ -193,6 +198,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.behind = make(map[uint64]behindReq)
 	c.reads = make(map[uint64][]byte)
 	c.writes = make(map[uint64][]byte)
+	c.grants = make(map[uint64]*lockGrant)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -239,7 +245,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	if c.expiry != nil {
 		c.expiry.Stop()
 	}
-	wasDormant := c.dormant
+	wasDormant, freed := c.dormant, c.freed
 	c.dormant = false
 	c.cmu.Unlock()
 	c.wake()
@@ -250,6 +256,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 		<-oldDone
 	}
 	if wasDormant {
+		<-freed // so that no reply below grants one of them
 		s.opts.Logger.Printf("nodefs: session %x resumed from dormant: files reopen by path", s.id)
 	}
 
@@ -263,6 +270,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 		pending := append([]retainedReply(nil), c.retained...)
 		c.rmu.Unlock()
 		for _, r := range pending {
+			r.lock.check(r.msg)
 			if err = writeFrame(conn, nodefswire.Reply, r.seq, recv, r.msg); err != nil {
 				break
 			}
@@ -327,10 +335,12 @@ func (c *channel) goDormant(gen uint64) {
 		return
 	}
 	c.dormant = true
+	freed := make(chan struct{})
+	c.freed = freed
 	c.expiry = time.AfterFunc(c.s.hub.cfg.DormantTTL, func() { c.expire(gen) })
 	c.cmu.Unlock()
 	c.s.opts.Logger.Printf("nodefs: session %x dormant: host fds and locks released", c.s.id)
-	c.s.suspendFiles()
+	c.s.suspendFiles(func() { close(freed) })
 }
 
 func (c *channel) expire(gen uint64) {
@@ -547,7 +557,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		c.received(seq)
 		c.qmu.Unlock()
 		if reply != nil {
-			c.s.emit(reply)
+			c.s.emit(reply, nil)
 		}
 		if forward {
 			c.toFuse(p)
@@ -577,7 +587,16 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		}
 		c.behind[unique] = behindReq{seq: seq, node: binary.LittleEndian.Uint64(p[16:])}
 		c.behindN.Add(1)
-		c.inflight[unique] = false
+		c.inflight[unique] = true
+		c.placed++
+		c.received(seq)
+		c.qmu.Unlock()
+		c.toFuse(p)
+		putBuf(p)
+		return true, ""
+	}
+	if waitsForLock(p) {
+		c.take(unique, false)
 		c.received(seq)
 		c.qmu.Unlock()
 		c.toFuse(p)
@@ -592,10 +611,10 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, ""
 	}
-	if c.room(asksLock(p)) && !c.behindFence(p, seq) && !c.ready() {
+	if c.placed < c.s.hub.cfg.MaxInFlight && !c.behindFence(p, seq) && !c.ready() {
 		// Fast path: a free slot and nobody waiting, so straight to go-fuse
 		// from here, without a hand-off to the dispatcher.
-		c.take(unique, p)
+		c.take(unique, true)
 		c.received(seq)
 		c.qmu.Unlock()
 		c.toFuse(p)
@@ -604,9 +623,6 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 	}
 	c.queue = append(c.queue, queuedReq{unique: unique, seq: seq, msg: p})
 	c.queued[unique] = true
-	if asksLock(p) {
-		c.locksQueued++
-	}
 	c.queuedBytes += len(p)
 	c.received(seq)
 	c.qcond.Broadcast()
@@ -620,52 +636,35 @@ func (c *channel) received(seq uint64) {
 	c.recvSeqA.Store(seq)
 }
 
+// take notes that a request goes to go-fuse. qmu is held.
+func (c *channel) take(unique uint64, place bool) {
+	c.inflight[unique] = place
+	if place {
+		c.placed++
+		c.peak = max(c.peak, c.placed)
+	}
+}
+
+// waitsForLock: request p is a SETLKW that takes a lock (an unlock never
+// waits), and may wait for as long as another program has it.
+func waitsForLock(p []byte) bool {
+	const typ = nodefswire.FuseInHeaderLen + 32 // fuse_lk_in: fh, owner, lk{start, end, type}
+	return binary.LittleEndian.Uint32(p[4:]) == 33 && len(p) >= typ+4 &&
+		binary.LittleEndian.Uint32(p[typ:]) != syscall.F_UNLCK
+}
+
 // removeQueued drops a queued request. qmu is held.
 func (c *channel) removeQueued(unique uint64) {
 	for i, q := range c.queue {
 		if q.unique == unique {
-			c.unqueue(i)
+			c.queuedBytes -= len(q.msg)
 			putBuf(q.msg)
+			c.queue = append(c.queue[:i], c.queue[i+1:]...)
 			break
 		}
 	}
+	delete(c.queued, unique)
 	c.qcond.Broadcast()
-}
-
-// unqueue takes the queue's request i out of it. qmu is held.
-func (c *channel) unqueue(i int) queuedReq {
-	q := c.queue[i]
-	c.queue = append(c.queue[:i], c.queue[i+1:]...)
-	delete(c.queued, q.unique)
-	if asksLock(q.msg) {
-		c.locksQueued--
-	}
-	c.queuedBytes -= len(q.msg)
-	return q
-}
-
-// room: one more request, for a lock or not, may go to go-fuse. qmu is held.
-func (c *channel) room(lock bool) bool {
-	max := c.s.hub.cfg.MaxInFlight
-	return len(c.inflight) < max || !lock && len(c.inflight)-c.locksOut < (max+3)/4
-}
-
-// take notes that request p is with go-fuse. qmu is held.
-func (c *channel) take(unique uint64, p []byte) {
-	lock := asksLock(p)
-	c.inflight[unique] = lock
-	if lock {
-		c.locksOut++
-	}
-	c.peak = max(c.peak, len(c.inflight))
-}
-
-// asksLock: request p is a SETLK or SETLKW that takes a lock (an unlock never
-// waits).
-func asksLock(p []byte) bool {
-	const typ = nodefswire.FuseInHeaderLen + 32 // fuse_lk_in: fh, owner, lk{start, end, type}
-	op := binary.LittleEndian.Uint32(p[4:])
-	return (op == 32 || op == 33) && len(p) >= typ+4 && binary.LittleEndian.Uint32(p[typ:]) != syscall.F_UNLCK
 }
 
 // testNoWriteBehind, if set, makes the server one from before
@@ -750,15 +749,18 @@ func (c *channel) toFuse(p []byte) {
 	}
 }
 
-// dispatcher moves queued requests to go-fuse as there is room.
+// dispatcher moves queued requests to go-fuse, at most MaxInFlight at once.
 func (c *channel) dispatcher() {
 	defer c.wg.Done()
+	max := c.s.hub.cfg.MaxInFlight
 	for {
 		c.qmu.Lock()
 		i := -1
 		for !c.qclosed {
-			if i = c.next(); i >= 0 {
-				break
+			if c.placed < max {
+				if i = c.next(); i >= 0 {
+					break
+				}
 			}
 			c.qcond.Wait()
 		}
@@ -770,8 +772,11 @@ func (c *channel) dispatcher() {
 			c.qmu.Unlock()
 			return
 		}
-		q := c.unqueue(i)
-		c.take(q.unique, q.msg)
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
+		delete(c.queued, q.unique)
+		c.queuedBytes -= len(q.msg)
+		c.take(q.unique, true)
 		c.qcond.Broadcast()
 		c.qmu.Unlock()
 		c.toFuse(q.msg)
@@ -824,10 +829,12 @@ func (c *channel) pump() {
 			msg = errReply(unique, syscall.EIO)
 		}
 		c.qmu.Lock()
-		if lock, ok := c.inflight[unique]; ok {
+		lock := c.grants[unique]
+		delete(c.grants, unique)
+		if place, ok := c.inflight[unique]; ok {
 			delete(c.inflight, unique)
-			if lock {
-				c.locksOut--
+			if place {
+				c.placed--
 			}
 			c.qcond.Broadcast()
 		}
@@ -848,7 +855,7 @@ func (c *channel) pump() {
 			c.toFuse(q.msg)
 			putBuf(q.msg)
 		}
-		c.s.emit(msg)
+		c.s.emit(msg, lock)
 	}
 }
 
@@ -905,9 +912,16 @@ func (c *channel) takeRead(unique uint64) []byte {
 // the in-flight bound. qmu held.
 func (c *channel) takeReady() []queuedReq {
 	var out []queuedReq
-	for i := c.next(); i >= 0; i = c.next() {
-		q := c.unqueue(i)
-		c.take(q.unique, q.msg)
+	for c.placed < c.s.hub.cfg.MaxInFlight {
+		i := c.next()
+		if i < 0 {
+			break
+		}
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
+		delete(c.queued, q.unique)
+		c.queuedBytes -= len(q.msg)
+		c.take(q.unique, true)
 		out = append(out, q)
 	}
 	if len(out) > 0 {
@@ -917,16 +931,18 @@ func (c *channel) takeReady() []queuedReq {
 }
 
 // emit numbers a reply, keeps it until the guest acknowledges it and sends
-// it if connected. It takes ownership of msg (a pooled buffer).
-func (s *Session) emit(msg []byte) {
+// it if connected. It takes ownership of msg (a pooled buffer). lock is what
+// msg grants, if it does.
+func (s *Session) emit(msg []byte, lock *lockGrant) {
 	c := &s.ch
 	c.wmu.Lock()
 	c.sendSeq++
 	seq := c.sendSeq
+	lock.check(msg)
 	c.rmu.Lock()
 	over, peerOver := false, false
 	if !c.released {
-		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg, lock: lock})
 		c.retainedBytes += cap(msg)
 		over = c.retainedBytes > s.hub.cfg.MaxRetained
 		peerOver = c.peerRetained.add(cap(msg)) > int64(s.hub.cfg.MaxRetainedPerPeer)
@@ -1088,12 +1104,8 @@ func (c *channel) behindFence(p []byte, seq uint64) bool {
 // next is the index of the first queued request that may go to go-fuse
 // now, or -1. qmu held.
 func (c *channel) next() int {
-	locks := c.room(true)
-	if !c.room(false) || !locks && c.locksQueued == len(c.queue) {
-		return -1
-	}
 	for i, q := range c.queue {
-		if (locks || !asksLock(q.msg)) && !c.behindFence(q.msg, q.seq) {
+		if !c.behindFence(q.msg, q.seq) {
 			return i
 		}
 	}
@@ -1102,6 +1114,9 @@ func (c *channel) next() int {
 
 // ready: a queued request may go to go-fuse now (it goes first). qmu held.
 func (c *channel) ready() bool {
+	if len(c.behind) == 0 {
+		return len(c.queue) > 0
+	}
 	return c.next() >= 0
 }
 

@@ -43,6 +43,7 @@ const PULLS = [
   pull(8, { preview: isAt(8, 'running', 'f'.repeat(40), { status: 'failed', error: { code: 'build_failed', message: 'the build ended with 1' } }) }),
   pull(9, { waits: FULL }), pull(10, { waits: FULL }), pull(11, { title: null, sha: null, held: true }),
 ];
+let pages = false;  // GET /v1/apps comes in pages, of one app here
 let previews: Record<string, unknown> = {};
 let notYet = false; // the API knows the start command and does not take it
 let sentCmd = false; // the API says the release command of what was ended may have run
@@ -57,7 +58,11 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
-    if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (u.pathname === '/v1/apps' && req.method === 'GET') {
+      if (!pages) return Response.json(mine);   // an API from before the list had pages
+      const at = Number(u.searchParams.get('cursor') ?? 0);
+      return Response.json({ apps: mine.slice(at, at + 1), next_cursor: at + 1 < mine.length ? String(at + 1) : null });
+    }
     if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     if (u.pathname.endsWith('/traces/gone')) return Response.json({ error: 'this trace is not kept', code: 'trace_not_found' }, { status: 404 });
     if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
@@ -106,7 +111,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; traced = {}; previews = {}; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; traced = {}; previews = {}; pages = false; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -780,7 +785,7 @@ describe('pt app deploy <folder>', () => {
   test('the first deploy of a protected folder uploads it only after the app has its rule', async () => {
     const r = await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', folder('guarded', APP), '--access', 'password', '--cpu', '2');
     expect(r.code).toBe(0);
-    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps', 'POST /v1/apps', 'POST /v1/templates/from-build/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps?limit=200', 'POST /v1/apps', 'POST /v1/templates/from-build/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
     expect(calls[1]!.body).toEqual({ slug: 'guarded', port: 8080, cpu: 2, access_mode: 'password', access_secret: 'open-sesame' });
     expect(calls[4]!.body).toEqual({ source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } });
     expect(r.err).toContain('created guarded');
@@ -921,11 +926,20 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 
+  test('an app that is not on the first page of the list is listed, and a folder is deployed to it and not to a new one', async () => {
+    pages = true; mine = ['new', 'middle', 'oldest'].map((slug, i) => ({ id: `app_${9 - i}`, slug, state: 'running', source: { kind: 'source' } }));
+    const r = await pt('list');
+    expect(mine.map((a) => r.out.includes(String(a.id)))).toEqual([true, true, true]);
+    calls = [];
+    expect((await pt('deploy', folder('oldest', APP))).code).toBe(0);
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET').map((c) => `${c.method} ${c.path}`)).toEqual(['POST /v1/apps/app_7/deploy']);
+  });
+
   test('--static with --access uploads nothing before the app has its rule, and never drops the flag', async () => {
     const dir = folder('closed', { 'index.html': 'for us' }), flags = ['--access', 'password', '--access-secret', 'open-sesame'];
     const r = await pt('deploy', dir, '--static', ...flags);
     expect(r.code).toBe(0);
-    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps', 'POST /v1/apps', 'POST /v1/apps/static/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps?limit=200', 'POST /v1/apps', 'POST /v1/apps/static/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
     expect(calls[1]!.body).toEqual({ slug: 'closed', port: 80, access_mode: 'password', access_secret: 'open-sesame' });
     // An API that does not know the rule gets no file.
     old = true; calls = []; uploaded = null;

@@ -19,14 +19,14 @@ func lockPart0(t *testing.T, fd int, typ int16) {
 }
 
 // Programs waiting for a lock, however many, do not keep its holder from the
-// file, nor from letting go of the lock.
+// file, from another lock that is free, nor from letting go.
 func TestWaitingLocksLeaveRoomForOtherRequests(t *testing.T) {
 	if ownNamespace(t) {
 		return
 	}
 	needFuse(t)
 	root := t.TempDir()
-	g := mountGuest(t, newTestHub(Config{MaxInFlight: 4}), Options{Root: root})
+	g := mountGuest(t, newTestHub(Config{MaxInFlight: 4, MaxQueued: 1}), Options{Root: root})
 	if err := os.WriteFile(filepath.Join(root, "n"), make([]byte, 8), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,16 @@ func TestWaitingLocksLeaveRoomForOtherRequests(t *testing.T) {
 	}
 	time.Sleep(200 * time.Millisecond) // they wait
 	done := make(chan struct{})
-	go func() { addAndUnlock(fds[0]); wg.Wait(); close(done) }()
+	go func() {
+		defer close(done)
+		for _, typ := range []int16{unix.F_WRLCK, unix.F_UNLCK} { // another part, without waiting
+			if err := unix.FcntlFlock(uintptr(fds[0]), unix.F_OFD_SETLK, &unix.Flock_t{Type: typ, Start: 100, Len: 1}); err != nil {
+				t.Error(err)
+			}
+		}
+		addAndUnlock(fds[0])
+		wg.Wait()
+	}()
 	select {
 	case <-done:
 	case <-time.After(20 * time.Second):
@@ -71,4 +80,75 @@ func TestWaitingLocksLeaveRoomForOtherRequests(t *testing.T) {
 	if got := numbersIn(t, filepath.Join(root, "n"), 1)[0]; got != programs {
 		t.Errorf("%d additions, want %d", got, programs)
 	}
+}
+
+// So many requests may wait for a lock in one guest, and so many on the host.
+// One more gets an error at once, and the others get their lock in time.
+func TestTooManyWaitingLocks(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	root := t.TempDir()
+	hub := newTestHub(Config{MaxLockWaitsPerPeer: 3, MaxLockWaits: 5})
+	a, b := mountGuest(t, hub, Options{Root: root}), mountGuest(t, hub, Options{Root: root})
+	if err := os.WriteFile(filepath.Join(root, "n"), make([]byte, 8), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := mustOpen(t, filepath.Join(root, "n"), unix.O_RDWR)
+	defer unix.Close(host)
+	lockPart0(t, host, unix.F_WRLCK)
+
+	got := make(chan error, 6)
+	ask := func(g *guest) {
+		fd := mustOpen(t, g.path("n"), unix.O_RDWR)
+		t.Cleanup(func() { unix.Close(fd) })
+		go func() {
+			err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK, Len: 1})
+			if err == nil {
+				lockPart0(t, fd, unix.F_UNLCK)
+			}
+			got <- err
+		}()
+	}
+	refused := func(what string) {
+		t.Helper()
+		select {
+		case err := <-got:
+			if err != unix.ENOLCK {
+				t.Fatalf("%s: %v, want ENOLCK", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: no answer", what)
+		}
+	}
+	waits := func(n int64) {
+		t.Helper()
+		waitFor(t, "the waiting requests", 10*time.Second, func() bool { return hub.lockWaits.Load() == n })
+	}
+	for range 3 {
+		ask(a)
+	}
+	waits(3)
+	ask(a)
+	refused("the fourth of one guest")
+	for range 2 {
+		ask(b)
+	}
+	waits(5)
+	ask(b)
+	refused("the sixth on the host")
+
+	lockPart0(t, host, unix.F_UNLCK)
+	for range 5 {
+		select {
+		case err := <-got:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("a request that waited got nothing")
+		}
+	}
+	waits(0)
 }

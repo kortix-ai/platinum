@@ -12,6 +12,7 @@
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 
 ### Fixed
+- `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
   once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.
 

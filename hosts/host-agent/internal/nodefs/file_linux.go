@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,7 @@ type file struct {
 	// Reroot moving the file (rehome), which must not close the fd under a
 	// write it has not flushed yet.
 	io       sync.RWMutex
-	mu       sync.Mutex // reopen, suspend and release
+	mu       sync.Mutex // reopen and release
 	gone     bool       // a reopen failed: ESTALE for good
 	released bool
 
@@ -67,19 +68,11 @@ type hostFile struct {
 	// found by path on the new one). Under file.mu.
 	root *rootRef
 	kept bool
-	// onVolume: the fd is on a volume client's mount, not on a local file
-	// system. Asked of the client the first time.
-	onVolume func() bool
 }
 
 func newHostFile(fd int, root *rootRef) *hostFile {
 	f := os.NewFile(uintptr(fd), "")
-	h := &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
-	h.onVolume = sync.OnceValue(func() bool {
-		var st unix.Statfs_t
-		return h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(unix.Fstatfs(fd, &st)) }) == 0 && st.Type == unix.FUSE_SUPER_MAGIC
-	})
-	return h
+	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
 }
 
 func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
@@ -166,17 +159,29 @@ func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
 	return h, 0
 }
 
-// suspend closes the host fd (releasing its locks); the next use reopens.
-// An op running on the old fd keeps it open until it returns (os.File
-// defers the close), so no op ever lands on a reused fd number.
-func (f *file) suspend() {
-	f.mu.Lock()
-	h := f.cur.Swap(nil)
-	f.mu.Unlock()
-	if h != nil {
-		h.lf.Release(context.Background())
+// lockGrant is the lock a reply says the guest has: it is one of host fd h of
+// f, and gone once f has another (dormancy, a Reroot).
+type lockGrant struct {
+	f *file
+	h *hostFile
+}
+
+// check makes msg, which says that g is granted, say ENOLCK if g is gone. The
+// guest may get msg long after it was made, on its next connection.
+func (g *lockGrant) check(msg []byte) {
+	if g != nil && g.f.cur.Load() != g.h {
+		errno := int32(syscall.ENOLCK)
+		binary.LittleEndian.PutUint32(msg[4:], uint32(-errno))
 	}
-	f.gateLeave() // the guest's locks on the file are gone with the fd
+}
+
+// noteGrant: the SETLK or SETLKW under ctx took a lock on h.
+func (f *file) noteGrant(ctx context.Context, h *hostFile) {
+	if fc, ok := ctx.(*fuse.Context); ok {
+		if g, ok := f.n.s.locking.Load(fc.Cancel); ok {
+			*g.(*lockGrant) = lockGrant{f, h}
+		}
+	}
 }
 
 // withHostFd runs fn on the raw host fd, holding it open meanwhile.
@@ -297,7 +302,7 @@ func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 	if errno := f.gate(ctx, lk, false); errno != 0 {
 		return errno
 	}
-	return f.locked(lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
+	return f.locked(ctx, lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
 }
 
 // gate takes the -shm gate for this guest before a lock on an SQLite
@@ -321,23 +326,41 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 	if errno := f.gate(ctx, lk, true); errno != 0 {
 		return errno
 	}
-	return f.locked(lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
+	return f.locked(ctx, lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
 }
 
 // locked runs a lock request on the host fd and makes a grant a cache
 // barrier for the guest (lockCache): its pages of a file another writer may
 // have changed since they were read are dropped before the grant is answered.
-func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
+func (f *file) locked(ctx context.Context, lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
 	if lk.Typ == syscall.F_UNLCK {
 		return op()
 	}
-	lease := func() uint64 { return f.n.s.soleLease(parentOf(f.n.volPath())) }
-	a := f.n.lock.asking(lease())
+	asked := f.sole(h)
 	if errno := op(); errno != 0 {
 		return errno
 	}
-	f.n.lock.granted(a, lease(), h, func() { f.n.NotifyContent(0, 0) })
+	if now := f.sole(h); !f.n.lock.stay(asked, now) {
+		f.n.NotifyContent(0, 0)
+		f.n.lock.dropped(asked, now)
+	}
+	f.noteGrant(ctx, h)
 	return 0
+}
+
+// sole is the lease under which nobody but the guest changes f, and the guest
+// only through its pages; 0 = none. It is the one on f's directory, if f has no
+// name in another.
+func (f *file) sole(h *hostFile) uint64 {
+	lease := f.n.s.soleLease(parentOf(f.n.volPath()))
+	if lease == 0 || f.n.cache.bypassed() {
+		return 0
+	}
+	var st syscall.Stat_t
+	if h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) }) != 0 || st.Nlink != 1 {
+		return 0
+	}
+	return lease
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
