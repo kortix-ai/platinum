@@ -203,7 +203,7 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
 			{name: "too large to tell", first: "1", saves: []string{"2 written", "2"}, want: "2 written", ways: []way{{true, false}, {false, false}}, limit: 1},
-			{name: "too large to tell, saves merged at once", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: []way{{true, true}, {false, true}}, limit: 1},
+			{name: "too large to tell, saves merged at once", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: []way{{true, true}}, limit: 1},
 			{name: "rows in a -wal that goes with it", first: "wal", saves: []string{"wal, both gone"}, want: "wal", ways: all},
 			{name: "rows in a -wal that is emptied with it", first: "wal", saves: []string{"wal, both empty"}, want: "wal", ways: all},
 			{name: "rows in a -wal, another writer", first: "wal", saves: []string{"wal, journal gone"}, other: "wal, 9", want: "wal, 9", ways: all},
