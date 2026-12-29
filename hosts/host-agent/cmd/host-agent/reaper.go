@@ -34,7 +34,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -53,10 +52,7 @@ func sweepOrphanCH() {
 	// from another path while the IP-reservation scan still counted it — the
 	// killer seeing fewer VMs than the scanner is how a live VM's address gets
 	// released. One predicate, so the two cannot drift apart again.
-	sockIdx, ok := scanCHProcs()
-	if !ok {
-		return
-	}
+	sockIdx, _ := scanCHProcs()
 	reaped := 0
 	for apiSock, pid := range sockIdx {
 		// Map socket back to sandboxID: /var/platinum/data/vms/<sandboxID>/api.sock
@@ -87,6 +83,9 @@ func sweepOrphanCH() {
 		// Not in DB / not recovered — reap it.
 		log.Printf("[host-agent] sweepOrphanCH: killing pid=%d sbx=%s (not tracked)", pid, sandboxID)
 		killJailCH(pid, filepath.Dir(apiSock))
+		if volMayHaveMounts(sandboxID) {
+			volLeftOpen.Store(sandboxID, false)
+		}
 		reaped++
 	}
 	if reaped > 0 {
@@ -639,17 +638,8 @@ var chUnreadPid, chUnreadTold atomic.Int64
 // isCHOfJail reports whether a process is a live hypervisor of jailDir, by its
 // --api-socket argument. known is false when nothing tells.
 func isCHOfJail(pid, jailDir string) (is, known bool) {
-	b, err := procCmdline(pid)
-	if err == nil {
-		// A zombie has no argv left: it reads as gone, not as a survivor.
-		fields := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-		i := slices.Index(fields, "--api-socket")
-		return isCHArgv0(fields[0]) && i > 0 && i+1 < len(fields) && fields[i+1] == filepath.Join(jailDir, "api.sock"), true
-	}
-	if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) || procExiting(pid) {
-		return false, true // gone, or inside its own exit: no vCPU of it runs (procread.go)
-	}
-	return chInScopeOf(pid, filepath.Base(jailDir))
+	sock, known := chSockOf(chProcRoot, pid, procReadFileBounded)
+	return sock == filepath.Join(jailDir, "api.sock"), known
 }
 
 func jailMayHaveCH(jailDir string) bool {

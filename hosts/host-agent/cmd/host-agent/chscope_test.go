@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +97,7 @@ func TestScopeLookupDefersWhenItCannotBeSure(t *testing.T) {
 		t.Fatal("a socket outside <dataRoot>/vms must go to the full walk")
 	}
 	f.ch("100", "sbx_A", true)
+	f.proc_("100", "cloud-hyperviso", nil, "0::/user.slice") // it has left the scope since
 	boom := func(p string) ([]byte, error) {
 		if strings.HasSuffix(p, "cmdline") {
 			return nil, os.ErrPermission
@@ -107,6 +109,48 @@ func TestScopeLookupDefersWhenItCannotBeSure(t *testing.T) {
 	}
 	if _, ok := chPidForSockInScope(f.proc, filepath.Join(f.cg, "missing"), f.sock("sbx_A"), os.ReadFile); ok {
 		t.Fatal("a missing slice must go to the full walk")
+	}
+}
+
+// A hypervisor whose argv does not answer is known by its scope. In no VM's scope
+// nothing tells: the walk says so, and what else it found is right all the same.
+func TestASlowHypervisorIsKnownByItsScope(t *testing.T) {
+	f := newCHFixture(t)
+	prev := chProcRoot
+	chProcRoot = f.proc
+	t.Cleanup(func() { chProcRoot = prev })
+	f.ch("9000100", "sbx_A", true) // no such pid can exist
+	f.ch("9000110", "sbx_B", true)
+	slow := filepath.Join(f.proc, "9000100")
+	if err := errors.Join(os.Remove(slow+"/cmdline"), os.Mkdir(slow+"/cmdline", 0o755)); err != nil { // reading it fails now
+		t.Fatal(err)
+	}
+	for name, readFile := range map[string]func(string) ([]byte, error){
+		"it cannot be read": os.ReadFile,
+		"none answers":      func(string) ([]byte, error) { return nil, errProcWedged },
+	} {
+		if pid, ok := chPidForSockInScope(f.proc, f.cg, f.sock("sbx_A"), readFile); !ok || pid != 9000100 {
+			t.Fatalf("%s, by its scope: pid=%d ok=%v", name, pid, ok)
+		}
+		if idx, ok := scanCHProcsWith(f.proc, readFile); !ok || idx[f.sock("sbx_A")] != 9000100 || idx[f.sock("sbx_B")] != 9000110 {
+			t.Fatalf("%s, by the walk: %v ok=%v", name, idx, ok)
+		}
+	}
+	if err := os.WriteFile(slow+"/cgroup", []byte("0::/user.slice\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok := chPidForSock(f.sock("sbx_A")); ok || pid != 0 {
+		t.Fatalf("in no VM's scope: pid=%d ok=%v", pid, ok)
+	}
+	if pid, ok := chPidForSock(f.sock("sbx_B")); !ok || pid != 9000110 {
+		t.Fatalf("the one beside it: pid=%d ok=%v", pid, ok)
+	}
+	if chScopeIndexHolds(f.proc, f.cg, os.ReadFile) {
+		t.Fatal("the scopes are not proven while one hypervisor cannot be placed")
+	}
+	endsMeanwhile := func(p string) ([]byte, error) { _ = os.RemoveAll(filepath.Dir(p)); return nil, errProcWedged }
+	if idx, ok := scanCHProcsWith(f.proc, endsMeanwhile); !ok || len(idx) != 0 {
+		t.Fatalf("both ended while they were asked: %v ok=%v", idx, ok)
 	}
 }
 

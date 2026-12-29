@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -7442,7 +7443,7 @@ func trackVM(sandboxID string, v *vmEntry) {
 // duplicate, and the old log had no way to say so — it reported what it found
 // and never what it missed.
 func reserveIPsFromLiveCH() {
-	ents, err := os.ReadDir("/proc")
+	ents, err := os.ReadDir(chProcRoot)
 	if err != nil {
 		// Fail LOUD and do not proceed silently: allocating from an empty pool
 		// is precisely how duplicates are minted.
@@ -7455,18 +7456,16 @@ func reserveIPsFromLiveCH() {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		if !procMayBeCH("/proc", e.Name()) {
+		if !procMayBeCH(chProcRoot, e.Name()) {
 			continue // comm rules it out without touching its memory (procread.go)
 		}
 		b, err := procCmdline(e.Name())
-		if err != nil {
-			continue // exited mid-scan, or wedged inside its own exit (procread.go)
+		sock, known := chSockOf(chProcRoot, e.Name(), func(string) ([]byte, error) { return b, err })
+		if known && sock == "" {
+			continue // no hypervisor, exited mid-scan, or inside its own exit
 		}
-		raw := string(b)
+		raw := string(b) // nothing of one that is slow: its stop-meta may tell
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
-		if len(fields) == 0 || !isCHArgv0(fields[0]) {
-			continue
-		}
 		_, ip := recovery.ParseCHArgvTapIP(raw)
 		if ip == "" {
 			// RESTORED VM: no guest kernel command line, so no pt_ip. Decode the
@@ -7483,7 +7482,7 @@ func reserveIPsFromLiveCH() {
 			// because it costs nothing and covers a restore whose config.json is
 			// unreadable — but it is NOT load-bearing, and prod measured it
 			// resolving zero VMs (node-4, 2026-08-17).
-			if sid := chSandboxIDFromArgv(fields); sid != "" {
+			if sid := cmp.Or(chSandboxIDFromArgv(fields), sandboxOfSock(sock)); sid != "" {
 				if metaIP := ipFromStopMeta(filepath.Join(dataRoot, "vms", sid)); metaIP != "" {
 					ip = metaIP
 					viaMeta++
@@ -8062,7 +8061,7 @@ func recoverRunningVMs() {
 	// VM is dead: only the absence of a hypervisor bound to its api.sock is.
 	sockIdx, procScanOK := scanCHProcs()
 	if !procScanOK {
-		log.Printf("[host-agent] recovery: /proc scan failed: holding every unprobed VM rather than assuming it is dead")
+		log.Printf("[host-agent] recovery: not every process could be read: holding every unprobed VM whose socket has a listener rather than assuming it is dead")
 	}
 	recovered, held := 0, 0
 	for r := range resCh {

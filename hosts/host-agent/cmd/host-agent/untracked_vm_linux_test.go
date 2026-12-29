@@ -467,6 +467,24 @@ func (v untrackedVM) unreadable(t *testing.T) (readable func()) {
 	return readable
 }
 
+// slow makes its process one that does not tell its argv. It sits in cgroup, and
+// is the only process of this host.
+func (v untrackedVM) slow(t *testing.T, cgroup string) {
+	t.Helper()
+	pid, prev := strconv.Itoa(v.pid), chProcRoot
+	withWedgedPID(t, pid)
+	chProcRoot = t.TempDir()
+	t.Cleanup(func() { chProcRoot = prev })
+	if err := os.MkdirAll(filepath.Join(chProcRoot, pid, "cmdline"), 0o755); err != nil { // no file: reading it fails
+		t.Fatal(err)
+	}
+	for file, content := range map[string]string{"comm": "cloud-hyperviso", "cgroup": cgroup} {
+		if err := os.WriteFile(filepath.Join(chProcRoot, pid, file), []byte(content+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // heldTooLong: the retry loop gives up on it at its next look.
 func (v untrackedVM) heldTooLong() {
 	pendingMu.Lock()
@@ -509,9 +527,8 @@ func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
 	}
 }
 
-// The walk of /proc passes over a process whose argv did not answer once. That
-// does not say that it has ended.
-func TestAHeldVMThatTheWalkPassesOverIsKept(t *testing.T) {
+// A process whose argv did not answer once has not ended.
+func TestAHeldVMWhoseArgvDoesNotAnswerIsKept(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedpassed", true)
 	pid := strconv.Itoa(v.pid)
 	wedgedPIDs.Store(pid, time.Now())
@@ -524,22 +541,12 @@ func TestAHeldVMThatTheWalkPassesOverIsKept(t *testing.T) {
 // VM's scope, nothing tells.
 func TestAnUnreadableHypervisorIsKnownByItsScope(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedscope", false)
-	v.unreadable(t)
-	pid := strconv.Itoa(v.pid)
-	proc, prev := t.TempDir(), chProcRoot
-	chProcRoot = proc
-	t.Cleanup(func() { chProcRoot = prev })
-	if err := os.Mkdir(filepath.Join(proc, pid), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	for cgroup, want := range map[string][2]bool{
 		"0::/pt.slice/pt-vms.slice/pt-vm-sbx_untrackedscope-17.scope":  {true, true},
 		"0::/pt.slice/pt-vms.slice/pt-vm-sbx_untrackedscope2-17.scope": {false, true},
 		"0::/system.slice/platinum-host-agent.service":                 {false, false},
 	} {
-		if err := os.WriteFile(filepath.Join(proc, pid, "cgroup"), []byte(cgroup+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		v.slow(t, cgroup)
 		if pids, known := liveCHPidsForJail(v.jail); (len(pids) == 1) != want[0] || known != want[1] {
 			t.Errorf("%s: pids %v known=%v, want %v", cgroup, pids, known, want)
 		}

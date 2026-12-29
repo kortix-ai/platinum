@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -233,9 +234,9 @@ func bumpPendingAttempts(sandboxID string) int {
 // --- /proc scanning -------------------------------------------------------
 
 // scanCHProcs walks /proc ONCE and maps each live cloud-hypervisor's
-// --api-socket path to its PID. lookupOK is false if any still-present process
-// cannot be read, which callers must treat as "cannot prove death"
-// rather than "nothing is alive".
+// --api-socket path to its PID. lookupOK is false if nothing tells what some
+// still-present process serves, which callers must treat as "cannot prove death"
+// rather than "nothing is alive"; what is in the map is right all the same.
 //
 // argv[0] must be the hypervisor binary itself. The launcher starts CH under
 // `systemd-run --scope ... -- /usr/local/bin/cloud-hypervisor --api-socket
@@ -244,7 +245,7 @@ func bumpPendingAttempts(sandboxID string) int {
 // happily accept the wrapper as proof of life, and could return its PID
 // instead of the hypervisor's.
 func scanCHProcs() (map[string]int, bool) {
-	return scanCHProcsWith("/proc", procReadFileBounded)
+	return scanCHProcsWith(chProcRoot, procReadFileBounded)
 }
 
 func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (map[string]int, bool) {
@@ -252,7 +253,7 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 	if err != nil {
 		return nil, false
 	}
-	idx := make(map[string]int, 16)
+	idx, ok := make(map[string]int, 16), true
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
@@ -264,30 +265,13 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 		if !procMayBeCH(procRoot, e.Name()) {
 			continue
 		}
-		b, err := readFile(filepath.Join(procRoot, e.Name(), "cmdline"))
-		if err != nil {
-			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
-				continue // exited during the scan
-			}
-			if errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
-				continue // inside its own exit: no vCPU runs, nothing to adopt (procread.go)
-			}
-			return nil, false // unreadable is not evidence of death
-		}
-		fields := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-		if len(fields) == 0 || !isCHArgv0(fields[0]) {
-			continue
-		}
-		for i, f := range fields {
-			if f == "--api-socket" && i+1 < len(fields) {
-				if _, dup := idx[fields[i+1]]; !dup {
-					idx[fields[i+1]] = pid
-				}
-				break
-			}
+		sock, known := chSockOf(procRoot, e.Name(), readFile)
+		ok = ok && known // unreadable is not evidence of death
+		if _, dup := idx[sock]; sock != "" && !dup {
+			idx[sock] = pid
 		}
 	}
-	return idx, true
+	return idx, ok
 }
 
 func isCHArgv0(argv0 string) bool {
@@ -295,7 +279,7 @@ func isCHArgv0(argv0 string) bool {
 }
 
 // chPidForSock reports the hypervisor PID serving apiSock. lookupOK is false
-// when /proc could not be read at all, i.e. pid==0 does NOT mean "dead".
+// when not every process could be read, i.e. pid==0 does NOT mean "dead".
 func chPidForSock(apiSock string) (pid int, lookupOK bool) {
 	if chScopeExact.Load() {
 		if pid, ok := chPidForSockInScope(chProcRoot, chScopeDir, apiSock, procReadFileBounded); ok {
@@ -303,10 +287,7 @@ func chPidForSock(apiSock string) (pid int, lookupOK bool) {
 		}
 	}
 	idx, ok := scanCHProcs()
-	if !ok {
-		return 0, false
-	}
-	return idx[apiSock], true
+	return idx[apiSock], ok || idx[apiSock] > 0
 }
 
 // --- a VM that is not in vms[] ------------------------------------------
@@ -465,8 +446,8 @@ type pendingBinding struct{ id, tap, ip, mac string }
 
 // handleRecoveryFailure decides what to do with one sandbox whose startup
 // probe failed, and returns 1 if it was held for retry. sockIdx is the
-// one-shot /proc index built by the caller; a nil index means the /proc scan
-// failed, which is treated as "cannot prove death" and holds everything.
+// one-shot /proc index built by the caller; procScanOK false means that nothing
+// told what some process serves, and then a listener on its socket holds it.
 //
 // A live hypervisor is ALWAYS held. This used to force-kill one whose jail
 // carried stop-snap/stop-meta.json, on the theory that it was a botched
@@ -480,7 +461,7 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 	apiSock := filepath.Join(jailDir, "api.sock")
 	pid := sockIdx[apiSock]
 	// A failed /proc scan must never be read as death.
-	pidAlive := pid > 0 || !procScanOK
+	pidAlive := pid > 0 || !procScanOK && sockServed(apiSock)
 
 	if recovery.FailureAction(pidAlive) == recovery.RemoveSock {
 		// No hypervisor owns this socket: the VM really is gone. Remove the
@@ -511,6 +492,17 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 	captureErr(fmt.Errorf("recovery probe failed on a live VM %s: %w", sandboxID, probeErr),
 		"recoverRunningVMs", map[string]string{"sandbox": sandboxID, "pid": strconv.Itoa(pid)})
 	return 1
+}
+
+// sockServed reports whether a process listens on apiSock. One that is slow, or
+// stopped, still takes a connection; a file that a killed hypervisor left behind
+// refuses it.
+func sockServed(apiSock string) bool {
+	c, err := net.DialTimeout("unix", apiSock, time.Second)
+	if err == nil {
+		c.Close()
+	}
+	return !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist)
 }
 
 func mtimeOf(path string) time.Time {
@@ -622,7 +614,7 @@ func pendingRetryOnce(budget time.Duration) {
 		return
 	}
 	// One /proc walk for the whole pass, not one per held VM.
-	sockIdx, lookupOK := scanCHProcs()
+	sockIdx, _ := scanCHProcs()
 	// Every end goes through the stale reap: the VM's address, its TAP and its
 	// volumes go back once it is gone, and nobody else would close the volumes
 	// before the agent's next start. One it leaves alone (a command is on the
@@ -645,9 +637,8 @@ func pendingRetryOnce(budget time.Duration) {
 			return
 		}
 		pid := sockIdx[p.apiSock]
-		if lookupOK && pid == 0 && !jailMayHaveCH(p.jailDir) {
-			// The hypervisor died on its own while we were holding it, and is not
-			// one that the walk passed over because its argv did not answer.
+		if pid == 0 && !jailMayHaveCH(p.jailDir) {
+			// The hypervisor died on its own while we were holding it.
 			log.Printf("[recover-retry] %s: CH exited while held → releasing ip=%s tap=%s", id, p.ip, p.tap)
 			staleReap(id, now)
 			return

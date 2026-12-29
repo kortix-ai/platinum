@@ -3087,11 +3087,10 @@ func volCloseAnswerLost(c *vold.Client, sandboxID string, m vold.MountInfo) bool
 	return true
 }
 
-// volLeftOpen are the sandboxes whose teardown could not close a volume, with
-// volCloseAll's orphan: the daemon was away, or did not answer. Their VMs have
-// ended, so nothing else closes those devices before this agent's next start
-// (volReconcileStartup). Until then the guest's last writes are in no version,
-// and nobody else gets the volume.
+// volLeftOpen are the sandboxes whose VM ended, or was ended, without a close of
+// its volumes, with volCloseAll's orphan: the daemon was away or did not answer
+// at the teardown, or no agent had the VM. Nothing else closes those devices. Until
+// then the guest's last writes are in no version, and nobody else gets the volume.
 var volLeftOpen sync.Map
 
 // volCloseLeftOpen closes them once the daemon answers, at each pass of
@@ -3112,7 +3111,7 @@ func volCloseLeftOpen() {
 			}
 			defer fence.Unlock()
 			if held, _ := bootHold(id, time.Now()); !held && !vmMayRun(id) {
-				log.Printf("[host-agent] %s: closing the volumes that its teardown left open", id)
+				log.Printf("[host-agent] %s: closing the volumes that its VM left open", id)
 				volFinalCommitAndClose(id, false, orphan.(bool))
 			}
 		}()

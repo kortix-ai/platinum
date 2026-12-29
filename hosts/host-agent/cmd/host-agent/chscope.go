@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -99,29 +100,13 @@ func chPidForSockInScope(procRoot, scopeDir, apiSock string, readFile func(strin
 		if !procMayBeCH(procRoot, p) {
 			continue
 		}
-		cmd, err := readFile(filepath.Join(procRoot, p, "cmdline"))
-		if err != nil {
-			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) ||
-				errors.Is(err, errProcWedged) || errors.Is(err, errProcExiting) {
-				continue // the same processes scanCHProcsWith passes over
-			}
+		sock, known := chSockOf(procRoot, p, readFile)
+		if !known {
 			return 0, false
 		}
-		fields := strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00")
-		if len(fields) == 0 || !isCHArgv0(fields[0]) {
-			continue
-		}
-		for i, f := range fields {
-			if f == "--api-socket" && i+1 < len(fields) {
-				if fields[i+1] == apiSock {
-					n, err := strconv.Atoi(p)
-					if err != nil {
-						return 0, false
-					}
-					return n, true
-				}
-				break
-			}
+		if sock == apiSock {
+			n, err := strconv.Atoi(p)
+			return n, err == nil
 		}
 	}
 	return 0, true
@@ -150,16 +135,33 @@ func chScopeProcs(scopeDir, sandboxID string) (pids []string, ok bool) {
 	return pids, true
 }
 
-// chInScopeOf reports whether a process sits in a scope of sandboxID, for one
-// whose argv cannot be read: its cgroup needs nothing of its memory. known is
-// false when it sits in no VM's scope.
-func chInScopeOf(pid, sandboxID string) (in, known bool) {
-	cg, err := os.ReadFile(filepath.Join(chProcRoot, pid, "cgroup"))
-	if err != nil {
-		return false, os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
+// chSockOf names the api.sock that a process serves as a live hypervisor: "" for
+// one that is none, is gone, or is inside its own exit, where no vCPU of it runs
+// (procread.go). known is false when nothing tells.
+//
+// Its argv says so. One whose argv does not answer is known by the scope that it
+// was started in (launchCH): the cgroup needs nothing of the process's memory.
+func chSockOf(procRoot, pid string, readFile func(string) ([]byte, error)) (sock string, known bool) {
+	b, err := readFile(filepath.Join(procRoot, pid, "cmdline"))
+	if err == nil {
+		// A zombie has no argv left: it reads as gone, not as a survivor.
+		fields := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+		i := slices.Index(fields, "--api-socket")
+		if !isCHArgv0(fields[0]) || i < 0 || i+1 == len(fields) {
+			return "", true
+		}
+		return fields[i+1], true
 	}
-	_, unit, ok := strings.Cut(string(cg), "/"+filepath.Base(chScopeDir)+"/pt-vm-")
-	return ok && strings.HasPrefix(unit, sandboxID+"-"), ok
+	if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) || procExiting(pid) {
+		return "", true
+	}
+	n, _ := strconv.Atoi(pid)
+	id, inVM := strings.CutPrefix(vmScopeUnitForPid(procRoot, n), "pt-vm-") // pt-vm-<sandbox>-<ns>.scope
+	if !inVM {
+		_, err := os.Stat(filepath.Join(procRoot, pid))
+		return "", os.IsNotExist(err)
+	}
+	return filepath.Join(dataRoot, "vms", id[:max(strings.LastIndexByte(id, '-'), 0)], "api.sock"), true
 }
 
 // sandboxOfSock names the sandbox whose jail holds apiSock

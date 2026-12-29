@@ -28,12 +28,12 @@ import (
 // The read runs on its own goroutine. On timeout that goroutine, and the OS
 // thread under it, is abandoned in the kernel; the pid is remembered so later
 // scans skip it at once instead of parking one more thread each. The entry goes
-// when the pid does, which for a wedged process means at reboot.
+// when the pid does, which for a wedged process means at reboot, or when the read
+// comes back after all: the process was only slow.
 //
-// A scan for VMs treats errProcWedged as "not a live process": the ones seen were
-// inside their own exit and ran no vCPU, so they could serve no guest and hold no
-// address a guest could still use. Who needs proof that a VM has ended asks
-// liveCHPidsForJail, which counts only a process that says it is exiting as gone.
+// errProcWedged says nothing about a VM: only a process that says it is exiting
+// (errProcExiting) runs no vCPU any more. A scan for VMs asks its scope then
+// (chSockOf).
 var errProcWedged = errors.New("process did not answer a /proc read: it is wedged in uninterruptible sleep")
 
 // A var only so tests need not wait it out.
@@ -49,7 +49,8 @@ var wedgedPIDs sync.Map // pid string -> time.Time the read first missed its dea
 
 // errProcExiting: /proc/<pid>/stat says the process is a zombie, dead, or its
 // main thread has started exiting (PF_EXITING). Its cmdline is not read at all.
-// Callers treat it like errProcWedged: not a live process.
+// Callers treat it as gone: it runs no vCPU, serves no guest and holds no address
+// that a guest could still use.
 var errProcExiting = errors.New("process is exiting (per /proc/<pid>/stat); its cmdline is not read")
 
 // pfExiting is PF_EXITING from include/linux/sched.h: set by exit_signals()
@@ -147,6 +148,7 @@ func procCmdline(pid string) ([]byte, error) {
 			cmdlineInflightMu.Lock()
 			r.b, r.err = b, err
 			delete(cmdlineInflight, pid)
+			wedgedPIDs.Delete(pid)
 			cmdlineInflightMu.Unlock()
 			close(r.done)
 		}()
@@ -158,10 +160,15 @@ func procCmdline(pid string) ([]byte, error) {
 	case <-r.done:
 		return r.b, r.err
 	case <-timer.C:
+		cmdlineInflightMu.Lock()
+		defer cmdlineInflightMu.Unlock()
+		if cmdlineInflight[pid] != r {
+			return r.b, r.err // it came back at this very moment
+		}
 		if _, seen := wedgedPIDs.LoadOrStore(pid, time.Now()); !seen {
 			log.Printf("[host-agent] WEDGED PROCESS pid=%s comm=%q: /proc/%s/cmdline did not answer in %s — "+
-				"a task holds its mmap_lock in uninterruptible sleep. Treating it as not live and skipping it from now on; "+
-				"it leaves only at reboot (host-diagnostics prints its kernel stack under uninterruptible_tasks).",
+				"a task holds its mmap_lock in uninterruptible sleep. Not asking again until that read comes back; "+
+				"one that never does leaves only at reboot (host-diagnostics prints its kernel stack under uninterruptible_tasks).",
 				pid, procComm(pid), pid, procReadTimeout)
 		}
 		return nil, errProcWedged

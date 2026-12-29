@@ -516,8 +516,6 @@ func volMountIDsOnDisk() map[string]bool {
 func volReconcileStartup(only map[string]bool) {
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
-	chProcs, chOK := scanCHProcs()
-	deadVMs := map[string]bool{}
 	all := volAllMounts()
 	if all != nil {
 		// The change-log records of read-only views whose mounts ended
@@ -542,9 +540,10 @@ func volReconcileStartup(only map[string]bool) {
 			// mounts of a VM that dies under a running agent
 			// (releaseDeadVM): its last writes land if it is still the
 			// writer, and a root disk's are fenced if the sandbox has been
-			// started elsewhere since.
-			if chOK && !isPendingRecovery(m.SandboxID) && chProcs[filepath.Join(jailDirFor(m.SandboxID), "api.sock")] == 0 {
-				deadVMs[m.SandboxID] = true
+			// started elsewhere since. One whose VM may still run is closed
+			// when that has ended (volCloseLeftOpen).
+			if !isPendingRecovery(m.SandboxID) {
+				volLeftOpen.Store(m.SandboxID, false)
 			}
 			continue
 		}
@@ -554,10 +553,7 @@ func volReconcileStartup(only map[string]bool) {
 			volEnsureHelperListener(m.SandboxID)
 		}
 	}
-	for id := range deadVMs {
-		log.Printf("[host-agent] %s: volumes of a VM that died while the agent was down: closing them crash-consistently", id)
-		go volFinalCommitAndClose(id, false, false)
-	}
+	volCloseLeftOpen()
 	// A host agent that died inside a pull (between its guest unmount and
 	// remount) left that guest without the volume, writing into an empty
 	// directory while the mount read as mounted. vol_mount is a no-op where

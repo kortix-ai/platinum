@@ -65,6 +65,27 @@ func TestProcCmdlineGivesUpOnAWedgedProcess(t *testing.T) {
 	}
 }
 
+// One that answers after all was only slow: it is asked again.
+func TestProcCmdlineAsksASlowProcessAgain(t *testing.T) {
+	pid := strconv.Itoa(startJailCH(t, t.TempDir(), ""))
+	withWedgedPID(t, pid)
+	answer := make(chan struct{})
+	procReadFile = func(path string) ([]byte, error) { <-answer; return os.ReadFile(path) }
+	if _, err := procCmdline(pid); !errors.Is(err, errProcWedged) {
+		t.Fatalf("got %v, want errProcWedged", err)
+	}
+	close(answer)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		b, err := procCmdline(pid)
+		if err == nil && strings.Contains(string(b), "--api-socket") {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("still %q, %v", b, err)
+		}
+	}
+}
+
 func TestProcCmdlineReadsAHealthyProcess(t *testing.T) {
 	b, err := procCmdline(strconv.Itoa(os.Getpid()))
 	if err != nil || len(b) == 0 {
