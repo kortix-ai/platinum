@@ -5478,9 +5478,9 @@ func handle(ctx context.Context, c hostCommand) {
 		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, p.Egress)
 		if errR != nil {
 			volAbortBoot(p.SandboxID)
-			// Boot failed: KEEP the stop-snap so the sandbox can still recover via a
-			// resume — deleting it up-front would make a failed resize strictly worse
-			// than a failed start (no snapshot left to fall back to).
+			// Boot failed: KEEP the stop-snap, the next start needs its shape and
+			// address. That start cold-boots the disk: startVM used the memory
+			// image up, resize2fs may have rewritten the disk under it.
 			errMsg = errR.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
@@ -6313,6 +6313,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// never ran from it, and snap/ without a restore marker must only ever mean
 	// an unmarked clone, whose stop stays disk-only.
 	retireForkRestoreDir(jailDir)
+	// So does the memory image of the last stop (stop_snapshot_restore.go), before
+	// the clone, the grow or the guest changes the disk it belongs to.
+	if err := retireStopSnapMemory(jailDir); err != nil {
+		return "", fmt.Errorf("mark the last stop's memory image as used: %w", err)
+	}
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place
