@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,7 +123,7 @@ func TestPullFailureSaysItsOwnWords(t *testing.T) {
 	if got := pullFailure("r.test/no such host/denied:1", "reading manifest 1 in r.test/no such host/denied: exit status 1").Error(); !strings.HasPrefix(got, "the image could not be pulled") {
 		t.Error(got)
 	}
-	for _, why := range []string{pullRefused, pullMissing} {
+	for _, why := range []string{pullRefused, pullMissing, pullPrivate} {
 		if !isTenantBuildInputFault("template.build_from_image", why+"r/a:1", map[string]any{"buildLogs": why + "r/a:1"}) {
 			t.Errorf("%q would page somebody", why)
 		}
@@ -155,6 +158,58 @@ func TestAskRegistryLogin(t *testing.T) {
 	}
 }
 
+func registryAt(t *testing.T, err error, ips ...string) {
+	old := lookupRegistry
+	t.Cleanup(func() { lookupRegistry = old })
+	lookupRegistry = func(_ context.Context, _, host string) (addrs []netip.Addr, _ error) {
+		if host != "r.test" {
+			t.Errorf("looked up %q", host)
+		}
+		for _, ip := range ips {
+			addrs = append(addrs, netip.MustParseAddr(ip))
+		}
+		return addrs, err
+	}
+}
+
+func TestPrivateRegistry(t *testing.T) {
+	t.Setenv("PT_BUILD_EGRESS", "")
+	for _, c := range []struct {
+		want bool
+		err  error
+		ips  []string
+	}{
+		{true, nil, []string{"10.0.8.2"}},
+		{true, nil, []string{"::ffff:192.168.1.1", "fd12::1", "127.0.0.1"}},
+		{true, nil, []string{"100.64.0.1", "172.31.0.1", "169.254.169.254", "::1"}},
+		{false, nil, []string{"10.0.8.2", "203.0.113.9"}},
+		{false, nil, []string{"172.32.0.1"}},
+		{false, nil, []string{"2001:db8::1"}},
+		{false, nil, nil},
+		{false, errors.New("no such host"), nil},
+	} {
+		registryAt(t, c.err, c.ips...)
+		for _, image := range []string{"r.test/a:1", "r.test:5000/a/b@sha256:abc"} {
+			if got := privateRegistry(image); got != c.want {
+				t.Errorf("%s at %v, %v: %v", image, c.ips, c.err, got)
+			}
+		}
+	}
+	registryAt(t, nil, "10.0.8.2")
+	t.Setenv("PT_BUILD_EGRESS", "audit")
+	if privateRegistry("r.test/a:1") {
+		t.Error("refused by a host that lets a build through")
+	}
+	// An address in place of a name.
+	t.Setenv("PT_BUILD_EGRESS", "")
+	lookupRegistry = net.DefaultResolver.LookupNetIP
+	for image, want := range map[string]bool{"10.0.8.2:5000/a:1": true, "[fd12::1]:5000/a:1": true, "[fd12::1]/a:1": true, "203.0.113.9/a:1": false} {
+		if got := privateRegistry(image); got != want {
+			t.Errorf("%s: %v", image, got)
+		}
+	}
+}
+
 // The build ends before podman when anything about the login is not right.
 func TestNoPullWithoutItsLogin(t *testing.T) {
 	free := int64(500)
@@ -172,12 +227,18 @@ func TestNoPullWithoutItsLogin(t *testing.T) {
 		err         error
 		says        string
 	}{
+		{"its registry is at a private address", ownStore, 0, registryLogin{}, errors.New("asked for the login"), pullPrivate + "r.test/a:1"},
 		{"it was removed", ownStore, 0, registryLogin{}, gone, gone.Error()},
 		{"it is for another repository", ownStore, 0, registryLogin{"r.test/b", "u", "p"}, nil, "not for the repository"},
 		{"in the store all builds share", "", 0, registryLogin{"r.test/a", "u", "p"}, nil, "cannot pull an image with a login"},
 		{"an agent that is not root", ownStore, 1000, registryLogin{"r.test/a", "u", "p"}, nil, "cannot pull an image with a login"},
 	} {
 		withAgentUID(t, c.uid)
+		at := "203.0.113.9"
+		if strings.HasPrefix(c.says, pullPrivate) {
+			at = "10.0.8.2"
+		}
+		registryAt(t, nil, at)
 		_ = os.Remove(ran)
 		askRegistryLogin = func(string) (registryLogin, error) { return c.login, c.err }
 		image := "r.test/a:1"

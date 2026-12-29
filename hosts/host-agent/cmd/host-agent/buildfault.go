@@ -26,7 +26,7 @@ var tenantInputUnusable = regexp.MustCompile(
 		`manifest unknown|name unknown|invalid reference format|repository name must be lowercase|` +
 		`not found: manifest unknown|could not read username|invalid username or password|` +
 		`permission denied \(publickey\)|` +
-		`^` + pullRefused + `|^` + pullMissing + `|^the login for \S+ was removed from the app`)
+		`^` + pullRefused + `|^` + pullMissing + `|^` + pullPrivate + `|^the login for \S+ was removed from the app`)
 
 // isDeferredNotFailed reports whether a "failure" is really a guard doing its
 // job and asking to be retried.

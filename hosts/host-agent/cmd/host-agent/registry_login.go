@@ -19,14 +19,18 @@ package main
 //     below.
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // registryLoginWireVersion is metadata.registryLoginV: this agent can pull an image with
@@ -92,6 +96,9 @@ func pullWithLogin(templateID, commandID, image string, store *buildStore, sink 
 	if err != nil {
 		return err
 	}
+	if privateRegistry(image) {
+		return errors.New(pullPrivate + image)
+	}
 	login, err := askRegistryLogin(commandID)
 	if err != nil {
 		return err
@@ -124,8 +131,35 @@ func pullWithLogin(templateID, commandID, image string, store *buildStore, sink 
 	return nil
 }
 
+// lookupRegistry is a seam for tests.
+var lookupRegistry = net.DefaultResolver.LookupNetIP
+
+// privateRegistry says whether every address of image's registry is one that the build
+// guard drops: podman would try them for minutes. When the name is not found, or has a
+// public address too, podman says what happens.
+func privateRegistry(image string) bool {
+	if g, _ := buildGuardConfig(); g.Mode != l2iso.ModeEnforce {
+		return false
+	}
+	registry, _, _ := strings.Cut(image, "/")
+	host, _, err := net.SplitHostPort(registry)
+	if err != nil {
+		host = strings.Trim(registry, "[]")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addrs, err := lookupRegistry(ctx, "ip", host)
+	for _, a := range addrs {
+		if !l2iso.BuildCannotReach(a) {
+			return false
+		}
+	}
+	return err == nil && len(addrs) > 0
+}
+
 // The refusals the control plane and buildfault.go know as the owner's.
 const (
+	pullPrivate = "the registry is at a private address, which no build can reach: "
 	pullRefused = "the registry refused the login for "
 	pullMissing = "the registry has no image "
 )
