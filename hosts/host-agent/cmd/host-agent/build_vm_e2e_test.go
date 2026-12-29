@@ -41,6 +41,8 @@ func buildVMHost(t *testing.T) {
 	ensureAntispoof()
 	initLaunchMode()
 	t.Cleanup(func() {
+		buildVMPlaces <- struct{}{} // the last one is gone
+		<-buildVMPlaces
 		left, _ := filepath.Glob(filepath.Join(dataRoot, "vms", buildVMPrefix+"*"))
 		taps, _ := exec.Command("sh", "-c", "ip -o link | grep -o 'pt-tap-5[0-9]*'").Output()
 		vmms := liveCHPidsForJail(filepath.Join(dataRoot, "vms", buildVMPrefix))
@@ -109,7 +111,7 @@ func TestBuildVME2E(t *testing.T) {
 				defer out.Close()
 				return out.Truncate(64 << 20)
 			},
-			Cmd: []string{"bash", "-c", script}, Stdin: func() ([]byte, error) { return []byte(stdin), nil },
+			Cmd: []string{"bash", "-c", script}, Stdin: func(context.Context) ([]byte, error) { return []byte(stdin), nil },
 			Log:     func(b []byte) { log.Write(b) },
 			Collect: func(_ context.Context, jail string, result []byte) error { return collect(jail, result) },
 		})
@@ -153,6 +155,22 @@ func TestBuildVME2E(t *testing.T) {
 		t0 := time.Now()
 		if _, err := run(ctx, "trap '' TERM INT; while :; do :; done", "", none); !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > 12*time.Second {
 			t.Errorf("err = %v after %s", err, time.Since(t0))
+		}
+	})
+	t.Run("a cancel while it boots", func(t *testing.T) {
+		for _, after := range []time.Duration{20 * time.Millisecond, 150 * time.Millisecond, 400 * time.Millisecond} {
+			ctx, cancel := context.WithTimeout(context.Background(), after)
+			t0 := time.Now()
+			_, err := run(ctx, "sleep 60", "", none)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > buildVMLetGo+2*time.Second {
+				t.Errorf("after %s: err = %v in %s", after, err, time.Since(t0))
+			}
+		}
+	})
+	t.Run("a result longer than the guest keeps", func(t *testing.T) {
+		if _, err := run(context.Background(), "head -c 307200 /dev/zero | tr '\\0' x >&2", "", none); err == nil || !strings.Contains(err.Error(), "result is") {
+			t.Errorf("err = %v", err)
 		}
 	})
 	t.Run("a guest that powers off", func(t *testing.T) {

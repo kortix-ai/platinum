@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -61,5 +63,56 @@ func TestABuildVMsTrafficIsNoSandboxes(t *testing.T) {
 	defer meter.Unlock()
 	if meterPrepareLocked(id, "pt-tap-none", "10.42.0.128") != nil || meterPrepareLocked("sbx_01", "pt-tap-none", "10.42.1.9") == nil {
 		t.Error("metered as a sandbox's, or a sandbox is not")
+	}
+}
+
+// A sandbox whose memory holds an address of the build VMs is told so, not cut off.
+func TestNoSandboxComesBackOnABuildVMsAddress(t *testing.T) {
+	withCleanIPPool(t)
+	for ip, refused := range map[string]bool{"10.42.0.127": false, "10.42.0.128": true, "10.42.0.255": true, "10.42.1.128": false} {
+		early := precheckArrivingResumeIP("sbx_old", ip)
+		if _, err := reclaimGuestIP("sbx_old", ip); (err != nil) != refused || (early != nil) != refused {
+			t.Errorf("%s: resume %v, its precheck %v", ip, err, early)
+		}
+		// On another host it is the same, so the control plane must not look for one.
+		if refused && (early == nil || !strings.Contains(early.Error(), "kept for template builds") || isGuestIPConflictRefusal(early.Error())) {
+			t.Errorf("%s: %v", ip, early)
+		}
+	}
+
+	old := dataRoot
+	t.Cleanup(func() { dataRoot = old })
+	dataRoot = t.TempDir()
+	disk := filepath.Join(dataRoot, "vms", "sbx_old", "rootfs.ext4")
+	snap := filepath.Join(dataRoot, "snapshots", "sbx_old", "snap_old")
+	for path, is := range map[string]string{
+		disk:                               "the sandbox's",
+		filepath.Join(snap, "rootfs.ext4"): "the snapshot's",
+		filepath.Join(snap, "config.json"): `{"disks":[{"path":"` + disk + `"}],"net":[{"tap":"pt-tap-1","mac":"` + guestMAC(200) + `"}]}`,
+	} {
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		if err := os.WriteFile(path, []byte(is), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := restoreVM("sbx_old", "snap_old", 3, false, "", "/nowhere", "/nowhere", 0, nil)
+	if err == nil || !strings.Contains(err.Error(), "restore it as a new sandbox") {
+		t.Errorf("restore: %v", err)
+	}
+	if b, _ := os.ReadFile(disk); string(b) != "the sandbox's" {
+		t.Errorf("a refused restore changed the disk: %q", b)
+	}
+
+	// A fork wakes up with its template's address and leaves it for one of its own.
+	ipMu.Lock()
+	saved := templateIPClaims
+	templateIPClaims = map[int]bool{buildVMFirstIP: true}
+	ipMu.Unlock()
+	n, err := takeBuildVMIP()
+	ipMu.Lock()
+	templateIPClaims = saved
+	ipMu.Unlock()
+	if err != nil || n == buildVMFirstIP {
+		t.Errorf("a build VM got the address its forks wake up with: %d, %v", n, err)
 	}
 }
