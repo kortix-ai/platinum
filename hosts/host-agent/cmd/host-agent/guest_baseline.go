@@ -70,7 +70,8 @@ func guestSysctlArgs(lim vmRateLimits) string {
 func guestBaselineScript(sandboxID string) string {
 	lim := vmRateLimitsFor(sandboxID)
 	host := vmRateLimitsFromEnv()
-	_, override := sandboxDiskOverride(sandboxID)
+	o, ok := sandboxDiskOverride(sandboxID)
+	override := ok && o.hasDisk() // the guard is sized to the disk rate: a NIC-only override keeps the host's install
 	var kv []string
 	for _, f := range guestSysctlFloors {
 		kv = append(kv, fmt.Sprintf("%s=%d", strings.ReplaceAll(f.key, ".", "/"), f.min))

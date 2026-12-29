@@ -331,6 +331,10 @@ type vmEntry struct {
 	// vms[id].epoch still matches, otherwise a stale watchdog from the previous
 	// boot could reap the healthy replacement. Assigned from bootEpochCounter.
 	epoch uint64
+	// commands counts the boot and teardown commands that ended while this VM
+	// was up (holdBootAgainstStaleReap): a start can answer with the VM that is
+	// already running, which boots none. Guarded by vmsMu.
+	commands uint64
 	// bootReady flips true the first time the in-VM agent answers a probe for
 	// THIS boot (set by the create gate, the heartbeat, or the watchdog). A box
 	// that ever came up — including one later paused/snapshotted, which then
@@ -1716,6 +1720,7 @@ func runSelfTestAndMarkReady() error {
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
+	ram -= gpuScrubReserveMb()
 	body := map[string]any{
 		"id":              hostID,
 		"region":          region,
@@ -2052,6 +2057,7 @@ func heartbeatLoop(ctx context.Context) {
 		// hosts whose fingerprint matches the volume's storage.
 		volBeatFields(body)
 		body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
+		body["staleReapV"] = staleReapWireVersion   // recovery_pending.go
 		// Which executors this host can run, for the CP's placement gate.
 		// Unconditional, same discipline as secretsV and casTrashV above: a
 		// field that is sometimes present would make "absent" ambiguous
@@ -2337,6 +2343,10 @@ func heartbeatLoop(ctx context.Context) {
 			// that predates it: user snapshots stay disk-only, creates from
 			// them cold-boot.
 			SnapshotWarmCapture *bool `json:"snapshotWarmCapture"`
+			// The flag or any org's snapshotWarmCapture override
+			// (snapshot_warm.go warmCaptureOn). Absent from a CP that predates
+			// it: only the flag counts.
+			SnapshotWarmCaptureAny *bool `json:"snapshotWarmCaptureAny"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2444,7 +2454,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
-		noteSnapshotWarmCapture(resp.SnapshotWarmCapture)
+		noteSnapshotWarmCapture(resp.SnapshotWarmCapture, resp.SnapshotWarmCaptureAny)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -2479,7 +2489,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			casWarm.Enqueue(targets)
 		}
-		applyStaleList(resp.Stale)
+		applyStaleList(resp.Stale, sendInMap)
 		reaped := 0
 		for _, sid := range resp.ReapDisk {
 			// NEVER delete a jail dir we are actively working in.
@@ -2539,17 +2549,17 @@ func heartbeatLoop(ctx context.Context) {
 
 // ownedSandboxSnapshot is the set of sandboxes this host owns right now: every
 // VM in the vms map plus every VM held for re-adoption, sorted. inMap holds the
-// same ids for membership checks.
+// same ids, each with the VM it stands for.
 //
 // Held VMs are alive and this host owns them, so they must be advertised too.
 // Without them the control plane flips them to failed-start, releases their
 // capacity, and then hands them back as stale, which reaps the very VMs
 // recovery just spared. Deletion authority is unaffected: a genuinely deleted
 // sandbox is still returned as stale and still reaped.
-func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
+func ownedSandboxSnapshot() (owned []string, inMap map[string]reportedVM) {
 	vmsMu.Lock()
 	owned = make([]string, 0, len(vms))
-	inMap = make(map[string]struct{}, len(vms))
+	inMap = make(map[string]reportedVM, len(vms))
 	for id := range vms {
 		// A warm-capture builder is no sandbox of the control plane's, and the
 		// beat's per-sandbox guest probes must not reach it while it is frozen
@@ -2558,15 +2568,15 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 			continue
 		}
 		owned = append(owned, id)
-		inMap[id] = struct{}{}
+		inMap[id] = reportedVMLocked(id)
 	}
 	vmsMu.Unlock()
-	for _, id := range pendingIDs() {
+	for id, p := range pendingSnapshot() {
 		if _, dup := inMap[id]; dup {
 			continue
 		}
 		owned = append(owned, id)
-		inMap[id] = struct{}{}
+		inMap[id] = reportedVM{pending: p}
 	}
 	sort.Strings(owned)
 	return owned, inMap
@@ -2575,7 +2585,7 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 // jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
 // in-memory vms map. The CP decides which of these are truly safe to delete
 // (vs e.g. stopped sandboxes that need their disk kept around for resume).
-func jailDirsNotInVMs(inMap map[string]struct{}) []string {
+func jailDirsNotInVMs(inMap map[string]reportedVM) []string {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
 		return nil
@@ -2603,12 +2613,18 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // reapStaleVM kills the CH for a sandbox the control plane no longer claims,
 // removes the vmEntry, and best-effort-cleans the on-disk vmdir. Used by the
 // heartbeat reconciliation path to drain orphans left over from races between
-// host-agent restarts and sandbox deletes.
-func reapStaleVM(sandboxID string) {
-	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
-	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
+// host-agent restarts and sandbox deletes. Only the VM the verdict was about
+// goes (reportedVM), and not under a boot or teardown; false means the sandbox
+// has moved on from it. The caller holds the sandbox's staleReapFence.
+func reapStaleVM(sandboxID string, reported reportedVM) bool {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
+	if !stillStaleLocked(sandboxID, reported) {
+		vmsMu.Unlock()
+		return false
+	}
+	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
+	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
 	if ok {
 		untrackVM(sandboxID)
 	}
@@ -2628,7 +2644,7 @@ func reapStaleVM(sandboxID string) {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
 			}
-			return
+			return true
 		}
 		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
 		// missing map entry alone: if a CH still owns its api socket, make the
@@ -2638,15 +2654,15 @@ func reapStaleVM(sandboxID string) {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s live untracked CH not reclaimed: %v", sandboxID, err)
 			}
-			return
+			return true
 		}
-		return
+		return true
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
 	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
 		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry", sandboxID, survivors)
-		return
+		return true
 	}
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
 	// per-TAP egress jump+chain (in the right order — nft won't delete a
@@ -2685,6 +2701,7 @@ func reapStaleVM(sandboxID string) {
 	// deleted sandbox is handed to reapDisk within 30 minutes of its tombstone,
 	// so this leaks a jail dir for at most that long — bounded, and paid in disk
 	// rather than in someone's work.
+	return true
 }
 
 // Long-poll tuning for command pickup.
@@ -3617,6 +3634,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// ask: the control plane's diskCopyRam), named only while
 			// flags.snapshot_warm_capture is on. Its warm image is captured at it.
 			CopyRamMb int `json:"copyRamMb,omitempty"`
+			// WarmCapture: is this user snapshot warm-captured? The control
+			// plane's answer for its org (snapshotWarmCaptureEnabled); absent
+			// from one that predates it: flags.snapshot_warm_capture decides.
+			WarmCapture *bool `json:"warmCapture,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3633,11 +3654,11 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 		} else {
 			result = res
-			// With flags.snapshot_warm_capture, a memory image of this
+			// With warm capture on for its org (warmCapture, else the flag), a memory image of this
 			// snapshot's disk, built in the background by a VM of its own
 			// (snapshot_warm.go). The user's VM is not touched again.
 			if p.SnapshotKind == "user" {
-				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)
+				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb, p.WarmCapture)
 			}
 		}
 
@@ -3755,6 +3776,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// cold boot gets in place of the snapshot's (restoreVM diskRamMb).
 			RamMb   int               `json:"ramMb,omitempty"`
 			EnvVars map[string]string `json:"envVars,omitempty"`
+			// WarmRestore: may a disk copy restore its snapshot's warm image?
+			// The control plane's answer for the snapshot's org; absent from
+			// one that predates it: flags.snapshot_warm_capture decides.
+			WarmRestore *bool `json:"warmRestore,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if p.Memory {
@@ -3769,12 +3794,12 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			break
 		}
-		// With flags.snapshot_warm_capture: the snapshot's warm image, when it has
+		// With warm restores on for the snapshot's org (warmRestore, else the flag): the snapshot's warm image, when it has
 		// one captured at the cpu, RAM and kernel of the cold boot below
 		// (snapshot_warm.go). restoreCloneFrom returns with the guest answering on
 		// its new address and the clone hygiene done. A miss, or a warm restore
 		// that failed (it cleans up after itself), cold-boots as before.
-		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress); used && werr == nil {
+		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore); used && werr == nil {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": wip}
 			break
 		} else if werr != nil {
@@ -6623,8 +6648,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
 	// leaves every spec exactly as built. The sandbox's org may have its own
-	// disk numbers in place of the host's (vm_disklimits.go); the NIC's are
-	// always the host's.
+	// disk numbers and NIC cap in place of the host's (vm_disklimits.go).
 	rateLimits := vmRateLimitsFor(sandboxID)
 	if rateLimits.enabled() {
 		log.Printf("[host-agent] %s boot with rate limits (net each way, disk each): %s", sandboxID, rateLimits)

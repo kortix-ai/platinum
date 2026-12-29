@@ -41,12 +41,17 @@ const (
 // generation was replayed elsewhere, so this host must not acknowledge it.
 var errFlushSealed = errors.New("vold: flush chain sealed by a replay; this mount's generation was taken over")
 
-// putFlushLink records manifest head as seq of the mount's chain, when the
-// store keeps chains. A sealed chain answers errFlushSealed.
+// ErrNoFlushChain refuses `peer` on a host whose object store keeps no flush
+// chains: without a link nothing off the host names an acknowledged fsync, so
+// no replay would find it after a host loss.
+var ErrNoFlushChain = coded("fsync_unavailable", "this host's object store cannot record fsyncs off the host")
+
+// putFlushLink records manifest head as seq of the mount's chain. A sealed
+// chain answers errFlushSealed.
 func (m *Mount) putFlushLink(ctx context.Context, seq uint64, head string, epoch int) error {
 	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
 	if !ok {
-		return nil
+		return ErrNoFlushChain
 	}
 	raw, err := json.Marshal(FlushLink{V: 1, Kind: linkFlush, Seq: int64(seq), Head: head, Epoch: epoch})
 	if err != nil {

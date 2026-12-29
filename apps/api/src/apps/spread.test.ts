@@ -28,9 +28,17 @@ test('close to even, and away from a VM that is busier', () => {
 });
 
 test('a VM that could not be reached is left alone for a while, and what is remembered is bounded', () => {
-  shun('a', 1000);
-  expect([isShunned('a', 1000 + SHUN_MS - 1), isShunned('b', 1000), isShunned('a', 1000 + SHUN_MS)]).toEqual([true, false, false]);
-  for (let i = 0; i < 30_000; i++) shun(`v${i}`, 5000);
-  expect(isShunned('v29999', 5000)).toBe(true);
-  expect(isShunned('v0', 5000)).toBe(false);
+  shun('a', undefined, 1000);
+  expect([isShunned('a', 80, 1000 + SHUN_MS - 1), isShunned('b', 80, 1000), isShunned('a', 80, 1000 + SHUN_MS)]).toEqual([true, false, false]);
+  for (let i = 0; i < 30_000; i++) shun(`v${i}`, i % 2 ? 81 : undefined, 5000);
+  expect(isShunned('v29999', 81, 5000)).toBe(true);
+  expect(isShunned('v0', 80, 5000)).toBe(false);
+});
+
+test('a closed port is left alone by itself; a VM that cannot be reached is, on every port', () => {
+  shun('c', 81, 1000);
+  expect([80, 81].map((port) => isShunned('c', port, 1000))).toEqual([false, true]);
+  expect(isShunned('c', 81, 1000 + SHUN_MS)).toBe(false);
+  shun('c', undefined, 1000);
+  expect([80, 81].map((port) => isShunned('c', port, 1000))).toEqual([true, true]);
 });

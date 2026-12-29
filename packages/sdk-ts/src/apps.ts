@@ -10,6 +10,7 @@
 // stored secret it does not name as it is, removes a plain value it does not
 // name, and `null` removes either.
 
+import type { components } from './generated/schema.js';
 import type { Platinum, RequestOptions } from './index.js';
 import { PlatinumError, ValidationError } from './errors.js';
 import { resourceIdSegment } from './resource-id.js';
@@ -132,6 +133,8 @@ export interface AppInfo {
   health_allow_auth: boolean;
   /** The command run once for each release before it serves; null: none. */
   release_cmd: string[] | null;
+  /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
+  start_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -176,6 +179,10 @@ export interface AppDetail extends AppInfo {
    *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
    *  say whether they arrive: the App's webhook can be off. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
+  /** For an app built from a repository on GitHub: what its connection allows there. */
+  github_access?: components['schemas']['AppGithubAccess'];
+  /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
+  preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */
@@ -216,6 +223,9 @@ export interface AppCreateOptions {
   /** A command run once for each release before it serves (a database migration, say), in a VM of its own: the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
   release_cmd?: string[] | null;
+  /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
+   *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
+  start_cmd?: string[] | null;
 }
 
 export interface AppUpdateOptions {
@@ -242,6 +252,10 @@ export interface AppUpdateOptions {
   /** A command run once for each release before it serves (a database migration, say), in a VM of its own: the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
   release_cmd?: string[] | null;
+  /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
+   *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
+   *  yet refuses it (400, `not available yet`). */
+  start_cmd?: string[] | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -317,13 +331,19 @@ export interface AppExecResult {
 }
 
 /** The tail of the app's own output. */
-export interface AppLogs { logs: string; exit_code?: number }
+/** `truncated`: the app printed more than this. Absent from an API older than it. */
+export interface AppLogs { logs: string; truncated?: boolean; exit_code?: number }
 
 /** One page of a release's build log: pass `cursor` back for what comes next; `done` once the release ended. */
 export interface AppDeploymentLogPage { text: string; cursor: number; done: boolean }
 
 export interface AppMetrics {
-  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null }>;
+  /** `disk_*`: of the VM whose disk was fullest; null when not known, absent from an older control plane. */
+  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null; disk_used_mb?: number | null; disk_limit_mb?: number | null }>;
+  /** Seconds between two points, while the app runs. */
+  step_s?: number;
+  /** How full the disks are could not be read just now. */
+  disk_unavailable?: boolean;
   mem_limit_mb: number | null;
 }
 
@@ -381,6 +401,16 @@ export interface GitConnectionList {
   connections: GitConnection[];
   github_app: { configured: boolean; slug: string; install_path: string };
 }
+
+type PullRequest = components['schemas']['AppPullRequest'];
+/** A pull request that has a preview, whose newest commit waits for one (`waits` says for what), or whose preview was deleted (`held`). */
+export type AppPullRequest = Omit<PullRequest, 'preview'> & {
+  /** An app of its own: `apps.get`, `apps.logs` and `apps.delete` take its `id`. `deployment` is its newest release. */
+  preview: Omit<NonNullable<PullRequest['preview']>, 'state' | 'health' | 'deployment'>
+    & { state: AppState; health: AppHealth; deployment: AppDeployment | null } | null;
+};
+/** An app's previews: whether it has any, for which pull requests, and what one is given, costs and is held to. */
+export type AppPreviews = Omit<components['schemas']['AppPreviews'], 'pull_requests'> & { pull_requests: AppPullRequest[] };
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
@@ -466,7 +496,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd',
+  'volumes', 'release_cmd', 'start_cmd',
 ]);
 
 export class AppsClient {
@@ -582,9 +612,12 @@ export class AppsClient {
     return this.read(`${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/logs`, { cursor: opts?.cursor });
   }
 
-  /** GET /v1/apps/:id/metrics — CPU and memory over the last hour (default) or day. */
-  async metrics(id: string, opts?: { range?: '1h' | '24h' }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range });
+  /**
+   * GET /v1/apps/:id/metrics — CPU, memory and disk over the last hour (default) or longer, of all VMs or of one.
+   * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
+   */
+  async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
+    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
   }
 
   /**
@@ -623,6 +656,20 @@ export class AppsClient {
     /** DELETE /v1/apps/:id/domains/:did */
     remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
       this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
+  };
+
+  /** The previews an app has of its pull requests. */
+  readonly previews = {
+    /** GET /v1/apps/:id/previews — at most 200 pull requests; `total` counts them all. */
+    list: async (id: string): Promise<AppPreviews> => this.read(`${this.base(id)}/previews`),
+    /** POST /v1/apps/:id/previews/:number/deploy — deploy the newest commit of an open pull request, also when its preview
+     *  was deleted. It gets in line: the answer says what it waits for, and `previews.list` when it is deployed. One that
+     *  can have no preview is a 409 `no_preview`, with the `reason` in the error's body. */
+    deploy: async (id: string, number: number): Promise<AppPullRequest> => {
+      const path = `${this.base(id)}/previews`;
+      if (!Number.isSafeInteger(number) || number < 1) throw refuse('number', 'previews.deploy needs the number of a pull request');
+      return this.change('POST', `${path}/${number}/deploy`, {});
+    },
   };
 
   /** Saved git credentials a git source names by `connection_id`. */

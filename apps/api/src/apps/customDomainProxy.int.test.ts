@@ -530,12 +530,13 @@ describe('custom domains at the edge', () => {
     const { forgetAppRoute } = await import('../previewRouteCache');
     const a = await live('one'), host = name('early');
     await domain(a.id, host);
-    await pg`UPDATE apps SET current_sandbox_id = NULL WHERE id = ${a.id}`;
+    const [was] = await pg`SELECT current_deployment_id AS release FROM apps WHERE id = ${a.id}`;
+    await pg`UPDATE apps SET current_sandbox_id = NULL, current_deployment_id = NULL WHERE id = ${a.id}`;
     forgetAppRoute(a);
     await withSlowReads(async () => {
       const before = visit(host);
       await Bun.sleep(150);
-      await pg`UPDATE apps SET current_sandbox_id = ${a.vm} WHERE id = ${a.id}`;
+      await pg`UPDATE apps SET current_sandbox_id = ${a.vm}, current_deployment_id = ${was!.release} WHERE id = ${a.id}`;
       forgetAppRoute(a);
       const after = visit(host);
       expect((await before).status).toBe(404);

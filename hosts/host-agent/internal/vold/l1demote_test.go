@@ -62,21 +62,12 @@ func TestCommitDemotesReplacedBlocks(t *testing.T) {
 // demoted block at the eviction end, not in front of older live blocks.
 func TestDemoteSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
-	open := func() *L1 {
-		l, err := NewL1(dir, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for !l.scanned.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		return l
-	}
+	open := func() *L1 { return openScanned(t, dir) }
 	l := open()
 	a, b, c := sum([]byte{1}), sum([]byte{2}), sum([]byte{3})
 	t0 := time.Now().Add(-time.Hour)
 	for i, s := range []Sha{a, b, c} {
-		if err := l.Insert("org", s.String(), []byte{byte(i)}); err != nil {
+		if err := l.Insert("org", s.String(), make([]byte, BlockSize)); err != nil {
 			t.Fatal(err)
 		}
 		at := t0.Add(time.Duration(i) * time.Minute)
