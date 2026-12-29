@@ -412,6 +412,30 @@ def domain_added(ctx):
             raise Fail("a deleted domain is still listed")
 
 
+@check("apps.domain_redirect", "lifecycle", kind="correctness", cost="light", serial=True)
+def domain_redirect(ctx):
+    """A domain says where it sends its visitors, and never to a name that does not serve: that would be a dead address."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        # Neither can ever verify (apps.domain_added), so this holds the refusals; the redirect itself needs a proved name.
+        one, two = (apps.call("POST", f"/{a['id']}/domains", {"hostname": f"{_name(ctx)}-{n}.example.com"}, ok=(201,)) for n in "ab")
+        if one.get("redirect_to", "") is not None:
+            raise Fail(f"a new domain has no redirect_to of null: {str(one)[:300]}")
+        put = lambda to: ctx.req("PATCH", f"/v1/apps/{a['id']}/domains/{one['id']}", {"redirect_to": to}, retry_503=False)[:2]
+        for to, want in ((one["hostname"], (409, "redirect_loop")), (two["hostname"], (409, "redirect_not_serving")),
+                         (f"nobody-{one['hostname']}", (409, "redirect_not_serving")), ("https://x.example.com/", (400, "invalid_redirect"))):
+            code, b = put(to)
+            if (code, (b or {}).get("code")) != want:
+                raise Fail(f"PATCH redirect_to {to} -> HTTP {code}: {str(b)[:200]}, want {want}")
+        code, b = put(None)
+        if code != 200 or b.get("redirect_to", "") is not None:
+            raise Fail(f"PATCH redirect_to null -> HTTP {code}: {str(b)[:200]}")
+        listed = [x["redirect_to"] for x in apps.call("GET", f"/{a['id']}/domains")]
+        ctx.metric("apps_domains_listed", len(listed))
+        if listed != [None, None]:
+            raise Fail(f"GET /domains lists redirects {listed} after only refused ones")
+
+
 # Counts what reaches it under /asked, says which headers it was sent, and echoes over a WebSocket.
 ASKED_PY = """
 import base64, hashlib, http.server

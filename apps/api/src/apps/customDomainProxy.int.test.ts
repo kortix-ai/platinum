@@ -557,4 +557,76 @@ describe('custom domains at the edge', () => {
     await rig.settled(a.id);
     expect(__appKeysOf(a.vm)).toEqual([]);
   });
+
+  /** An app with `n` verified domains; and the PATCH that says where one sends its visitors. */
+  const withDomains = async (n: number) => {
+    const a = await live('one'), d: { id: string; host: string }[] = [];
+    for (let i = 0; i < n; i++) { const host = name(`r${i}`); d.push({ host, ...await domain(a.id, host) }); }
+    return { a, d };
+  };
+  const send = (appId: string, from: { id: string }, redirect_to: unknown) => rig.call('PATCH', `/${appId}/domains/${from.id}`, { redirect_to });
+  const ask308 = async (host: string, init: RequestInit = {}, path = '/page') => {
+    await Bun.sleep(1050); // a route is read again after ROUTE_CACHE_TTL_MS
+    const r = await proxy.proxySandboxRequest(new Request(`http://${host}${path}`, { ...init, headers: { host } }));
+    return [r.status, r.headers.get('location')];
+  };
+
+  dbTest('a domain sends its visitors to another of the app: 308 to the same address, before its gate, and no VM is asked', async () => {
+    const { a, d: [apex, www] } = await withDomains(2);
+    expect((await visit(apex!.host)).status).toBe(200);
+    const set = await send(a.id, apex!, ` ${www!.host.toUpperCase()}. `);
+    expect([set.status, set.body.redirect_to, set.body.status]).toEqual([200, www!.host, 'verified']);
+    expect((await rig.call('GET', `/${a.id}/domains`)).body.map((x: any) => x.redirect_to)).toEqual([www!.host, null]);
+    rig.seen.length = 0;
+    const there = `https://${www!.host}/a%20b//c?x=1&y=%2F&z`;
+    expect(await ask308(apex!.host, {}, '/a%20b//c?x=1&y=%2F&z')).toEqual([308, there]);
+    const post = await proxy.proxySandboxRequest(new Request(`http://${apex!.host}//evil.example/`, { method: 'POST', body: 'x', headers: { host: apex!.host } }));
+    expect([post.status, post.headers.get('location'), post.headers.get('cache-control')]).toEqual([308, `https://${www!.host}//evil.example/`, 'no-store']);
+    await rig.call('PATCH', `/${a.id}`, { access_mode: 'password', access_secret: ['made', 'up', 'one'].join('-') });
+    expect((await ask308(apex!.host))[0]).toBe(308);
+    expect(rig.seen).toEqual([]);
+    expect((await visit(www!.host)).status).toBe(401);
+    await rig.call('PATCH', `/${a.id}`, { access_mode: 'public' });
+    // The name keeps its certificate and its sockets, and the other one serves.
+    expect([await tlsAsk(apex!.host), await bySite(apex!.host), await socket(apex!.host), (await visit(www!.host)).status]).toEqual([200, 'serve', 101, 200]);
+    expect([(await send(a.id, apex!, null)).body.redirect_to, (await ask308(apex!.host))[0]]).toEqual([null, 200]);
+  });
+
+  dbTest('a target that is removed, suspended, another app\'s or sends on itself redirects nobody: the domain serves the app', async () => {
+    const { a, d: [apex, www] } = await withDomains(2), other = await withDomains(1);
+    const to308 = async () => (await ask308(apex!.host))[0];
+    await send(a.id, apex!, www!.host);
+    expect(await to308()).toBe(308);
+    await pg`UPDATE app_custom_domains SET status = 'suspended' WHERE id = ${www!.id}`;
+    expect(await to308()).toBe(200);
+    await pg`UPDATE app_custom_domains SET status = 'verified', redirect_to = ${apex!.id} WHERE id = ${www!.id}`;
+    expect([await to308(), (await visit(www!.host)).status]).toEqual([200, 200]); // a loop nobody can make through the API
+    await pg`UPDATE app_custom_domains SET redirect_to = NULL WHERE id = ${www!.id}`;
+    expect(await to308()).toBe(308);
+    expect((await rig.call('DELETE', `/${a.id}/domains/${www!.id}`)).status).toBe(200);
+    expect(await to308()).toBe(200);
+    expect((await rig.call('GET', `/${a.id}/domains`)).body.map((x: any) => x.redirect_to)).toEqual([null]);
+    // Added again it is a new domain: nothing goes to it unasked.
+    await domain(a.id, www!.host);
+    expect(await to308()).toBe(200);
+    await pg`UPDATE app_custom_domains SET redirect_to = ${other.d[0]!.id} WHERE id = ${apex!.id}`;
+    expect(await to308()).toBe(200);
+  });
+
+  dbTest('only to a domain of the same app that serves, and in one step', async () => {
+    const { a, d: [one, two, three] } = await withDomains(3), other = await withDomains(1);
+    const waiting = name('waiting'); await domain(a.id, waiting, false);
+    const says = async (from: { id: string }, to: unknown) => { const r = await send(a.id, from, to); return [r.status, r.body.code ?? r.body.redirect_to]; };
+    for (const bad of [undefined, 7, '', 'https://x.example.com/', 'api.platinum.dev']) expect(await says(one!, bad)).toEqual([400, 'invalid_redirect']);
+    expect(await says(one!, one!.host)).toEqual([409, 'redirect_loop']);
+    for (const h of [waiting, name('nobody'), other.d[0]!.host]) expect(await says(one!, h)).toEqual([409, 'redirect_not_serving']);
+    expect((await send(a.id, other.d[0]!, one!.host)).status).toBe(404);
+    expect(await says(one!, two!.host)).toEqual([200, two!.host]);
+    expect([await says(two!, one!.host), await says(two!, three!.host), await says(three!, one!.host)]).toEqual([[409, 'redirect_chain'], [409, 'redirect_chain'], [409, 'redirect_chain']]);
+    expect(await says(three!, two!.host)).toEqual([200, two!.host]);
+    for (const d of [one!, three!]) expect(await says(d, null)).toEqual([200, null]);
+    // Each at the other, at once: one of them.
+    const both = await Promise.all([send(a.id, one!, two!.host), send(a.id, two!, one!.host)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+  });
 });
