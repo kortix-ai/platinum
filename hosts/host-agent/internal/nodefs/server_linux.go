@@ -344,6 +344,7 @@ type Session struct {
 	attrSeq   atomic.Uint64
 	plusSeen  atomic.Bool
 	openID    sync.Map
+	locking   sync.Map // cancel channel of a SETLK or SETLKW -> *lockGrant
 	attrSkips atomic.Uint64
 	attrStale atomic.Uint64
 
@@ -838,6 +839,29 @@ func (r *rawFS) Forget(nodeid, nlookup uint64) {
 	r.RawFileSystem.Forget(nodeid, nlookup)
 }
 
+// SetLk and SetLkw keep what they grant with the reply (lockGrant).
+func (r *rawFS) SetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	return r.setLk(cancel, in, r.RawFileSystem.SetLk)
+}
+
+func (r *rawFS) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	return r.setLk(cancel, in, r.RawFileSystem.SetLkw)
+}
+
+func (r *rawFS) setLk(cancel <-chan struct{}, in *fuse.LkIn, set func(<-chan struct{}, *fuse.LkIn) fuse.Status) fuse.Status {
+	var g lockGrant
+	r.s.locking.Store(cancel, &g)
+	defer r.s.locking.Delete(cancel)
+	st := set(cancel, in)
+	if st == fuse.OK && g.h != nil {
+		c := &r.s.ch
+		c.qmu.Lock()
+		c.grants[in.Unique] = &g
+		c.qmu.Unlock()
+	}
+	return st
+}
+
 // Open makes the open's node id known to the node (openNodeID).
 func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
 	r.s.openID.Store(cancel, in.NodeId)
@@ -1179,8 +1203,12 @@ func (s *Session) removeDir(d *dirStream) {
 }
 
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and directory, and leaves each to be reopened by path on its next use.
-func (s *Session) suspendFiles() {
+// and directory, and leaves each to be reopened by path on its next use. freed
+// is called as soon as no file has a lock of before, which is known sooner than
+// its host fd is closed: that can take as long as publishing what was written.
+// An op running on an old fd keeps it open until it returns (os.File defers the
+// close), so no op ever lands on a reused fd number.
+func (s *Session) suspendFiles(freed func()) {
 	s.filesMu.Lock()
 	files := make([]*file, 0, len(s.files))
 	for f := range s.files {
@@ -1191,8 +1219,16 @@ func (s *Session) suspendFiles() {
 		dirs = append(dirs, d)
 	}
 	s.filesMu.Unlock()
-	for _, f := range files {
-		f.suspend()
+	old := make([]*hostFile, len(files))
+	for i, f := range files {
+		old[i] = f.cur.Swap(nil)
+	}
+	freed()
+	for i, f := range files {
+		if h := old[i]; h != nil {
+			h.lf.Release(context.Background())
+		}
+		f.gateLeave() // the guest's locks on the file are gone with the fd
 	}
 	for _, d := range dirs {
 		d.suspend()
