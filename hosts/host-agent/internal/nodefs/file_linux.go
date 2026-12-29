@@ -322,7 +322,7 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 		}
 		a := f.n.lock.asking(f.lease())
 		if errno == 0 && wait {
-			errno = h.lf.Setlkw(ctx, owner, lk, flags)
+			errno = interruptible(ctx, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) })
 		} else if errno == 0 {
 			errno = h.lf.Setlk(ctx, owner, lk, flags)
 		}
