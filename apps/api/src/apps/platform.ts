@@ -424,10 +424,10 @@ export const platform = {
 
   /**
    * Start a command as the app would be run, and do not wait for it: the VM goes on with it whatever becomes of this
-   * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in order.
+   * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in order. It has no input.
    */
   async startCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<string> {
-    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1', 'pt-cron', ...releaseArgv(cmd)], timeoutMs });
+    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1 < /dev/null', 'pt-cron', ...releaseArgv(cmd)], timeoutMs });
     if (r.ok && r.handle) return r.handle;
     if (isUnknownOpError(r)) throw new Refused('boot_failed', "the app's image is from before it could run a command in the background: deploy the app again");
     throw new Refused('boot_failed', `the command could not be started: ${r.error ?? 'the VM did not say why'}`);
