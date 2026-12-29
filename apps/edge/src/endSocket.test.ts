@@ -2,7 +2,7 @@
 // what waits for it bounded? Real sockets; the reader has the small receive buffer of the CI machines, so most of the
 // 4 MiB are still with the kernel of the sender when that one ends.
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, promises as files, rmSync } from 'node:fs';
+import { mkdtempSync, promises as files, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Socket } from 'bun';
@@ -133,14 +133,18 @@ onLinux('a program that streams, reads slowly and gives up at its first failed w
 });
 
 onLinux('a reader that takes its last bytes in crumbs cannot hold a socket for ever, and the log says what it had not taken', async () => {
-  const warn = spyOn(console, 'warn').mockImplementation(() => {}), t0 = performance.now();
-  cleanups.push(() => warn.mockRestore());
+  const { by, endsWaiting, warn, forward } = await byHand();
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => readFileSync(path, 'latin1')) as unknown as typeof files.readFile);   // the real table, and at once
+  cleanups.push(() => read.mockRestore());
   let pause = 1000;
-  const r = reader({ pause: () => pause }), s = await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'a', 'reader', { maxMs: WAIT * 2 }));
+  const r = reader({ pause: () => pause }), s = await sender(r.port, SIZE, (s) => by(s, 'a', 'reader', { maxMs: 1000 }));
+  await until(() => endsWaiting() > 0);
+  await forward(900);
+  expect(s.gone).toBe(0);
+  await forward(100);
   await until(() => s.gone > 0);
   pause = 5;
-  expect(s.gone - t0).toBeGreaterThan(WAIT * 2);
-  expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with \d{6,} bytes not delivered yet, \d s after the last progress, \d s after its end/);
+  expect(warn.mock.calls.flat().join()).toMatch(/^\[end-socket\] sandbox a, reader: closed with \d{6,} bytes not delivered yet, 1 s after the last progress, 1 s after its end$/);
   await until(() => r.saw.end !== '');
   expect(r.saw).toEqual({ got: SIZE, end: 'normal' });   // it says nothing, so the kernel goes on delivering
 });
