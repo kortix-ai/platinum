@@ -19,7 +19,7 @@ import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms } from './schema';
+import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms, isSite } from './schema';
 import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
@@ -142,7 +142,7 @@ export const isRestarting = (r: VmRestart | null | undefined): boolean => r === 
 
 /** How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. */
 export const replicasOf = (a: Pick<AppRow, 'replicas'>, d: Pick<DeploymentRow, 'source'>): number =>
-  (d.source.kind === 'static' ? 0 : Math.min(MAX_REPLICAS, Math.max(1, a.replicas)));
+  (isSite(d.source) ? 0 : Math.min(MAX_REPLICAS, Math.max(1, a.replicas)));
 
 /** The live VM's state as appStateOf reads it. */
 export async function liveVmState(sandboxId: string | null): Promise<string | null> {
