@@ -2,6 +2,7 @@
 // tunnel, the exact PROXY v1 bytes a guest receives, and that a client's last
 // bytes reach a slow guest before the guest socket ends.
 import { test, expect, afterEach, describe } from 'bun:test';
+import { endsWaiting } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { PREVIEW_WS_BACKPRESSURE_BYTES } from './guestWebSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
@@ -55,6 +56,8 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(got.byteLength).toBe(38 + body.byteLength);
   expect(Bun.hash(got.subarray(38))).toBe(Bun.hash(body));
   expect(ended).toBe(true);
+  for (let i = 0; i < 40 && endsWaiting(); i++) await Bun.sleep(25);
+  expect(endsWaiting()).toBe(0);   // the guest has closed, so nothing waits for it any more
 });
 
 // ── LM2: only the CP may name the client ─────────────────────────────────────
