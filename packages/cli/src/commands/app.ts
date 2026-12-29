@@ -10,7 +10,8 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
+import { envFileOf, setFrom } from './appEnvFile';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -88,10 +89,15 @@ const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and w
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
+const ENV_FILE_ARGS = {
+  'env-file': { type: 'string', description: 'A .env file: every variable in it is set, each as a secret. A flag that sets the same one wins' },
+  plain: { type: 'string', repeatable: true, description: 'The variables of --env-file that are no secrets, "K,K2": their values can be read again. Repeatable' },
+} as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
   env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
   secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  ...ENV_FILE_ARGS,
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   'release-cmd': { type: 'string', description: 'Command run with sh -c before each release serves, e.g. "npm run migrate"; a failure stops the release' },
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
@@ -133,6 +139,11 @@ async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: ()
   }
 }
 
+/** Which variables --env-file set. Names only. */
+function saySet(ctx: Ctx, args: Record<string, any>, fromFile: EnvIn, sent: Record<string, unknown>): void {
+  if (args['env-file'] !== undefined) note(ctx, paint.green('✓') + ` set ${setFrom(args['env-file'], fromFile, (sent.runtime_env ?? {}) as EnvIn)}`);
+}
+
 const create = defineCommand({
   meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
@@ -146,14 +157,15 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
-    const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
+    const fromFile = envFileOf(args), { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args, {}, fromFile) });
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
+    saySet(ctx, args, fromFile, settings);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -171,7 +183,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -188,7 +200,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   mustBeFolder(dir);
   const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
   /** Where the file sets this, when no flag does. */
-  const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && flags.secret) ? file.at(flag) : '');
+  const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && (flags.secret || flags['env-file'])) ? file.at(flag) : '');
   const slug = args.app ?? slugOf(dir);
   if (args.static) {
     const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
@@ -197,10 +209,11 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
   // What it deploys from: all that will be sent of it but the upload's key.
   const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  let settings = settingsOf(args, file.env);
+  const fromFile = envFileOf(args);
+  let settings = settingsOf(args, file.env, fromFile);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
-    settings = settingsOfExisting(args, file.env);
+    settings = settingsOfExisting(args, file.env, fromFile);
     // Left empty by a first deploy that was interrupted.
     const empty = app.source?.kind === 'image' && !app.source.image;
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
@@ -236,8 +249,8 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
 
   if (dockerfile === null) note(ctx, paint.yellow('•') + ' no Dockerfile here: Railpack builds the folder from what it finds in it');
-  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir, (files) => { if (dockerfile !== null) mustBeSent(files, args.dockerfile); });
-  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --secret or `pt app env`'}`);
+  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir, (files) => { if (dockerfile !== null) mustBeSent(files, args.dockerfile); }, args['env-file']);
+  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --env-file, --secret or `pt app env`'}`);
   if (site?.links.length) note(ctx, paint.yellow('•') + ` left out ${site.links.join(', ')}; links are not served, copy the file in instead`);
   const upload = async () => {
     const up = site ? await ctx.client.post('/v1/apps/static/presign', { size_bytes: site.bytes.length }) : await ctx.client.post('/v1/templates/from-build/presign', {});
@@ -258,6 +271,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
   }
   const now = app ?? r;
+  saySet(ctx, args, fromFile, settings);
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url) note(ctx, `  ${now.url}`);
   render(r, ctx.output);
@@ -294,6 +308,7 @@ const ENV_ARGS = {
   set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
   secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
   unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
+  ...ENV_FILE_ARGS,
 } as const;
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
@@ -306,7 +321,7 @@ const env = defineCommand({
     // Read before the API is asked: what is mistyped changes nothing.
     const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
     const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
-    const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
+    const fromFile = envFileOf(args), gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
     if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
     for (const key of toRead) {
       checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
@@ -314,9 +329,11 @@ const env = defineCommand({
       secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
       checkSettings({ runtime_env: secret });
     }
-    if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    if (!args.set && !args.secret && !args.unset && !args['env-file']) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    const sent = { ...fromFile, ...set, ...secret, ...gone };
     // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: sent });
+    saySet(ctx, args, fromFile, { runtime_env: sent });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });
