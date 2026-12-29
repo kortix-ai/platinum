@@ -1485,8 +1485,26 @@ pub async fn refresh_box_key(ctx: &Ctx, home: &str) -> anyhow::Result<bool> {
     if made {
         // Written through the API while boxes mount the home (fresh.rs).
         let _ = crate::fresh::after_home_write(ctx, home, &Default::default()).await;
+        own_box_key(ctx, home).await;
     }
     Ok(made)
+}
+
+/// The box key handed to dev on every running box of `home`, as onboarding
+/// does after its upload. The files API writes it as root (0600): until
+/// this runs, a box's own ptxp cannot read it, so `ptxp agent` never tells
+/// Platinum the box is in use and its idle timer stops it under its user
+/// (main2, 2026-11-26). Each box only once its mount sees the write: a box
+/// write to a file its mount has not seen yet wins the merge.
+pub async fn own_box_key(ctx: &Ctx, home: &str) {
+    let boxes = ptxp_api::boxes::list(ctx).await.unwrap_or_default();
+    let on: Vec<_> = boxes.into_iter().filter(|b| b.is_running() && b.home_volume() == home).collect();
+    futures_util::future::join_all(on.iter().map(|b| async move {
+        if crate::setup::pull_home_until_current(ctx, b, 4).await {
+            let _ = ptxp_api::exec::exec(ctx, b, crate::image::own_home_script(), Duration::from_secs(30)).await;
+        }
+    }))
+    .await;
 }
 
 /// Box keys whose revoke failed (`pending-revokes.json` in the state
