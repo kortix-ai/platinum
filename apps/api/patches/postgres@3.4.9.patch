@@ -1,4 +1,4 @@
-Platinum patch revision 21. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 22. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 --- a/src/connection.js
 +++ b/src/connection.js
@@ -755,7 +755,7 @@ diff --git a/src/connection.js b/src/connection.js
  
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
-@@ -575,6 +1115,15 @@
+@@ -575,12 +1115,21 @@
  
      if (query)
        return // Consider opening if able and sent.length < 50
@@ -771,6 +771,15 @@ diff --git a/src/connection.js b/src/connection.js
  
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
+-        ? ending
+-          ? terminate()
+-          : (connection.reserved = null, onopen(connection))
++        // Platinum: the transaction is over either way. A connection whose lifetime
++        // ended during it closes with nothing on it, and that close is not its loss.
++        ? (connection.reserved = null, ending ? terminate() : onopen(connection))
+         : connection.reserved()
+       : ending
+         ? terminate()
 @@ -600,10 +1149,17 @@
        }
      }
@@ -906,7 +915,7 @@ diff --git a/src/index.js b/src/index.js
        return query
      }
  
-@@ -237,45 +242,173 @@ function Postgres(a, b) {
+@@ -237,45 +242,175 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -958,11 +967,13 @@ diff --git a/src/index.js b/src/index.js
 -        new Promise((_, reject) => connection.onclose = reject)
 +        // The connection went away: nothing more of this body may run, not
 +        // in autocommit on the reconnected connection.
-+        new Promise((_, reject) => connection.onclose = e => {
++        // Once the server answered that the transaction is over, a close is not its
++        // failure: a body still working after its own COMMIT keeps its result.
++        new Promise((_, reject) => connection.onclose = (e, held) => {
 +          failed = failed || e
 +          while (queries.length)
 +            queries.shift().reject(e)
-+          if (!commitAcknowledged) reject(e)
++          if (held === ownReserved && !commitAcknowledged) reject(e)
 +        })
        ])
 -    } catch (error) {
@@ -1091,7 +1102,7 @@ diff --git a/src/index.js b/src/index.js
        }
  
        return result
-@@ -290,6 +423,35 @@ function Postgres(a, b) {
+@@ -290,6 +425,35 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1127,7 +1138,7 @@ diff --git a/src/index.js b/src/index.js
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -299,9 +461,19 @@ function Postgres(a, b) {
+@@ -299,9 +463,19 @@ function Postgres(a, b) {
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -1150,7 +1161,16 @@ diff --git a/src/index.js b/src/index.js
      }
    }
  
-@@ -495,7 +667,49 @@ function parseOptions(a, b) {
+@@ -422,6 +596,7 @@ function Postgres(a, b) {
+     move(c, closed)
++    const held = c.reserved
+     c.reserved = null
+-    c.onclose && (c.onclose(e), c.onclose = null)
++    c.onclose && (c.onclose(e, held), c.onclose = null)
+     options.onclose && options.onclose(c.id)
+     queries.length && connect(c, queries.shift())
+   }
+@@ -495,7 +670,49 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},

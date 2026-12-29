@@ -58,3 +58,51 @@ dbTest('a transaction open when its lifetime ends commits, and its rows are ther
   expect(r.n).toBe(committed * 2);
   await pg`drop table lifetime_retire_probe`;
 }, 30_000);
+
+// One connection whose lifetime ends inside each transaction, and what it reports as lost.
+function retiring() {
+  const lost: unknown[] = [];
+  const one = postgres(url, { max: 1, prepare: true, onnotice() {}, max_lifetime: 0.15, onbackendlost: (_pid: number, on: unknown) => { lost.push(on); } } as any);
+  return { one, lost };
+}
+
+dbTest('a body still working after its own COMMIT keeps its result when its connection is retired', async () => {
+  const { one, lost } = retiring();
+  try {
+    for (let i = 0; i < 3; i++) {
+      const got = await one.begin(async (tx) => {
+        await tx`select pg_sleep(0.2)`; // the lifetime ends here
+        await Promise.all([tx`select 1`, tx`commit`]);
+        await Bun.sleep(50); // the connection closes here
+        return i;
+      });
+      expect(got).toBe(i);
+    }
+    expect(lost).toEqual([]); // nothing was on it: no backend to look for
+  } finally { await one.end({ timeout: 2 }); }
+}, 30_000);
+
+dbTest('a statement that fails ahead of the body\'s own COMMIT is what the caller sees when the connection is retired', async () => {
+  const { one } = retiring();
+  try {
+    const failed = one.begin(async (tx) => {
+      await tx`select pg_sleep(0.2)`;
+      const [bad] = await Promise.allSettled([tx`select 1 / (select 0)`, tx`commit`]);
+      throw (bad as PromiseRejectedResult).reason;
+    });
+    expect((await failed.catch((e) => e)).code).toBe('22012');
+  } finally { await one.end({ timeout: 2 }); }
+}, 30_000);
+
+dbTest('a transaction whose backend ends before its COMMIT still fails', async () => {
+  const { one } = retiring();
+  try {
+    const failed = one.begin(async (tx) => {
+      const [{ pid }] = await tx`select pg_backend_pid() as pid` as any;
+      await pg`select pg_terminate_backend(${pid})`;
+      await Bun.sleep(300);
+      return 'kept';
+    });
+    expect(['CONNECTION_CLOSED', '57P01']).toContain((await failed.then((v) => ({ code: v }), (e) => e)).code);
+  } finally { await one.end({ timeout: 2 }); }
+}, 30_000);
