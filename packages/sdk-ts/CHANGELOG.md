@@ -14,6 +14,8 @@
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
 - `apps.alerts`: what an app's owner is alerted about and what set an alert off (`list`), change one (`set`), and put one
   back to its default (`reset`).
+- `apps.domains.update(id, domainId, { redirect_to })` sends visitors of one hostname of an app to another, `null` ends it;
+  `apps.domains.list` shows it.
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 - `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.

@@ -457,6 +457,8 @@ export interface AppCustomDomain {
   status: AppCustomDomainStatus;
   verified_at: string | null;
   created_at: string;
+  /** The app's other hostname that visitors of this one are sent to, while that one serves; null: this one serves the app. An older API leaves it out. */
+  redirect_to?: string | null;
   checked_at: string | null;
   /** Since when its DNS checks fail; null while they pass. */
   failing_since: string | null;
@@ -818,6 +820,13 @@ export class AppsClient {
      *  422 `txt_missing` or `dns_not_pointed`, with what was found in the error's body. */
     verify: async (id: string, domainId: string): Promise<AppCustomDomain> =>
       this.change('POST', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}/verify`, {}),
+    /** PATCH /v1/apps/:id/domains/:did — send its visitors to another verified hostname of the app (a 308 to the same
+     *  path and query), or with `redirect_to: null` serve the app on it again. */
+    update: async (id: string, domainId: string, change: { redirect_to: string | null }): Promise<AppCustomDomain> => {
+      const path = `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`, to = change?.redirect_to;
+      if (to !== null && (typeof to !== 'string' || !to.trim())) throw refuse('redirect_to', 'domains.update needs redirect_to: a hostname of the app, or null');
+      return this.change('PATCH', path, { redirect_to: to === null ? null : to.trim() });
+    },
     /** DELETE /v1/apps/:id/domains/:did */
     remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
       this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
