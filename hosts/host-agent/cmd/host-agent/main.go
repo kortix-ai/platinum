@@ -5716,6 +5716,11 @@ func handle(ctx context.Context, c hostCommand) {
 			Login        bool   `json:"login"` // the image is pulled with a login (registry_login.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Login && registryLoginCapability() == 0 {
+			errMsg = noRegistryLogin
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
 		store, image, err := startBuildStore(p.Store, p.Image, nil)
 		loginOf := ""
 		if p.Login {

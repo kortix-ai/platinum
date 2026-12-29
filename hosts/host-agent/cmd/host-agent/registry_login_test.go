@@ -86,10 +86,35 @@ func TestPullFailureSaysItsOwnWords(t *testing.T) {
 		"tls: failed to verify certificate: x509: certificate signed by unknown": "no valid https",
 		"dial tcp: lookup r: no such host":                                       "could not be reached",
 		"something with MARKED in it":                                            "the image could not be pulled: r/a:1",
+
+		// What registries say, as podman writes it.
+		"initializing source docker://r/a:1: reading manifest 1 in r/a: denied: requested access to the resource is denied": pullRefused + "r/a:1",
+		"reading manifest 1 in r/a: errors:\ndenied: denied\nunauthorized: authentication required":                         pullRefused + "r/a:1",
+		"reading manifest 1 in r/a: denied: Permission \"x.get\" denied on resource":                                        pullRefused + "r/a:1",
+		"reading manifest 1 in r/a: received unexpected HTTP status: 403 Forbidden":                                         pullRefused + "r/a:1",
+		"Requesting bearer token: invalid status code from registry 401 (Unauthorized)":                                     pullRefused + "r/a:1",
+		"reading manifest 1 in r/a: StatusCode: 404, \"\"":                                                                  pullMissing + "r/a:1",
+		"reading manifest 1 in r/a: unknown: repository r/a not found":                                                      pullMissing + "r/a:1",
+		"reading manifest 1 in r/a: name unknown: repository name not known to registry":                                    pullMissing + "r/a:1",
+		"reading blob sha256:1: unexpected EOF":                                                                             "could not be reached",
+
+		// What this host says, with the same words: tried again, and nothing the owner could mend.
+		"open /some/path: permission denied":                            "the image could not be pulled",
+		"writing blob: mkdir /pt/overlay: permission denied: unknown":   "the image could not be pulled",
+		"exec: \"newuidmap\": executable file not found in $PATH":       "the image could not be pulled",
+		"stat /run/user/1/x: not found":                                 "the image could not be pulled",
+		"open /etc/containers/certificate.pem: operation not permitted": "the image could not be pulled",
+		"Get \"https://r/v2/\": Proxy Authentication Required":          "the image could not be pulled",
+		"write /pt/geofence: file too large":                            "the image could not be pulled",
+		"systemd: access forbidden by policy":                           "the image could not be pulled",
 	} {
 		if got := pullFailure("r/a:1", out).Error(); !strings.Contains(got, want) || strings.Contains(got, "MARKED") {
 			t.Errorf("%q: %q", out, got)
 		}
+	}
+	// Nor does a word in the image's own name count.
+	if got := pullFailure("r.test/no such host/denied:1", "reading manifest 1 in r.test/no such host/denied: exit status 1").Error(); !strings.HasPrefix(got, "the image could not be pulled") {
+		t.Error(got)
 	}
 	for _, why := range []string{pullRefused, pullMissing} {
 		if !isTenantBuildInputFault("template.build_from_image", why+"r/a:1", map[string]any{"buildLogs": why + "r/a:1"}) {

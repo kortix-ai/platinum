@@ -86,7 +86,7 @@ func (l registryLogin) authFile() []byte {
 // pullWithLogin pulls image into the build's store with the login of the command.
 func pullWithLogin(templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
 	if store == nil || registryLoginCapability() == 0 {
-		return errors.New("this host cannot pull an image with a login")
+		return errors.New(noRegistryLogin)
 	}
 	launcher, err := rootlessLauncher()
 	if err != nil {
@@ -135,19 +135,32 @@ var pullFailures = []struct {
 	why  func(image string) string
 }{
 	{regexp.MustCompile(`(?i)no space left on device|read/write on closed pipe`), func(string) string { return "no space left on device" }}, // buildStore.explain
-	{regexp.MustCompile(`(?i)toomanyrequests|too many requests|status code from registry 429`), func(i string) string { return "the registry allows no more pulls for now: " + i }},
-	{regexp.MustCompile(`(?i)unauthorized|authentication required|invalid username/password|denied|forbidden|status code from registry 40[13]`), func(i string) string { return pullRefused + i }},
-	{regexp.MustCompile(`(?i)manifest unknown|name unknown|not found|status code from registry 404`), func(i string) string { return pullMissing + i }},
+	{regexp.MustCompile(`(?i)toomanyrequests|too many requests|` + pullStatus + `429`), func(i string) string { return "the registry allows no more pulls for now: " + i }},
+	{regexp.MustCompile(`(?im)(?:^|: )(?:unauthorized|denied)(?:: |$)|invalid username/password|requested access to the resource is denied|` + pullStatus + `40[13]`), func(i string) string { return pullRefused + i }},
 	{regexp.MustCompile(`(?i)no image found in (image index|manifest list)|no matching manifest`), func(i string) string { return pullMissing + i + " for linux/amd64" }},
-	{regexp.MustCompile(`(?i)http: server gave HTTP response|proxyconnect|certificate|x509|tls:`), func(i string) string {
+	{regexp.MustCompile(`(?im)manifest unknown|name unknown|(?:^|: )not[_ ]found: |: unknown: (?:repository|artifact|resource) \S+ not found|` + pullStatus + `404`), func(i string) string { return pullMissing + i }},
+	{regexp.MustCompile(`(?i)http: server gave HTTP response|proxyconnect|x509: |: tls: `), func(i string) string {
 		return "the registry has no valid https at each address it uses, and a login is sent over nothing else: " + i
 	}},
-	{regexp.MustCompile(`(?i)timeout|no such host|connection refused|connection reset|unreachable|EOF`), func(i string) string { return "the registry could not be reached: " + i }},
+	{regexp.MustCompile(`(?i)timeout|deadline exceeded|no such host|connection refused|connection reset|(?:network|host) is unreachable|\bEOF\b`), func(i string) string { return "the registry could not be reached: " + i }},
 }
+
+// pullStatus is how podman writes the status a registry answered with.
+const pullStatus = `(?:status code from registry|unexpected HTTP status:|unexpected status code|StatusCode:) `
 
 // pullFailure is what a failed pull says. podman's own words can hold what a registry
 // sent, so none of them are passed on.
+//
+// The first two that name the owner's mistake end the build, and every other failure is
+// tried again. So they go by what a registry says, not by a word that this host says too
+// ("open /x: permission denied", "executable file not found"), nor one in the image's name.
 func pullFailure(image, out string) error {
+	repository, _, _ := strings.Cut(image, "@")
+	if i := strings.LastIndex(repository, ":"); i > strings.LastIndex(repository, "/") {
+		repository = repository[:i]
+	}
+	registry, path, _ := strings.Cut(repository, "/")
+	out = strings.NewReplacer(repository, "IMAGE", "/v2/"+path+"/", "/v2/IMAGE/", "//"+registry, "//REGISTRY").Replace(out)
 	for _, f := range pullFailures {
 		if f.says.MatchString(out) {
 			return errors.New(f.why(image))
