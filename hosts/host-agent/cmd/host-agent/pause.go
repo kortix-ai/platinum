@@ -1110,9 +1110,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Not for one that a kill has already failed on: that one is killed again.
 	if !ok && isAdoptable(sandboxID) {
 		ghost, aerr := adoptHeldNow(sandboxID, "stop")
-		if ghost {
-			if aerr != nil {
-				return aerr
+		if ghost != nil {
+			if _, kerr := killIfGhost(sandboxID, ghost); kerr != nil {
+				return kerr
 			}
 			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
 		}

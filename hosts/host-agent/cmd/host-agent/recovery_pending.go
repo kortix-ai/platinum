@@ -458,22 +458,25 @@ func mtimeOf(path string) time.Time {
 	return fi.ModTime()
 }
 
-// killIfGhost runs on a hypervisor that ANSWERED its probe, before it is
-// adopted. It kills it only when the answer proves it is the leftover of a
-// stop whose kill never landed (recovery.IsGhost: not Running, and a
-// stop-meta written after this hypervisor launched). Such a ghost holds the
-// rootfs flock, and the next resume would die with AlreadyLocked.
+// isGhost reports whether a hypervisor that ANSWERED its probe is the leftover
+// of a stop whose kill never landed (recovery.IsGhost: not Running, and a
+// stop-meta written after this hypervisor launched).
+func isGhost(v *vmEntry) bool {
+	return recovery.IsGhost(v.chState, mtimeOf(filepath.Join(v.jailDir, "stop-snap", "stop-meta.json")), mtimeOf(v.apiSock))
+}
+
+// killIfGhost runs before such a hypervisor is adopted. It kills it only when it
+// is a ghost, which holds the rootfs flock: the next resume would die with
+// AlreadyLocked.
 //
 // ghost reports whether the VM was judged a ghost (the caller must then not
 // adopt it); err is non-nil when the ghost outlived SIGKILL.
 func killIfGhost(sandboxID string, v *vmEntry) (ghost bool, err error) {
-	metaM := mtimeOf(filepath.Join(v.jailDir, "stop-snap", "stop-meta.json"))
-	sockM := mtimeOf(v.apiSock)
-	if !recovery.IsGhost(v.chState, metaM, sockM) {
+	if !isGhost(v) {
 		return false, nil
 	}
-	log.Printf("[host-agent] recovery: %s answered state=%s and its stop-meta (%s) postdates its api.sock (%s) → force-killing the ghost",
-		sandboxID, v.chState, metaM.UTC().Format(time.RFC3339Nano), sockM.UTC().Format(time.RFC3339Nano))
+	log.Printf("[host-agent] recovery: %s answered state=%s and its stop-meta postdates its api.sock (%s) → force-killing the ghost",
+		sandboxID, v.chState, mtimeOf(v.apiSock).UTC().Format(time.RFC3339Nano))
 	err = forceKillWedgedCHFromDisk(sandboxID)
 	if err != nil {
 		// The ghost outlived SIGKILL. Its address is held rather than freed;
@@ -509,15 +512,15 @@ func adoptPending(id string, v *vmEntry) bool {
 
 // adoptHeldNow is for a command that needs a held VM now: one probe with a
 // generous budget, then the adoption the retry loop would have done. After nil
-// it is in vms[], unless something ended it meanwhile. ghost: it was the
-// leftover of an earlier stop, and err says whether it outlived its kill.
-func adoptHeldNow(sandboxID, op string) (ghost bool, err error) {
+// it is in vms[], unless something ended it meanwhile. ghost is the leftover of
+// an earlier stop: not adopted, and the caller's or the retry loop's to end.
+func adoptHeldNow(sandboxID, op string) (ghost *vmEntry, err error) {
 	v, err := entryFromDiskT(sandboxID, 10*time.Second)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if ghost, err := killIfGhost(sandboxID, v); ghost {
-		return true, err
+	if isGhost(v) {
+		return v, nil
 	}
 	if adoptPending(sandboxID, v) {
 		if pid := findCHPidForSock(v.apiSock); pid > 0 {
@@ -525,7 +528,7 @@ func adoptHeldNow(sandboxID, op string) (ghost bool, err error) {
 		}
 		log.Printf("[host-agent] sandbox %s: %s arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, op, v.chState)
 	}
-	return false, nil
+	return nil, nil
 }
 
 // --- background re-adoption ----------------------------------------------

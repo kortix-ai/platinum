@@ -550,8 +550,11 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 		"not known at all":  func(_ *testing.T, v untrackedVM) { dropPending(v.id) },
 		"its socket gone":   func(t *testing.T, v untrackedVM) { v.loseSocket(t) },
 		"being ended, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
-			answeringCH(t, v)
+			answeringCH(t, v, "Running")
 			endLater(v.id, dropPending(v.id))
+		},
+		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
+			answeringCH(t, v, "Paused")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -572,11 +575,11 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 }
 
 // answeringCH makes the VM's hypervisor answer, so that it can be adopted.
-func answeringCH(t *testing.T, v untrackedVM) {
+func answeringCH(t *testing.T, v untrackedVM, state string) {
 	t.Helper()
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ch-remote"), []byte(`#!/bin/sh
-echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:01:07"}],"cpus":{"boot_vcpus":1},"memory":{"size":536870912}}}'
+echo '{"state":"`+state+`","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:01:07"}],"cpus":{"boot_vcpus":1},"memory":{"size":536870912}}}'
 `), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +603,7 @@ func TestDetachAdoptsAHeldVMThatAnswers(t *testing.T) {
 	if err := os.Remove(filepath.Join(v.jail, "vsock.sock")); err != nil {
 		t.Fatal(err)
 	}
-	answeringCH(t, v)
+	answeringCH(t, v, "Running")
 	code, _ := detachAnswer(v)
 	if _, ok := tracked(v.id); !ok || isPendingRecovery(v.id) || code != errGuestUnavailable || len(v.calls()) != 0 {
 		t.Fatalf("adopted=%v held=%v, answer %v, volume calls %v", ok, isPendingRecovery(v.id), code, v.calls())
