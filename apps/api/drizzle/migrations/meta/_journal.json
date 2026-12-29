@@ -1989,6 +1989,13 @@
       "when": 1798415330218,
       "tag": "0295_app_ports",
       "breakpoints": true
+    },
+    {
+      "idx": 296,
+      "version": "7",
+      "when": 1798470985403,
+      "tag": "0296_host_capacity_givebacks",
+      "breakpoints": true
     }
   ]
 }
