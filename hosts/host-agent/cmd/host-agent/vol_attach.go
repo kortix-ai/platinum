@@ -190,8 +190,12 @@ func volHoldOutOfBoot(sandboxID string, m vold.VolMount, code string, dirty bool
 // sandbox without them. Each device is closed without a discard: whatever the
 // guest wrote is committed by the closed mount. Each mount is reported as volLeaveOutBeforeBoot does. It
 // reports false, leaving everything as it was, when the boot has no volume
-// disk, or one it must never run without (volMayLeaveOut).
+// disk, or one it must never run without (volMayLeaveOut), or while the VM of
+// the first attempt has not ended.
 func volLeaveOutOfBoot(sandboxID, why string) bool {
+	if isBeingEnded(sandboxID) {
+		return false
+	}
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	for _, d := range disks {
@@ -788,7 +792,7 @@ type volBootRefused struct {
 // closeDisks drops the refused boot's devices. The VM must already be down.
 func (r *volBootRefused) closeDisks() {
 	c := volClient()
-	if c == nil {
+	if c == nil || isBeingEnded(r.sandboxID) {
 		return
 	}
 	for _, d := range r.disks {
@@ -1221,7 +1225,7 @@ func volAbortBootFor(sandboxID, why string) map[string]bool {
 	delete(volBootDisks, sandboxID)
 	volBootMu.Unlock()
 	c := volClient()
-	if c == nil {
+	if c == nil || isBeingEnded(sandboxID) {
 		return nil
 	}
 	unflushed := map[string]bool{}
@@ -2699,7 +2703,10 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			cancel()
 			if err != nil {
 				log.Printf("[host-agent] %s: close %s at stop: %v", s.sandboxID, m.MountID, err)
+				volLeftOpen.Store(s.sandboxID, false)
 			}
+		} else {
+			volLeftOpen.Store(s.sandboxID, false)
 		}
 		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
 			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
@@ -2925,8 +2932,14 @@ func volHoldForTeardown(sandboxID string) {
 // whose sandbox is gone, so the retry goes through the merge path. It returns
 // the mounts it left unflushed: sandbox.delete's completion carries them
 // (volUnflushed), so the CP marks those rows unflushed before it ends the
-// sandbox's mounts even when the report below was lost.
+// sandbox's mounts even when the report below was lost. A VM that a kill did not
+// end is not down: its devices stay open.
 func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
+	if isBeingEnded(sandboxID) {
+		log.Printf("[host-agent] %s: its volumes stay open, its VM has not ended", sandboxID)
+		return nil
+	}
+	volLeftOpen.Delete(sandboxID)
 	// The runner cache relay socket goes with the VM (runner_cache_relay.go).
 	rcRelayStop(sandboxID)
 	// Node shares: the VM is down, so its socket goes. A stopped or paused
@@ -2944,10 +2957,12 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	c := volClientWait(context.Background(), sandboxID, volWaitStop)
 	if c == nil {
 		// No daemon to close them: what it holds on disk is reported
-		// unflushed (the next daemon commits it), never "nothing to do".
+		// unflushed (volCloseLeftOpen has the next daemon close and commit
+		// it), never "nothing to do".
 		volStopHelperListener(sandboxID)
 		var unflushed []volUnflushedMount
 		for _, m := range volMountsOnDisk(sandboxID) {
+			volLeftOpen.Store(sandboxID, orphan)
 			if m.ReadOnly {
 				continue
 			}
@@ -2976,6 +2991,7 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 			if volCloseAnswerLost(c, sandboxID, m) {
 				return
 			}
+			volLeftOpen.Store(sandboxID, orphan)
 		}
 		if cr.Dropped != "" {
 			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
@@ -3033,6 +3049,39 @@ func volCloseAnswerLost(c *vold.Client, sandboxID string, m vold.MountInfo) bool
 	}
 	log.Printf("[host-agent] %s: close %s: the daemon no longer holds it; its end is the daemon's report", sandboxID, m.MountID)
 	return true
+}
+
+// volLeftOpen are the sandboxes whose teardown could not close a volume, with
+// volCloseAll's orphan: the daemon was away, or did not answer. Their VMs have
+// ended, so nothing else closes those devices before this agent's next start
+// (volReconcileStartup). Until then the guest's last writes are in no version,
+// and nobody else gets the volume.
+var volLeftOpen sync.Map
+
+// volCloseLeftOpen closes them once the daemon answers, at each pass of
+// pendingRetryLoop. Not under a command, and not while a VM of the sandbox may
+// run: it has taken them over, and its own teardown closes them.
+func volCloseLeftOpen() {
+	volLeftOpen.Range(func(k, orphan any) bool {
+		id := k.(string)
+		if _, busy := volReaping.LoadOrStore(id, true); busy {
+			return true
+		}
+		go func() {
+			defer guard("volCloseLeftOpen")
+			defer volReaping.Delete(id)
+			fence := getSnapStagingLock(id)
+			if volClient() == nil || !fence.TryLock() {
+				return
+			}
+			defer fence.Unlock()
+			if held, _ := bootHold(id, time.Now()); !held && !vmMayRun(id) {
+				log.Printf("[host-agent] %s: closing the volumes that its teardown left open", id)
+				volFinalCommitAndClose(id, false, orphan.(bool))
+			}
+		}()
+		return true
+	})
 }
 
 // volFinalCommitAndClose is volFinalCommit then volCloseAll.

@@ -202,6 +202,14 @@ func pendingCopy(sandboxID string) *pendingVM {
 	return &c
 }
 
+// isBeingEnded reports whether a kill of its VM has failed and this host goes on
+// ending it (endLater). Its volumes stay open until it has: the VM may still
+// write to them, and the reap that ends it closes them (volReapStaleVM).
+func isBeingEnded(sandboxID string) bool {
+	p := pendingCopy(sandboxID)
+	return p != nil && p.ending
+}
+
 // isAdoptable reports whether the retry loop would still adopt the VM: it holds
 // it, and no kill has failed on it (endLater).
 func isAdoptable(sandboxID string) bool {
@@ -604,6 +612,7 @@ func pendingRetryLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		pendingRetryOnce(budget)
+		volCloseLeftOpen()
 	}
 }
 

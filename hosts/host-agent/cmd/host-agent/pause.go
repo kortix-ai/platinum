@@ -301,7 +301,7 @@ func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
 	}
 	if current == nil {
 		if vmRunsUntracked(sandboxID) {
-			return fmt.Errorf("sandbox %s: the stop this one waited for has not ended the VM; this host goes on ending it", sandboxID)
+			return fmt.Errorf("sandbox %s: the command this one waited for has not ended the VM; this host goes on ending it", sandboxID)
 		}
 		return fmt.Errorf("%w: %s stop completed while this command waited", errAlreadyStopped, sandboxID)
 	}
@@ -1124,7 +1124,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if _, kerr := killIfGhost(sandboxID, ghost); kerr != nil {
 				return kerr
 			}
-			closeVolumesOfKilledVM(sandboxID)
+			if err := closeVolumesOfKilledVM(sandboxID); err != nil {
+				return err
+			}
 			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
 		}
 		if aerr != nil {
@@ -1205,7 +1207,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
 				return killErr
 			}
-			closeVolumesOfKilledVM(sandboxID)
 			stamp := func() error { return stampForceTerminatedStop(jailDir, token) }
 			if held != nil && held.saved {
 				// The stop before this one gave up on the kill with its whole
@@ -1215,7 +1216,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if stampErr := stamp(); stampErr != nil {
 				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
 			}
-			return nil
+			return closeVolumesOfKilledVM(sandboxID)
 		}
 		v = recovered
 	}
@@ -1931,16 +1932,15 @@ func forceKillUntracked(sandboxID string, held *pendingVM) error {
 
 // closeVolumesOfKilledVM commits and closes what a VM left open that a stop
 // killed unpaused: nobody else would before the agent's next start. Not when a
-// start had the sandbox first: the open mounts are its own by then.
-func closeVolumesOfKilledVM(sandboxID string) {
-	unlock := lockSnapLifecycle(sandboxID)
-	defer unlock()
-	vmsMu.Lock()
-	_, started := vms[sandboxID]
-	vmsMu.Unlock()
-	if !started {
-		volFinalCommitAndClose(sandboxID, false, false)
+// start had the sandbox first and its VM runs, or was killed and has not ended:
+// the open mounts are that one's, and the error says so.
+func closeVolumesOfKilledVM(sandboxID string) error {
+	defer lockSnapLifecycle(sandboxID)()
+	if err := validateStopOwnershipAfterWait(sandboxID, nil); !errors.Is(err, errAlreadyStopped) {
+		return err
 	}
+	volFinalCommitAndClose(sandboxID, false, false)
+	return nil
 }
 
 // holdGuestIPForSurvivingCH keeps a guest address reserved when the hypervisor
@@ -2385,8 +2385,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 			volReportRootWhileBooting(sandboxID) // as in sandbox.create
 			timing.begin("guest_ready")
 			if !waitForGuestReady(sandboxID, gpuReadyTimeout(meta.Gpus, meta.RamMb)) {
-				stopVMKeepDisk(sandboxID)
-				return "", errGuestNotReadyDiskOnly
+				return "", failedBoot(errGuestNotReadyDiskOnly, stopVMKeepDisk(sandboxID))
 			}
 			return ip, nil
 		}
@@ -2412,9 +2411,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			// Never run with an empty directory where a volume should be; the
 			// mounts are parked for the next start.
-			stopVMKeepDisk(sandboxID)
+			kerr := stopVMKeepDisk(sandboxID)
 			refused.closeDisks()
-			return "", fmt.Errorf("disk-only resume: %w", refused.CodedError)
+			return "", failedBoot(fmt.Errorf("disk-only resume: %w", refused.CodedError), kerr)
 		}
 		_ = os.Remove(src)
 		// A start pulls each mount to the volume's latest version. These
@@ -2642,8 +2641,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// HttpApiClient(MissingProtocol). Poll with ping until 2xx.
 	timing.begin("hypervisor_api_ready")
 	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
-		stopVMKeepDisk(sandboxID)
-		return "", err
+		return "", failedBoot(err, stopVMKeepDisk(sandboxID))
 	}
 	step("api-pingable")
 	if paused {
@@ -2652,8 +2650,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		timing.begin("memory_pagecache_warm")
 		err := resumeAfterWarm(apiSock, syncWarmDone, afterWarm, func() { timing.begin("hypervisor_resume") })
 		if err != nil {
-			stopVMKeepDisk(sandboxID)
-			return "", err
+			return "", failedBoot(err, stopVMKeepDisk(sandboxID))
 		}
 	} else if out, err := func() ([]byte, error) {
 		timing.begin("hypervisor_resume")
@@ -2664,8 +2661,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		// and would strand 'resuming'. A non-timeout "already running / not paused"
 		// is benign (idempotent resume) and stays a warning.
 		if strings.Contains(err.Error(), "VMM wedged") {
-			stopVMKeepDisk(sandboxID)
-			return "", fmt.Errorf("resume: %w", err)
+			return "", failedBoot(fmt.Errorf("resume: %w", err), stopVMKeepDisk(sandboxID))
 		}
 		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
 			log.Printf("[host-agent] resume warn: %s", out)
@@ -2683,8 +2679,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		// times out and leaks another VM — a death spiral that saturates the
 		// host (observed: 5+ failed-start kortix VMs at 150% CPU each, load 23
 		// on a 12-core box). Keep the stop-snap on disk so /start can retry.
-		stopVMKeepDisk(sandboxID)
-		return "", fmt.Errorf("guest not ready post-resume")
+		return "", failedBoot(errors.New("guest not ready post-resume"), stopVMKeepDisk(sandboxID))
 	}
 	if resumeReadaheadAfterReady() {
 		warmStopSnapMemoryAsync(sandboxID, snapDir)
@@ -2705,9 +2700,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	volTogether := volResumeTogether(sandboxID, volReadMetas(snapDir))
 	volThawBeforeMountCheck(sandboxID, snapDir, volTogether)
 	if err := volEnsureMountedAfterRestore(sandboxID, snapDir, volTogether); err != nil {
-		stopVMKeepDisk(sandboxID)
+		kerr := stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)
-		return "", fmt.Errorf("resume: %w", err)
+		return "", failedBoot(fmt.Errorf("resume: %w", err), kerr)
 	}
 	if meta.FsFrozen {
 		// The snapshot was taken with the root fs frozen (stop_quiesce.go). Thaw
@@ -2838,6 +2833,15 @@ func resumeAfterWarm(apiSock string, warmDone <-chan struct{}, afterWarm, before
 		return nil
 	}
 	return fmt.Errorf("resume a VM restored paused: %w: %s", err, strings.TrimSpace(string(out)))
+}
+
+// failedBoot is why a boot failed, with what the kill of its VM answered: an
+// answer that leaves out that the VM may still run reads as if it had ended.
+func failedBoot(why, kill error) error {
+	if kill == nil {
+		return why
+	}
+	return fmt.Errorf("%w; its VM has not ended either: %v", why, kill)
 }
 
 // errGuestNotReadyDiskOnly: a disk-only resume's guest did not come ready.

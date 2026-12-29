@@ -542,12 +542,14 @@ func launchCloneAndWaitReady(sandboxID string, launch func() (string, error), re
 		if ready(sandboxID, deadline) {
 			return ip, true, nil
 		}
-		if denied := chLaunchDenied(jailDirFor(sandboxID), chLogOff); denied != "" {
-			stopVM(sandboxID)
+		denied := chLaunchDenied(jailDirFor(sandboxID), chLogOff)
+		if kill := stopVM(sandboxID); kill != nil {
+			return ip, false, failedBoot(errors.New("in-VM agent didn't respond after clone"), kill)
+		}
+		if denied != "" {
 			log.Printf("[host-agent] %s %s — not relaunching clone (attempt %d/%d)", sandboxID, denied, attempt+1, len(deadlines))
 			return ip, false, nil
 		}
-		stopVM(sandboxID)
 		if attempt+1 < len(deadlines) {
 			log.Printf("[host-agent] %s guest not ready after clone — relaunching (attempt %d/%d failed)", sandboxID, attempt+1, len(deadlines))
 		}
@@ -3316,6 +3318,7 @@ func handle(ctx context.Context, c hostCommand) {
 		var err error
 		var ready bool
 		var bootDiag string // precise panic reason scraped from the guest console, if any
+		var kill error      // of the last attempt's VM, when it did not come ready
 		// Suppress an attempt's CH-death → CP failed-start publish while we still
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
@@ -3365,14 +3368,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// the same inputs dies the same way, so stop here and say why.
 			if denied := chLaunchDenied(jailDirFor(p.SandboxID), chLogOff); denied != "" {
 				bootDiag = denied
-				stopVM(p.SandboxID)
+				kill = stopVM(p.SandboxID)
 				log.Printf("[host-agent] %s %s — not relaunching (attempt %d/%d)", p.SandboxID, denied, attempt, guestBootAttempts)
 				break
 			}
 			// Not ready: tear the whole VM down (frees CH+TAP+IP) so the
 			// next attempt starts from a clean slate. On the last attempt this is
 			// the same teardown the failed-start path always did.
-			stopVM(p.SandboxID)
+			kill = stopVM(p.SandboxID)
 			if attempt < guestBootAttempts {
 				log.Printf("[host-agent] %s guest not ready — relaunching (attempt %d/%d failed)", p.SandboxID, attempt, guestBootAttempts)
 			}
@@ -3411,9 +3414,9 @@ func handle(ctx context.Context, c hostCommand) {
 				// run without them, or its writes land on its rootfs. The result
 				// carries the code and the caps the CP records on the template,
 				// so a template without support is refused up front next time.
-				stopVM(p.SandboxID)
+				kill = stopVM(p.SandboxID)
 				refused.closeDisks()
-				errMsg = refused.Error()
+				errMsg = failedBoot(refused, kill).Error()
 				res := map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
 				if refused.mountFailed {
 					res["volumeMountFailed"] = true
@@ -3445,6 +3448,7 @@ func handle(ctx context.Context, c hostCommand) {
 			if bootDiag != "" {
 				errMsg = bootDiag // a kernel-panic-at-init cause beats the generic timeout
 			}
+			errMsg = failedBoot(errors.New(errMsg), kill).Error()
 			// VM already torn down by the loop above. failed-start row cannot be
 			// treated as live by the CP's stale-reap.
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
@@ -3737,28 +3741,26 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if !waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
-			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
 			// KeepDisk, NOT stopVM: this is a STOPPED sandbox being resumed — its
 			// jailDir holds the user's rootfs + stop-snap. stopVM would RemoveAll
 			// it, turning a transient resume failure into data loss. Kill the
 			// half-restored VM, keep the disk so a retried /start can succeed.
-			stopVMKeepDisk(p.SandboxID)
+			errMsg = failedBoot(fmt.Errorf("in-VM agent didn't respond within %s after restore", guestReadyTimeout()), stopVMKeepDisk(p.SandboxID)).Error()
 			volAbortBoot(p.SandboxID) // the VM is down; its devices never reached the guest
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			// A volume could not be mounted: never run with an empty
 			// directory in its place. Same teardown as a guest that never
 			// answered; the mounts are parked for the next start.
-			stopVMKeepDisk(p.SandboxID)
+			kill := stopVMKeepDisk(p.SandboxID)
 			refused.closeDisks()
-			errMsg = "restore: " + refused.Error()
+			errMsg = failedBoot(fmt.Errorf("restore: %w", refused), kill).Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if herr := reseedReplayedImage(p.SandboxID, p.SnapshotID); herr != nil {
 			// A memory snapshot can be restored again and again: each restore
 			// would replay the same CRNG output. Same handling as a guest that
 			// never answered: keep the disk, refuse the start.
-			stopVMKeepDisk(p.SandboxID)
-			errMsg = fmt.Sprintf("restore: clone hygiene: CRNG reseed refused: %v", herr)
+			errMsg = failedBoot(fmt.Errorf("restore: clone hygiene: CRNG reseed refused: %w", herr), stopVMKeepDisk(p.SandboxID)).Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
 			// The devices opened at the head the control plane read when it
@@ -4851,15 +4853,15 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if !waitForGuestReady(p.SandboxID, 30*time.Second+gpuReadyTimeout(p.Gpus, p.RamMb)-guestReadyTimeout()) {
 			_ = os.RemoveAll(stageDir)
-			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
+			kill := stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			volAbortBoot(p.SandboxID)
-			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
+			errMsg = failedBoot(errors.New("restore_from_backup: in-VM agent didn't respond within 30s"), kill).Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			_ = os.RemoveAll(stageDir)
-			stopVM(p.SandboxID)
+			kill := stopVM(p.SandboxID)
 			refused.closeDisks()
-			errMsg = "restore_from_backup: " + refused.Error()
+			errMsg = failedBoot(fmt.Errorf("restore_from_backup: %w", refused), kill).Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		} else {
 			_ = os.RemoveAll(stageDir)
@@ -8824,8 +8826,8 @@ func bootWatchdog(sandboxID string, epoch uint64, grace time.Duration) {
 			}
 			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/pt-init, or the dynamic loader was deleted)", grace)
 			log.Printf("[boot-watchdog] %s: %s — killing VM", sandboxID, msg)
-			stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
-			publishSandboxFailed(sandboxID, msg)
+			kill := stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
+			publishSandboxFailed(sandboxID, failedBoot(errors.New(msg), kill).Error())
 			return
 		}
 	}

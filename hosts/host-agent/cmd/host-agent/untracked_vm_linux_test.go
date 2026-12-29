@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // untrackedVM is a sandbox whose hypervisor runs here and is not in vms[],
@@ -98,6 +101,11 @@ func (v untrackedVM) wantKept(t *testing.T) {
 	if got := strings.Join(v.calls(), ","); strings.Contains(got, "close") || strings.Contains(got, "without a freeze") {
 		t.Fatalf("volume calls %q under a VM that may still write", got)
 	}
+	v.wantHeld(t)
+}
+
+func (v untrackedVM) wantHeld(t *testing.T) {
+	t.Helper()
 	if _, err := os.Stat(filepath.Join(v.jail, "stop-snap", "stop-meta.json")); err != nil {
 		t.Fatalf("its files were removed: %v", err)
 	}
@@ -475,17 +483,6 @@ func (v untrackedVM) endByItself(t *testing.T) {
 	stubPing(t, false)
 }
 
-// leftover makes it one that a stop left behind paused: its stop-meta is newer
-// than its socket.
-func (v untrackedVM) leftover(t *testing.T) {
-	t.Helper()
-	answeringCH(t, v, "Paused")
-	launched := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // retryPass is one pass of the retry loop, with the reaps it starts.
 func (v untrackedVM) retryPass(t *testing.T) {
 	t.Helper()
@@ -603,12 +600,17 @@ func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
 			if ending {
 				endLater(v.id, dropPending(v.id))
 			}
+			marked := false // a start that comes right after the close must not resume the image from before
+			v.calls = recordingVold(t, v.id, "vm_"+v.id, func() {
+				_, err := os.Stat(snapshotIncarnationPath(filepath.Join(v.jail, "stop-snap")))
+				marked = err == nil
+			})
 			if err := pauseAndSave(v.id, "tok"); err != nil {
 				t.Fatalf("stop: %v", err)
 			}
 			v.wantGone(t)
-			if got := strings.Join(v.calls(), ","); got != "commit without a freeze,close" {
-				t.Fatalf("volume calls %q", got)
+			if got := strings.Join(v.calls(), ","); got != "commit without a freeze,close" || !marked {
+				t.Fatalf("volume calls %q, the image marked before them: %v", got, marked)
 			}
 		})
 	}
@@ -1168,16 +1170,211 @@ func TestAStopThatFindsTheLeftoverOfAnEarlierOneClosesItsVolumes(t *testing.T) {
 
 // A start that has the sandbox by then opened the mounts for its own VM.
 func TestAStopLeavesTheVolumesOfTheNextVMOpen(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackednext", false)
-	started, over := lockSnapLifecycle(v.id), make(chan struct{})
-	go func() { closeVolumesOfKilledVM(v.id); close(over) }()
-	time.Sleep(50 * time.Millisecond) // it would have closed them by now
-	v.track(t)
-	started()
-	<-over
-	if len(v.calls()) != 0 {
-		t.Fatalf("volume calls %v", v.calls())
+	t.Run("it runs", func(t *testing.T) {
+		v := newUntrackedVM(t, "sbx_untrackednext", false)
+		started := lockSnapLifecycle(v.id)
+		go func() {
+			for !v.ended() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond) // the stop would have closed them by now
+			v.track(t)
+			started()
+		}()
+		if done, state, _, why := answer(t, v.id, "sandbox.stop", ""); !done || state != nil || len(v.calls()) != 0 {
+			t.Fatalf("done=%v, state %v, %q, volume calls %v; want nothing said of the next VM", done, state, why, v.calls())
+		}
+	})
+	t.Run("it did not come up and outlived its kill", func(t *testing.T) {
+		v := newUntrackedVM(t, "sbx_untrackednext", false)
+		started, stopped := lockSnapLifecycle(v.id), make(chan error, 1)
+		go func() { stopped <- closeVolumesOfKilledVM(v.id) }()
+		time.Sleep(50 * time.Millisecond)
+		v.track(t)
+		quickDeafKill(t)
+		if err := stopVMKeepDisk(v.id); err == nil {
+			t.Fatal("the kill worked")
+		}
+		started()
+		if err := <-stopped; err == nil || !strings.Contains(err.Error(), "has not ended the VM") {
+			t.Fatalf("stop: %v", err)
+		}
+		v.wantKept(t)
+		if len(v.calls()) != 0 {
+			t.Fatalf("volume calls %v", v.calls())
+		}
+	})
+}
+
+// A boot that failed and whose VM outlived the kill: it may still write. No
+// other VM boots beside it, none of its volumes is closed, and the answer says so.
+func TestAFailedBootWhoseVMOutlivesItsKillKeepsItsVolumes(t *testing.T) {
+	for name, boot := range map[string]func(t *testing.T, v untrackedVM, launch func()) error{
+		"start": func(t *testing.T, v untrackedVM, launch func()) error {
+			_, err := bootWithoutVolumesIfNotReady(v.id, func() (string, error) {
+				launch()
+				return "", failedBoot(errGuestNotReadyDiskOnly, stopVMKeepDisk(v.id))
+			}, nil)
+			return err
+		},
+		"clone": func(t *testing.T, v untrackedVM, launch func()) error {
+			_, _, err := launchCloneAndWaitReady(v.id, func() (string, error) { launch(); return untrackedIP, nil },
+				func(string, time.Duration) bool { return false })
+			return err
+		},
+		"restore in place": func(t *testing.T, v untrackedVM, launch func()) error {
+			snap := filepath.Join(dataRoot, "snapshots", v.id, "snap_disk")
+			if err := os.MkdirAll(snap, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for file, content := range map[string]string{"snap-meta.json": `{"diskOnly":true,"cpu":1,"ramMb":512}`, "rootfs.ext4": "a disk"} {
+				if err := os.WriteFile(filepath.Join(snap, file), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prev := restoreVMLaunch
+			t.Cleanup(func() { restoreVMLaunch = prev })
+			restoreVMLaunch.bootDisk = func(string, int, int, int, int, string, string, uint32, *egresspolicy.Wire) (string, error) {
+				launch()
+				return untrackedIP, nil
+			}
+			t.Setenv("PT_GUEST_READY_TIMEOUT_S", "1")
+			stubPing(t, false)
+			done, state, _, why := answer(t, v.id, "sandbox.restore", `,"snapshotId":"snap_disk"`)
+			if done || state != "failed-start" {
+				t.Fatalf("done=%v, state %v, %q", done, state, why)
+			}
+			return errors.New(why)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedboot", false)
+			if err := stopVMKeepDisk(v.id); err != nil { // the VM before it ended
+				t.Fatal(err)
+			}
+			disks := []volBootDisk{{Mount: vold.VolMount{MountID: "vm_" + v.id, MountPath: "/data", Generation: 1}}}
+			before := 0
+			err := boot(t, v, func() {
+				if !v.ended() {
+					t.Fatal("a VM beside the one that has not ended")
+				}
+				v.pid = startJailCH(t, v.jail, untrackedIP)
+				v.track(t)
+				quickDeafKill(t)
+				volBootMu.Lock()
+				volBootDisks[v.id] = disks
+				volBootMu.Unlock()
+				before = len(v.calls())
+			})
+			(&volBootRefused{sandboxID: v.id, disks: disks}).closeDisks()
+			volAbortBoot(v.id)
+			volCloseAll(v.id, false)
+			if err == nil || !strings.Contains(err.Error(), "its VM has not ended either: ") || len(v.calls()) != before {
+				t.Fatalf("%v, volume calls %v, %d of them before the boot", err, v.calls(), before)
+			}
+			v.wantHeld(t)
+		})
 	}
+	backup := readSource(t, "main.go") // its boot has no stand-in here
+	backup = backup[strings.Index(backup, `case "sandbox.restore_from_backup":`):]
+	if kill := strings.Index(backup, "kill := stopVM(p.SandboxID)"); kill < 0 || kill > strings.Index(backup, "volAbortBoot(p.SandboxID)\n\t\t\terrMsg = failedBoot(") {
+		t.Fatal("a restore from a backup that did not come up closes its volumes before it kills the VM")
+	}
+}
+
+// failingVold is a volume daemon that answers every call with an error.
+func failingVold(t *testing.T) *vold.Client {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "vold.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, `{"error":"busy"}`, http.StatusInternalServerError)
+		}))
+	}()
+	return vold.NewClient(ln.Addr().String())
+}
+
+// A teardown that finds the volume daemon away, or not answering, leaves its
+// volumes open. They are closed at a later pass of the retry loop, but not
+// under a command that has the sandbox by then, nor under its next VM.
+func TestVolumesThatATeardownLeftOpenAreClosedLater(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T, v untrackedVM){
+		"reap": func(t *testing.T, v untrackedVM) {
+			addPending(v.id, &pendingVM{apiSock: filepath.Join(v.jail, "api.sock"), jailDir: v.jail, ip: untrackedIP, ipOct: 1<<8 | 7})
+			v.heldTooLong()
+			v.retryPass(t)
+		},
+		"delete": func(t *testing.T, v untrackedVM) {
+			if done, why := deleteAnswer(t, v.id); !done {
+				t.Fatal(why)
+			}
+		},
+		"stop with a memory image": func(t *testing.T, v untrackedVM) {
+			v.track(t)
+			releaseCellS3Identity(v.id)
+			snapshottingCH(t, v, "true")
+			if err := pauseAndSave(v.id, "cmd_stop"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		for away, client := range map[string]*vold.Client{"no daemon": nil, "one that fails": failingVold(t)} {
+			t.Run(name+", "+away, func(t *testing.T) {
+				v := newUntrackedVM(t, "sbx_untrackedleft", false)
+				v.unlisted(t, "/data")
+				daemon := volClient()
+				setVoldClient(t, client)
+				end(t, v)
+				if orphan, _ := volLeftOpen.Load(v.id); !v.ended() || orphan != (name != "stop with a memory image") {
+					t.Fatalf("ended=%v, its volumes noted with orphan=%v", v.ended(), orphan)
+				}
+				pass := func() []string { volCloseLeftOpen(); waitReaped(t, v.id); return v.calls() }
+				pass()
+				setVoldClient(t, daemon)
+				voldLists.Store(func() bool { return true })
+				unlock := lockSnapLifecycle(v.id)
+				early := pass()
+				unlock()
+				over := holdBootAgainstStaleReap(v.id, time.Now().Add(-time.Second)) // also past its time
+				early = append(early, pass()...)
+				over()
+				v.track(t)
+				early = append(early, pass()...)
+				vmsMu.Lock()
+				untrackVM(v.id)
+				vmsMu.Unlock()
+				if len(early) != 0 {
+					t.Fatalf("volume calls %v while a command or a VM has the sandbox", early)
+				}
+				got := strings.Join(pass(), ",")
+				if _, left := volLeftOpen.Load(v.id); left || got != "commit without a freeze,close" {
+					t.Fatalf("volume calls %q, still noted: %v", got, left)
+				}
+			})
+		}
+	}
+	t.Run("by the retry loop", func(t *testing.T) {
+		v := newUntrackedVM(t, "sbx_untrackedleft", false)
+		if err := stopVMKeepDisk(v.id); err != nil {
+			t.Fatal(err)
+		}
+		volLeftOpen.Store(v.id, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); pendingRetryLoop(ctx) }()
+		for end := time.Now().Add(15 * time.Second); len(v.calls()) < 2 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		}
+		cancel()
+		<-done
+		waitReaped(t, v.id)
+		if got := strings.Join(v.calls(), ","); got != "commit without a freeze,close" {
+			t.Fatalf("volume calls %q", got)
+		}
+	})
 }
 
 func TestStopOfARootVolumeEndsAVMThatIsNotTracked(t *testing.T) {
