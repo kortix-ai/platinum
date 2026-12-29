@@ -281,6 +281,8 @@ export const appDeployments = pgTable('app_deployments', {
   seqUniq: uniqueIndex('app_deployments_app_seq_uniq').on(t.appId, t.seq),
   // One deploy of an app at a time, in the database, not in a process.
   oneActive: uniqueIndex('app_deployments_one_active').on(t.appId).where(sql`${t.status} in ('building', 'booting', 'checking')`),
+  // The releases of all apps of an organization, newest first (apps/list.ts). Read backwards; built by apps/api/migrations/2026-12-30-app-deployments-org-index.sql.
+  orgIdx: index('app_deployments_org_idx').on(t.orgId, t.createdAt, t.id),
   dueIdx: index('app_deployments_due_idx').on(t.runAt).where(sql`${t.runAt} is not null`),
 }));
 

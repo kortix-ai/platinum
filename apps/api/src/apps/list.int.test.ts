@@ -5,7 +5,7 @@ import { ulid } from 'ulid';
 import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX } from './list';
+import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, deploymentsQuery } from './list';
 
 const pg = intPg(2), api = new Hono<{ Variables: { auth: any } }>();
 const APPS = APPS_PAGE_MAX + 60;
@@ -90,4 +90,14 @@ dbTest('the releases of all apps are on one page each, newest first, with their 
   expect(plain.map((d: any) => d.id)).toEqual(all.slice(0, DEPLOYMENTS_PAGE_MAX));
   expect(plain[0].app).toEqual({ id: of[all[0]!], slug: expect.any(String), name: null, state: 'created' });
   expect((await get('/deployments?cursor=x')).status).toBe(400);
+});
+
+dbTest('a page of all releases is read in its order from the index, and nothing is sorted', async () => {
+  for (const after of [null, { at: '2026-12-02T10:00:00.000000Z', id: 'dpl_z' }]) {
+    const { sql, params } = deploymentsQuery(ORG, DEPLOYMENTS_PAGE_MAX, after).toSQL();
+    // The table of a test is small enough to be sorted at once: these say what else there is when it is not.
+    const plan = await pg.begin(async (tx) => { await tx`SET LOCAL enable_sort = off`; await tx`SET LOCAL enable_seqscan = off`; return tx.unsafe(`EXPLAIN ${sql}`, params as any[]); });
+    const text = plan.map((r) => r['QUERY PLAN']).join('\n');
+    expect([text.includes('Index Scan Backward using app_deployments_org_idx'), text.includes('Sort')]).toEqual([true, false]);
+  }
 });

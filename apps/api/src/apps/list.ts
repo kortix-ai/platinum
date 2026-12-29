@@ -32,12 +32,16 @@ export async function appsPage(whose: SQL | undefined, limit: number, after: Aft
   return { rows: page.map((r) => r.app), next };
 }
 
-/** One page of the releases of all live apps of `org`, newest first, each with its app. Those of previews are not among them. Through the apps: releases are indexed by app, not by organization. */
+/** One page of the releases, with one more. */
+export const deploymentsQuery = (org: string, limit: number, after: After | null) => db
+  .select({ d: appDeployments, app: { id: apps.id, slug: apps.slug, name: apps.name, state: apps.state }, at: micros(appDeployments.createdAt) })
+  .from(appDeployments).innerJoin(apps, eq(apps.id, appDeployments.appId))
+  .where(and(eq(appDeployments.orgId, org), isNull(apps.deletedAt), isNull(apps.previewOf), older(appDeployments.createdAt, appDeployments.id, after)))
+  .orderBy(desc(appDeployments.createdAt), desc(appDeployments.id)).limit(limit + 1);
+
+/** One page of the releases of all live apps of `org`, newest first, each with its app. Those of previews are not among them. */
 export async function deploymentsPage(org: string, limit: number, after: After | null) {
-  const rows = await db.select({ d: appDeployments, app: { id: apps.id, slug: apps.slug, name: apps.name, state: apps.state }, at: micros(appDeployments.createdAt) })
-    .from(appDeployments).innerJoin(apps, eq(apps.id, appDeployments.appId))
-    .where(and(eq(apps.orgId, org), isNull(apps.deletedAt), isNull(apps.previewOf), older(appDeployments.createdAt, appDeployments.id, after)))
-    .orderBy(desc(appDeployments.createdAt), desc(appDeployments.id)).limit(limit + 1);
+  const rows = await deploymentsQuery(org, limit, after);
   const { page, next } = cut(rows, limit, (r) => r.d.id);
   return { rows: page, next };
 }
