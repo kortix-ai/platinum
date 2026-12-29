@@ -166,8 +166,8 @@ type truth struct {
 
 func newTruth(t *testing.T, leases bool) *truth {
 	t.Helper()
-	r, _, _ := realPair(t, nil)
-	r.cfg.ReqTimeout = time.Minute // a slow machine
+	_, _, mk := realPair(t, nil)
+	r := mkWith(t, mk, "reader", func(c *Config) { c.ReqTimeout = time.Minute }) // a slow machine
 	tr := &truth{r: r, leases: leases}
 	for i := range tr.w {
 		c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: fmt.Sprint("w", i), Mountpoint: "/x", NoLeases: !leases})
