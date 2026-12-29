@@ -333,7 +333,7 @@ func TestImageBuildHasItsStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := buildTemplateFromImage("tpl_img", "t", image, "", s, 0, 0, "/nowhere"); err == nil {
+	if _, err := buildTemplateFromImage("tpl_img", "t", image, "", "", s, 0, 0, "/nowhere"); err == nil {
 		t.Fatal("built")
 	}
 	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {

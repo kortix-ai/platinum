@@ -1800,6 +1800,8 @@ func register() (string, error) {
 			"railpackV": railpackCapability(),
 			// A build with a store of its own (build_store.go).
 			"ownStoreV": ownStoreCapability(),
+			// An image pulled with a login (registry_login.go).
+			"registryLoginV": registryLoginCapability(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -5711,12 +5713,17 @@ func handle(ctx context.Context, c hostCommand) {
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
 			Store        string `json:"store"` // "own" for a store of its own (build_store.go)
+			Login        bool   `json:"login"` // the image is pulled with a login (registry_login.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		store, image, err := startBuildStore(p.Store, p.Image, nil)
+		loginOf := ""
+		if p.Login {
+			loginOf = c.ID
+		}
 		var res string
 		if err == nil {
-			res, err = buildTemplateFromImage(p.TemplateID, p.TemplateName, image, p.Entrypoint, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			res, err = buildTemplateFromImage(p.TemplateID, p.TemplateName, image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, res)
 		}
 		if err != nil {

@@ -1,0 +1,157 @@
+package main
+
+// An image that is pulled with a login.
+//
+// A template.build_from_image command with "login": true is for an image that its
+// registry gives only to who signs in. The command does not say the login: when the
+// pull starts the agent asks the control plane for it, which answers the host that is
+// running this command, once.
+//
+//   - It is in an anonymous file in memory, open in the pull and in nothing else. It is
+//     in no argument, no environment and no file on disk, and goes with the pull, also
+//     when that is killed.
+//   - It counts for one repository. podman sends it to that registry and to the token
+//     address that registry names, and over https only (pt-builder-podman.sh
+//     --https-only). A mirror in the host's settings is asked without it.
+//   - The image goes into a store of the build's own (build_store.go), so that no build
+//     of somebody who only knows its name finds it here.
+//   - What podman prints stays here. The build's log and error say one of the sentences
+//     below.
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// registryLoginWireVersion is metadata.registryLoginV: this agent can pull an image with
+// a login.
+const registryLoginWireVersion = 1
+
+// registryLoginCapability is registryLoginWireVersion on a host that can do it, else 0.
+// Not without root: sudo closes the file the login is in.
+func registryLoginCapability() int {
+	if agentUID() != 0 || ownStoreCapability() == 0 {
+		return 0
+	}
+	return registryLoginWireVersion
+}
+
+var agentUID = os.Geteuid
+
+type registryLogin struct {
+	Repository string `json:"repository"` // registry[:port]/path, without a tag
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+}
+
+// askRegistryLogin is a seam for tests.
+var askRegistryLogin = func(commandID string) (l registryLogin, err error) {
+	err = postJSONTimeout("/internal/hosts/"+hostID+"/build-login", map[string]any{"commandId": commandID}, &l, 15*time.Second)
+	var refused *httpStatusError
+	if errors.As(err, &refused) && refused.status == 409 {
+		// The owner took it away, or the like: the control plane's own sentence.
+		var why struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(refused.body), &why) == nil && why.Error != "" {
+			return l, errors.New(why.Error)
+		}
+	}
+	if err != nil {
+		return l, fmt.Errorf("the login of the registry could not be asked for: %w", err)
+	}
+	return l, nil
+}
+
+// covers says whether image is in the login's repository, whatever its tag or digest.
+func (l registryLogin) covers(image string) bool {
+	rest, ok := strings.CutPrefix(image, l.Repository)
+	return ok && l.Repository != "" && l.Username != "" && l.Password != "" &&
+		(strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "@")) && !strings.Contains(rest, "/")
+}
+
+func (l registryLogin) authFile() []byte {
+	b, _ := json.Marshal(map[string]any{"auths": map[string]any{
+		l.Repository: map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte(l.Username + ":" + l.Password))},
+	}})
+	return b
+}
+
+// pullWithLogin pulls image into the build's store with the login of the command.
+func pullWithLogin(templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
+	if store == nil || registryLoginCapability() == 0 {
+		return errors.New("this host cannot pull an image with a login")
+	}
+	launcher, err := rootlessLauncher()
+	if err != nil {
+		return err
+	}
+	login, err := askRegistryLogin(commandID)
+	if err != nil {
+		return err
+	}
+	if !login.covers(image) {
+		return errors.New("the login is not for the repository of this image")
+	}
+	file, err := memoryFile("login", login.authFile())
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if sink != nil {
+		sink([]byte("Pulling " + image + " with the app's login\n"))
+	}
+	args := append(append([]string{"bash", launcher}, store.args()...), "--https-only",
+		"pull", "--quiet", "--tls-verify=true", "--authfile", "/proc/self/fd/3", "docker://"+image)
+	cmd := lowPrioBuildCommand(args...)
+	cmd.ExtraFiles = []*os.File{file} // fd 3
+	// The control plane still hears that a long pull goes on.
+	alive := func(said []byte) {
+		if len(said) == 0 && sink != nil {
+			sink(nil)
+		}
+	}
+	out, err := runLowPrioBuildTemplate(templateID, alive, cmd)
+	if err != nil {
+		return pullFailure(image, string(out))
+	}
+	return nil
+}
+
+// The refusals the control plane and buildfault.go know as the owner's.
+const (
+	pullRefused = "the registry refused the login for "
+	pullMissing = "the registry has no image "
+)
+
+var pullFailures = []struct {
+	says *regexp.Regexp
+	why  func(image string) string
+}{
+	{regexp.MustCompile(`(?i)no space left on device|read/write on closed pipe`), func(string) string { return "no space left on device" }}, // buildStore.explain
+	{regexp.MustCompile(`(?i)toomanyrequests|too many requests|status code from registry 429`), func(i string) string { return "the registry allows no more pulls for now: " + i }},
+	{regexp.MustCompile(`(?i)unauthorized|authentication required|invalid username/password|denied|forbidden|status code from registry 40[13]`), func(i string) string { return pullRefused + i }},
+	{regexp.MustCompile(`(?i)manifest unknown|name unknown|not found|status code from registry 404`), func(i string) string { return pullMissing + i }},
+	{regexp.MustCompile(`(?i)no image found in (image index|manifest list)|no matching manifest`), func(i string) string { return pullMissing + i + " for linux/amd64" }},
+	{regexp.MustCompile(`(?i)http: server gave HTTP response|proxyconnect|certificate|x509|tls:`), func(i string) string {
+		return "the registry has no valid https at each address it uses, and a login is sent over nothing else: " + i
+	}},
+	{regexp.MustCompile(`(?i)timeout|no such host|connection refused|connection reset|unreachable|EOF`), func(i string) string { return "the registry could not be reached: " + i }},
+}
+
+// pullFailure is what a failed pull says. podman's own words can hold what a registry
+// sent, so none of them are passed on.
+func pullFailure(image, out string) error {
+	for _, f := range pullFailures {
+		if f.says.MatchString(out) {
+			return errors.New(f.why(image))
+		}
+	}
+	return errors.New("the image could not be pulled: " + image)
+}
