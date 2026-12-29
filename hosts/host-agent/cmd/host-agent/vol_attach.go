@@ -2440,9 +2440,13 @@ type volPauseState struct {
 }
 
 // volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
-// never opened a device for is answered without asking the daemon.
+// never opened a device for is answered without asking the daemon. A daemon that
+// cannot say is not a sandbox without mounts: its files are read instead.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
-	ms, _ := volSandboxMountsErr(sandboxID)
+	ms, err := volSandboxMountsErr(sandboxID)
+	if err != nil {
+		return volMountsOnDisk(sandboxID)
+	}
 	return ms
 }
 
@@ -2512,14 +2516,14 @@ func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 // writes it took after that were in the memory image and in no commit.
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	ms, err := volSandboxMountsErr(sandboxID)
-	if errors.Is(err, errVolUnavailable) {
-		// No daemon to freeze them: the memory image cannot be paired with
-		// any commit of them (notFrozen, below), and they are reported
-		// unflushed, never left out as if the sandbox had none.
-		ms = volMountsOnDisk(sandboxID)
+	c := volClient()
+	if err != nil {
+		// No daemon to freeze them, or one that does not answer: the memory
+		// image cannot be paired with any commit of them (notFrozen, below), and
+		// they are reported unflushed, never left out as if the sandbox had none.
+		ms, c = volMountsOnDisk(sandboxID), nil
 	}
 	s := &volPauseState{sandboxID: sandboxID, mounts: ms, notFrozen: map[string]bool{}}
-	c := volClient()
 	var ready []int
 	for i := range s.mounts {
 		m := s.mounts[i]
@@ -2851,9 +2855,15 @@ func volFinalCommitWithin(sandboxID string, guestAlive bool, budget, daemonWait 
 		return failed
 	}
 	c := volClientWait(context.Background(), sandboxID, daemonWait)
-	if c == nil {
-		// No daemon to commit them: every read/write mount it holds on disk
-		// keeps its overlay and is failed, never read as committed.
+	var ms []vold.MountInfo
+	var err error = errVolUnavailable
+	if c != nil {
+		ms, err = volSandboxMountsErr(sandboxID)
+	}
+	if err != nil {
+		// No daemon to commit them, or one that does not answer: every
+		// read/write mount it holds on disk keeps its overlay and is failed,
+		// never read as committed.
 		for _, m := range volMountsOnDisk(sandboxID) {
 			if !m.ReadOnly {
 				failed[m.MountID] = true
@@ -2864,7 +2874,7 @@ func volFinalCommitWithin(sandboxID string, guestAlive bool, budget, daemonWait 
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	var mu sync.Mutex
-	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
+	volEachMount(ms, func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
 			return
 		}
@@ -2897,7 +2907,8 @@ func volHoldForTeardown(sandboxID string) {
 	if c == nil {
 		return
 	}
-	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
+	ms, _ := volSandboxMountsErr(sandboxID) // one that does not list them starts no commit either
+	volEachMount(ms, func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
 			return
 		}

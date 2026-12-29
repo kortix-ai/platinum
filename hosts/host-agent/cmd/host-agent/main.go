@@ -3714,7 +3714,14 @@ func handle(ctx context.Context, c hostCommand) {
 		// sandbox waits for them, and one that cannot be prepared again costs the
 		// sandbox no disk as long as restoreVM has not run. A guest that outlives
 		// the kill fails the restore.
-		if len(volSandboxMounts(p.SandboxID)) > 0 {
+		open, lerr := volSandboxMountsErr(p.SandboxID)
+		if lerr != nil {
+			// Not a sandbox without volumes: nothing is ended.
+			errMsg = fmt.Sprintf("restore: its volumes could not be listed: %v", lerr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		if len(open) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
@@ -4807,7 +4814,15 @@ func handle(ctx context.Context, c hostCommand) {
 		// IT instead of the template's pristine image.
 		// A copy still running here commits its volumes before it goes away, and
 		// they close once it has.
-		volumes := len(volSandboxMounts(p.SandboxID)) > 0
+		open, lerr := volSandboxMountsErr(p.SandboxID)
+		if lerr != nil {
+			// Not a sandbox without volumes: nothing is ended.
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: its volumes could not be listed: %v", lerr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		volumes := len(open) > 0
 		if volumes {
 			volFinalCommit(p.SandboxID, true)
 			volHoldForTeardown(p.SandboxID)
@@ -5482,6 +5497,11 @@ func handle(ctx context.Context, c hostCommand) {
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {
 			errMsg = fmt.Sprintf("resize_boot: per-sandbox rootfs %s missing on this host", overlay)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		if vmRunsUntracked(p.SandboxID) {
+			errMsg = fmt.Sprintf("resize_boot: %v", errEarlierVMRuns)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
@@ -6237,6 +6257,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // instead of a fresh allocIP. The address stays the caller's on failure: it is
 // never released here, so the caller can put its reservation back.
 func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error) {
+	// Not beside a VM of the same sandbox that still runs, or may: an attempt
+	// before this one whose guest did not answer can outlive its kill.
+	if isPendingRecovery(sandboxID) {
+		return "", errEarlierVMRuns
+	}
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -7688,6 +7713,7 @@ func holdStoppedIP(sandboxID string, idx int) {
 	defer ipMu.Unlock()
 	recordStopClaimLocked(sandboxID, idx)
 	usedIPs[idx] = true
+	delete(liveHeldIP, idx)
 	if stoppedIPOwner[idx] == nil {
 		stoppedIPOwner[idx] = map[string]struct{}{}
 	}
@@ -7866,7 +7892,9 @@ func dropStoppedIPClaim(sandboxID string) {
 
 // liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
 // filled by reserveIPsFromLiveCH (which runs first) and read by
-// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu.
+// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu. An index
+// leaves it with that hypervisor (releaseIP, holdStoppedIP): unheldVM reads it
+// for as long as this agent runs.
 //
 // usedIPs alone cannot answer the question that matters here. It says "taken";
 // it does not say "taken by something that is running right now". Both
@@ -8076,9 +8104,15 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	adoptMu.Lock()
+	if isPendingRecovery(sandboxID) {
+		adoptMu.Unlock()
+		return nil, errors.New("its kill has failed meanwhile, and it is ended again")
+	}
 	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
 	rehydrateAdoptedVM(sandboxID)
+	adoptMu.Unlock()
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
@@ -8137,17 +8171,19 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	held := dropPending(sandboxID)
 	adoptMu.Unlock()
 	if !ok {
+		if held != nil {
+			held.keepDisk = keepDisk
+		}
 		return endUntrackedVM(sandboxID, held)
 	}
 	t.tracked = true
 	// A tracked child's TAP goes while the kernel tears the killed VM down.
 	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
 	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
-	// wait behind it (2026-10-29). For a tracked child the Wait inside
-	// killCHAndWait is proof of death, and the only survivor it can report is
-	// one wedged in its own exit with no vCPU left, so taking its TAP early
-	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
-	// has no such proof and keeps the old order below.
+	// wait behind it (2026-10-29). Nobody takes that kill back: a guest that
+	// outlives it goes on without a network, and its held entry names no TAP,
+	// so that nothing takes down one of the same name later. A recovery-rebuilt
+	// entry (cmd == nil) keeps the old order below.
 	var tapGone chan struct{}
 	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil && !deferNet {
 		tapGone = make(chan struct{})
@@ -8173,11 +8209,10 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		<-tapGone
 	}
 	if len(survivors) > 0 || alive != nil {
-		// A hypervisor on this jail outlived SIGKILL, so the VM is still
-		// running. For a tracked child the Wait inside killCHAndWait is proof of
-		// death and this never fires; it is the recovery-rebuilt entries
-		// (cmd == nil, which skip that Wait entirely) that used to walk straight
-		// into the teardown below and free a live VM's address and NIC.
+		// A hypervisor on this jail outlived SIGKILL, or nothing proves that none
+		// did, so the VM may still run. The recovery-rebuilt entries (cmd == nil)
+		// used to walk straight into the teardown below and free a live VM's
+		// address and NIC.
 		//
 		// Everything past this point describes a machine that is gone: deleting
 		// its TAP, returning its address to the pool, removing its disk. Do none
@@ -8189,6 +8224,7 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 			return nil // one stuck in its own exit: no vCPU of it runs
 		}
 		held := heldFrom(v)
+		held.keepDisk = keepDisk
 		if tapGone != nil {
 			held.tap = "" // gone above
 		}

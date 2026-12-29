@@ -71,6 +71,8 @@ type pendingVM struct {
 	firstSeen time.Time
 	attempts  int
 	ending    bool // endLater
+	keepDisk  bool // a stop is ending it: its address is settled for the next start
+	saved     bool // that stop has its whole memory image (noteSaved)
 }
 
 var (
@@ -132,6 +134,17 @@ func endLater(sandboxID string, p *pendingVM) {
 	addPending(sandboxID, p)
 }
 
+// noteSaved marks a held VM whose stop has its whole memory image. The guest did
+// not run since, so a stop that ends the VM later leaves that image to the next
+// start.
+func noteSaved(sandboxID string) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if p := pendingVMs[sandboxID]; p != nil {
+		p.saved = true
+	}
+}
+
 // release gives back what a held VM had, once its hypervisor is gone. Only the
 // one that took the entry out of pendingVMs may call it: a second release would
 // free an address that belongs to a new sandbox by then. The TAP before the
@@ -143,16 +156,19 @@ func (p *pendingVM) release() {
 		teardownTAP(p.tap)
 	}
 	if p.ipOct != 0 {
-		releaseIP(p.ipOct)
+		settleStoppedIP(filepath.Base(p.jailDir), p.jailDir, p.ip, p.keepDisk)
 	}
 	_ = os.Remove(p.apiSock)
 }
 
-func isPendingRecovery(sandboxID string) bool {
+func isPendingRecovery(sandboxID string) bool { return pendingEntry(sandboxID) != nil }
+
+// pendingEntry is the held entry itself (nil when absent), for a caller that
+// must know the same one again after a probe (adoptPending).
+func pendingEntry(sandboxID string) *pendingVM {
 	pendingMu.Lock()
 	defer pendingMu.Unlock()
-	_, ok := pendingVMs[sandboxID]
-	return ok
+	return pendingVMs[sandboxID]
 }
 
 // pendingIDs is a snapshot for the heartbeat's owned set.
@@ -300,6 +316,17 @@ func vmMayRun(sandboxID string) bool {
 	return tracked || jailMayHaveCH(jailDirFor(sandboxID))
 }
 
+// vmRunsUntracked reports whether a VM of this sandbox runs here that is not in
+// vms[]: one that is held, or a hypervisor on its jail. No other may start beside
+// it. Unlike vmMayRun it wants proof: one process that cannot be read must not
+// keep every stopped sandbox of this host from starting.
+func vmRunsUntracked(sandboxID string) bool {
+	pids, _ := liveCHPidsForJail(jailDirFor(sandboxID))
+	return len(pids) > 0 || isPendingRecovery(sandboxID)
+}
+
+var errEarlierVMRuns = errors.New("an earlier VM of this sandbox still runs on this host, or may; no other is started beside it")
+
 // endUntrackedVM is teardownVM for a sandbox that is not in vms[]; held is the
 // entry it had here. nil says that no hypervisor of it is left.
 func endUntrackedVM(sandboxID string, held *pendingVM) error {
@@ -322,6 +349,39 @@ func endUntrackedVM(sandboxID string, held *pendingVM) error {
 // 10.42.x.y (duplicate address on the bridge, ARP flap, and the wrong per-TAP
 // egress chain).
 func newHeldVM(sandboxID string, pid int) *pendingVM {
+	p := heldVMOf(sandboxID, pid)
+	if p.ipOct != 0 {
+		ipMu.Lock()
+		usedIPs[p.ipOct] = true
+		ipMu.Unlock()
+	}
+	return p
+}
+
+// unheldVM is newHeldVM for a hypervisor that this agent did not know until now.
+// Its address is its own to give back if nobody has it, or if it is reserved for
+// it: by the look at the running hypervisors at this agent's start (liveHeldIP),
+// or for this sandbox's resume. Otherwise another sandbox may have been given it
+// since, and a TAP of the same name with it: then ending this one gives back
+// neither, and sweepOrphanTaps collects the TAP. Nor is there anything to give
+// back of one that does not name them itself: a stop-meta in the jail says what an
+// earlier stop left behind.
+func unheldVM(sandboxID string, pid int) *pendingVM {
+	p := heldVMOf(sandboxID, pid)
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	_, live := liveHeldIP[p.ipOct]
+	_, mine := stoppedIPOwner[p.ipOct][sandboxID]
+	if p.ipOct == 0 || usedIPs[p.ipOct] && !live && !mine {
+		p.tap, p.ipOct = "", 0
+	} else {
+		usedIPs[p.ipOct] = true
+	}
+	return p
+}
+
+// heldVMOf reads a hypervisor's TAP and guest address off the process itself.
+func heldVMOf(sandboxID string, pid int) *pendingVM {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	p := &pendingVM{apiSock: filepath.Join(jailDir, "api.sock"), jailDir: jailDir, firstSeen: time.Now()}
 	if pid > 0 {
@@ -338,9 +398,6 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	if oct, ok := recovery.IPOct(p.ip); ok {
 		p.ipOct = oct
 		p.mac = guestMAC(oct)
-		ipMu.Lock()
-		usedIPs[oct] = true
-		ipMu.Unlock()
 	}
 	return p
 }
@@ -419,9 +476,7 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 
 	if recovery.FailureAction(pidAlive) == recovery.RemoveSock {
 		// No hypervisor owns this socket: the VM really is gone. Remove the
-		// stale sock exactly as before. This is load-bearing for pauseAndSave,
-		// which reads api.sock ABSENCE as "already stopped" and PRESENCE as
-		// "wedged VMM, force-kill".
+		// stale sock exactly as before: a later stop then has nothing to end.
 		_ = os.Remove(apiSock)
 		// It was registered as held before the probe, while its hypervisor was
 		// still alive; it has exited since.
@@ -486,14 +541,15 @@ func killIfGhost(sandboxID string, v *vmEntry) (ghost bool, err error) {
 	return true, err
 }
 
-// adoptPending commits a probed, held VM to vms[] unless another path adopted
-// it first. trackVM goes FIRST: between dropPending and trackVM the sandbox
-// would be in neither vms[] nor pendingVMs, and a sweep landing in that gap
-// would kill it.
-func adoptPending(id string, v *vmEntry) bool {
+// adoptPending commits the probed VM of the held entry was to vms[]. Not when
+// that very entry is gone by now: another path adopted the VM, or is ending it,
+// and an answer from before says nothing about what is held since. trackVM goes
+// FIRST: between dropPending and trackVM the sandbox would be in neither vms[]
+// nor pendingVMs, and a sweep landing in that gap would kill it.
+func adoptPending(id string, v *vmEntry, was *pendingVM) bool {
 	adoptMu.Lock()
 	defer adoptMu.Unlock()
-	if !isPendingRecovery(id) {
+	if now := pendingEntry(id); now == nil || now != was || now.ending {
 		return false
 	}
 	vmsMu.Lock()
@@ -515,6 +571,7 @@ func adoptPending(id string, v *vmEntry) bool {
 // it is in vms[], unless something ended it meanwhile. ghost is the leftover of
 // an earlier stop: not adopted, and the caller's or the retry loop's to end.
 func adoptHeldNow(sandboxID, op string) (ghost *vmEntry, err error) {
+	held := pendingEntry(sandboxID)
 	v, err := entryFromDiskT(sandboxID, 10*time.Second)
 	if err != nil {
 		return nil, err
@@ -522,7 +579,7 @@ func adoptHeldNow(sandboxID, op string) (ghost *vmEntry, err error) {
 	if isGhost(v) {
 		return v, nil
 	}
-	if adoptPending(sandboxID, v) {
+	if adoptPending(sandboxID, v, held) {
 		if pid := findCHPidForSock(v.apiSock); pid > 0 {
 			go watchCHByPid(sandboxID, pid, v.epoch)
 		}
@@ -562,14 +619,12 @@ func pendingRetryOnce(budget time.Duration) {
 	// before the agent's next start. One it leaves alone (a command is on the
 	// sandbox) is asked about again at the next pass.
 	retryOne := func(id string) {
-		// Another path (a handler's recover-on-demand) may have adopted it
-		// already. Then it is a normal tracked VM and nothing here applies:
-		// left held, it would eventually be force-killed while healthy.
+		// Another path may have adopted it already. Then it is a normal tracked
+		// VM and nothing here applies.
 		vmsMu.Lock()
 		now := reportedVMLocked(id)
 		vmsMu.Unlock()
 		if now.vm != nil {
-			dropPending(id)
 			return
 		}
 		p := pendingCopy(id)
@@ -595,8 +650,8 @@ func pendingRetryOnce(budget time.Duration) {
 				staleReap(id, now)
 				return
 			}
-			if !adoptPending(id, v) {
-				return // a stop adopted it inline meanwhile
+			if !adoptPending(id, v, now.pending) {
+				return // a stop adopted it inline meanwhile, or somebody is ending it
 			}
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)
@@ -819,6 +874,18 @@ func bootHold(id string, now time.Time) (held, expired bool) {
 		}
 	}
 	return true, true
+}
+
+// firstHoldEnds is when the first of the holds on id ends (false: there is none).
+func firstHoldEnds(id string) (first time.Time, ok bool) {
+	sbxBootingMu.Lock()
+	defer sbxBootingMu.Unlock()
+	for _, until := range sbxBooting[id] {
+		if !ok || until.Before(first) {
+			first, ok = until, true
+		}
+	}
+	return first, ok
 }
 
 // sandboxBooting reports whether a live (unexpired) boot hold covers id.

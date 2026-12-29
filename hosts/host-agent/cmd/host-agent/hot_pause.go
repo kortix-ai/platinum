@@ -570,8 +570,7 @@ func hotResume(sandboxID string, egress func() error) (string, bool, error) {
 	defer endHotEntry(sandboxID)
 	v := hotVM(sandboxID)
 	if v == nil {
-		hotEndGone(sandboxID, e.marker, "its VM was gone at the resume")
-		return "", false, nil
+		return "", false, hotEndUntracked(sandboxID, e.marker, e.failedStops, "its VM was gone at the resume")
 	}
 	if egress != nil {
 		if err := egress(); err != nil {
@@ -632,14 +631,12 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) error 
 	t0 := hotNow()
 	v := hotVM(sandboxID)
 	if v == nil {
-		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
-		return nil
+		return hotEndUntracked(sandboxID, e.marker, e.failedStops, why+"; its VM was gone")
 	}
 	// What the stop would wait for, waited for with the guest still paused.
 	hotAwaitPriorStop(sandboxID)
 	if v = hotVM(sandboxID); v == nil {
-		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
-		return nil
+		return hotEndUntracked(sandboxID, e.marker, e.failedStops, why+"; its VM was gone")
 	}
 	// The stop's own gates talk to the guest (liveness, sync, freeze): it runs
 	// again for them, as it ran when today's stop began.
@@ -682,6 +679,10 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) error 
 				log.Printf("[hot-pause] %s: the disk-only stop failed too: %v", sandboxID, derr)
 			}
 		}
+		if isPendingRecovery(sandboxID) {
+			// Not a stop that rolled back: its kill has not ended the VM.
+			return hotEndUntracked(sandboxID, e.marker, e.failedStops, why)
+		}
 	}
 	saved, known := stopMemorySaved(jailDirFor(sandboxID))
 	log.Printf("[hot-pause] %s spilled (%s) in %dms, memory saved=%v known=%v", sandboxID, why, hotNow().Sub(t0).Milliseconds(), saved, known)
@@ -720,6 +721,26 @@ func hotRepause(sandboxID string, e *hotEntry, stopErr error, at time.Time, fail
 	armHotEntryAt(sandboxID, e.marker, at, failedStops)
 	return true
 }
+
+// hotEndUntracked ends a hot pause whose VM is not in vms[] any more, once that
+// VM has ended (hotEndGone). While this host still ends it (endLater), nothing is
+// reported, so the control plane keeps the room for it; the pause is looked at
+// again after hotEndingGap, and a command that needs the sandbox stopped fails.
+func hotEndUntracked(sandboxID string, m hotMarker, failedStops int, why string) error {
+	if !isPendingRecovery(sandboxID) {
+		hotEndGone(sandboxID, m, why)
+		return nil
+	}
+	log.Printf("[hot-pause] %s: %s, and it has not ended yet; looked at again in %s", sandboxID, why, hotEndingGap)
+	armHotEntryAt(sandboxID, m, hotNow().Add(hotEndingGap), failedStops)
+	return errHotVMNotEnded
+}
+
+const hotEndingGap = 30 * time.Second
+
+// errHotVMNotEnded: the stop that ends a hot pause has killed the VM, and it has
+// not ended yet.
+var errHotVMNotEnded = errors.New("the sandbox's hot pause is being stopped and its VM has not ended yet, try again")
 
 // hotEndGone ends a hot pause whose VM is no longer here: the jail becomes a
 // disk-only stop under the pause's token, so the next start cold-boots the kept
@@ -937,7 +958,7 @@ func hotAdoptOne(sandboxID string, m hotMarker) {
 		return
 	}
 	if hotVM(sandboxID) == nil {
-		hotEndGone(sandboxID, m, "its VM did not survive the agent restart")
+		_ = hotEndUntracked(sandboxID, m, 0, "its VM did not survive the agent restart")
 		return
 	}
 	log.Printf("[hot-pause] %s adopted after an agent restart, %dms of its window left", sandboxID, m.DeadlineMs-hotNow().UnixMilli())
