@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -53,7 +54,7 @@ type cacheState struct {
 	used    bool
 	storing chan struct{}
 	sole    uint64 // the lease the guest's pages have been current under; 0 = none
-	around  bool   // a handle wrote past the guest's pages (O_APPEND): never sole
+	around  bool   // the guest's pages may lack its own changes: never sole
 }
 
 type stamp struct {
@@ -161,11 +162,19 @@ func (c *cacheState) usedBy() {
 	c.mu.Unlock()
 }
 
+// bypassed: the guest's pages may not be what it made of the object (usedBy,
+// spoiled).
+func (c *cacheState) bypassed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.around
+}
+
 // spoiled: a write of the guest failed here, so its pages may hold bytes
 // the object does not.
 func (c *cacheState) spoiled() {
 	c.mu.Lock()
-	c.valid, c.sole = false, 0
+	c.valid, c.around, c.sole = false, true, 0
 	c.mu.Unlock()
 }
 
@@ -202,39 +211,34 @@ func (h *cacheHold) release() {
 // write it back, under one lock) never reopens it, so the open-time check
 // above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
 // change may come late or, for a change made on another host, not at all.
-// So the host compares the object's stamp when the lock is granted with the
-// stamp when this guest last unlocked it (its own writes under the lock are
-// on the host by then: no writeback cache), and drops the guest's pages
-// before the grant is answered when they differ. The relay delivers that
-// invalidation before the reply (nodefsrelay lockReply).
+// So the host drops the guest's pages before it answers a grant. The relay
+// delivers that invalidation before the reply (nodefsrelay lockReply).
+//
+// They stay only if nobody but the guest can have changed the file since they
+// were dropped the last time: if it has held one and the same lease on the
+// directory (soleLease) from before that lock was asked for until now. Its own
+// changes are in its pages.
+//
+// Nothing the file says about itself may keep them, not its size and times
+// either. The volume client on this host shows its own unsaved bytes under its
+// own clock, and lays them over another host's change without a trace of that
+// in the times. And of another host's change it may for a moment show the times
+// and not yet the bytes, until a lock is granted that was asked for after it.
 type lockCache struct {
-	mu    sync.Mutex
-	stamp stamp
-	valid bool
+	sole atomic.Uint64 // the lease the guest's pages are the file's under; 0 = none
 }
 
-// unlocking records the object's stamp as this guest lets go of a lock.
-func (l *lockCache) unlocking(fd int) {
-	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil {
-		return
-	}
-	l.mu.Lock()
-	l.stamp, l.valid = stampOf(&st), settled(&st)
-	l.mu.Unlock()
-}
+// stay: the guest's pages may stay now that it holds a lock. now is the lease
+// under which nobody else changes the file (file.sole).
+func (l *lockCache) stay(now uint64) bool { return now != 0 && now == l.sole.Load() }
 
-// granted says whether the guest's pages may be stale now that it holds a
-// lock: the object changed since this guest last unlocked it.
-func (l *lockCache) granted(fd int) bool {
-	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil {
-		return true
+// dropped: the pages from before that lock are gone. asked is the lease as the
+// lock was asked for. One that came later does not count: the bytes the host
+// had read before may be older than it. A lease's id never comes again, so
+// whatever another grant notes meanwhile costs one drop too many at worst.
+func (l *lockCache) dropped(asked, now uint64) {
+	if now != asked {
+		now = 0
 	}
-	now := stampOf(&st)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	stale := !l.valid || l.stamp != now
-	l.stamp, l.valid = now, settled(&st)
-	return stale
+	l.sole.Store(now)
 }

@@ -330,23 +330,37 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 }
 
 // locked runs a lock request on the host fd and makes a grant a cache
-// barrier for the guest (lockCache): its pages of a file another writer
-// changed since it last unlocked are dropped before the grant is answered.
+// barrier for the guest (lockCache): its pages of a file another writer may
+// have changed since they were read are dropped before the grant is answered.
 func (f *file) locked(ctx context.Context, lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
-	fd := int(h.f.Fd())
 	if lk.Typ == syscall.F_UNLCK {
-		f.n.lock.unlocking(fd)
 		return op()
 	}
-	errno := op()
-	if errno != 0 {
+	asked := f.sole(h)
+	if errno := op(); errno != 0 {
 		return errno
 	}
-	if f.n.lock.granted(fd) {
+	if now := f.sole(h); !f.n.lock.stay(now) {
 		f.n.NotifyContent(0, 0)
+		f.n.lock.dropped(asked, now)
 	}
 	f.noteGrant(ctx, h)
 	return 0
+}
+
+// sole is the lease under which nobody but the guest changes f, and the guest
+// only through its pages; 0 = none. It is the one on f's directory, if f has no
+// name in another.
+func (f *file) sole(h *hostFile) uint64 {
+	lease := f.n.s.soleLease(parentOf(f.n.volPath()))
+	if lease == 0 || f.n.cache.bypassed() {
+		return 0
+	}
+	var st syscall.Stat_t
+	if h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) }) != 0 || st.Nlink != 1 {
+		return 0
+	}
+	return lease
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
