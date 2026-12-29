@@ -144,13 +144,13 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
     type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
     metadata: { persistent: true, app_id: app.id },
-    // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
+    // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins, and PT_APP_URL.
     // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
     // and an exposed one would open the VM's preview URL past the app's access rule.
     // Last, so that no variable of the app's replaces them: its start command, and what its image waits for before
     // it starts the app (hosts/invm-agent volwait.go). The host mounts them just as the image starts.
     envVars: {
-      PORT: String(cfg.port), ...decryptEnv(d.envSnapshot),
+      PORT: String(cfg.port), ...(cfg.app_url ? { PT_APP_URL: cfg.app_url } : {}), ...decryptEnv(d.envSnapshot),
       ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}),
       ...(mounts.length ? { PT_APP_AFTER: JSON.stringify(mounts) } : {}),
     },

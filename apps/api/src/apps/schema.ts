@@ -78,6 +78,8 @@ export type ReleaseConfig = {
    * make a VM has to ask for the same one. Absent: they are told nothing.
    */
   traces_to?: string;
+  /** Where the app answers, as its VMs are told in PT_APP_URL. Decided once, as traces_to is. Absent: they are told nothing. */
+  app_url?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
   /**
