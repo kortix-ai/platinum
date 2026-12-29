@@ -348,6 +348,8 @@ export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a
 export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
 /** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
 export const NO_ROOM_HOST = 'The host that took this build has no room for it';
+/** And on a host whose builds run in VMs, which cannot start one now (host-agent build_vm_room.go). */
+export const NO_VM_HOST = 'The host that took this build cannot run one now, try again';
 
 /**
  * Whether a host refused an app's build because it has no Railpack. The command says
@@ -373,6 +375,8 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null, buil
   // which quotes it.
   if ((payload as { login?: unknown } | null)?.login === true
     && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
+  if (/^this host (cannot build in a VM now: |builds in VMs, and cannot do this build)/.test(said)) return NO_VM_HOST;
+  if (/^no room on this host for a build: /.test(said)) return NO_ROOM_HOST;
   if ((payload as { store?: unknown } | null)?.store === 'own') {
     if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
     if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;

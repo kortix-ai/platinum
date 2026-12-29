@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_VM_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -830,6 +830,8 @@ describe('a build with a store of its own', () => {
     expect([hostRefusal(app, lacks), hostRefusal(own, lacks)]).toEqual([NO_RAILPACK_HOST, null]);
     for (const said of [full(room), 'build store: mkfs.ext4: exit status 1', 'dockerfile "Dockerfile" resolves outside the build context (symlink)', null]) expect(hostRefusal(app, said), String(said)).toBeNull();
     // Ours, wherever it is judged: retried where it can, never billed.
-    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
+    expect(hostRefusal({}, 'this host cannot build in a VM now: no builder image')).toBe(NO_VM_HOST);
+    expect(hostRefusal({}, 'no room on this host for a build: it and its template take up to 80 GiB')).toBe(NO_ROOM_HOST);
+    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_VM_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
   });
 });

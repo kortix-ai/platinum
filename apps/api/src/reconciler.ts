@@ -56,6 +56,7 @@ import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
+import { failBuildsWithoutHost, waitsForAHost } from './buildVmHosts';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { lockOrgGpus, orgGpuViolation } from './orgPool';
@@ -1444,7 +1445,10 @@ export function startReconciler(): void {
   // is a fenced UPDATE, so another CP running the same loop cannot double-move.
   (async () => {
     while (true) {
-      try { await reconcileQueuedBuilds(); }
+      try {
+        await reconcileQueuedBuilds();
+        if (heardSilenceFor(HOST_LOST_GRACE_MS)) await failBuildsWithoutHost();
+      }
       catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
       await Bun.sleep(BUILD_QUEUE_LOOP_MS);
     }
@@ -6430,6 +6434,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
        AND hc.status = 'pending'
        AND t.state = 'building'
        AND h.state = 'lost'
+       AND NOT ${waitsForAHost('h')} -- reconcileQueuedBuilds' and failBuildsWithoutHost's
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
