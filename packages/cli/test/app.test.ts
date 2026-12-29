@@ -116,7 +116,7 @@ const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }
 async function ptRun({ env, cwd, stdin = '' }: { env?: Record<string, string>; cwd?: string; stdin?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
     cwd, stdin: new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', PT_APP_IMAGE_TOKEN: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -171,6 +171,22 @@ describe('pt app', () => {
     expect(bad.code).not.toBe(0);
     expect(bad.err).toContain('release 4 failed: answered 500');
     expect(bad.err).toContain('look at the app log');
+  });
+
+  test('the login of an image: its password from the variable or the flag, sent with the image and printed nowhere', async () => {
+    const image = 'r.example.com/acme/web:1', token = 'giga-mark', env = { PT_APP_IMAGE_TOKEN: token };
+    const made = await ptWith(env, 'create', 'shop', '--image', image, '--image-user', 'robot', '--port', '80');
+    expect(calls[0]!.body).toEqual({ slug: 'shop', port: 80, source: { kind: 'image', image, username: 'robot', token } });
+    const sent = async (e: Record<string, string>, ...args: string[]) => { calls = []; const r = await ptWith(e, 'deploy', 'app_1', ...args); return [r, calls[0]?.body.source] as const; };
+    const [flag, one] = await sent(env, '--image', image, '--image-user', 'robot', '--image-token', 'other-mark');
+    expect(one).toEqual({ kind: 'image', image, username: 'robot', token: 'other-mark' });
+    // Without a user name the variable stays here; a user name alone is for the login the app has.
+    expect((await sent(env, '--image', image))[1]).toEqual({ kind: 'image', image });
+    expect((await sent({}, '--image', image, '--image-user', 'robot'))[1]).toEqual({ kind: 'image', image, username: 'robot' });
+    broken = ['POST /v1/apps/app_1/deploy'];
+    const [bad] = await sent(env, '--image', image, '--image-user', 'robot');
+    expect(bad.code).not.toBe(0);
+    for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
   });
 
   test('env sends only what it names, without reading the rest first; alone it lists', async () => {
@@ -606,6 +622,8 @@ describe('pt app', () => {
 test('flags that contradict or say nothing are refused', () => {
   expect(() => sourceOf({ image: 'a:1', repo: 'https://x/y' })).toThrow('give one');
   expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
+  for (const args of [{ 'image-user': 'a' }, { 'image-token': 'b' }, { 'image-user': 'a', repo: 'https://x/y' }]) expect(() => sourceOf(args)).toThrow('go with --image');
+  expect(() => sourceOf({ image: 'a:1', 'image-token': 'b' })).toThrow('needs --image-user');
   expect(() => sourceOf({ image: 'a:1', branch: 'dev' })).toThrow('go with --repo');
   expect(sourceOf({})).toBeUndefined();
   expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');

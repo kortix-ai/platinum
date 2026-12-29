@@ -37,6 +37,8 @@ const get = defineCommand({
 
 const SOURCE_ARGS = {
   image: { type: 'string', description: 'Container image, e.g. nginx:1.27' },
+  'image-user': { type: 'string', description: 'User name for the registry of --image, when it asks for a login' },
+  'image-token': { type: 'string', description: 'The password or access token of --image-user (or PT_APP_IMAGE_TOKEN, which keeps it out of shell history)' },
   repo: { type: 'string', description: 'Git repository URL, e.g. https://github.com/me/app' },
   branch: { type: 'string', description: 'Branch or tag (default: the repository\'s default branch)' },
   dockerfile: { type: 'string', description: 'Path of the Dockerfile in the repository' },
@@ -47,10 +49,15 @@ const SOURCE_ARGS = {
 /** The source the flags name, or undefined when they name none. */
 export function sourceOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
   if (args.image && args.repo) throw new CliError('--image and --repo are two different sources; give one');
+  const username = args['image-user'];
+  if (!args.image && (username !== undefined || args['image-token'] !== undefined)) throw new CliError('--image-user and --image-token go with --image');
+  if (args['image-token'] !== undefined && username === undefined) throw new CliError('--image-token needs --image-user');
+  // The variable is for a login that is named: without --image-user the app keeps the one it has. With it and no password, the API says whether it has one for that user.
+  const token = username === undefined ? undefined : args['image-token'] ?? (process.env.PT_APP_IMAGE_TOKEN || undefined);
   const git = { ref: args.branch, dockerfile: args.dockerfile, subdir: args.subdir, connection_id: args.connection };
   if (args.repo) return { kind: 'git', repo: args.repo, ...Object.fromEntries(Object.entries(git).filter(([, v]) => v !== undefined)) };
   if (Object.values(git).some((v) => v !== undefined)) throw new CliError('--branch, --dockerfile, --subdir and --connection go with --repo');
-  if (args.image) return { kind: 'image', image: args.image };
+  if (args.image) return { kind: 'image', image: args.image, ...(username === undefined ? {} : { username }), ...(token === undefined ? {} : { token }) };
   return undefined;
 }
 
@@ -183,7 +190,7 @@ const deploysFrom = (app: any): string =>
  *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. Without a
  *  Dockerfile Railpack plans the build, from the language's own files. */
 async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
-  if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  if (flags.image || flags['image-user'] || flags['image-token'] || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
   if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
   mustBeFolder(dir);
   const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
