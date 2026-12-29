@@ -29,6 +29,7 @@ func TestASilentGuestGetsNoLock(t *testing.T) {
 	release := l.holdRead(t, l.fd2)
 	defer release()
 	l.write(t, 'B')
+	conn := l.g.sess.ch.attachedGen.Load()
 	select {
 	case err := <-l.lock():
 		if err != unix.ESTALE {
@@ -40,6 +41,10 @@ func TestASilentGuestGetsNoLock(t *testing.T) {
 	if err := unix.FcntlFlock(uintptr(l.host), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Len: 1}); err != nil {
 		t.Errorf("the lock is not free for another writer: %v", err)
 	}
+	waitFor(t, "a new connection", 5*time.Second, func() bool {
+		now := l.g.sess.ch.attachedGen.Load()
+		return now != 0 && now != conn
+	})
 	release()
 	if _, err := unix.Pwrite(l.fd, []byte("C"), page8); err != unix.ESTALE {
 		t.Errorf("a write through the handle: %v, want ESTALE", err)
