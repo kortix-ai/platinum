@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "registry-login",
+  "pr": 5470,
+  "commit": "25af9b92cb24f183b2ed9e8637aefeccd66f90a1",
+  "claim": "A host can pull an image with a login that it asks for when the pull starts: 0 copies of it in arguments, environments, files, logs or reports, during the pull and after.",
+  "metrics": [
+    {
+      "name": "addresses other than the registry's token address that got the login",
+      "unit": "addresses",
+      "after": 0,
+      "n": 9,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v (9 cases: redirect to another host, redirect to plain http, plain http token address, mirror, and 5 more)"
+    },
+    {
+      "name": "places with the login on the machine: arguments and environment of each process, files, agent log, bodies sent to the control plane",
+      "unit": "places",
+      "after": 0,
+      "n": 9,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v; searched after each case, and in 2 cases also half way through a layer"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/registry_login_e2e_test.go: TestRegistryLoginE2E (real podman 4.9.3, rootless, TLS registry)",
+      "kind": "e2e",
+      "command": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with --https-only left out of the pull, the login went to http://198.18.7.1:5080/token in both plain http cases"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/registry_login_test.go: TestRegistryLoginCapability, TestLoginCoversItsRepository, TestPullFailureSaysItsOwnWords, TestAskRegistryLogin, TestNoPullWithoutItsLogin",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Login|PullFailure'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/build-cache-scope.test.sh: --https-only",
+      "kind": "shell",
+      "command": "bash infra/test/build-cache-scope.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "25af9b92cb24f183b2ed9e8637aefeccd66f90a1",
+      "result": "pass",
+      "detail": "Not a timing run: real pulls from a TLS registry in the test, in a privileged Ubuntu 24.04 container on a cloud box, 9 of 9 cases.",
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval",
+      "why": "no host was rolled for this PR, and nothing sends the field until the control plane part ships"
+    },
+    {
+      "what": "dynamic test (giga) of a pull with a login",
+      "why": "no API call reaches the field before the control plane part; the check comes with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not started: the PR waits for its review first"
+    },
+    {
+      "what": "a registry on the internet",
+      "why": "the test has its own registry, so that it can redirect, refuse and stall"
+    }
+  ],
+  "rollback": "Revert the PR and roll the hosts. Nothing sends the field, so no build changes.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/registry_login.go"
+  ]
+}
