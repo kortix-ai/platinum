@@ -9,10 +9,10 @@
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import type { WsBudget } from './wsBudget';
 
-// Guest → client bytes the edge holds while the client leg is backed up, and
-// client → guest bytes it holds while the guest is not reading. The guest
-// socket is paused past HIGH_WATER; a WebSocket cannot be paused, so its
-// direction is dropped past MAX_QUEUED instead.
+// Client → guest bytes the edge holds while the guest is not reading. The guest
+// socket is paused while anything is queued for the client; a WebSocket cannot
+// be paused, so past MAX_QUEUED the tunnel ends. An end that loses bytes is an
+// error to both sides, never a normal close: that would pass for a complete stream.
 const MAX_QUEUED = 16 * 1024 * 1024;
 
 /** After the client leaves, how long the guest gets to read what is still
@@ -248,7 +248,7 @@ export function prepareTcpTunnel(
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
-    else ended = { code, reason };
+    else ended ??= { code, reason };
   };
 
   return new Promise((resolve, reject) => {
@@ -286,12 +286,12 @@ export function prepareTcpTunnel(
             if (!charge(bytes.byteLength)) {
               log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
               // The client first: ending the guest can report its close at once.
-              endClient(1013, 'edge memory budget'); guest.end();
+              endClient(1013, 'edge memory budget'); guest.terminate();
               return;
             }
             st.queue.push(bytes.slice());
             st.queued += bytes.byteLength;
-            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.end(); }
+            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.terminate(); }
           };
           resolve({
             attach(ws) {
@@ -306,19 +306,25 @@ export function prepareTcpTunnel(
               early.length = 0; earlyBytes = 0;
               if (ended) endClient(ended.code, ended.reason);
             },
-            close() { try { endGuest(); } catch {} },
-            // The client leg drained: resume reading the guest.
-            drain() { if (guestPaused) { guestPaused = false; guest.resume(); } },
+            // 1000 (or none): the client finished. Any other code: its leg broke.
+            close(code) { try { if (code === undefined || code === 1000) endGuest(); else guest.terminate(); } catch {} },
+            // Bun calls this on every flush, however small, and one read brings up to 512 KiB.
+            // So read the guest again only once nothing is queued for the client: the buffer
+            // otherwise grows to the limit (PREVIEW_WS_BACKPRESSURE_BYTES) at which send() drops.
+            drain() { if (guestPaused && !client?.getBufferedAmount?.()) { guestPaused = false; guest.resume(); } },
           });
         },
         data(guest, bytes) {
           if (!client) {
-            if (earlyBytes + bytes.byteLength > MAX_QUEUED) { guest.end(); return; }
+            if (earlyBytes + bytes.byteLength > MAX_QUEUED) { endClient(1011, 'client not reading'); guest.terminate(); return; }
             early.push(bytes.slice()); earlyBytes += bytes.byteLength;
             return;
           }
+          const sent = client.send(bytes);
           // -1: queued under backpressure. Stop reading until the client drains.
-          if (client.send(bytes) === -1 && !guestPaused) { guestPaused = true; guest.pause(); }
+          if (sent === -1 && !guestPaused) { guestPaused = true; guest.pause(); }
+          // 0: dropped. Fine once the client has left (`linger`); before that the stream has a hole.
+          if (sent === 0 && !linger) { log('[edge-tcp] client not reading — closing'); endClient(1011, 'client not reading'); guest.terminate(); }
         },
         drain(guest) {
           const st = guest.data;
