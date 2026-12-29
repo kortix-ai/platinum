@@ -837,6 +837,9 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	fd.waitAppend()
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return 0, errno
+	}
 	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
@@ -1013,6 +1016,9 @@ func (fd *fileData) truncate(n int64) error {
 	defer fd.mu.Unlock()
 	fd.waitAppend()
 	fd.waitMerge()
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
+	}
 	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return err
@@ -1256,10 +1262,8 @@ const appendChunkMax = 64 << 10
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
 	c := fd.c
-	if fd.unk != nil {
-		if errno := fd.resolveUnknown(); errno != 0 {
-			return errno
-		}
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
 	}
 	if !fd.isDirty() || fd.lost || fd.gone {
 		return fd.publishOnce() // nothing to send, or the old bookkeeping (lost/gone)
@@ -1400,10 +1404,8 @@ func (fd *fileData) keepPending(rest []byte) {
 // O_APPEND data, last publish wins otherwise.
 func (fd *fileData) publishLocked() syscall.Errno {
 	fd.waitMerge()
-	if fd.unk != nil {
-		if errno := fd.resolveUnknown(); errno != 0 {
-			return errno
-		}
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
 	}
 	if fd.isDirty() && fd.mergeOK() {
 		return fd.publishMerge()
@@ -2195,8 +2197,13 @@ func (fd *fileData) dropCached(f cacheFile, off, n int64) {
 // resolveUnknown resends the unknown-outcome append publish with its own
 // request id. Committed (then or now): those bytes are in the file, keep only
 // what was appended since. ESTALE: it never committed (a committed request
-// would have returned its stored result). fd.mu held.
+// would have returned its stored result). Nothing else is done to the file
+// before: a write or a truncate made meanwhile would count as a part of the
+// append, and go when that turns out to be committed. fd.mu held.
 func (fd *fileData) resolveUnknown() syscall.Errno {
+	if fd.unk == nil {
+		return 0
+	}
 	c := fd.c
 	done, e := c.shared(c.parentOf(fd.ino), fd.ino)
 	if e != 0 {
