@@ -5,14 +5,19 @@ package main
 // its sandbox may only be stopped, and its disk is what the next start boots.
 
 import (
+	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 // startOn runs the lifecycle half of a sandbox.start as handle() does: the
@@ -120,13 +125,99 @@ func TestStaleReapPassesOnlyAnExpiredHoldersFence(t *testing.T) {
 	track(t, id, &vmEntry{})
 	defer lockSnapLifecycle(id)()
 	volReapStaleVM(id, beat()[id])
+	waitReaped(t, id)
 	if !isTracked(id) {
 		t.Fatal("reaped under a fence someone holds")
 	}
 	defer holdBootAgainstStaleReap(id, time.Now().Add(-time.Second))()
 	volReapStaleVM(id, beat()[id])
+	waitReaped(t, id)
 	if isTracked(id) {
 		t.Fatal("a wedged command kept its VM for good")
+	}
+}
+
+// A VM whose disk does not answer takes a minute to end, and a volume daemon
+// that is coming back can take as long to list what is open. The heartbeat
+// waits for neither, and the second sandbox not for the first.
+func TestTheHeartbeatWaitsForNoStaleReap(t *testing.T) {
+	ids := []string{"sbx_beat_first", "sbx_beat_second"}
+	for name, slow := range map[string]func(t *testing.T, wait func()){
+		"a VM that does not end": func(t *testing.T, wait func()) {
+			withReapTimings(t, 10*time.Second, 10*time.Second, func(p *os.Process) { wait(); _, _ = p.Wait() })
+			for _, id := range ids {
+				track(t, id, &vmEntry{cmd: startProcessGroup(t), jailDir: filepath.Join(dataRoot, "vms", id)})
+			}
+		},
+		"a volume daemon that does not answer": func(t *testing.T, wait func()) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { wait(); _, _ = w.Write([]byte("[]")) }))
+			sock := filepath.Join(t.TempDir(), "vold.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv.Listener = ln
+			srv.Start()
+			t.Cleanup(srv.Close)
+			setVoldClient(t, vold.NewClient(sock))
+			for _, id := range ids {
+				noteTeardownSandbox(t, id)
+				track(t, id, &vmEntry{})
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withDataRoot(t, t.TempDir())
+			began, goOn, applied := make(chan struct{}, 8), make(chan struct{}), make(chan struct{})
+			slow(t, func() { began <- struct{}{}; <-goOn })
+			go func() { applyStaleList(ids, beat()); close(applied) }()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			in3s := func(ch <-chan struct{}, or string) {
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Error(or)
+				}
+			}
+			in3s(applied, "the heartbeat waits for a reap")
+			in3s(began, "no reap began")
+			in3s(began, "the second reap waits for the first")
+			close(goOn)
+			<-applied
+			for _, id := range ids {
+				waitReaped(t, id)
+				if isTracked(id) {
+					t.Errorf("%s was not reaped", id)
+				}
+			}
+		})
+	}
+}
+
+// A bounded number run at once. The next one is not reaped then, and is on the
+// beat that finds room.
+func TestAStaleReapThatFindsNoRoomIsLeftToTheNextBeat(t *testing.T) {
+	const id = "sbx_beat_full"
+	track(t, id, &vmEntry{})
+	for range cap(staleReapSlots) {
+		staleReapSlots <- struct{}{}
+	}
+	volReapStaleVM(id, beat()[id])
+	waitReaped(t, id)
+	if !isTracked(id) {
+		t.Error("reaped with no room")
+	}
+	for range cap(staleReapSlots) {
+		<-staleReapSlots
+	}
+	volReapStaleVM(id, beat()[id])
+	waitReaped(t, id)
+	if isTracked(id) {
+		t.Error("not reaped once there was room")
+	}
+	if n := len(staleReapSlots); n != 0 {
+		t.Errorf("%d reaps still count as running", n)
 	}
 }
 

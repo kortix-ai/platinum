@@ -3015,8 +3015,12 @@ func volFinalCommitAndClose(sandboxID string, guestAlive, orphan bool) {
 	volCloseAll(sandboxID, orphan)
 }
 
-// volReaping holds the sandboxes whose stale reap is running.
-var volReaping sync.Map
+// volReaping holds the sandboxes whose stale reap is running, staleReapSlots
+// how many run at once.
+var (
+	volReaping     sync.Map
+	staleReapSlots = make(chan struct{}, 16)
+)
 
 // volReapStaleVM is reapStaleVM for the heartbeat's stale list, with what every
 // other path that stops a guest runs first: the final commit of its volumes,
@@ -3025,31 +3029,37 @@ var volReaping sync.Map
 // work) or moved to another host (restore_from_backup), and one with GPUs may
 // only be stopped, its disk kept for the next start: killed bare, its guest's
 // last writes died with it, and its devices stayed open with nothing left to
-// close them. Both wait on the guest, so they run off the heartbeat, once per
-// sandbox however often the list repeats it.
+// close them.
+//
+// It runs off the heartbeat, once per sandbox however often the list repeats
+// it. The guest, the volume daemon and the kill each take their time, and a VM
+// whose disk does not answer takes a minute (killCHAndWait): five of those in a
+// row on the beat are five silent minutes, and then the control plane gives the
+// host up with every sandbox on it. One that finds no slot free is left for the
+// next beat, which names it again.
 func volReapStaleVM(sandboxID string, reported reportedVM) {
 	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
 		return
 	}
-	mounts := len(volSandboxMounts(sandboxID)) > 0
-	// A VM held for re-adoption does not say whether it has GPUs.
-	syncGuest := reported.pending != nil || reported.vm != nil && reported.vm.gpus > 0
-	reap := func() {
-		defer volReaping.Delete(sandboxID)
-		volReapFenced(sandboxID, reported, mounts, syncGuest)
-	}
-	if mounts || syncGuest {
-		go reap()
+	select {
+	case staleReapSlots <- struct{}{}:
+	default:
+		volReaping.Delete(sandboxID)
 		return
 	}
-	reap()
+	go func() {
+		defer guard("staleReap")
+		defer volReaping.Delete(sandboxID)
+		defer func() { <-staleReapSlots }()
+		volReapFenced(sandboxID, reported)
+	}()
 }
 
 // volReapFenced does the reap under the sandbox's lifecycle fence, to the last
 // volume closed. A command that came before the kill has the sandbox: its VM
 // is left alone with its volumes open. One that comes later waits for the fence
 // and finds no VM.
-func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool) {
+func volReapFenced(sandboxID string, reported reportedVM) {
 	unlock, ok := staleReapFence(sandboxID)
 	if !ok {
 		return
@@ -3059,8 +3069,10 @@ func volReapFenced(sandboxID string, reported reportedVM, mounts, syncGuest bool
 		log.Printf("[host-agent] %s: booted or torn down before its stale reap; left as it is", sandboxID)
 		return
 	}
+	mounts := len(volSandboxMounts(sandboxID)) > 0
 	alive := reported.vm != nil
-	if syncGuest {
+	// A VM held for re-adoption does not say whether it has GPUs.
+	if reported.pending != nil || alive && reported.vm.gpus > 0 {
 		// A hung guest cannot sync or freeze: what reached its disk is kept. It
 		// is asked now: the probe's record (guestHung) can be of a hang it is
 		// over.
