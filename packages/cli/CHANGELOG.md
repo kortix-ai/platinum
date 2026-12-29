@@ -22,6 +22,8 @@
 - `start_cmd` and `release_cmd` in `platinum.toml` set the two commands of an app, as `--start-cmd` and `--release-cmd` do.
 - `pt app template ls` lists programs that are ready to run as an app, and `pt app template deploy ID SLUG [--secret K=V] [--wait]`
   makes one. What the template needs and was not given is asked for without showing it; passwords made for the app are told once.
+- `--watch-path apps/web --watch-path go.mod` on `pt app create` and `pt app set`: only a push that changes one of them deploys
+  the app. `pt app set --clear-watch-paths` deploys on every push again. `pt app get` shows the last push that was left out.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

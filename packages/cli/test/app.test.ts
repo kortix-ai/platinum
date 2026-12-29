@@ -106,6 +106,7 @@ beforeAll(() => {
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d, ...ran }, { status: 202 });
     if (req.method === 'PATCH' && u.pathname.includes('/domains/')) return Response.json({ id: 'dom_1', hostname: 'shop.dev', status: 'active', redirect_to: body.redirect_to });
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
+    if (req.method === 'PATCH' && body?.watch_paths) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { watch_paths: body.watch_paths }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
@@ -115,7 +116,7 @@ beforeAll(() => {
       return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
-    return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
+    return Response.json({ id: 'app_1', slug: 'shop', deployment: d, ...(body?.watch_paths && !old ? { watch_paths: body.watch_paths } : {}) }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
@@ -242,6 +243,27 @@ describe('pt app', () => {
     }
     expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   }, 30_000);
+
+  test('--watch-path says which files a push must change, on a repository only, and needs no redeploy', async () => {
+    const r = await pt('set', 'app_1', '--watch-path', 'apps/web', '--watch-path', 'docs/a,b.md');
+    expect([r.code, last('PATCH').body, r.err.includes('no redeploy needed')]).toEqual([0, { watch_paths: ['apps/web', 'docs/a,b.md'] }, true]);
+    await pt('set', 'app_1', '--clear-watch-paths');
+    expect(last('PATCH').body).toEqual({ watch_paths: [] });
+    const made = await pt('create', 'shop', '--repo', 'https://github.com/me/shop', '--port', '80', '--watch-path', 'go.mod');
+    expect([last('POST').body.watch_paths, made.err.includes('every push')]).toEqual([['go.mod'], false]);
+    calls = [];
+    for (const [args, says] of [
+      [['set', 'app_1', '--watch-path', 'a', '--clear-watch-paths'], 'give one'], [['set', 'app_1', '--watch-path', 'a'.repeat(201)], 'the most is 200'],
+      [['set', 'app_1', ...Array.from({ length: 21 }, (_, n) => ['--watch-path', `f${n}`]).flat()], 'at most 20'],
+      [['create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--watch-path', 'a'], 'goes with --repo'],
+    ] as [string[], string][]) expect((await pt(...args)).err).toContain(says);
+    expect(calls).toEqual([]);
+    // One from before says so: the app would go on to be deployed by every push.
+    old = true;
+    const no = await pt('set', 'app_1', '--watch-path', 'a');
+    expect([no.code, no.err.includes('every push still deploys')]).toEqual([1, true]);
+    expect((await pt('create', 'shop', '--repo', 'https://github.com/me/shop', '--port', '80', '--watch-path', 'a')).err).toContain('every push deploys the app');
+  }, 60_000);
 
   test('a stopped app is not told its sleep setting is at work', async () => {
     stopped = true;

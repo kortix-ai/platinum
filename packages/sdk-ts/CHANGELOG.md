@@ -21,6 +21,8 @@
 - `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
 - `size` in an app's answer: the CPU, memory and disk each of its VMs gets, also where its owner set none.
 - `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
+- `watch_paths` on `apps.create` and `apps.update`: the folders and files that a push has to change to be deployed. `apps.get`
+  shows them, and in `skipped_push` the last push that was left out.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
