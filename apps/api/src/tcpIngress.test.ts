@@ -11,6 +11,7 @@ import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpI
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState } from './tcpExpose';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
+import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
 import { endsWaiting } from '../../edge/src/endSocket';
 import { ciReceiveBuffer } from '../../edge/src/receiveBuffer.fixture';
@@ -33,9 +34,9 @@ function echoGuest(): TCPSocketListener<{ q: Uint8Array[] }> {
 /** A host edge reduced to its TCP-tunnel branch (apps/edge/src/server.ts).
  *  `requireClaim`: the edge's key under EDGE_TCP_REQUIRE_CLAIM=1 — a tunnel
  *  without a valid single-use claim is refused, as server.ts refuses it.
- *  `seen` records each tunnel's headers and claim verdict. `openMs`: how long
- *  it takes to answer once the guest accepted. */
-function edge(guestPort: number, opts: { openMs?: number; proxyProtocol?: boolean; verifyWith?: string; requireClaim?: string; seen?: Array<{ headers: Record<string, string>; claim: TcpClaim }> } = {}): Server<any> {
+ *  `seen` records each tunnel's headers and claim verdict. `opening`: what it
+ *  waits for before it answers, once the guest accepted. */
+function edge(guestPort: number, opts: { opening?: () => Promise<void>; budget?: WsBudget; proxyProtocol?: boolean; verifyWith?: string; requireClaim?: string; seen?: Array<{ headers: Record<string, string>; claim: TcpClaim }> } = {}): Server<any> {
   const verifyClaim = opts.requireClaim !== undefined ? makeTcpClaimVerifier(opts.requireClaim) : null;
   const srv = Bun.serve({
     port: 0, hostname: '127.0.0.1',
@@ -52,9 +53,9 @@ function edge(guestPort: number, opts: { openMs?: number; proxyProtocol?: boolea
       const proxyLine = !opts.proxyProtocol ? undefined
         : key !== undefined ? await trustedProxyV1Line(req.headers, req.headers.get('host') ?? '', key, { claim })
         : proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst'));
-      const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine }).catch(() => null);
+      const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine, budget: opts.budget }).catch(() => null);
       if (!prepared) return new Response('guest down', { status: 502 });
-      if (opts.openMs) await Bun.sleep(opts.openMs);
+      await opts.opening?.();
       s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } });
       return undefined as any;
     },
@@ -294,12 +295,12 @@ function burstGuest(...answers: Uint8Array[]) {
   return g;
 }
 
-/** A guest that counts what it receives until the client side closes. With
- *  `slowStartMs` it reads nothing at first, so bytes queue at the edge. */
-function sinkGuest(slowStartMs = 0) {
+/** A guest that counts what it receives until the client side closes. It reads
+ *  nothing for the first `start` ms, or until that is done: bytes queue at the edge. */
+function sinkGuest(start: number | Promise<void> = 0) {
   const got = { bytes: 0, chunks: [] as Uint8Array[], closed: false, end: '', first: '' };
   const g = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
-    open(s) { if (slowStartMs) { s.pause(); setTimeout(() => s.resume(), slowStartMs); } },
+    open(s) { if (start) { s.pause(); void (typeof start === 'number' ? Bun.sleep(start) : start).then(() => s.resume()); } },
     data(_s, b) { if (!got.first) got.first = new TextDecoder().decode(b.slice(0, 80)); got.chunks.push(b.slice()); got.bytes += b.byteLength; },
     close(_s, err: any) { got.closed = true; got.end = err ? err.code : 'normal end'; },
   } });
@@ -309,6 +310,7 @@ function sinkGuest(slowStartMs = 0) {
 
 const pattern = (n: number) => { const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = (i * 7 + (i >> 9)) & 0xff; return u; };
 const concat = (cs: Uint8Array[]) => { const n = cs.reduce((a, c) => a + c.byteLength, 0); const u = new Uint8Array(n); let o = 0; for (const c of cs) { u.set(c, o); o += c.byteLength; } return u; };
+async function until(cond: () => boolean, ms = 5000) { for (const end = Date.now() + ms; !cond() && Date.now() < end;) await Bun.sleep(5); }
 
 // The client has the CI machines' receive buffer here, so that the end is not simply with its kernel already. It reads
 // nothing at first: at one or two of these sizes the CP itself still has the last bytes when the guest's close arrives.
@@ -331,8 +333,6 @@ test('a guest that writes its answer and closes at once: a client that answers s
   }));
   expect(seen.sort((a, b) => a.bytes - b.bytes)).toEqual(sizes.map((bytes) => ({ bytes, right: true, end: 'normal end' })));
 }, 40_000);
-
-async function until(cond: () => boolean, ms = 5000) { for (const end = Date.now() + ms; !cond() && Date.now() < end;) await Bun.sleep(5); }
 
 test('a client that has not read the end of a download yet holds no place on the port, and gets all of it', async () => {
   const body = pattern(1 << 20), e = edge(burstGuest(body).port);
@@ -407,30 +407,37 @@ test('a client that writes 8 MiB and closes at once: the guest still receives ev
 }, 40_000);
 
 test('an upload that is cut off reaches the guest as a reset; only one the player finished ends normally', async () => {
-  // The guest reads nothing for 300 ms, so there are bytes queued along the way when the upload is cut off after 150 ms.
-  const cutOff = async (cut: (player: any, unexpose: () => Promise<void>) => void, openMs = 0) => {
-    const { g, got } = sinkGuest(300);
+  // Cut off once the edge holds bytes the guest has not taken, or while the tunnel still opens. The guest reads only after that.
+  const cutOff = async (cut: (player: any, unexpose: () => Promise<void>) => void, whileOpening = false) => {
+    const cutDone = Promise.withResolvers<void>(), budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 });
+    const { g, got } = sinkGuest(cutDone.promise);
+    let opening = false;
+    const e = edge(g.port, { budget, ...(whileOpening && { opening: () => { opening = true; return cutDone.promise; } }) });
     const publicPort = await freePort();
     const bindings: TcpBinding[] = [{ sbxId: 'sbx_a', port: 5432, publicPort }];
-    const ing = ingress(bindings, `ws://127.0.0.1:${edge(g.port, { openMs }).port}/`);
+    const ing = ingress(bindings, `ws://127.0.0.1:${e.port}/`);
     await ing.refresh();
-    let player = '';
-    Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
-      open(s) { s.write(pattern(12 << 20)); setTimeout(() => cut(s, () => { bindings.length = 0; return ing.refresh(); }), 150); },
-      data() {}, close(_s, err: any) { player = err ? err.code : 'normal end'; },
+    let end = '';
+    const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { s.write(pattern(12 << 20)); }, data() {}, close(_s, err: any) { end = err ? err.code : 'normal end'; },
     } });
-    for (let i = 0; i < 200 && !(got.closed && player); i++) await Bun.sleep(10);
-    return { guest: got.end, player };
+    await until(() => (whileOpening ? opening : budget.diagnostics().heldBytes > 0));
+    const queued = budget.diagnostics().heldBytes > 0;
+    cut(player, () => { bindings.length = 0; return ing.refresh(); });
+    await until(() => ing.stats().connections === 0);   // the control plane has noticed
+    cutDone.resolve();
+    await until(() => got.closed && end !== '');
+    return { queued, guest: got.end, player: end };
   };
   const reset = (player: any) => player.terminate();
   expect({
-    playerReset: (await cutOff(reset)).guest,
-    playerResetWhileTheTunnelOpens: (await cutOff(reset, 300)).guest,
+    playerReset: await cutOff(reset),
+    playerResetWhileTheTunnelOpens: await cutOff(reset, true),
     exposureRemoved: await cutOff((_player, unexpose) => unexpose()),
-  }).toEqual({
-    playerReset: 'ECONNRESET',
-    playerResetWhileTheTunnelOpens: 'ECONNRESET',
-    exposureRemoved: { guest: 'ECONNRESET', player: 'ECONNRESET' },
+  }).toMatchObject({
+    playerReset: { queued: true, guest: 'ECONNRESET' },
+    playerResetWhileTheTunnelOpens: { queued: false, guest: 'ECONNRESET' },
+    exposureRemoved: { queued: true, guest: 'ECONNRESET', player: 'ECONNRESET' },
   });
 }, 20_000);
 
