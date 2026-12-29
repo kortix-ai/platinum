@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
 import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
+import { AllDeployments } from '../app/dashboard/_apps/across';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
@@ -609,6 +610,30 @@ test('history says who was told that an alert fired, or why nobody was', async (
     await settle();
     assert.deepEqual([...node.querySelectorAll('.ap-event')].map((x: any) => [...x.querySelectorAll('.ap-meta-item')].map((m: any) => m.textContent).join('|')), said.map(([, words]) => words));
   });
+});
+
+test('older deployments of all apps are shown when they are asked for, and stay when a new one comes on top', async () => {
+  const release = (n: number) => ({ id: `dpl_${n}`, appId: 'app_1', seq: n, status: 'superseded', trigger: 'manual', source: APP.source, createdAt: '2026-12-27T08:00:00Z', app: { id: 'app_1', slug: 'shop', name: null, state: 'running' } });
+  let newest = 5; const asked: string[] = [];
+  const get = async (p: string) => {
+    asked.push(p);
+    const from = Number(new URLSearchParams(p.split('?')[1]).get('cursor') ?? newest);
+    return { deployments: [from, from - 1].filter((n) => n > 0).map(release), next_cursor: from > 2 ? String(from - 2) : null };
+  };
+  await mount({ get }, <AllDeployments />, async ({ node, settle, press, polls }) => {
+    const seen = () => [...node.querySelectorAll('.ap-row-dpl .tabular-nums')].map((x: any) => x.textContent).filter((x: string) => x.startsWith('#')).join(' ');
+    await settle();
+    assert.equal(seen(), '#5 #4');
+    await press(/Show more/); await settle();
+    assert.equal(seen(), '#5 #4 #3 #2');
+    newest = 6;
+    await act(async () => polls.at(-1)!()); await settle();
+    assert.equal(seen(), '#6 #5 #4 #3');
+    await press(/Show more/); await settle();
+    assert.equal(seen(), '#6 #5 #4 #3 #2 #1');
+    assert.doesNotMatch(node.textContent, /Show more/);
+  });
+  assert.equal(asked[0], '/v1/apps/deployments?limit=100');
 });
 
 test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
