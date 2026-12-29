@@ -1036,6 +1036,8 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 	buf := &syncBuffer{cap: buildOutputRingBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+	leaf := buildLeaf(cmd.Args)
+	limitBuildMemory(leaf)
 	if err := cmd.Start(); err != nil {
 		return buf.Bytes(), err
 	}
@@ -1155,7 +1157,7 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 		return buf.Bytes(), fmt.Errorf("build killed: exceeded active-time ceiling %s (active≈%s, wall=%s, paused excluded) — treated as hung; %w",
 			buildActiveCeiling.Round(time.Minute), active.Round(time.Second), time.Since(start).Round(time.Second), err)
 	}
-	return buf.Bytes(), err
+	return buf.Bytes(), explainBuildMemory(leaf, err)
 }
 
 // lastNewline returns the index of the last '\n' in b, or -1 if there is none.
