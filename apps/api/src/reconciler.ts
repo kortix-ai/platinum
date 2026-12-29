@@ -5383,7 +5383,10 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            -- A claim is also fresh while its relocation fetch_snap is still open:
            -- /start keeps the claim for a copy that outlives the inline wait
            -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
-           -- nothing else would explain a claim older than the grace.
+           -- nothing else would explain a claim older than the grace. And for 15
+           -- seconds after its end: the waiter looks once a second, and moves the
+           -- row on then. Without one (a control-plane restart) the claim goes
+           -- back after them.
            -- No upper bound. NOW() is when this statement began and its snapshot
            -- comes after planning, so a claim can be visible here with a later
            -- timestamp than NOW(). That is the freshest claim there is: read as
@@ -5395,7 +5398,8 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
             OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
                   SELECT 1 FROM ${hostCommands} f
                    WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'
-                     AND f.status IN ('pending', 'in_progress') AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
+                     AND (f.status IN ('pending', 'in_progress') OR f.finished_at >= NOW() - INTERVAL '15 seconds')
+                     AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
            (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
