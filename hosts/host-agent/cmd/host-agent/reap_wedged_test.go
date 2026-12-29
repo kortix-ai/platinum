@@ -38,10 +38,16 @@ func withReapTimings(t *testing.T, grace, reap time.Duration, wait func(*os.Proc
 
 // runBounded fails the test instead of hanging it when f never returns: the old
 // code's `<-done` would park here forever, which is the bug.
-func runBounded(t *testing.T, limit time.Duration, f func() []int) []int {
+func runBounded(t *testing.T, limit time.Duration, f func() ([]int, error)) []int {
 	t.Helper()
 	out := make(chan []int, 1)
-	go func() { out <- f() }()
+	go func() {
+		survivors, err := f()
+		if err != nil {
+			t.Errorf("the VM may still run: %v", err)
+		}
+		out <- survivors
+	}()
 	select {
 	case s := <-out:
 		return s
@@ -60,7 +66,7 @@ func TestKillCHAndWaitGivesUpOnAReapThatNeverComesAndReportsASurvivor(t *testing
 	t.Cleanup(func() { close(release); _, _ = cmd.Process.Wait() })
 
 	start := time.Now()
-	survivors := runBounded(t, 5*time.Second, func() []int { return killCHAndWait(cmd, t.TempDir()) })
+	survivors := runBounded(t, 5*time.Second, func() ([]int, error) { return killCHAndWait(cmd, t.TempDir()) })
 	if len(survivors) != 1 || survivors[0] != cmd.Process.Pid {
 		t.Fatalf("survivors = %v, want [%d]: a hypervisor that was never reaped still holds its TAP, address and disk", survivors, cmd.Process.Pid)
 	}
@@ -73,7 +79,7 @@ func TestKillCHAndWaitReportsNoSurvivorWhenTheReapLands(t *testing.T) {
 	cmd := startProcessGroup(t)
 	withReapTimings(t, 2*time.Second, 5*time.Second, func(p *os.Process) { _, _ = p.Wait() })
 
-	survivors := runBounded(t, 5*time.Second, func() []int { return killCHAndWait(cmd, t.TempDir()) })
+	survivors := runBounded(t, 5*time.Second, func() ([]int, error) { return killCHAndWait(cmd, t.TempDir()) })
 	if len(survivors) != 0 {
 		t.Fatalf("survivors = %v for a process that exited on SIGTERM and was reaped", survivors)
 	}

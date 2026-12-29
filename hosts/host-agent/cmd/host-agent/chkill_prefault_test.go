@@ -183,7 +183,7 @@ func TestKillCHAndWaitHoldsTheSignalUntilThePrefaultFinishes(t *testing.T) {
 		aliveAtDone.Store(syscall.Kill(cmd.Process.Pid, 0) == nil)
 		finishPrefault(t, jail)
 	}()
-	survivors := runBounded(t, 10*time.Second, func() []int { return killCHAndWait(cmd, jail) })
+	survivors := runBounded(t, 10*time.Second, func() ([]int, error) { return killCHAndWait(cmd, jail) })
 	if len(survivors) != 0 {
 		t.Fatalf("survivors %v", survivors)
 	}
@@ -201,7 +201,7 @@ func TestKillCHAndWaitKillsOnTimeoutAnyway(t *testing.T) {
 	jail := ondemandJail(t, ondemandMarkerPath)
 	cmd := startProcessGroup(t)
 	start := time.Now()
-	survivors := runBounded(t, 10*time.Second, func() []int { return killCHAndWait(cmd, jail) })
+	survivors := runBounded(t, 10*time.Second, func() ([]int, error) { return killCHAndWait(cmd, jail) })
 	if len(survivors) != 0 {
 		t.Fatalf("survivors %v", survivors)
 	}

@@ -185,7 +185,7 @@ func TestProbeCHIsBounded(t *testing.T) {
 }
 
 func TestKillCHAndWaitFollowsEveryKilledCH(t *testing.T) {
-	body := funcBody(t, srcOf(t, "reaper.go"), "func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {")
+	body := funcBody(t, srcOf(t, "reaper.go"), "func killCHAndWait(")
 	for _, want := range []string{"watchKilledCHExit(filepath.Base(jailDir), pid)\n\t\t\t// Wait for the reap", "watchKilledCHExit(filepath.Base(jailDir), pid)\n\t\tif !containsPid"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("killCHAndWait must hand every CH it kills to the stuck-exit watchdog (%q)", want)

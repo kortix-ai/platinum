@@ -64,7 +64,7 @@ func startJailCH(t *testing.T, jailDir string) int {
 func withDeafKill(t *testing.T) {
 	t.Helper()
 	old := killPid
-	killPid = func(int) error { return nil }
+	killPid = func(*os.Process) error { return nil }
 	t.Cleanup(func() { killPid = old })
 }
 
@@ -109,11 +109,11 @@ func onSurvivingDecoy(t *testing.T, sandboxID string, scenario func(root, jailDi
 
 func TestKillCHForJailVerifiedReportsSurvivors(t *testing.T) {
 	onSurvivingDecoy(t, "sbx_wedged", func(_, jailDir string, pid int) string {
-		survivors := killCHForJailVerified(jailDir)
+		survivors, alive := killCHForJailVerified(jailDir)
 		if decoyKilledByOthers(pid) {
 			return ""
 		}
-		if len(survivors) == 0 {
+		if len(survivors) == 0 || alive == nil {
 			return "a hypervisor that outlived SIGKILL was reported as dead — this is the " +
 				"unverified kill that frees a live VM's address into the pool"
 		}
@@ -134,8 +134,8 @@ func TestKillCHForJailVerifiedReportsNoSurvivorsWhenItDies(t *testing.T) {
 	}
 	startJailCH(t, jailDir)
 
-	if survivors := killCHForJailVerified(jailDir); len(survivors) != 0 {
-		t.Fatalf("a killable hypervisor was reported as a survivor: %v", survivors)
+	if survivors, alive := killCHForJailVerified(jailDir); len(survivors) != 0 || alive != nil {
+		t.Fatalf("a killable hypervisor was reported as a survivor: %v, %v", survivors, alive)
 	}
 }
 
