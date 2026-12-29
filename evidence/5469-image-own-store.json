@@ -54,7 +54,7 @@
       "kind": "bench",
       "commit": "b06ff4470ac4526d563eba799babd604b67be135",
       "result": "pass",
-      "detail": "Not a timing run: real pulls to rootfs.ext4 on a host VM, 8 of 9 cases pass, all the image ones. 'More than its disk' (of #5100) ends the build at 2 GiB as it has to, then fails on how it measures that: it compares the free space of the whole data disk (1987, 1993 and 6 MiB in 3 runs, at least 2048 wanted).",
+      "detail": "Not a timing run: real pulls to rootfs.ext4 on a host VM, 8 of 10 cases pass, the image one too, and 1 is skipped. 'More than its disk' (of #5100) ends the build at 2 GiB as it has to, then fails on how it measures that: it compares the free space of the whole data disk (1987, 1993 and 6 MiB in 3 runs, at least 2048 wanted).",
       "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v"
     }
   ],
