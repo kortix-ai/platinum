@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-links",
+  "pr": 5457,
+  "commit": "e0a1741cbb41d492524bc33c6386ecc1bb6696f6",
+  "claim": "The owner of an app with a second port can open it from the dashboard where the app itself is opened: 4 places, where the branch below has none, 0.",
+  "metrics": [
+    {
+      "name": "places in the dashboard that open the second port of an app",
+      "unit": "places",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "the list of apps, an app's page, its live release and the menu of a preview, in a browser with sample data on this commit and counted in the pages of #5437 at b8eb4c0c80"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of #5437 at b8eb4c0c80: the dashboard lacks ['\"ap-urls\"']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of #5437: the addresses are no links, and the list of previews knows none; both files fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e0a1741cbb41d492524bc33c6386ecc1bb6696f6",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 76.8 s with the build.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "opening a real second port from the browser",
+      "why": "the browser had sample data; that the address answers on a real VM is in apps.second_port of #5433"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored; the address stays in Settings."
+}
