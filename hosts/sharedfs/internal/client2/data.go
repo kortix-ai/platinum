@@ -46,6 +46,7 @@ type fileData struct {
 	baseInline bool
 	shas       []string // base chunk shas (valid if shasKnown)
 	shasKnown  bool
+	others     bool     // !shasKnown: another mount has a part in the version, so a chunk kept from before may be old
 	oldShas    []string // previous version's shas, to keep unchanged chunks present
 	// leaves: the list-block leaf names of shas (clist; nil = not computed)
 	// and of oldShas, so a new version costs only its changed leaves and a
@@ -516,7 +517,7 @@ func (fd *fileData) adopt(in *wire2.Inode) error {
 		}
 		fd.size = in.Size
 		fd.nbase = in.NChunks
-		fd.shas, fd.shasKnown, fd.baseInline = nil, false, false
+		fd.shas, fd.shasKnown, fd.baseInline, fd.others = nil, false, false, true
 		fd.growPresent()
 		if in.NChunks == 1 && in.C1 != "" {
 			// small one-chunk version: the inode names its chunk, and a
@@ -675,8 +676,8 @@ func (fd *fileData) fetch(idx []int) error {
 	var first error
 	sem := make(chan struct{}, 8)
 	for _, i := range idx {
-		if i >= len(fd.shas) {
-			continue // beyond the base version: hole (zeros)
+		if i >= len(fd.shas) || i < len(fd.present) && fd.present[i] {
+			continue // beyond the base version: hole (zeros), or it is the version's after all
 		}
 		sem <- struct{}{}
 		wg.Add(1)
@@ -715,8 +716,10 @@ func (fd *fileData) fetch(idx []int) error {
 	return nil
 }
 
+// absent: piece i of the version is not in the cache, or may be one of an older
+// version (others).
 func (fd *fileData) absent(i int) bool {
-	return i < len(fd.present) && !fd.present[i] && !fd.dirty[i] && !fd.baseInline
+	return i < len(fd.present) && !fd.dirty[i] && !fd.baseInline && (!fd.present[i] || fd.others && !fd.shasKnown)
 }
 
 // read serves READ [off, off+len(dest)). fd.mu is released while it waits
