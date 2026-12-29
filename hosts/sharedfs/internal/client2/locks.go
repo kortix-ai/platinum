@@ -524,8 +524,12 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			default:
 				until = sent.Add(c.lockLease())
 			}
+			had, _ := c.lockState(k)
 			c.noteGrant(k, r.LockGen, until, h)
-			c.lockBarrier(ino)
+			if errno := c.lockBarrier(ino); errno != 0 {
+				c.giveBack(k, had, q)
+				return errno
+			}
 			return 0
 		}
 		if errno != syscall.EAGAIN || !wait {
@@ -696,8 +700,9 @@ func (c *Client) relWait(ctx context.Context, ino uint64) syscall.Errno {
 // metad for every file of the lock's scope now, adopt a newer version, and
 // drop the kernel's pages of a file unless they are of the version held
 // (a read may have adopted it while the event's invalidation is still
-// queued) before the lock is returned.
-func (c *Client) lockBarrier(ino uint64) {
+// queued) before the lock is returned. An error: this mount cannot read what
+// the last holder wrote, and the lock must not be granted.
+func (c *Client) lockBarrier(ino uint64) syscall.Errno {
 	scope := c.lockScope(ino)
 	// every file's state is asked of metad after the grant, all at once:
 	// each answer is at least what the last holder committed before it
@@ -719,17 +724,34 @@ func (c *Client) lockBarrier(ino uint64) {
 	}
 	for k, fd := range scope {
 		in, errno := ins[k], errs[k]
+		if errno == syscall.ENOENT || errno == syscall.ESTALE {
+			continue // removed: nobody changes it any more
+		}
 		if errno != 0 {
-			continue
+			return errno
 		}
 		fd.mu.Lock()
-		if !fd.have || fd.isDirty() {
+		if fd.have && fd.isDirty() && in.Ver > fd.ver {
+			// Another program here has written the file, under a lock on
+			// another part of it, and not unlocked yet. What it wrote is
+			// newer than in, but the rest of what we hold is older: publish,
+			// which lays our bytes over the newest version.
 			fd.mu.Unlock()
-			continue // not read here yet, or ours is the newer version
+			if errno := fd.publish(); errno != 0 {
+				c.logf("lock ino=%d: publish ino %d over ver %d: %v", ino, fd.ino, in.Ver, errno)
+				return errno
+			}
+			fd.mu.Lock()
 		}
-		if in.Ver > fd.ver {
+		if !fd.have {
+			fd.mu.Unlock()
+			continue // not read here yet
+		}
+		if in.Ver > fd.ver && !fd.isDirty() {
 			if err := fd.ensureCurrent(); err != nil {
 				c.logf("lock ino=%d: adopt ver %d of ino %d: %v", ino, in.Ver, fd.ino, err)
+				fd.mu.Unlock()
+				return ioErrno(err)
 			}
 		}
 		ver := fd.ver
@@ -746,6 +768,24 @@ func (c *Client) lockBarrier(ino uint64) {
 			kn.pageVer.Store(ver)
 			kn.lockVer.Store(ver)
 		}
+	}
+	return 0
+}
+
+// giveBack releases the lock request q was just granted, which the caller does
+// not get. had: its owner holds locks of the file already. The request may have
+// been an upgrade of one, and then that one goes with it: they count as lost.
+func (c *Client) giveBack(k lockKey, had bool, q wire2.ReqL) {
+	c.locks.mu.Lock()
+	if e := c.locks.held[k]; e != nil && had {
+		c.markLostLocked(k, e, "an upgrade of it failed")
+	} else if e != nil {
+		c.locks.forgetLockLocked(k)
+	}
+	c.locks.mu.Unlock()
+	q.Op, q.LockWait, q.LockWaitMs = wire2.OUnlock, false, 0
+	if errno := c.unlockRetry(q); errno != 0 {
+		c.logf("lock ino=%d: giving it back: %v", k.ino, errno)
 	}
 }
 
