@@ -852,9 +852,9 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 			return 0, err
 		}
 	}
-	fd.appendOnly, fd.appendBuf = false, nil
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
+		fd.appendOnly, fd.appendBuf = false, nil // it stays an append if this failed
 		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
@@ -1031,8 +1031,11 @@ func (fd *fileData) truncate(n int64) error {
 			return err
 		}
 	}
+	if err := fd.truncateLocked(n); err != nil {
+		return err // what is pending stays an append
+	}
 	fd.appendOnly, fd.appendBuf = false, nil
-	return fd.truncateLocked(n)
+	return nil
 }
 
 // truncateLocked sets the local size to n. fd.mu held.

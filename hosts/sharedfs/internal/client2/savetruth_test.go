@@ -253,14 +253,15 @@ func diff(got, want []byte) string {
 	return fmt.Sprintf("%d bytes, want %d", len(got), len(want))
 }
 
-// view is what w is to read, by the version its file is on.
+// view is what w is to read, by the version its file is on (whether or not that
+// is here yet: bytes appended meanwhile wait for it).
 func (tr *truth) view(w *writer) ([]byte, error) {
 	w.fd.mu.Lock()
-	ver, have := w.fd.ver, w.fd.have
+	ver := w.fd.ver
 	w.fd.mu.Unlock()
 	base, ok := tr.vers[ver]
-	if !ok || !have {
-		return nil, fmt.Errorf("the file is on version %d (%v), which nobody saved", ver, have)
+	if !ok {
+		return nil, fmt.Errorf("the file is on version %d, which nobody saved", ver)
 	}
 	rest := w.pending[:0:0]
 	for _, c := range w.pending {
