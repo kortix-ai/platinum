@@ -288,6 +288,9 @@ type Client struct {
 	rv              revals                            // FUSE open retry revalidation (reval.go)
 	pf              proofs                            // names / inodes a direct reply spoke for (proof.go; mu)
 
+	// testCallL, if set before Start, stands between this client and its lease and lock requests (tests only)
+	testCallL func(req wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno)
+
 	lmu    sync.Mutex
 	losses []LostOp // reported losses (loss.go)
 
