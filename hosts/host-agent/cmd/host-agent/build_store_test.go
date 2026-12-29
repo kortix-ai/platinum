@@ -160,6 +160,10 @@ func makeStore(t *testing.T, name string) {
 	if err := os.WriteFile(buildStoreFile(name), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// In a real cgroup the file is there. Left to the kill, it is created with no permissions, which only root can then read.
+	if err := os.WriteFile(filepath.Join(buildStoreLeaf(name), "cgroup.kill"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	populated(t, name, "0")
 }
 
