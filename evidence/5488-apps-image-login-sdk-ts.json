@@ -1,0 +1,59 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login-sdk-ts",
+ "pr": 5488,
+ "commit": "4ffa9fe1b73048e59aeeeee101f5584923dc70f8",
+ "claim": "The TypeScript SDK's types have the login of an image's registry: 2 fields to give and 2 to read, where they had none.",
+ "metrics": [
+  {
+   "name": "fields of an image's login in the SDK's types: username and token to give, username and has_token to read",
+   "unit": "fields",
+   "before": 0,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "packages/sdk-ts/src/apps.ts, AppSource and AppSourceView, before and after; tsc refuses packages/sdk-ts/test/apps-image-login.test.ts without them"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_image_login_sdk.py::apps.sdk_ts_image_login",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_image_login",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts/test/apps-image-login.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bunx tsc --noEmit --skipLibCheck --module nodenext --target es2022 test/apps-image-login.test.ts && bun test test/apps-image-login.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "tsc: TS2353, 'username' does not exist in type { kind: 'image'; image: string }"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "4ffa9fe1b73048e59aeeeee101f5584923dc70f8",
+   "result": "pass",
+   "detail": "apps.sdk_ts_image_login passed in 45.4 s, of which most is switching Apps on and off: create, keep, change, a refusal, remove, and no answer that says a password.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_image_login, run 20261229T143447-cb250c"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "an image really pulled with a login given this way",
+   "why": "the check runs without a VM host; the run of the host's change pulled one from a registry with a login, given over the API"
+  },
+  {
+   "what": "the published npm package",
+   "why": "this is in the source; the next SDK release carries it"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  }
+ ],
+ "rollback": "Revert the commit. Apps keep the login they have, and the API still takes one."
+}
