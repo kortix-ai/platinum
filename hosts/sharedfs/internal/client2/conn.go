@@ -575,6 +575,13 @@ func (c *Client) callLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, sysca
 // call is do + errno mapping. EBUSY (metad gave up waiting for another
 // client's lease to be released) is retried rather than surfaced.
 func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
+	if c.testCall != nil {
+		return c.testCall(&req, func() (*wire2.Resp, syscall.Errno) { return c.callNow(req) })
+	}
+	return c.callNow(req)
+}
+
+func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	deadline := c.deadline()
 	// one id for every retry: an EBUSY shed did nothing THIS time, but an
 	// earlier copy of the request (resent after EUNKNOWN or a reconnect)

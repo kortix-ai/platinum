@@ -1,0 +1,578 @@
+package client2
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+// One file, two mounts that write, append, cut, extend, save and read it in
+// random order, and a service that at any one point stops to answer. Beside
+// them runs the truth, byte by byte: what each save is to make of the file,
+// and what each mount is to see before it.
+//
+//   - what a save reported as done is in the file, and nothing else;
+//   - what a save could not do is still there, and in the file after the next;
+//   - a mount reads its own unsaved changes over one saved version, never over
+//     parts of two;
+//   - when nothing fails, no save and no read does.
+
+// change is one unsaved change of a mount.
+type change struct {
+	kind byte // 'w' data at off; 'a' data at the end; 'e' at least off long; 'c' cut or extended to off
+	off  int64
+	data []byte
+	in   uint64 // the version it got into although its save failed (an append without an answer)
+}
+
+// play is the file after cs are made to b.
+func play(b []byte, cs []change) []byte {
+	out := append([]byte(nil), b...)
+	grow := func(n int64) {
+		if d := n - int64(len(out)); d > 0 {
+			out = append(out, make([]byte, d)...)
+		}
+	}
+	for _, c := range cs {
+		switch c.kind {
+		case 'a':
+			out = append(out, c.data...)
+		case 'w':
+			grow(c.off + int64(len(c.data)))
+			copy(out[c.off:], c.data)
+		case 'e':
+			grow(c.off)
+		case 'c':
+			grow(c.off)
+			out = out[:c.off]
+		}
+	}
+	return out
+}
+
+// step is one step of a run.
+type step struct {
+	who     int    // which mount
+	do      string // write, append, truncate, save, read, lease
+	off, n  int64
+	old     bool // write what an earlier version had there
+	failAt  int  // from its failAt-th request on (1 = first), the service does not answer this step
+	refused bool // the request does not get there (else: its answer is lost)
+}
+
+func (s step) String() string {
+	out := fmt.Sprintf("%c %s", 'A'+s.who, s.do)
+	switch s.do {
+	case "write", "read":
+		out += fmt.Sprintf(" [%d, +%d)", s.off, s.n)
+	case "append", "truncate":
+		out += fmt.Sprintf(" %d", s.n)
+	}
+	if s.old {
+		out += " as it was before"
+	}
+	if s.failAt > 0 {
+		out += fmt.Sprintf(" (request %d on: refused %v)", s.failAt, s.refused)
+	}
+	return out
+}
+
+// line is a mount's way to the service: the metadata calls (testCall) and the
+// chunk requests (RoundTrip).
+type line struct {
+	http.RoundTripper
+	mu      sync.Mutex
+	n       int // requests in this step
+	failAt  int
+	refused bool
+}
+
+func (l *line) begin(failAt int, refused bool) {
+	l.mu.Lock()
+	l.n, l.failAt, l.refused = 0, failAt, refused
+	l.mu.Unlock()
+}
+
+func (l *line) next() (down, refused bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n++
+	return l.failAt > 0 && l.n >= l.failAt, l.refused
+}
+
+func (l *line) RoundTrip(r *http.Request) (*http.Response, error) {
+	if down, _ := l.next(); down {
+		return &http.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader("")), Request: r, Header: http.Header{}}, nil
+	}
+	return l.RoundTripper.RoundTrip(r)
+}
+
+func (l *line) call(_ *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+	down, refused := l.next()
+	switch {
+	case down && refused:
+		return nil, syscall.EIO
+	case down:
+		send()
+		return nil, syscall.ETIMEDOUT
+	}
+	return send()
+}
+
+// writer is one of the two mounts.
+type writer struct {
+	c       *Client
+	l       *line
+	fd      *fileData
+	pending []change
+}
+
+type truth struct {
+	r      *Client // reads what the service has
+	w      [2]*writer
+	leases bool
+	dir    uint64
+	ino    uint64
+	ver    uint64            // the version the service has
+	vers   map[uint64][]byte // what each version holds
+	chunks map[string][]byte
+	runs   int
+}
+
+func newTruth(t *testing.T, leases bool) *truth {
+	t.Helper()
+	r, _, _ := realPair(t, nil)
+	tr := &truth{r: r, leases: leases}
+	for i := range tr.w {
+		c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: fmt.Sprint("w", i), Mountpoint: "/x", NoLeases: !leases})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := &line{RoundTripper: c.st.hc.Transport}
+		c.st.hc.Transport, c.testCall = l, l.call
+		c.cfg.ReqTimeout = 400 * time.Millisecond
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		tr.w[i] = &writer{c: c, l: l}
+	}
+	return tr
+}
+
+// saved reads the file as the service has it, chunk by chunk.
+func (tr *truth) saved() (uint64, []byte, error) {
+	for _, w := range tr.w {
+		if errno := w.c.flushFor(tr.ino); errno != 0 {
+			return 0, nil, fmt.Errorf("a lease's queue does not commit: %v", errno)
+		}
+	}
+	r, errno := tr.r.call(wire2.Req{Op: wire2.OGetattr, Ino: tr.ino})
+	if errno != 0 {
+		return 0, nil, errno
+	}
+	in := r.Inode
+	if tr.vers[in.Ver] != nil {
+		return in.Ver, tr.vers[in.Ver], nil
+	}
+	out := make([]byte, in.Size)
+	if in.NChunks == 0 {
+		if int64(len(in.Inline)) != in.Size {
+			return 0, nil, fmt.Errorf("version %d: %d bytes inline, size %d", in.Ver, len(in.Inline), in.Size)
+		}
+		copy(out, in.Inline)
+		return in.Ver, out, nil
+	}
+	if in.NChunks != nchunks(in.Size, cs) {
+		return 0, nil, fmt.Errorf("version %d: %d chunks, size %d", in.Ver, in.NChunks, in.Size)
+	}
+	r, errno = tr.r.call(wire2.Req{Op: wire2.OGetChunks, Ino: tr.ino, Ver: in.Ver, Limit: in.NChunks})
+	if errno != 0 {
+		return 0, nil, errno
+	}
+	for i, sha := range r.Chunks {
+		b := tr.chunks[sha]
+		if b == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var err error
+			b, err = tr.r.st.getChunk(ctx, sha)
+			cancel()
+			if err != nil {
+				return 0, nil, fmt.Errorf("version %d names chunk %d, which is not stored: %v", in.Ver, i, err)
+			}
+			tr.chunks[sha] = b
+		}
+		if l := min(cs, in.Size-int64(i)*cs); int64(len(b)) < l { // a cache reads its old bytes behind it
+			return 0, nil, fmt.Errorf("version %d: chunk %d has %d bytes of %d", in.Ver, i, len(b), l)
+		}
+		copy(out[int64(i)*cs:], b)
+	}
+	return in.Ver, out, nil
+}
+
+func diff(got, want []byte) string {
+	for i := range min(len(got), len(want)) {
+		if got[i] != want[i] {
+			j := i
+			for j < min(len(got), len(want)) && got[j] != want[j] {
+				j++
+			}
+			return fmt.Sprintf("%d bytes, want %d; [%d, %d) differ (%x.., want %x..)", len(got), len(want), i, j, got[i:min(j, i+4)], want[i:min(j, i+4)])
+		}
+	}
+	return fmt.Sprintf("%d bytes, want %d", len(got), len(want))
+}
+
+// view is what w is to read, by the version its file is on.
+func (tr *truth) view(w *writer) ([]byte, error) {
+	w.fd.mu.Lock()
+	ver, have := w.fd.ver, w.fd.have
+	w.fd.mu.Unlock()
+	base, ok := tr.vers[ver]
+	if !ok || !have {
+		return nil, fmt.Errorf("the file is on version %d (%v), which nobody saved", ver, have)
+	}
+	rest := w.pending[:0:0]
+	for _, c := range w.pending {
+		if c.in == 0 || c.in > ver {
+			rest = append(rest, c)
+		}
+	}
+	w.pending = rest
+	return play(base, rest), nil
+}
+
+// run makes the steps to a new file. The error is the first thing that is not
+// as it is to be; reqs: how many requests each step sent.
+func (tr *truth) run(steps []step) (reqs []int, err error) {
+	tr.runs++
+	name := fmt.Sprint("d", tr.runs)
+	ino, _ := tr.r.allocIno()
+	r, errno := tr.r.call(wire2.Req{Op: wire2.OMkdir, Parent: 1, Name: name, Mode: 0o755, NewIno: ino})
+	if errno != 0 {
+		return nil, errno
+	}
+	tr.dir = r.Inode.Ino
+	ino, _ = tr.r.allocIno()
+	if r, errno = tr.r.call(wire2.Req{Op: wire2.OCreate, Parent: tr.dir, Name: "f", Mode: 0o644, NewIno: ino}); errno != 0 {
+		return nil, errno
+	}
+	tr.ino, tr.ver = r.Inode.Ino, r.Inode.Ver
+	tr.vers, tr.chunks = map[uint64][]byte{tr.ver: {}}, map[string][]byte{}
+	for _, w := range tr.w {
+		w.pending = nil
+		w.c.setParent(tr.dir, 1)
+		w.c.setParent(tr.ino, tr.dir)
+		w.c.putInode(r.Inode)
+		w.fd, _ = w.c.file(tr.ino)
+		w.fd.observe(r.Inode)
+	}
+	defer func() {
+		for _, w := range tr.w {
+			w.l.begin(0, false)
+			w.c.dropFile(tr.ino)
+		}
+	}()
+	for i, s := range steps {
+		n, err := tr.step(i, s)
+		reqs = append(reqs, n)
+		if err != nil {
+			return reqs, fmt.Errorf("step %d, %v: %w", i+1, s, err)
+		}
+	}
+	// the service answers again: everything gets into the file, and all see it
+	for i := range tr.w {
+		if _, err := tr.step(-1, step{who: i, do: "save"}); err != nil {
+			return reqs, fmt.Errorf("the last save of %c: %w", 'A'+i, err)
+		}
+	}
+	for i, w := range tr.w {
+		var got []byte
+		for try := 0; ; try++ {
+			if got, err = w.all(); err == nil && bytes.Equal(got, tr.vers[tr.ver]) {
+				break
+			}
+			if try == 400 {
+				return reqs, fmt.Errorf("in the end %c reads %v, %s", 'A'+i, err, diff(got, tr.vers[tr.ver]))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return reqs, nil
+}
+
+func (w *writer) all() ([]byte, error) {
+	in, errno := w.c.getattr(w.fd.ino, true)
+	if errno != 0 {
+		return nil, errno
+	}
+	w.fd.observe(in)
+	return w.read(0, 1<<40)
+}
+
+func (w *writer) read(off, n int64) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 128<<10)
+	for n > 0 {
+		k, err := w.fd.read(buf[:min(n, int64(len(buf)))], off)
+		if err != nil || k == 0 {
+			return out, err
+		}
+		out = append(out, buf[:k]...)
+		off, n = off+int64(k), n-int64(k)
+	}
+	return out, nil
+}
+
+func (tr *truth) step(i int, s step) (int, error) {
+	w := tr.w[s.who]
+	before := tr.vers[tr.ver]
+	data := bytes.Repeat([]byte{byte(i*37%251 + 1)}, int(s.n))
+	if s.old && s.do == "write" {
+		var olds [][]byte
+		for v := range tr.ver {
+			if b := tr.vers[v]; int64(len(b)) > s.off {
+				olds = append(olds, b)
+			}
+		}
+		if len(olds) > 0 {
+			o := olds[int(s.n)%len(olds)][s.off:]
+			data = append([]byte(nil), o[:min(s.n, int64(len(o)))]...)
+		}
+	}
+	var err error
+	var got []byte
+	w.l.begin(s.failAt, s.refused)
+	t0 := time.Now()
+	switch s.do {
+	case "write":
+		_, err = w.fd.write(data, s.off)
+	case "append":
+		_, err = w.fd.appendWrite(data)
+	case "truncate":
+		err = w.fd.truncate(s.n)
+	case "save":
+		if errno := w.fd.publish(); errno != 0 {
+			err = errno
+		}
+	case "read":
+		got, err = w.read(s.off, s.n)
+	case "lease":
+		if tr.leases {
+			w.c.requestLease(tr.dir, "test")
+			w.c.awaitGrant(tr.dir)
+		}
+	}
+	took := time.Since(t0)
+	w.l.mu.Lock()
+	reqs, failed := w.l.n, w.l.failAt > 0 && w.l.n >= w.l.failAt
+	w.l.mu.Unlock()
+	w.l.begin(0, false)
+	if err != nil && !failed && !(errors.Is(err, syscall.ETIMEDOUT) && took > w.c.cfg.ReqTimeout/2) { // a slow machine
+		return reqs, fmt.Errorf("fails although nothing failed: %v", err)
+	}
+
+	// what the service has now
+	ver, now, serr := tr.saved()
+	if serr != nil {
+		return reqs, serr
+	}
+	fresh := ver != tr.ver
+	tr.ver, tr.vers[ver] = ver, now
+	todo := w.pending[:0:0] // what a save has to bring
+	for _, c := range w.pending {
+		if c.in == 0 {
+			todo = append(todo, c)
+		}
+	}
+	if s.do == "save" && err == nil {
+		if want := play(before, todo); !bytes.Equal(now, want) {
+			return reqs, fmt.Errorf("reported as saved, but the file is not what it is to be: %s", diff(now, want))
+		}
+		w.pending = nil
+		return reqs, nil
+	}
+	if fresh && !bytes.Equal(now, before) {
+		// a save that failed got there after all, or an append without an
+		// answer was asked again: then the changes up to one of them are in
+		k := -1
+		for j := len(todo); j >= 0 && k < 0; j-- {
+			if bytes.Equal(now, play(before, todo[:j])) && (j == len(todo) || todo[j].kind == 'a') {
+				k = j
+			}
+		}
+		if k < 0 {
+			return reqs, fmt.Errorf("(%v) the file is neither as before nor as saved: %s", err, diff(now, play(before, todo)))
+		}
+		for j, n := 0, 0; n < k; j++ {
+			if w.pending[j].in == 0 {
+				if n++; w.pending[j].kind == 'a' { // never twice
+					w.pending[j].in = ver
+				}
+			}
+		}
+	}
+	if err != nil {
+		return reqs, nil
+	}
+	view, verr := tr.view(w)
+	if verr != nil && s.do != "lease" {
+		return reqs, verr
+	}
+	appends := true
+	for _, c := range w.pending {
+		appends = appends && c.kind == 'a'
+	}
+	fix := func() { // appended bytes stay where this mount sees them from now on
+		at := int64(len(view))
+		for j := len(w.pending) - 1; j >= 0; j-- {
+			if c := &w.pending[j]; c.kind == 'a' {
+				at -= int64(len(c.data))
+				c.kind, c.off, c.in = 'w', at, 0
+			}
+		}
+	}
+	switch s.do {
+	case "write":
+		if appends {
+			fix()
+		}
+		w.pending = append(w.pending, change{kind: 'w', off: s.off, data: data})
+	case "append":
+		if appends {
+			w.pending = append(w.pending, change{kind: 'a', data: data})
+		} else {
+			w.pending = append(w.pending, change{kind: 'w', off: int64(len(view)), data: data})
+		}
+	case "truncate":
+		if s.n == int64(len(view)) {
+			break
+		}
+		if appends {
+			fix()
+		}
+		cut := s.n < int64(len(view))
+		for _, c := range w.pending {
+			cut = cut || c.kind == 'c'
+		}
+		if cut {
+			w.pending = append(w.pending, change{kind: 'c', off: s.n})
+		} else {
+			w.pending = append(w.pending, change{kind: 'e', off: s.n})
+		}
+	case "read":
+		want := view[min(s.off, int64(len(view))):min(s.off+s.n, int64(len(view)))]
+		if !bytes.Equal(got, want) {
+			return reqs, fmt.Errorf("reads what is neither saved nor its own: %s", diff(got, want))
+		}
+	}
+	return reqs, nil
+}
+
+func randomSteps(r *rand.Rand, n int, leases bool) []step {
+	at := func() int64 { // near the places where something changes
+		p := []int64{0, 0, 100, 3000, wire2.InlineMax, cs / 2, cs, 2 * cs, 3 * cs}[r.Intn(9)]
+		return max(0, p+[]int64{0, 0, -50, 50, 700, -700}[r.Intn(6)])
+	}
+	var out []step
+	for range n {
+		s := step{who: r.Intn(2)}
+		switch k := r.Intn(20); {
+		case k < 6:
+			s.do, s.off, s.n = "write", at(), []int64{1, 60, 200, 5000, cs, cs + 100}[r.Intn(6)]
+			s.old = r.Intn(4) == 0
+		case k < 8:
+			s.do, s.n = "append", []int64{70, 5000, appendChunkMax + 500}[r.Intn(3)]
+		case k < 11:
+			s.do, s.n = "truncate", at()
+		case k < 17:
+			s.do = "save"
+		case k < 19 || !leases:
+			s.do, s.off, s.n = "read", 0, 1<<30
+			if r.Intn(2) == 0 {
+				s.off, s.n = at(), 300
+			}
+		default:
+			s.do = "lease"
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// least takes out of steps, which fail, whatever they fail without.
+func (tr *truth) least(steps []step) []step {
+	for again := true; again; {
+		again = false
+		for i := len(steps) - 1; i >= 0; i-- {
+			less := append(append([]step(nil), steps[:i]...), steps[i+1:]...)
+			if _, err := tr.run(less); err != nil {
+				steps, again = less, true
+			}
+		}
+	}
+	return steps
+}
+
+func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
+	seeds, first := 12, int64(1)
+	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_SEEDS")); err == nil {
+		seeds = v
+	}
+	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_FIRST")); err == nil {
+		first = int64(v)
+	}
+	for _, leases := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leases %v", leases), func(t *testing.T) {
+			tr := newTruth(t, leases)
+			failed := map[string]int{}
+			check := func(seed int64, steps []step) []int {
+				reqs, err := tr.run(steps)
+				if err == nil {
+					return reqs
+				}
+				min := tr.least(steps)
+				_, merr := tr.run(min)
+				key := ""
+				for _, s := range min {
+					key += "\n    " + s.String()
+				}
+				if failed[key]++; failed[key] == 1 && len(failed) <= 40 {
+					t.Errorf("seed %d, whole chunks %v: %v%s\n  first seen as: %v", seed, tr.w[0].c.noMerge.Load(), merr, key, err)
+				}
+				return nil
+			}
+			for seed := first; seed < first+int64(seeds); seed++ {
+				r := rand.New(rand.NewSource(seed))
+				for _, w := range tr.w {
+					w.c.noMerge.Store(seed%2 == 0)
+				}
+				steps := randomSteps(r, 6+r.Intn(8), leases)
+				reqs := check(seed, steps)
+				for i, n := range reqs { // the same again, and each request of it fails once
+					for k := 1; k <= n; k++ {
+						for _, refused := range []bool{true, false} {
+							with := append([]step(nil), steps...)
+							with[i].failAt, with[i].refused = k, refused
+							check(seed, with)
+						}
+					}
+				}
+			}
+			t.Logf("%d runs", tr.runs)
+		})
+	}
+}
