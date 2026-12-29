@@ -457,6 +457,9 @@ func (fd *fileData) ensureCurrent() error {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
 		return nil
 	}
+	if !fd.have && fd.appendOnly && len(fd.appendBuf) > 0 { // pending from a failed round (keepPending)
+		return fd.rebaseAppendTo(t)
+	}
 	if err := fd.adopt(t); err != nil {
 		return err
 	}
@@ -835,14 +838,17 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	fd.waitAppend()
-	if !fd.isDirty() {
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return 0, errno
+	}
+	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
 		}
 	}
-	fd.appendOnly, fd.appendBuf = false, nil
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
+		fd.appendOnly, fd.appendBuf = false, nil // it stays an append if this failed
 		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
@@ -1011,13 +1017,19 @@ func (fd *fileData) truncate(n int64) error {
 	defer fd.mu.Unlock()
 	fd.waitAppend()
 	fd.waitMerge()
-	if !fd.isDirty() {
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
+	}
+	if !fd.isDirty() || !fd.have {
 		if err := fd.ensureCurrent(); err != nil {
 			return err
 		}
 	}
+	if err := fd.truncateLocked(n); err != nil {
+		return err // what is pending stays an append
+	}
 	fd.appendOnly, fd.appendBuf = false, nil
-	return fd.truncateLocked(n)
+	return nil
 }
 
 // truncateLocked sets the local size to n. fd.mu held.
@@ -1252,10 +1264,8 @@ const appendChunkMax = 64 << 10
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
 	c := fd.c
-	if fd.unk != nil {
-		if errno := fd.resolveUnknown(); errno != 0 {
-			return errno
-		}
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
 	}
 	if !fd.isDirty() || fd.lost || fd.gone {
 		return fd.publishOnce() // nothing to send, or the old bookkeeping (lost/gone)
@@ -1318,9 +1328,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	case errno != 0:
 		return errno // not applied: the bytes stay pending
 	}
-	if errno := fd.appended(r, alen); errno != 0 {
-		return errno
-	}
+	fd.appended(r, alen)
 	c.stats.publishes.Add(1)
 	c.stats.publishLat.add(time.Since(t0))
 	return 0
@@ -1330,7 +1338,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 // (r: its answer). The file is now metad's version (others' appends may sit
 // before and after ours); bytes appended since stay pending at its end.
 // fd.mu held.
-func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
+func (fd *fileData) appended(r *wire2.Resp, alen int) {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
 	// our ranges were placed by metad, maybe elsewhere: none is ours now
@@ -1345,31 +1353,41 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 		c.logf("append ino=%d: committed; adopting the new version: %v", fd.ino, err)
 		fd.have = false
 		fd.keepPending(rest)
-		return 0
+		return
 	}
 	if err := fd.ensureShas(); err != nil {
 		fd.have = false
 	}
-	if len(rest) > 0 {
-		if _, err := fd.writeLockedL(rest, fd.size, false, fd.lazyOK() && len(rest) <= appendChunkMax); err != nil {
-			return syscall.EIO
-		}
-		fd.appendOnly, fd.appendBuf = true, rest
-	}
+	fd.layPending(rest, fd.lazyOK() && len(rest) <= appendChunkMax)
 	if r.Stamp > fd.pubStamp {
 		fd.pubStamp, fd.pubIn = r.Stamp, r.Inode // settled by the closers (settleRound)
 	}
 	if kn := c.knode(fd.ino); kn != nil {
 		kn.pageVer.Store(r.Inode.Ver)
 	}
-	return 0
 }
 
-// keepPending: after a committed append whose new version could not be
-// adopted, rest (bytes appended since) is all that is pending; the local
-// copy is not current (fd.have = false), so the next round sends rest by
-// OAppend, or rebases it on the current version (fallback publish).
-// fd.mu held.
+// layPending lays rest, the bytes appended since a round that committed, at
+// the end of the version just adopted. If it cannot, the round is committed
+// all the same, and rest stays pending. fd.mu held.
+func (fd *fileData) layPending(rest []byte, lazy bool) {
+	if len(rest) == 0 {
+		return
+	}
+	if _, err := fd.writeLockedL(rest, fd.size, false, lazy); err != nil {
+		fd.c.logf("append ino=%d: committed; %d bytes appended since stay pending: %v", fd.ino, len(rest), err)
+		fd.have = false
+		fd.keepPending(rest)
+		return
+	}
+	fd.appendOnly, fd.appendBuf = true, rest
+}
+
+// keepPending: rest is all that is pending, and the local copy is not the
+// version it goes behind (the caller clears fd.have): that one could not be
+// adopted, or rest not laid on it. The next round sends rest by OAppend, and
+// whoever needs the file before (ensureCurrent) lays it on the current
+// version first. fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
 	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
@@ -1385,13 +1403,17 @@ func (fd *fileData) keepPending(rest []byte) {
 // O_APPEND data, last publish wins otherwise.
 func (fd *fileData) publishLocked() syscall.Errno {
 	fd.waitMerge()
-	if fd.unk != nil {
-		if errno := fd.resolveUnknown(); errno != 0 {
-			return errno
-		}
+	if errno := fd.resolveUnknown(); errno != 0 {
+		return errno
 	}
 	if fd.isDirty() && fd.mergeOK() {
 		return fd.publishMerge()
+	}
+	if fd.appendOnly && !fd.have { // the cache holds no version to publish them on (keepPending)
+		if err := fd.ensureCurrent(); err != nil {
+			fd.c.logf("publish ino=%d: rebase: %v", fd.ino, err)
+			return syscall.EIO
+		}
 	}
 	// the classic publish hashes whole chunks: complete the unfilled ones
 	if err := fd.fillAll(); err != nil {
@@ -1675,7 +1697,8 @@ func (fd *fileData) rebaseAppend(r *wire2.Resp) error {
 }
 
 // rebaseAppendTo: rebaseAppend onto in (the current inode an ESTALE or
-// EFBIG answer carried), or onto a fresh getattr when in is nil.
+// EFBIG answer carried), or onto a fresh getattr when in is nil. After an
+// error the bytes are still pending (keepPending). fd.mu held.
 func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	buf := fd.appendBuf
 	if in == nil {
@@ -1687,13 +1710,16 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 	}
 	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
 	fd.sizeDirty, fd.grown = false, 0
-	if err := fd.adopt(in); err != nil {
-		return err
+	err := fd.adopt(in)
+	if err == nil {
+		err = fd.ensureShas()
 	}
-	if err := fd.ensureShas(); err != nil {
-		return err
+	if err == nil {
+		_, err = fd.writeLockedQ(buf, fd.size, false)
 	}
-	if _, err := fd.writeLockedQ(buf, fd.size, false); err != nil {
+	if err != nil {
+		fd.have = false
+		fd.keepPending(buf)
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = true, buf
@@ -2206,8 +2232,13 @@ func (fd *fileData) dropCached(f cacheFile, off, n int64) {
 // resolveUnknown resends the unknown-outcome append publish with its own
 // request id. Committed (then or now): those bytes are in the file, keep only
 // what was appended since. ESTALE: it never committed (a committed request
-// would have returned its stored result). fd.mu held.
+// would have returned its stored result). Nothing else is done to the file
+// before: a write or a truncate made meanwhile would count as a part of the
+// append, and go when that turns out to be committed. fd.mu held.
 func (fd *fileData) resolveUnknown() syscall.Errno {
+	if fd.unk == nil {
+		return 0
+	}
 	c := fd.c
 	done, e := c.shared(c.parentOf(fd.ino), fd.ino)
 	if e != 0 {
@@ -2216,28 +2247,9 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	r, errno := c.call(*fd.unk)
 	done()
 	switch errno {
-	case 0:
-		rest := append([]byte(nil), fd.appendBuf[min(fd.unkLen, len(fd.appendBuf)):]...)
+	case 0: // committed, then or now
 		fd.unk = nil
-		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
-		if err := fd.adopt(r.Inode); err != nil {
-			// committed (then or now): only what was appended since is
-			// pending; the old buffer would send the committed bytes again
-			c.logf("append ino=%d: resend committed; adopting the new version: %v", fd.ino, err)
-			fd.have = false
-			fd.keepPending(rest)
-			return 0
-		}
-		if err := fd.ensureShas(); err != nil {
-			fd.have = false
-		}
-		fd.appendOnly, fd.appendBuf = false, nil
-		if len(rest) > 0 {
-			if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
-				return syscall.EIO
-			}
-			fd.appendOnly, fd.appendBuf = true, rest
-		}
+		fd.appended(r, fd.unkLen)
 		c.settle(r.Stamp)
 		return 0
 	case syscall.ESTALE, syscall.EFBIG:
