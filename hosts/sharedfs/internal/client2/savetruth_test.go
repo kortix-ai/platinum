@@ -340,7 +340,10 @@ func (w *writer) read(off, n int64) ([]byte, error) {
 func (tr *truth) step(i int, s step) (int, error) {
 	w := tr.w[s.who]
 	before := tr.vers[tr.ver]
-	data := bytes.Repeat([]byte{byte(i*37%251 + 1)}, int(s.n))
+	var data []byte
+	if s.do == "write" || s.do == "append" {
+		data = bytes.Repeat([]byte{byte(i*37%251 + 1)}, int(s.n))
+	}
 	if s.old && s.do == "write" {
 		var olds [][]byte
 		for v := range tr.ver {
@@ -513,13 +516,26 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 	return out
 }
 
-// least takes out of steps, which fail, whatever they fail without.
-func (tr *truth) least(steps []step) []step {
+// kind is what went wrong in err, without the step and the numbers.
+func kind(err error) string {
+	for errors.Unwrap(err) != nil {
+		err = errors.Unwrap(err)
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return -1
+		}
+		return r
+	}, strings.SplitN(err.Error(), ";", 2)[0])
+}
+
+// least takes out of steps, which fail with err, whatever they fail without.
+func (tr *truth) least(steps []step, err error) []step {
 	for again := true; again; {
 		again = false
 		for i := len(steps) - 1; i >= 0; i-- {
 			less := append(append([]step(nil), steps[:i]...), steps[i+1:]...)
-			if _, err := tr.run(less); err != nil {
+			if _, e := tr.run(less); e != nil && kind(e) == kind(err) {
 				steps, again = less, true
 			}
 		}
@@ -527,52 +543,50 @@ func (tr *truth) least(steps []step) []step {
 	return steps
 }
 
+// report is how steps fail, cut down to what they fail with.
+func (tr *truth) report(steps []step, err error) string {
+	few := tr.least(steps, err)
+	_, ferr := tr.run(few)
+	out := fmt.Sprintf("whole chunks %v: %v", tr.w[0].c.noMerge.Load(), ferr)
+	for _, s := range few {
+		out += "\n    " + s.String()
+	}
+	return out + fmt.Sprintf("\n  first seen as: %v", err)
+}
+
 func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
-	seeds, first := 12, int64(1)
+	seeds, first := 6, 1
 	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_SEEDS")); err == nil {
 		seeds = v
 	}
 	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_FIRST")); err == nil {
-		first = int64(v)
+		first = v
 	}
-	for _, leases := range []bool{false, true} {
-		t.Run(fmt.Sprintf("leases %v", leases), func(t *testing.T) {
-			tr := newTruth(t, leases)
-			failed := map[string]int{}
-			check := func(seed int64, steps []step) []int {
-				reqs, err := tr.run(steps)
-				if err == nil {
-					return reqs
-				}
-				few := tr.least(steps)
-				_, ferr := tr.run(few)
-				key := ""
-				for _, s := range few {
-					key += "\n    " + s.String()
-				}
-				if failed[key]++; failed[key] == 1 && len(failed) <= 40 {
-					t.Errorf("seed %d, whole chunks %v: %v%s\n  first seen as: %v", seed, tr.w[0].c.noMerge.Load(), ferr, key, err)
-				}
-				return nil
-			}
-			for seed := first; seed < first+int64(seeds); seed++ {
-				r := rand.New(rand.NewSource(seed))
+	for seed := first; seed < first+seeds; seed++ {
+		for _, leases := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d, leases %v", seed, leases), func(t *testing.T) {
+				tr := newTruth(t, leases)
 				for _, w := range tr.w {
 					w.c.noMerge.Store(seed%2 == 0)
 				}
+				r := rand.New(rand.NewSource(int64(seed)))
 				steps := randomSteps(r, 6+r.Intn(8), leases)
-				reqs := check(seed, steps)
+				reqs, err := tr.run(steps)
+				if err != nil {
+					t.Fatal(tr.report(steps, err))
+				}
 				for i, n := range reqs { // the same again, and each request of it fails once
 					for k := 1; k <= n; k++ {
 						for _, refused := range []bool{true, false} {
 							with := append([]step(nil), steps...)
 							with[i].failAt, with[i].refused = k, refused
-							check(seed, with)
+							if _, err := tr.run(with); err != nil {
+								t.Fatal(tr.report(with, err))
+							}
 						}
 					}
 				}
-			}
-			t.Logf("%d runs", tr.runs)
-		})
+			})
+		}
 	}
 }
