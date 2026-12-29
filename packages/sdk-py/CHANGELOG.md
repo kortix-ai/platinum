@@ -5,6 +5,10 @@
 ### Added
 - `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
+- `client.apps` (sync and `platinum.aio`), the names of the TypeScript SDK: `list`, `get`, `create`, `update`, `delete`,
+  `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
+  `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
+  `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
 
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole

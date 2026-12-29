@@ -18,7 +18,9 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
-export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
+  /** The port the app listens on in place of its own, when that failed the health check. */
+  listens_on?: number };
 
 export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;
@@ -592,7 +594,7 @@ export type AppAlertEvent = {
 /** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
 export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
 
-type AlertKind = { label: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
+type AlertKind = { label: string; note?: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
 const round = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1 });
 const percent = { min: 1, max: 100, step: 1, unit: '%', fmt: (v: number) => `${round(v)}%` };
 /** The kinds this page knows, with the limits the API takes. */
@@ -602,7 +604,7 @@ const ALERT_KINDS: Record<string, AlertKind> = {
   error_rate: { label: 'Error rate', ...percent },
   latency: { label: 'p95 latency', min: 10, max: 120_000, step: 10, unit: 'ms', fmt: (v) => `${round(v)} ms` },
   requests: { label: 'Requests', min: 0.1, max: 100_000, step: 0.1, unit: 'per second', fmt: (v) => `${round(v)}/s` },
-  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', ...percent }, disk: { label: 'Disk', ...percent },
+  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', note: 'Files in /tmp count: they are kept in memory.', ...percent }, disk: { label: 'Disk', ...percent },
 };
 /** A kind from a newer API still reads as words. */
 export const alertKind = (kind: string): AlertKind => ALERT_KINDS[kind] ?? { label: (kind[0] ?? '').toUpperCase() + kind.slice(1).replaceAll('_', ' ') };

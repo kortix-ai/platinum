@@ -179,6 +179,11 @@ for argv in "build --network=host /ctx" "create aec-build/x:1" "export abc" "rm 
     pass "'$argv' with --store: every path in the store, and in the build's own leaf"
   else bad "'$argv' (rc=$rc): $(line 1) $(line 2) $(ls "$T/slice") $(cat "$T/out")"; fi
 done
+# A pull with a login: plain HTTP leads nowhere, and for no other call.
+stored --store "$R" --https-only pull x; rc=$?
+if [ "$rc" = 0 ] && [ "$(line 2)" = "$who$(printf '%s' "$want_pod" | sed 's#cache|HOME#cache|HTTP_PROXY=http://127.0.0.1:0|HOME#')pull|x|" ]; then
+  pass "--https-only gives podman no way to an address without TLS"
+else bad "--https-only (rc=$rc): $(line 2) $(cat "$T/out")"; fi
 # podman starts in a namespace without the stores of other builds, the shared one's too.
 mkdir -p "$T/stores/$R/p" "$T/stores/r-1-1" "$T/stores/r-2-2"
 printf '#!/bin/sh\necho "unshare $1 $2 $3" >> "$LOG.ns"; shift 4; exec "$@"\n' > "$S/unshare"

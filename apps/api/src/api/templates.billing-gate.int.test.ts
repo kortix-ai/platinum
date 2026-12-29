@@ -219,28 +219,30 @@ dbTest('a build reaped after its own RUN step failed (the result was lost) is bi
   expect(led.outcome).toBe('stalled');
 });
 
-// ── a build whose host asks for its token (buildToken.ts) begins when it has it ──
+// ── a build whose host asks for its token (buildToken.ts) or login (apps/imageLogin.ts) begins when it has it ──
 
-dbTest('the wait of a build for its token is not billed, cancelled or stalled', async () => {
+dbTest('the wait of a build for its token or its login is not billed, cancelled or stalled', async () => {
   await enforce(true);
-  const asks = { token: '', tokenSealed: { n: 'x', c: 'y' }, tokenGiven: '' };
+  const kinds = [
+    { op: 'template.build_from_git', asks: { token: '', tokenSealed: { n: 'x', c: 'y' }, tokenGiven: '' }, given: 'tokenGiven' },
+    { op: 'template.build_from_image', asks: { login: true }, given: 'loginGiven' }];
   /** `told`: how long ago its host had the token, if it did. `run`: of this run, or of one before. */
-  const waiting = async (told?: number, run: 'this' | 'before' = 'this') => {
+  const waiting = async (k: typeof kinds[number], told?: number, run: 'this' | 'before' = 'this') => {
     const b = await buildingBuild(120, { visibilityS: 1 });
     await pg!`UPDATE templates SET build_logs = ${'error building at STEP "RUN make": while running runtime: exit status 2\n'} WHERE id = ${b.tpl}`;
-    await pg!`UPDATE host_commands SET op = 'template.build_from_git', payload = payload || ${pg!.json(asks)} WHERE id = ${b.cmd}`;
+    await pg!`UPDATE host_commands SET op = ${k.op}, payload = payload || ${pg!.json(k.asks as any)} WHERE id = ${b.cmd}`;
     if (told != null) await pg!`UPDATE host_commands SET payload = payload || jsonb_build_object(
-      'tokenGiven', extract(epoch FROM picked_at - ${run === 'before' ? '1 hour' : '0'}::interval)::text, 'givenAt', extract(epoch FROM now()) - ${told}::int) WHERE id = ${b.cmd}`;
+      ${k.given}::text, extract(epoch FROM picked_at - ${run === 'before' ? '1 hour' : '0'}::interval)::text, 'givenAt', extract(epoch FROM now()) - ${told}::int) WHERE id = ${b.cmd}`;
     return b;
   };
   const cancel = async (b: { tpl: string }) => expect((await app.request(`/${b.tpl}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(200);
   const reap = async () => meterStalledBuildCommands((await reapExpiredHostCommands()).expired as any[]);
-  for (const end of [cancel, reap]) {
-    const free = [await waiting(), await waiting(3000, 'before')], told = await waiting(30);
+  for (const k of kinds) for (const end of [cancel, reap]) {
+    const free = [await waiting(k), await waiting(k, 3000, 'before')], told = await waiting(k, 30);
     for (const b of [...free, told]) await end(b);
     const [secs] = await billedBuildSecs(told.cmd);
-    expect(Math.abs(secs! - 30), `${end.name}: from when it had the token`).toBeLessThanOrEqual(3);
+    expect(Math.abs(secs! - 30), `${k.op} ${end.name}: from when it had it`).toBeLessThanOrEqual(3);
     await Bun.sleep(300);
-    for (const b of free) expect([...await pg!`SELECT quantity FROM billing_events WHERE id = ${'bill_template-build:' + b.cmd}`], end.name).toEqual([]);
+    for (const b of free) expect([...await pg!`SELECT quantity FROM billing_events WHERE id = ${'bill_template-build:' + b.cmd}`], `${k.op} ${end.name}`).toEqual([]);
   }
 });

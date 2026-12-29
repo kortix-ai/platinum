@@ -29,6 +29,21 @@ test('a new app takes no edits while it is being created, and takes them again w
   });
 });
 
+test('a new app from a repository is created without a port unless one is typed; one from an image has 8080', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await type('Repository', 'https://github.com/acme/site');
+    assert.match(text(), /sizeAutomatic/);
+    await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\//); await deploy();
+    await type('Port', '0'); await deploy();
+    await type('Port', ''); await deploy();
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
+    assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
 test('a new app is given a password or a token with its create; one that will not do is said beside the closed section, and nothing is sent', async () => {
   const sent: any[] = [];
   await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
@@ -118,6 +133,23 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
 });
+
+test('a deployment that failed on the wrong port offers the one the app listens on, and only where that still helps', async () => {
+  const failed = { id: 'dpl_2', seq: 2, status: 'failed', trigger: 'manual', steps: [], error: { code: 'health_failed', message: 'the app listens on port 80, but it is set to 3000', hint: null, listens_on: 80 } };
+  const sent: any[] = [];
+  const show = (app: Partial<App>, d: any, look: (offered: boolean, press: (what: RegExp) => Promise<void>) => Promise<void> | void) => mount({
+    get: async (p: string) => (p === '/v1/apps/app_1' ? { ...APP, port: 3000, deployments: [failed], ...app } : p.endsWith('/logs?cursor=0') ? { text: '', cursor: 0, done: true } : p.endsWith(`/deployments/${d.id}`) ? d : []),
+    patch: async (p: string, body: any) => { sent.push([p, body]); return { ...APP, port: 80, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } }; },
+  }, <AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} />, async ({ text, press }) => {
+    assert.match(text(), /The app listens on port 80, but it is set to 3000/);
+    await look(/Use port 80/.test(text()), press);
+  });
+  await show({}, failed, async (offered, press) => { assert.equal(offered, true); await press(/^Use port 80$/); assert.match((globalThis as any).window.location.hash, /dpl_3/); });
+  assert.deepEqual(sent, [['/v1/apps/app_1', { port: 80 }]]);
+  for (const [app, d] of [[{ port: 80 }, failed], [{ deployments: [{ ...failed, id: 'dpl_9', seq: 9 }, failed] }, failed], [{ preview_of: { app_id: 'app_0', pull_request: 7 } }, failed],
+    [{}, { ...failed, error: { ...failed.error, listens_on: undefined } }]] as any[]) await show(app, d, (offered) => assert.equal(offered, false, JSON.stringify(app)));
+});
+
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
@@ -507,6 +539,17 @@ test('alerts: the switch turns one on, an edit sends only what changed, and Rese
     await press(/^Edit App down/);
     assert.throws(() => field('Above'), /no field/);
     await assert.rejects(press(/^Reset to default$/), /no button/);
+  });
+});
+
+test('the memory alert says that files in /tmp count, where it is set, and no other alert does', async () => {
+  const rows = [CPU, { ...CPU, kind: 'memory' }];
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: rows, events: [] } : undefined)) }, page('alerts'), async ({ press, settle, text }) => {
+    await settle();
+    await press(/^Edit CPU/);
+    assert.doesNotMatch(text(), /\/tmp/);
+    await press(/^Edit Memory/);
+    assert.match(text(), /Files in \/tmp count: they are kept in memory\./);
   });
 });
 

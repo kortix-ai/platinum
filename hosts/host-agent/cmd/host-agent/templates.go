@@ -292,8 +292,9 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 }
 
 // buildTemplateFromImage makes a template of an image it pulls. With a store of its own
-// the image is pulled into that, and no other build finds it.
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+// the image is pulled into that, and no other build finds it. loginOf is the command
+// whose login the pull needs, or "" (registry_login.go).
+func buildTemplateFromImage(templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
@@ -335,6 +336,11 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if err := store.make(maxSizeMb); err != nil {
 		return err.Error(), err
 	}
+	if loginOf != "" {
+		if err := pullWithLogin(templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+			return err.Error(), err
+		}
+	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -345,6 +351,9 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	if store != nil {
 		args = append(args, builderRootlessArgs(store)...)
+	}
+	if loginOf != "" {
+		args = append(args, "--skip-pull")
 	}
 	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)

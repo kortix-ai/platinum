@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { EgressRefused, isBlockedIp, pinnedFetch, resolvePublic } from './publicEgress';
+import { EgressRefused, firstBytes, isBlockedIp, pinnedFetch, resolvePublic } from './publicEgress';
 
 describe('isBlockedIp', () => {
   const blocked = [
@@ -41,4 +41,40 @@ describe('resolvePublic / pinnedFetch', () => {
     await expect(pinnedFetch('https://s3.example.com/', {}, lookup)).rejects.toMatchObject({ reason: 'blocked_address' });
     expect(n).toBe(2);
   });
+
+  test('a slow name server counts against the deadline, and a caller can give up on it', async () => {
+    // What it says in the end is refused, so nothing is dialed whoever waits for it.
+    const slow = () => Bun.sleep(1_500).then(() => ['10.0.0.1']);
+    const began = Date.now();
+    await expect(pinnedFetch('https://s3.example.com/', { timeoutMs: 100 }, slow)).rejects.toMatchObject({ name: 'TimeoutError' });
+    const gone = new AbortController();
+    setTimeout(() => gone.abort(), 50);
+    await expect(pinnedFetch('https://s3.example.com/', { timeoutMs: 60_000, signal: gone.signal }, slow)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(pinnedFetch('https://s3.example.com/', { signal: AbortSignal.abort() }, slow)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(Date.now() - began).toBeLessThan(1_000);
+  });
+
+  test('a caller can allow one port, and refuse public addresses of its own', async () => {
+    let looked = 0;
+    const lookup = async () => { looked++; return ['192.0.2.1', '192.0.2.7']; };
+    await expect(pinnedFetch('https://logs.example.com:8443/', { port: 443, timeoutMs: 100 }, lookup)).rejects.toMatchObject({ reason: 'bad_url' });
+    expect(looked).toBe(0);
+    // One of them among others refuses the name, as an internal one does.
+    for (const url of ['https://logs.example.com/', 'https://logs.example.com:443/']) await expect(pinnedFetch(url, { port: 443, refuse: (a) => a === '192.0.2.7', timeoutMs: 100 }, lookup)).rejects.toMatchObject({ reason: 'blocked_address' });
+    // Neither rule in the way: dialed, and nothing answers there.
+    await expect(pinnedFetch('https://logs.example.com/', { port: 443, refuse: () => false, timeoutMs: 100 }, lookup)).rejects.not.toBeInstanceOf(EgressRefused);
+    expect(looked).toBe(3);
+  });
+});
+
+test('firstBytes stops at its limit, ends the reply there, and keeps what came of one that broke off', async () => {
+  let sent = 0, ended = false;
+  const endless = new Response(new ReadableStream({ pull(c) { sent++; c.enqueue(new Uint8Array(1000).fill(65)); }, cancel() { ended = true; } }));
+  expect((await firstBytes(endless, 2500)).length).toBe(2500);
+  expect(sent).toBeLessThan(6);
+  expect(ended).toBe(true);
+  let n = 0;
+  const broken = new Response(new ReadableStream({ pull(c) { if (n++) c.error(new Error('reset')); else c.enqueue(new TextEncoder().encode('half')); } }));
+  expect(new TextDecoder().decode(await firstBytes(broken, 100))).toBe('half');
+  expect((await firstBytes(new Response(null), 10)).length).toBe(0);
 });

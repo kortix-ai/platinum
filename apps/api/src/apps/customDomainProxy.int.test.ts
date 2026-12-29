@@ -462,6 +462,38 @@ describe('custom domains at the edge', () => {
     for (const x of [holder, former, leaving]) await rig.settled(x.id);
   });
 
+  dbTest('a WebSocket whose domain goes to another app while it is being opened is closed, and a new release alone closes none', async () => {
+    const mine = await live('mine'), theirs = await live('theirs');
+    const { appRouteChanged } = await import('../previewRouteCache');
+    const released = () => appRouteChanged({ id: mine.id, slug: mine.slug });
+    const GONE = 'this domain no longer serves this app', CHANGED = "the app's access changed";
+    const cases: [string, (move: (how: 'here' | 'elsewhere') => Promise<void>) => unknown, closed: string[]][] = [
+      ['a new release', released, []],
+      ['the domain moved', (move) => move('here'), [GONE]],
+      ['the domain moved, then a new release', async (move) => { await move('here'); released(); }, [CHANGED]],
+      ['a new release, then the domain moved', async (move) => { released(); await move('here'); }, [CHANGED]],
+      ['a new release, and nobody said here that the domain moved', async (move) => { await move('elsewhere'); released(); }, [CHANGED]],
+    ];
+    for (const [what, meanwhile, closed] of cases) {
+      const host = name('moves'), { id } = await domain(mine.id, host), was: string[] = [];
+      const r = await proxy.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/socket`, { headers: { host, upgrade: 'websocket' } }));
+      if (r.kind !== 'upgrade') throw new Error(`${what}: not let in, ${r.response.status}`);
+      await meanwhile(async (how) => {
+        if (how === 'elsewhere') return void await pg`UPDATE app_custom_domains SET app_id = ${theirs.id} WHERE id = ${id}`;
+        expect((await rig.call('DELETE', `/${mine.id}/domains/${id}`)).status).toBe(200);
+        await domain(theirs.id, host);
+      });
+      expect(await proxy.prepareSandboxProxyUpstream(r.data)).toMatchObject({ ok: true });
+      const ws = { data: r.data, close: (_: number, why: string) => { was.push(why); }, send: () => 1, getBufferedAmount: () => 0 } as any;
+      proxy.openSandboxProxyUpstream(ws);
+      if (closed.length) await rig.until(`the socket to be closed: ${what}`, async () => was.length > 0, 3000); else await Bun.sleep(300);
+      expect([what, was]).toEqual([what, closed]);
+      proxy.closeSandboxProxyUpstream(ws, 1000);
+    }
+    for (const x of [mine, theirs]) await rig.call('DELETE', `/${x.id}`);
+    for (const x of [mine, theirs]) await rig.settled(x.id);
+  });
+
   dbTest('a protected app is protected on its own domain too: token and password, HTTP and WebSocket', async () => {
     const a = await live('guarded');
     const host = name('guarded');

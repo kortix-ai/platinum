@@ -79,6 +79,8 @@ export type ReleaseConfig = {
    * make a VM has to ask for the same one. Absent: they are told nothing.
    */
   traces_to?: string;
+  /** Where the app answers, as its VMs are told in PT_APP_URL. Decided once, as traces_to is. Absent: they are told nothing. */
+  app_url?: string;
   /** Starts the app in place of the image's own command (apps/startCmd.ts). Not part of the build. Absent: the image's. */
   start_cmd?: string[] | null;
   /**
@@ -89,7 +91,8 @@ export type ReleaseConfig = {
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
-export type AppAccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address at all (apps/routeSql.ts). */
+export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
 /**
  * One sample of the VMs that ran: epoch seconds, CPU % of their allocation, resident MB of all of them together.
  * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
@@ -98,7 +101,7 @@ export type AppAccessMode = 'public' | 'password' | 'token';
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
-export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'disk';
+export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'memory' | 'disk';
 /**
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.
@@ -198,7 +201,7 @@ export const apps = pgTable('apps', {
   // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   // Who may open the app's URL (apps/access.ts): anyone, a visitor who knows the
-  // password, or a client sending the token. The secret is encrypted at rest
+  // password, a client sending the token, or nobody: it has no URL then. The secret is encrypted at rest
   // and never returned. Read by the proxy, not by a release: a change applies
   // at once, without a redeploy.
   accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),

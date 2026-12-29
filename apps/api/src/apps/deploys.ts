@@ -10,6 +10,8 @@ import { sandboxes, templates } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { appRouteChanged, forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
+import { appAuthority, appScheme, appsDomain } from '../appDomain';
+import { SERVING } from './domainChecks';
 import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
@@ -82,10 +84,10 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
- * and where its traces go is no edit of its owner's.
+ * and where its traces go and what its address was are no edit of its owner's.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, ...shape } = c;
   return shape;
 };
 
@@ -248,7 +250,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
               return asked.commit;
             },
-            queue: (o) => { wrote.push(x.app); return queue(tx, x.app, o); },
+            queue: (o) => { wrote.push(x.app); return queue(tx, g, x.app, o); },
           };
           return work(x);
         };
@@ -341,8 +343,15 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
   return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, by, by.userId ?? null, moved) : null;
 }
 
+/** Where the app answers: at the first of its custom domains that serves, else at its own address. */
+async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | undefined> {
+  const [own] = await g.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains)
+    .where(and(eq(appCustomDomains.appId, app.id), inArray(appCustomDomains.status, SERVING))).orderBy(appCustomDomains.createdAt, appCustomDomains.id).limit(1);
+  return own ? `https://${own.hostname}` : appsDomain() ? `${appScheme()}://${appAuthority(app.slug)}` : undefined;
+}
+
 /** The number is taken under the app's lock, so two deploys in the same instant get two. */
-async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
+async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
@@ -352,6 +361,9 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
   const early = !!o.restore && !!o.by && !adopted && await startsEarly(o.restore, app, tx);
   if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
+  const { app_url: was, ...config } = made.config;
+  // The live release booted again is told what it was, and a VM that is taken over knows it. A rollback is told where the app is now.
+  const at = made.source.kind === 'static' ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
   const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
@@ -359,7 +371,7 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
     // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
     // and wakes by its own. One from before the policy was always on. Booting the live release again
     // changes nothing about the app: its policy stays what the owner last set, in place.
-    config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
+    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}) },
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: early ? null : o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
@@ -414,9 +426,10 @@ async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
     .from(appVms).where(eq(appVms.deploymentId, deploymentId)).for('update');
   if (rows.length > 1 || (rows[0] && (rows[0].sandboxId !== d.sandboxId || !rows[0].drains))) return null;
   // Always on until it is live again, as a VM a deploy boots is (platform.ts
-  // createVm): asleep before its health check, it would fail the rollback.
+  // createVm): asleep before its health check, it would fail the rollback. Not one
+  // whose program was asked to end (platform.ts askToEnd): the app is over there.
   const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
-    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), sql`${sandboxes.metadata}->>'app_asked' IS NULL`)).returning({ id: sandboxes.id });
   if (!vm) return null;
   await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
   return vm.id;

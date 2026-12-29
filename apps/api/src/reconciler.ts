@@ -5833,28 +5833,42 @@ export async function reconcileDriftedTombstones(): Promise<void> {
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
-  const del = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
-     WHERE s.deleted_at IS NOT NULL
+  const drifted = sql`s.deleted_at IS NOT NULL
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
               WHERE hc.sandbox_id = s.id
                 AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id, s.host_id
-  `) as any[];
-  for (const row of del) {
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-drifted-tombstone',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))`;
+  const rows = await db.execute(sql`SELECT s.id FROM ${sandboxes} s WHERE ${drifted}`) as Array<{ id: string }>;
+  for (const { id } of rows) {
+    // Both or neither: no pass looks at a row that is 'deleted' already, so one
+    // whose command was lost would stay without. One transaction a row: one that
+    // fails holds back no other, and is tried again in the next cycle.
+    try {
+      const row = await db.transaction(async (tx) => {
+        const [r] = await tx.execute(sql`
+          UPDATE ${sandboxes} s
+             SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+           WHERE s.id = ${id} AND ${drifted}
+          RETURNING s.host_id
+        `) as Array<{ host_id: string | null }>;
+        if (r?.host_id) {
+          await enqueueHostCommand({
+            destroys: 'reconciler-drifted-tombstone',
+            hostId: r.host_id, sandboxId: id, op: 'sandbox.delete',
+            payload: { sandboxId: id },
+          }, tx);
+        }
+        return r;
+      });
+      if (!row) continue;
+      if (row.host_id) wakeHost(row.host_id);
+      console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] drift: ${id} is still to be set to deleted: ${e?.message ?? e}`);
     }
-    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
   // A failed resume may have run and written its disk before readiness failed.
   // An old archive key does not make that local disk disposable. Keep failed-start

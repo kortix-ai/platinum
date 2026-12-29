@@ -28,6 +28,8 @@ const ARCHIVED = 'EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = c.or
  * ambiguous (sandboxProxy.ts queryAppRoute). A VM stops when its org is archived; files have nothing to stop, so the
  * route does.
  *
+ * An app with access `none` has no address: its names lead nowhere, as if no app had them.
+ *
  * OFFSET 0 has Postgres work `serves` out once, not at each place that names it.
  */
 const claimants = (from: string, named: string): string => `
@@ -39,7 +41,7 @@ const claimants = (from: string, named: string): string => `
                 AND NOT ${ARCHIVED})) AS serves
       FROM ${from}
       LEFT JOIN app_runtime rt ON rt.app_id = c.id
-     WHERE ${named} AND c.deleted_at IS NULL
+     WHERE ${named} AND c.deleted_at IS NULL AND c.access_mode <> 'none'
     OFFSET 0) c
    WHERE c.serves OR (c.current_deployment_id IS NOT NULL AND c.stopped_at IS NULL AND NOT ${ARCHIVED})
    ORDER BY c.serves DESC, c.id LIMIT 2`;
