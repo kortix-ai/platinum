@@ -510,6 +510,17 @@ test('alerts: the switch turns one on, an edit sends only what changed, and Rese
   });
 });
 
+test('the memory alert says that files in /tmp count, where it is set, and no other alert does', async () => {
+  const rows = [CPU, { ...CPU, kind: 'memory' }];
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: rows, events: [] } : undefined)) }, page('alerts'), async ({ press, settle, text }) => {
+    await settle();
+    await press(/^Edit CPU/);
+    assert.doesNotMatch(text(), /\/tmp/);
+    await press(/^Edit Memory/);
+    assert.match(text(), /Files in \/tmp count: they are kept in memory\./);
+  });
+});
+
 test('a refused alert change says why and leaves the switch as it was', async () => {
   await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [DOWN], events: [] } : undefined)), put: async () => { throw { body: { error: 'not yours to change' } }; } }, page('alerts'), async ({ node, settle, toasts }) => {
     await settle();

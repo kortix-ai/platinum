@@ -29,6 +29,7 @@ import { hosts, regionState, sandboxes } from '../db/schema';
 import { notifyPass } from './alertNotify';
 import { countedFrom, isOnSql, ruleOf } from './alertRules';
 import { errorOf } from './deploys';
+import { guestMemory } from './guestMemory';
 import { NOTHING_ANSWERS, hasEnded, lastPassAt, serving } from './monitor';
 import { appAlertEvents, appAlertState, appDeployments, appRuntime, appVms, apps, type AppAlertKind, type AppAlertResolution, type AppAlertSettings } from './schema';
 import { sleepMinutesOf } from './sleep';
@@ -265,7 +266,7 @@ type Level = 'cpu' | 'memory' | 'disk';
 /** Where each is in what a VM last reported, and what it says in percent. Memory is what programs cannot have any more, as the VM's own kernel counts it: file cache is not in it. */
 const REPORTED: Record<Level, { key: string; pct: (said: any) => unknown }> = {
   cpu: { key: 'res', pct: (said) => said?.cpuPct },
-  memory: { key: 'vmMem', pct: (said) => (said?.totalBytes > 0 && said.availBytes >= 0 && said.availBytes <= said.totalBytes ? (1 - said.availBytes / said.totalBytes) * 100 : null) },
+  memory: { key: 'vmMem', pct: (said) => { const m = guestMemory(said); return m && m.used / m.total * 100; } },
   disk: { key: 'vmDisk', pct: guestDiskUsedPct },
 };
 

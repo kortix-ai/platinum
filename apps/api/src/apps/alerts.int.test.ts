@@ -549,6 +549,10 @@ describe('CPU, memory and disk', () => {
     };
     const memory = async () => (await rig.call('GET', `/${a.id}/alerts`)).body.alerts.find((x: any) => x.kind === 'memory');
     await rig.call('PUT', `/${a.id}/alerts/memory`, { on: true, for_minutes: 1 });
+    // What is no number is not taken for one either: nothing left would be all of it.
+    await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ vmMem: { totalBytes: 1000, availBytes: null, at: at(0).toISOString() } })} WHERE id = ANY(${vms})`;
+    await alerts.alertsPass(at(0));
+    expect(await memory()).toMatchObject({ state: 'no_data', value: null });
     // The host sees every page in use, and an agent from before says nothing of its own.
     await left(0, 3 * MIN, [null, null]);
     expect(await told(a.id)).toEqual([]);

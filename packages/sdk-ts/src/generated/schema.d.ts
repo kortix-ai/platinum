@@ -5495,7 +5495,7 @@ export interface operations {
             content: {
                 "application/json": {
                     on?: boolean;
-                    /** @description Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache) and `disk` (its fullest VM). It fires above it. */
+                    /** @description Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it. */
                     threshold?: number;
                     /**
                      * @description Not for `deploy_failed`.

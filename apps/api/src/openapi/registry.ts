@@ -2926,7 +2926,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Only the fields that are sent change. A field the kind does not have is refused.',
     properties: {
       on: { type: 'boolean' },
-      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs), `memory` (its fullest VM, without what is only file cache) and `disk` (its fullest VM). It fires above it.' },
+      threshold: { type: 'number', minimum: 1, maximum: 100, description: 'Percent, for `cpu` (the average over the app\'s VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it.' },
       for_minutes: { type: 'integer', enum: [1, 2, 5, 10, 15, 30], description: 'Not for `deploy_failed`.' },
       email: { type: 'boolean' },
       webhook: { type: 'boolean' },
