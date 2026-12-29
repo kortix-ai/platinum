@@ -47,6 +47,7 @@ import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { LIMITS, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
@@ -74,12 +75,12 @@ export const TUNING = {
   bootMaxMs: 10 * 60_000,
   /** What an app is down without (waitsForRoom) is asked for again this often after that, for as long as it takes. */
   roomMs: 60_000,
-  /** The release command's wall time, after its VM is running. */
-  releaseCmdMaxMs: 5 * 60_000,
+  /** The release command's wall time, after its VM is running, where the release names none (limits.ts). */
+  releaseCmdMaxMs: LIMITS.release.usual * 60_000,
   /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
   releaseVmEndMaxMs: 5 * 60_000,
-  /** A first start can run migrations or unpack itself before it serves. */
-  healthMaxMs: 180_000,
+  /** A first start can run migrations or unpack itself before it serves. Where the release names no time of its own (limits.ts). */
+  healthMaxMs: LIMITS.start.usual * 60_000,
   /** A step that keeps failing on our side is given up after this many tries in a row. */
   maxAttempts: 10,
   /** Releases whose template is kept to roll back to, per app. */
@@ -529,7 +530,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cmd) : concluded(c, cmd, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cfg) : concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -558,13 +559,14 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
-  return outcome(c, cmd);
+  return outcome(c, cfg);
 }
 
 /** Send the command, or wait for the one that was sent, and go on from how it ended. */
-async function outcome(c: Claim, cmd: string[]): Promise<Next> {
+async function outcome(c: Claim, cfg: ReleaseConfig): Promise<Next> {
+  const cmd = cfg.release_cmd!;
   c.onlyWaits();
-  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, TUNING.releaseCmdMaxMs, {
+  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, releaseCmdMs(cfg, TUNING.releaseCmdMaxMs), {
     sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
   }));
   if (!answer) return notWanted(c);
@@ -703,7 +705,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (spent() < TUNING.healthMaxMs) return { v };
+  if (spent() < startMs(cfg, TUNING.healthMaxMs)) return { v };
   const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
   return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, cfg)].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };

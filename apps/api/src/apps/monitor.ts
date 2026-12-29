@@ -27,6 +27,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { SANDBOX_STATES } from '../sandboxState';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
+import { startMs } from './limits';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
@@ -224,7 +225,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     }
     const detail = silent ? NOTHING_ANSWERS : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
+    // A release that says how long its VMs take to start is given that at every start, not only at its first.
+    const starting = vm.startedAt && now.getTime() - vm.startedAt.getTime() < startMs(cfg, 0);
+    const sick = !starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
     if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
     if (sick) await recover(seen, d, now, async () => {

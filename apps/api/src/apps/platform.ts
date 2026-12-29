@@ -28,6 +28,7 @@ import { chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
+import { releaseCmdMs } from './limits';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -86,10 +87,10 @@ const vmKey = (d: Pick<DeploymentRow, 'id'>, v: Pick<VmRow, 'id'>) => (v.id === 
 const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`;
 /**
  * The release VM's hard lifetime: past a boot (TUNING.bootMaxMs, 10 minutes)
- * and the command (TUNING.releaseCmdMaxMs, 5), so it never cuts either short.
+ * and the command, with some to spare, so it never cuts either short.
  * The worker deletes the VM itself; this only bounds one a bug left behind.
  */
-export const RELEASE_VM_TTL_S = 20 * 60;
+export const releaseVmTtlS = (cfg: ReleaseConfig): number => 15 * 60 + releaseCmdMs(cfg) / 1000;
 
 /**
  * What a volume is refused with while it is not free yet, each only when it says when to ask again (retry_after):
@@ -170,7 +171,7 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   const own = vmCreateBody(app, d, cfg);
   return {
     ...own,
-    ttl_seconds: RELEASE_VM_TTL_S,
+    ttl_seconds: releaseVmTtlS(cfg),
     metadata: { app_id: app.id, app_release_cmd: true },
     // PT_APP_CMD is what /sbin/pt-app starts in place of the image's own command: the app
     // must not run beside its migration. Last, so the app's environment cannot set it.
@@ -234,7 +235,7 @@ async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 /** autoStopMinutes and autoResume: as they are set on the VM now. `hostLost`: the platform has given its host up (reconciler.ts). */
-export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean };
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean; hostLost?: boolean; startedAt?: Date | null };
 
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
@@ -465,11 +466,11 @@ export const platform = {
     const { onLostHostSql } = await import('../reconciler');
     const [s] = await db.select({
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
-      autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
+      autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume, startedAt: sandboxes.startedAt,
       hostLost: onLostHostSql(sql`${sandboxId}`),
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
-    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost };
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume, hostLost: s.hostLost, startedAt: s.startedAt };
   },
   /** Whether a VM that sleeps can wake on another host than its own, from the copy of it that was stored (api/sandboxes.ts /start). */
   async wakesElsewhere(sandboxId: string): Promise<boolean> {

@@ -68,15 +68,18 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
   ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
   ...(a.startCmd?.length ? { start_cmd: a.startCmd } : {}),
   ...(a.ports && Object.keys(a.ports).length ? { ports: a.ports } : {}),
+  ...(a.startTimeoutMinutes ? { start_timeout_minutes: a.startTimeoutMinutes } : {}),
+  ...(a.releaseTimeoutMinutes ? { release_timeout_minutes: a.releaseTimeoutMinutes } : {}),
 });
 
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
- * and where its traces go is no edit of its owner's.
+ * where its traces go is no edit of its owner's, and how long a start may take changes nothing that runs: the next
+ * release has it.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
   return shape;
 };
 

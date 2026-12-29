@@ -2003,6 +2003,13 @@
       "when": 1798545263398,
       "tag": "0305_app_release_process",
       "breakpoints": true
+    },
+    {
+      "idx": 306,
+      "version": "7",
+      "when": 1798545909488,
+      "tag": "0306_app_time_limits",
+      "breakpoints": true
     }
   ]
 }
