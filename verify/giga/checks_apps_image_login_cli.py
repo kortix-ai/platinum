@@ -23,7 +23,7 @@ def cli_image_login(ctx):
 
         def shows(after, user, stored=True):
             source = apps.call("GET", f"/{a['id']}")["source"]
-            if (source.get("username"), source.get("has_token")) != (user, stored):
+            if (source.get("username"), bool(source.get("has_token"))) != (user, stored):
                 raise Fail(f"after {after} the app signs in as {source.get('username')!r}, password stored: {source.get('has_token')}; want {user!r}, {stored}")
 
         pt(0, "create", slug, "--image", f"{IMAGE}:1", "--image-user", "robot", "--port", "80", PT_APP_IMAGE_TOKEN=first)
