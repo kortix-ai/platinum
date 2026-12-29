@@ -22,10 +22,10 @@
 // The release command runs at most once per release: in a VM of its own, made
 // under the release's name, and only after the run is taken
 // (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
-// It goes on in its VM by itself, and its name there is written down: a control
-// plane that dies leaves the next one to wait for the same run. Only where that
-// was not written yet, or the VM is gone, the outcome is unknown; the release
-// then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
+// It goes on in its VM by itself, and is started there under the release's name: a
+// control plane that dies leaves the next one to find that same run and wait for
+// it. Only where the VM does not have it, or is gone, the outcome is unknown; the
+// release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
 //
@@ -529,7 +529,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cmd) : concluded(c, cmd, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cmd, true) : concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -561,11 +561,11 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   return outcome(c, cmd);
 }
 
-/** Send the command, or wait for the one that was sent, and go on from how it ended. */
-async function outcome(c: Claim, cmd: string[]): Promise<Next> {
+/** Send the command, or wait for the one that was sent `before`, and go on from how it ended. */
+async function outcome(c: Claim, cmd: string[], before = false): Promise<Next> {
   c.onlyWaits();
   const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, TUNING.releaseCmdMaxMs, {
-    sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
+    name: `pt-release-${c.d.id}`, before, sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
   }));
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
@@ -587,7 +587,7 @@ async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: 'It may have run. Check what it changes before you deploy again: that runs it again.',
+    hint: 'It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.',
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',

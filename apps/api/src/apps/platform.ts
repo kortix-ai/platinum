@@ -19,7 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { agentInfo, isUnknownOpError, pingInvm, procLogs, procStart } from '../invmAgent';
+import { agentInfo, isUnknownOpError, pingInvm, procList, procLogs, procStart } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -240,10 +240,19 @@ export type VmState = { state: string; error: string | null; autoStopMinutes?: n
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
 
 /** The one run of a release command: since when, and its name in the VM once it has one, which `started` is told of. */
-export type ReleaseRun = { sentAt: Date; process: string | null; started(process: string): Promise<void> };
+export type ReleaseRun = {
+  /** What it is started under, so that it can be found in its VM by who has no `process`. */
+  name: string;
+  sentAt: Date;
+  /** Its name in the VM, once that is written down. */
+  process: string | null;
+  /** Sent before, by a process that is gone: it is never sent again, only looked for. */
+  before: boolean;
+  started(process: string): Promise<void>;
+};
 export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null };
 /** How often a command is asked for once it has run for some seconds, and how long after its time a VM may take to say that it stopped it. */
-export const CMD = { everyMs: 1_000, graceMs: 60_000 };
+export const CMD = { everyMs: 1_000, graceMs: 60_000, /** A command that was sent can still be on its way to its VM for this long (invmAgent.ts PROC_RPC_TIMEOUT_MS, and a little more). */ arrivesMs: 20_000 };
 
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
@@ -413,11 +422,20 @@ export const platform = {
    * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in
    * order. It is given nothing to read: one that asks a question fails, as it always did, and does not wait for an answer.
    */
-  async startCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<string> {
-    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1 < /dev/null', 'pt-cmd', ...releaseArgv(cmd)], timeoutMs });
+  async startCmd(sandboxId: string, cmd: string[], timeoutMs: number, name = 'pt-cmd'): Promise<string> {
+    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1 < /dev/null', name, ...releaseArgv(cmd)], timeoutMs });
     if (r.ok && r.handle) return r.handle;
     if (isUnknownOpError(r)) throw new Refused('boot_failed', "the app's image is from before it could run a command in the background: deploy the app again");
     throw new Refused('boot_failed', r.error ?? 'the VM did not say why');
+  },
+  /** The command that was started under `name`, by whoever sent it: running, or over for less than ten minutes. Null: none has come by `until`. */
+  async findCmd(sandboxId: string, name: string, until: number): Promise<string | null> {
+    for (;;) {
+      const all = await procList(sandboxId).catch(() => null);
+      const found = all?.procs?.find((p) => p.cmd[3] === name);
+      if (found || Date.now() >= until) return found?.handle ?? null;
+      await Bun.sleep(CMD.everyMs);
+    }
   },
   /** How a command started so is doing: null while it runs. `lost`: the VM knows nothing of it. */
   async cmdEnd(sandboxId: string, process: string): Promise<null | { lost: string } | { exitCode: number; timedOut: boolean; output: string }> {
@@ -438,8 +456,14 @@ export const platform = {
     const unknown = (error: string, stdout = ''): ReleaseCmdEnd => ({ exitCode: null, stdout, stderr: '', error });
     let process = run.process;
     if (!process) {
-      try { process = await this.startCmd(sandboxId, cmd, timeoutMs); }
-      catch (e) { if (e instanceof Refused) return { exitCode: 127, stdout: '', stderr: '', error: e.message }; throw e; }
+      // Whether it came, when nobody said so, only its VM can tell: under its name it is there, or it is not known.
+      let why = 'the deploy stopped as it was sent, and its VM does not have it';
+      if (!run.before) {
+        try { process = await this.startCmd(sandboxId, cmd, timeoutMs, run.name); }
+        catch (e: any) { if (e instanceof Refused) return { exitCode: 127, stdout: '', stderr: '', error: e.message }; why = e?.message ?? String(e); }
+      }
+      process ??= await this.findCmd(sandboxId, run.name, run.sentAt.getTime() + CMD.arrivesMs);
+      if (!process) return unknown(why);
       await run.started(process);
     }
     for (let waitMs = 100; ; waitMs = Math.min(waitMs * 1.5, CMD.everyMs)) {
