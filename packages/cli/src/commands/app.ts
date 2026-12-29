@@ -238,7 +238,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
@@ -279,7 +279,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
