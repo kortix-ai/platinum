@@ -58,6 +58,23 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		return logs, s.explain(err, logs)
 	}
+	fromImage := func(id, image, store string) (string, error) {
+		if store != "" {
+			image = ownStoreFence + image
+		}
+		s, image, err := startBuildStore(store, image, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
+		_ = os.RemoveAll(filepath.Dir(rootfs))
+		logs, err := buildTemplateFromImage(id, id, image, "", s, 0, 0, rootfs)
+		return logs, s.explain(err, logs)
+	}
+	if image := os.Getenv("PT_STORE_E2E_CHILD_IMAGE"); image != "" {
+		_, _ = fromImage("st-image-restart", image, ownStore)
+		return
+	}
 	if repo := os.Getenv("PT_STORE_E2E_CHILD"); repo != "" { // the agent that dies
 		_, _ = build("st-restart", repo, "", ownStore)
 		return
@@ -366,6 +383,52 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		if running("987003")() {
 			t.Error("a process of the build still runs")
+		}
+		unchanged(t)
+	})
+	// From its pull to rootfs.ext4 an image is in the build's store and nowhere else.
+	t.Run("an image", func(t *testing.T) {
+		const image = "docker.io/library/python:3.12-slim"
+		exporting := func() bool { return len(glob("/run/pt-store/*/build-tmp/*/rootfs.tar")) > 0 }
+		started := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				logs, err := fromImage(fmt.Sprintf("st-image-%d", i), image, ownStore)
+				if err != nil {
+					err = fmt.Errorf("%w\n%s", err, logs)
+				}
+				started <- err
+			}()
+		}
+		waitFor(t, "second store", func() bool { return len(glob("/run/pt-store/*")) == 2 })
+		for i := 0; i < 2; i++ {
+			if err := <-started; err != nil {
+				t.Error(err)
+			}
+		}
+		unchanged(t)
+
+		go func() { _, err := fromImage("st-image-cancel", image, ownStore); started <- err }()
+		waitFor(t, "export", exporting)
+		cancelTemplateBuild("st-image-cancel")
+		if err := <-started; err == nil {
+			t.Error("built after its cancel")
+		}
+		unchanged(t)
+
+		agent := exec.Command(os.Args[0], "-test.run", "^TestOwnStoreE2E$")
+		agent.Env = append(os.Environ(), "PT_STORE_E2E_CHILD_IMAGE="+image)
+		if err := agent.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "export", exporting)
+		_ = agent.Process.Kill()
+		_ = agent.Wait()
+		for i := 0; i < 3 && reapOrphanedBuilds("startup") > 0; i++ {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if n := sweepBuildStores(); n != 1 {
+			t.Errorf("swept %d", n)
 		}
 		unchanged(t)
 	})

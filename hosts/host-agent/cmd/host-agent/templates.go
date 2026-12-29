@@ -291,7 +291,10 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 	return f
 }
 
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+// buildTemplateFromImage makes a template of an image it pulls. With a store of its own
+// the image is pulled into that, and no other build finds it.
+func buildTemplateFromImage(templateID, templateName, image, entrypoint string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
 	// template-from-docker.sh ship (or the script's own guard hard-fail with a
@@ -303,7 +306,10 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// script materializes the ext4 from it). Prune it — and any other unused build
 	// images — as soon as we're done so the image store can't accumulate and fill
 	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
-	defer prunePodmanImages()
+	// One in the build's own store goes with that.
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -326,6 +332,9 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -333,6 +342,9 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
+	}
+	if store != nil {
+		args = append(args, builderRootlessArgs(store)...)
 	}
 	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)
