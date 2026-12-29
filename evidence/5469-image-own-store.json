@@ -2,19 +2,37 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "image-own-store",
   "pr": 5469,
-  "commit": "c21801fb5f10c2a43c48230f0e9eb3bfd32a6c15",
+  "commit": "b06ff4470ac4526d563eba799babd604b67be135",
   "claim": "A build from an image that asks for it gets a store of its own, and 0 of its files, images, cgroups or processes stay after success, cancel or an agent restart.",
   "metrics": [
+    {
+      "name": "builds of an image with a store of its own that become a template an app runs from",
+      "unit": "builds",
+      "before": 0,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "after: 3 deploys over the API that went live, on a control plane with #5485 and a host agent with #5470, on a host installed by its own installer in a VM (Ubuntu 24.04, 8 CPUs, 10 GB, 200 GB disk) on a cloud box; a registry with TLS and a login in a container (#5470 contains this PR). Before: the agent of #5100 given the same command, TestStoreInACommand of that PR: it refuses it"
+    },
     {
       "name": "files, images, volumes, containers, cgroups, processes and mounts left by an image build with its own store",
       "unit": "items",
       "after": 0,
       "n": 4,
       "where": "local",
-      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v, case 'an image': 2 builds at once succeed, 1 is cancelled in the export, 1 loses its agent there"
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v, case 'an image', on a host installed by its own installer in a VM: 2 builds at once succeed, 1 is cancelled in the export, 1 loses its agent there"
     }
   ],
   "tests": [
+    {
+      "id": "an agent of this PR, put on the host while a build that needs a login waits in its queue",
+      "kind": "e2e",
+      "command": "by hand: a control plane with #5485 and a host agent with #5470, on a host installed by its own installer in a VM (Ubuntu 24.04, 8 CPUs, 10 GB, 200 GB disk) on a cloud box; a registry with TLS and a login in a container, its agent replaced by this one",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "build_store_test.go, the two cases 'template.build_from_image login': without the refusal the agent pulls without a login"
+    },
     {
       "id": "hosts/host-agent/cmd/host-agent/build_store_e2e_test.go: TestOwnStoreE2E, case 'an image' (real podman 4.9.3, rootless)",
       "kind": "e2e",
@@ -34,9 +52,9 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "c21801fb5f10c2a43c48230f0e9eb3bfd32a6c15",
+      "commit": "b06ff4470ac4526d563eba799babd604b67be135",
       "result": "pass",
-      "detail": "Not a timing run: real pulls to rootfs.ext4 in a privileged Ubuntu 24.04 container on a cloud box, 4 image builds beside the cases of the base PR.",
+      "detail": "Not a timing run: real pulls to rootfs.ext4 on a host VM, 8 of 9 cases pass, all the image ones. 'More than its disk' (of #5100) ends the build at 2 GiB as it has to, then fails on how it measures that: it compares the free space of the whole data disk (1987, 1993 and 6 MiB in 3 runs, at least 2048 wanted).",
       "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v"
     }
   ],
