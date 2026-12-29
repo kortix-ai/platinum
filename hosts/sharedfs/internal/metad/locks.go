@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -47,6 +48,12 @@ import (
 // the caller's order, which is its id: an unlock leaves what the same owner
 // took with a later request (Acq); a lock is not granted after its deadline
 // (Dl), nor after its client declared it over (OLockEnd, lockEnd).
+
+// Late publishes. The bytes a client wrote under a lock may reach metad when
+// that lock has expired, and another client has locked and changed the file:
+// laid over it they would undo the change. Such a publish names the lock
+// lease its lock rode on (HeldGen, HeldVer) and is checked against it in its
+// own transaction (lockHeld).
 
 type lockEnt struct {
 	Kind  string `json:"k"`
@@ -698,6 +705,51 @@ func (v *Volume) lockLeaseGen(cid, ep string) (int64, error) {
 		return 0, err
 	}
 	return r.(int64), nil
+}
+
+// heldF reads the lock lease a publish of bytes written under a lock names
+// (nil: it names none).
+func (c *txc) heldF() Future {
+	if c.req.HeldVer == 0 {
+		return nil
+	}
+	return c.tx.SnapGet(c.k.lkl(c.cid, c.ep))
+}
+
+// lockHeld: no other client can have locked the file since bytes of it were
+// written under the lock this publish names, or none that did has changed it.
+// A version this client wrote itself after HeldVer is none of another's: its
+// publishes name the lock as long as it has such bytes. (Under a directory
+// lease it counts the versions itself, and may be behind.)
+//
+// With more than half a TTL left the lease outlives this transaction, so the
+// snapshot of it is enough. Else the lock row is read as well: another
+// client's grant writes that row, and one that commits first runs this
+// transaction again.
+func (c *txc) lockHeld(in *wire2.Inode, lF Future) error {
+	r := c.req
+	if lF == nil {
+		return nil
+	}
+	l := decLockLease(must(lF))
+	held := r.HeldGen != 0 && r.HeldGen == l.gen
+	if held && l.exp-c.now > int64(c.v.ttl()/2) {
+		return nil
+	}
+	ls := c.v.liveLocks(c.tx, must(c.tx.Get(c.k.lk(in.Ino))), c.now, nil)
+	if held && l.live(c.now) {
+		return nil
+	}
+	why := fmt.Sprintf("it was written over version %d, the file is at %d", r.HeldVer, in.Ver)
+	if in.Ver == r.HeldVer || in.Writer == c.cid {
+		i := slices.IndexFunc(ls, func(l lockEnt) bool { return l.Cid != c.cid || l.Ep != c.ep })
+		if i < 0 {
+			return nil
+		}
+		why = "client " + ls[i].Cid + " holds a lock on the file"
+	}
+	c.v.srv.stats.lateLocked.Add(1)
+	return &errnoErr{r: &wire2.Resp{Errno: wire2.ENOLCK, Detail: "publish under a lock that is gone: " + why, Inode: c.withBytes(in)}}
 }
 
 // lockRenew: what a renew of a client's locks did.

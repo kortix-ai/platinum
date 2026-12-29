@@ -340,7 +340,8 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			}
 			return errno
 		}
-		if err := fd.truncate(int64(sz)); err != nil {
+		h, _ := f.(*handle)
+		if err := fd.truncateBy(h, int64(sz)); err != nil {
 			return ioErrno(err)
 		}
 		fd.mu.Lock()
@@ -915,6 +916,11 @@ type handle struct {
 	// was lost, and writes through it fail EIO until it is closed (locks.go)
 	locked   atomic.Bool
 	lockLost atomic.Bool
+	// served: a lock was taken through it under a directory lease (dlocks.go)
+	served atomic.Bool
+	// dropped: bytes written through it are gone, their lock had expired
+	// (lockbytes.go): its close says so
+	dropped atomic.Bool
 }
 
 // writeLost: writes through h fail EIO (a lock taken through it was lost).
@@ -956,7 +962,7 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 	if h.append {
 		n, err = h.fd.appendWrite(data)
 	} else {
-		n, err = h.fd.write(data, off)
+		n, err = h.fd.writeBy(h, data, off)
 	}
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
@@ -985,7 +991,11 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 		go h.fd.publish()
 		return 0
 	}
-	return h.fd.publish()
+	errno := h.fd.publish()
+	if errno == 0 && h.dropped.Load() {
+		return syscall.EIO
+	}
+	return errno
 }
 
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
@@ -999,6 +1009,9 @@ func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	}
 	if errno := h.fd.publish(); errno != 0 {
 		return errno
+	}
+	if h.dropped.Load() {
+		return syscall.EIO
 	}
 	return h.n.c.flushFor(h.fd.ino) // durable = committed in metad
 }

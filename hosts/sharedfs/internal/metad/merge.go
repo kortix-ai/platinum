@@ -298,12 +298,16 @@ func (c *txc) mergeOne() (*wire2.Resp, error) {
 	if err != nil {
 		return nil, err
 	}
+	lF := c.heldF()
 	in := c.inode(r.Ino)
 	if in == nil {
 		return nil, fail(wire2.ENOENT, "ino %d", r.Ino)
 	}
 	if in.Type != "f" {
 		return nil, fail(wire2.EISDIR, "publish to non-file")
+	}
+	if err := c.lockHeld(in, lF); err != nil {
+		return nil, err
 	}
 	mm := newMergeMemo()
 	if m, ok := c.v.merges.Load(r); ok {

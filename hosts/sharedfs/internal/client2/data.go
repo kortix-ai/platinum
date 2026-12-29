@@ -99,7 +99,11 @@ type fileData struct {
 	// pages: the kernel's cached pages of a small file open for writing,
 	// as it read them (pagebase.go)
 	pages map[int64][]byte
-	gone  bool // unlinked (last link) locally: publishes are no-ops
+	// locked: which of the unpublished bytes were written under a lock, and
+	// metad's answer that some of them must not be published (lockbytes.go)
+	locked  []*lockedBytes
+	refused *refusal
+	gone    bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -344,6 +348,7 @@ func (fd *fileData) markLost() {
 	fd.mu.Lock()
 	fd.lost = true
 	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+	fd.locked = nil
 	fd.appendOnly, fd.appendBuf = false, nil
 	if fd.opens == 0 {
 		fd.dropCache()
@@ -844,6 +849,12 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 }
 
 func (fd *fileData) write(data []byte, off int64) (int, error) {
+	return fd.writeBy(nil, data, off)
+}
+
+// writeBy: a write through h (nil: not through an open file).
+func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
+	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if errno := fd.ready(false, false); errno != 0 {
@@ -857,6 +868,7 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
 		fd.appendOnly, fd.appendBuf = false, nil
+		fd.noteLocked(w, off, off+int64(n))
 		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
@@ -1053,7 +1065,10 @@ func (fd *fileData) writeLockedL(data []byte, off int64, counted, lazy bool) (in
 // matters day to day; this one only keeps one call from being unbounded.
 const maxFileSize = 1 << 40
 
-func (fd *fileData) truncate(n int64) error {
+func (fd *fileData) truncate(n int64) error { return fd.truncateBy(nil, n) }
+
+// truncateBy: a truncate through h (nil: not through an open file).
+func (fd *fileData) truncateBy(h *handle, n int64) error {
 	if n < 0 {
 		return syscall.EINVAL // a size past 2^63 (SETATTR carries a uint64)
 	}
@@ -1065,6 +1080,7 @@ func (fd *fileData) truncate(n int64) error {
 			return syscall.EFBIG
 		}
 	}
+	w := fd.c.writeLock(h)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if errno := fd.ready(false, true); errno != 0 {
@@ -1082,6 +1098,7 @@ func (fd *fileData) truncate(n int64) error {
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = false, nil
+	fd.noteLockedSize(w)
 	return nil
 }
 
@@ -1407,6 +1424,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) {
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
 	// our ranges were placed by metad, maybe elsewhere: none is ours now
 	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
+	fd.locked = nil
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if err := fd.adopt(r.Inode); err != nil {
@@ -1454,6 +1472,7 @@ func (fd *fileData) layPending(rest []byte, lazy bool) {
 // version first. fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
 	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
+	fd.locked = nil
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if len(rest) > 0 {
@@ -1471,7 +1490,13 @@ func (fd *fileData) publishLocked() syscall.Errno {
 		return errno
 	}
 	if fd.isDirty() && fd.mergeOK() {
-		return fd.publishMerge()
+		errno := fd.publishMerge()
+		if errno == syscall.ENOLCK && fd.refused != nil {
+			if errno = fd.dropLocked(); errno == 0 {
+				return fd.publishLocked()
+			}
+		}
+		return errno
 	}
 	if fd.appendOnly && !fd.have { // the cache holds no version to publish them on (keepPending)
 		if err := fd.ensureCurrent(); err != nil {
@@ -1494,6 +1519,12 @@ func (fd *fileData) publishLocked() syscall.Errno {
 			return syscall.EIO
 		}
 		errno := fd.publishOnce()
+		if errno == syscall.ENOLCK && fd.refused != nil {
+			if errno := fd.dropLocked(); errno != 0 {
+				return errno
+			}
+			continue
+		}
 		if errno == syscall.ESTALE && fd.patchStale && try < 100 {
 			fd.patchStale = false
 			in := fd.staleIn
@@ -1733,7 +1764,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 		}
 		in = r.Inode
 	}
-	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
+	fd.dirty, fd.holes, fd.spans, fd.locked = map[int]bool{}, nil, nil, nil
 	fd.sizeDirty, fd.grown = false, 0
 	err := fd.adopt(in)
 	if err == nil {
@@ -1759,7 +1790,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 func (fd *fileData) dropGone(r *wire2.Resp) syscall.Errno {
 	fd.c.vlogf("publish ino=%d: gone at metad: %s (unpublished data dropped)", fd.ino, detail(r))
 	fd.gone = true
-	fd.dirty, fd.sizeDirty = map[int]bool{}, false
+	fd.dirty, fd.sizeDirty, fd.locked = map[int]bool{}, false, nil
 	fd.c.unholdCreate(fd.ino)
 	return 0
 }
@@ -1775,7 +1806,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		return 0
 	}
 	if fd.gone {
-		fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+		fd.dirty, fd.sizeDirty, fd.grown, fd.locked = map[int]bool{}, false, 0, nil
 		if !fd.unheld {
 			fd.c.unholdCreate(fd.ino)
 		}
@@ -1950,7 +1981,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	if fd.replaces() {
 		base = 0
 	}
-	in, handled, lerr = c.leasedPublish(req, base, upload, needs) // not handled when multi-linked
+	in, handled, lerr = c.leasedPublish(req, base, upload, needs, fd.journalOK) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close
@@ -1999,8 +2030,15 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if mergeFull {
 			req.BaseVer = fd.ver
 		}
+		if !fd.appendOnly {
+			req.HeldVer, req.HeldGen = fd.heldBy()
+		}
 		r, errno = c.call(req)
 		done()
+		if errno == syscall.ENOLCK && r != nil {
+			fd.refused = &refusal{r.Inode, req.HeldGen, r.Detail}
+			return errno
+		}
 		if (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil && fd.appendOnly {
 			cp := req
 			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
@@ -2062,7 +2100,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		np[i] = req.Data != nil || fd.dirty[i] || (i < len(fd.present) && fd.present[i])
 	}
 	fd.present = np
-	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
+	fd.dirty, fd.holes, fd.spans, fd.locked = map[int]bool{}, nil, nil, nil
 	fd.unfilled, fd.wlast = nil, nil
 	fd.sizeDirty, fd.grown = false, 0
 	fd.appendOnly, fd.appendBuf = false, nil

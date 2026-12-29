@@ -1134,6 +1134,7 @@ func (c *txc) truncate(in *wire2.Inode, n int64) error {
 	old := *in
 	c.statAdd("bytes", n-in.Size)
 	c.newVersion(in)
+	in.Writer = c.cid // as a publish (lockHeld)
 	in.Size = n
 	in.C1 = ""
 	if old.NChunks == 0 {
@@ -1205,13 +1206,16 @@ func (c *txc) publish() (*wire2.Resp, error) {
 	if r.Merge {
 		return c.mergeOne() // applies to the current version (merge.go)
 	}
-	iF := c.vget(kI, r.Ino)
+	iF, lF := c.vget(kI, r.Ino), c.heldF()
 	in := c.inodeF(iF)
 	if in == nil {
 		return nil, fail(wire2.ENOENT, "ino %d", r.Ino)
 	}
 	if in.Type != "f" {
 		return nil, fail(wire2.EISDIR, "publish to non-file")
+	}
+	if err := c.lockHeld(in, lF); err != nil {
+		return nil, err
 	}
 	if r.BaseVer != 0 && r.BaseVer != in.Ver {
 		// the loser's next try needs the current value: answer it (no

@@ -290,9 +290,19 @@ type Req struct {
 	// the current chunk by metad. The size becomes max(current size, Size).
 	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
 	// round trip each. Older metads answer EINVAL (nothing done).
-	Merge  bool   `json:"mg,omitempty"`
-	Cursor string `json:"cur,omitempty"`
-	From   int    `json:"from,omitempty"`
+	Merge bool `json:"mg,omitempty"`
+	// HeldVer, HeldGen (publish): the client has bytes of the file, in this
+	// publish or still to come, that were written under a write lock on it,
+	// over version HeldVer. HeldGen is the lock lease generation that lock
+	// rode on (RespL.LockGen), 0 if metad does not know the lock (any more).
+	// If that lease does not hold, the publish applies only if no other
+	// client has written the file since HeldVer or holds a lock on it, else
+	// ENOLCK carrying the current inode (nothing done). Older metads ignore
+	// both.
+	HeldVer uint64 `json:"hv,omitempty"`
+	HeldGen int64  `json:"hg,omitempty"`
+	Cursor  string `json:"cur,omitempty"`
+	From    int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
 	// (clist.Fanout chunks each) instead of chunk names; empty for a
 	// version without a list tree. A client that holds an older list

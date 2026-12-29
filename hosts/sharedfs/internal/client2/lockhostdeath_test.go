@@ -33,7 +33,7 @@ type lockHost struct {
 	ttl time.Duration
 }
 
-func newLockHost(t *testing.T) *lockHost {
+func newLockHost(t *testing.T, mod ...func(*metad.Config)) *lockHost {
 	t.Parallel() // each case waits out a lease on its own metad
 	cfg := metad.DefaultConfig()
 	var b [4]byte
@@ -45,6 +45,9 @@ func newLockHost(t *testing.T) *lockHost {
 			t.Fatal(err)
 		}
 		cfg.LeaseTTL = d
+	}
+	for _, f := range mod {
+		f(&cfg)
 	}
 	ttl := cfg.LeaseTTL
 	if ttl == 0 {

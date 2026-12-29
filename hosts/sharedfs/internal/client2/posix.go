@@ -637,7 +637,7 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 		cur := fd.size
 		fd.mu.Unlock()
 		if mode&fallocKeepSize == 0 && end > cur {
-			if err := fd.truncate(end); err != nil {
+			if err := fd.truncateBy(h, end); err != nil {
 				return ioErrno(err)
 			}
 		}
@@ -649,7 +649,7 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 		if off > math.MaxInt64 || size > math.MaxInt64-off {
 			return syscall.EFBIG
 		}
-		return fd.zeroRange(ctx, int64(off), int64(size), mode&fallocKeepSize == 0)
+		return fd.zeroRange(ctx, h, int64(off), int64(size), mode&fallocKeepSize == 0)
 	}
 	return syscall.EOPNOTSUPP
 }
@@ -665,7 +665,7 @@ const zeroRangeMax = 1 << 30
 
 // zeroRange writes zeros over [off, off+n) (clipped to the size unless
 // grow). Zeros past the size are a truncate up, not writes.
-func (fd *fileData) zeroRange(ctx context.Context, off, n int64, grow bool) syscall.Errno {
+func (fd *fileData) zeroRange(ctx context.Context, h *handle, off, n int64, grow bool) syscall.Errno {
 	fd.mu.Lock()
 	size := fd.size
 	fd.mu.Unlock()
@@ -681,7 +681,7 @@ func (fd *fileData) zeroRange(ctx context.Context, off, n int64, grow bool) sysc
 				return syscall.EINTR
 			}
 			m := min(wend-p, int64(len(buf)))
-			if _, err := fd.write(buf[:m], p); err != nil {
+			if _, err := fd.writeBy(h, buf[:m], p); err != nil {
 				return ioErrno(err)
 			}
 			p += m
@@ -692,7 +692,7 @@ func (fd *fileData) zeroRange(ctx context.Context, off, n int64, grow bool) sysc
 		cur := fd.size
 		fd.mu.Unlock()
 		if end > cur { // only ever extends (a write may have grown it meanwhile)
-			if err := fd.truncate(end); err != nil {
+			if err := fd.truncateBy(h, end); err != nil {
 				return ioErrno(err)
 			}
 		}

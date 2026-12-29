@@ -100,3 +100,60 @@ func TestFUSESyncByHandle(t *testing.T) {
 		t.Fatalf("unknown inode by handle: %v, want ESTALE", err)
 	}
 }
+
+// An unlock that waits for the kernel's pages comes back once they are
+// published and the lock is gone, with what became of them. It came back at
+// once, with no error: a program that saw it go through could lose what it
+// had written under the lock, or find it still held.
+func TestFUSEUnlockWaitsForItsPages(t *testing.T) {
+	hook := func(uint64) error { time.Sleep(300 * time.Millisecond); return nil }
+	wait := kernelSyncWait.Load()
+	kernelSyncHook.Store(&hook)
+	kernelSyncWait.Store(int64(time.Microsecond))
+	t.Cleanup(func() { kernelSyncHook.Store(nil); kernelSyncWait.Store(wait) })
+	ms := fuseMountsX(t, 2, "pubfault,-wbehind")
+	if err := os.WriteFile(filepath.Join(ms[1], "f"), []byte("old."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	open := func(m string) int {
+		fd, err := syscall.Open(filepath.Join(m, "f"), syscall.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { syscall.Close(fd) })
+		return fd
+	}
+	const ofdSetlk = 37
+	lock := func(fd int, typ int16) error {
+		return syscall.FcntlFlock(uintptr(fd), ofdSetlk, &syscall.Flock_t{Type: typ, Len: 1})
+	}
+	a, b := open(ms[0]), open(ms[1])
+	for _, fault := range []bool{false, true} {
+		if err := lock(a, syscall.F_WRLCK); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syscall.Pwrite(a, []byte("new."), 0); err != nil {
+			t.Fatal(err)
+		}
+		if fault { // no publish works from here on
+			dirs, _ := filepath.Glob(filepath.Join(filepath.Dir(t.TempDir()), "*"))
+			for _, d := range dirs {
+				os.WriteFile(filepath.Join(d, "pubfault"), nil, 0o600)
+			}
+			if err := lock(a, syscall.F_UNLCK); err == nil {
+				t.Error("the unlock says nothing of the publish that failed")
+			}
+			return
+		}
+		if err := lock(a, syscall.F_UNLCK); err != nil {
+			t.Errorf("unlock: %v", err)
+		}
+		if err := lock(b, syscall.F_WRLCK); err != nil {
+			t.Errorf("the other mount's lock right after the unlock: %v", err)
+		}
+		if err := lock(b, syscall.F_UNLCK); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

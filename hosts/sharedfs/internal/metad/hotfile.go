@@ -274,7 +274,7 @@ func hotEligible(req *wire2.Req) bool {
 	case wire2.OAppend:
 		return true
 	case wire2.OPublish:
-		return req.BaseVer != 0 && len(req.Chunks) == 0
+		return req.BaseVer != 0 && len(req.Chunks) == 0 && req.HeldVer == 0
 	}
 	return false
 }

@@ -230,6 +230,7 @@ func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			}
 			if h != nil {
 				hs[h] = true
+				h.served.Store(true)
 			}
 			f.carve(space, owner, start, end)
 			me.hs = hs
@@ -467,6 +468,7 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 	for h := range e.hs {
 		c.noteGrant(k, r.LockGen, until, h)
 	}
+	c.noteRange(k, e.write, e.start, ln)
 	return true
 }
 

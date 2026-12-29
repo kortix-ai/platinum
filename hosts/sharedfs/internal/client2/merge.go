@@ -95,8 +95,9 @@ type wmark struct {
 // mflight: a merge publish out: the ranges it carries per chunk and the
 // write sequence it was taken at.
 type mflight struct {
-	spans map[int][]span
-	seq   uint64
+	spans  map[int][]span
+	seq    uint64
+	locked []*lockedBytes
 }
 
 // mergeDepth: merge publishes of one file out at once from this mount
@@ -444,8 +445,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		}
 	}
 	snapSeq := fd.wseq
-	fl := &mflight{spans: pub, seq: snapSeq}
+	fl := &mflight{spans: pub, seq: snapSeq, locked: fd.takeLocked(pub)}
 	fd.flights = append(fd.flights, fl)
+	heldVer, heldGen := fd.heldBy()
 	if !hold {
 		fd.mu.Unlock()
 	}
@@ -463,7 +465,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		if e != 0 {
 			errno = e
 		} else {
-			r, errno = c.call(wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data})
+			r, errno = c.call(wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data, HeldVer: heldVer, HeldGen: heldGen})
 			done()
 		}
 	}
@@ -484,6 +486,11 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			for _, s := range ss {
 				fd.addSpan(i, s.a, s.b)
 			}
+		}
+		fd.locked = append(fd.locked, fl.locked...)
+		if errno == syscall.ENOLCK && r != nil {
+			fd.refused = &refusal{r.Inode, heldGen, r.Detail}
+			return errno
 		}
 		if errno == syscall.EINVAL && !c.noMerge.Load() {
 			c.noMerge.Store(true)
@@ -573,7 +580,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			fd.size = in.Size
 		}
 		fd.grown, fd.mtime = 0, 0
-		fd.wlast = nil
+		fd.wlast, fd.locked = nil, nil
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)

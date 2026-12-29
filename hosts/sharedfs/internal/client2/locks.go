@@ -39,7 +39,8 @@ package client2
 // close that drops it (FLUSH for a POSIX owner, RELEASE for flock and OFD)
 // forgets it, so the file reopened locks afresh. Reads, other files and
 // other owners are not affected. Bytes written under the lock before it
-// was lost are published as usual.
+// was lost are published unless another mount may have locked and changed
+// the file meanwhile (lockbytes.go).
 //
 // Locks nobody knows of. A lock request whose answer does not come may have
 // been granted, or may be later, by a copy still on its way. An unlock whose
@@ -97,6 +98,7 @@ type heldLock struct {
 	until time.Time // metad's expiry of it is no earlier than this
 	lost  bool
 	hs    map[*handle]bool // the handles it was taken through
+	write []span           // the ranges of the file locked for writing
 }
 
 func spaceKind(space string) string {
@@ -544,7 +546,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			return errno
 		}
 	}
-	if _, lost := c.lockState(k); lost {
+	if _, lost := c.lockState(k); lost || lk.Typ != fUnlck && h != nil && h.dropped.Load() {
 		return syscall.EIO // a lost lock: until it is closed (see the top)
 	}
 	// an unlock of ino still waiting for the kernel's pages goes first
@@ -574,6 +576,9 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 		unlock := func(pubErr syscall.Errno) syscall.Errno {
 			if pubErr != 0 {
 				c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
+				c.lockGone(k)
+			} else if c.lockDropped(k) {
+				pubErr = syscall.EIO // what was written under it is gone
 			}
 			seq := c.lockSeq()
 			errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
@@ -581,6 +586,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 				c.forgetLock(k, seq)
 			}
 			if errno == 0 {
+				c.noteRange(k, false, start, ln)
 				return pubErr
 			}
 			c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
@@ -591,14 +597,22 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			return unlock(pubErr)
 		}
 		// the kernel still holds pages written under the lock: metad
-		// keeps it until they are here and published (releaseLater)
+		// keeps it until they are here and published (releaseLater). The
+		// caller holds nothing they wait for, and it is told how that
+		// went: they may not get there before the lock expires.
 		d := done
 		done = nil
+		res := make(chan syscall.Errno, 1)
 		c.releaseLater(ino, pend, func(pubErr syscall.Errno) {
-			unlock(pubErr)
+			res <- unlock(pubErr)
 			d()
 		})
-		return 0
+		select {
+		case errno := <-res:
+			return errno
+		case <-time.After(c.cfg.ReqTimeout):
+			return syscall.ETIMEDOUT // it goes on
+		}
 	}
 	if lk.Typ == fRdlck && c.holdsLock(ino, owner, space) {
 		// a write lock turned read lets readers on other mounts in: they
@@ -640,6 +654,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 		if errno == 0 {
 			had, _ := c.lockState(k)
 			c.noteGrant(k, r.LockGen, grantUntil(c, sent, r), h)
+			c.noteRange(k, lk.Typ == fWrlck, start, ln)
 			if errno := c.lockBarrier(ino); errno != 0 {
 				c.giveBack(k, had, q)
 				return errno
@@ -758,8 +773,8 @@ type relLater struct {
 
 // releaseLater runs release (the metad side of a release) once the
 // kernel's pages of ino's lock scope are here and published: lockRelease
-// again after pending, waiting as long as the kernel takes. The caller
-// returns at once; its lock stays held at metad meanwhile, so no other
+// again after pending, waiting as long as the kernel takes. It returns at
+// once; the lock stays held at metad meanwhile, so no other
 // mount takes it before the pages are there, and every later lock call on
 // ino on this mount waits for it (relWait), so the late unlock cannot drop
 // a lock taken after it.
@@ -970,6 +985,9 @@ func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
 			c.logf("release ino=%d owner=%d: publish before the unlock: %v (unlocking anyway)", ino, owner, pubErr)
 		}
 		for _, sp := range drop {
+			if pubErr != 0 {
+				c.lockGone(lockKey{ino, owner, sp})
+			}
 			c.letGo(lockKey{ino, owner, sp})
 		}
 	}
