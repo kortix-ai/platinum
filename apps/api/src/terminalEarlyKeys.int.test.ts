@@ -70,3 +70,10 @@ dbTest('a 1 MiB paste arrives whole', () => {
   expect(p.pasteDelivered, 'the tail of a paste larger than one socket write was dropped').toBe(true);
   expect(p.lateDelivered).toBe(true);
 });
+
+dbTest('a client that goes while the guest is being connected leaves no shell in it', () => {
+  const left = (label: string) => { const { held, timers, connects, guestsLeft, heldAfter, timersAfter } = probeFor(label) as any; return { held, timers, connects, guestsLeft, heldAfter, timersAfter }; };
+  // Gone before there is a connection: none is made. Gone while it is made: it is ended.
+  expect(left('gone-before')).toEqual({ held: 1, timers: 1, connects: 0, guestsLeft: 0, heldAfter: 0, timersAfter: 0 });
+  expect(left('gone-during')).toEqual({ held: 1, timers: 1, connects: 1, guestsLeft: 0, heldAfter: 0, timersAfter: 0 });
+});

@@ -4664,6 +4664,10 @@ const server = Bun.serve(scopeServe({
         if (!proxyHost) { ws.close(1011, 'no host'); return; }
         const tls = await vsockProxyTLSOpts();
         const wsRef = ws;
+        // Whoever opened this may have gone in the meantime, here or while we connect. close() below has run then, and
+        // has no socket to end yet: a guest that is connected after it kept its shell for nobody.
+        const gone = () => (ws.data as any).gone === true;
+        if (gone()) return;
         // Open TLS to host-agent and write the upgrade request manually.
         const sock = await Bun.connect({
           hostname: proxyHost,
@@ -4760,6 +4764,7 @@ const server = Bun.serve(scopeServe({
           },
         });
         (ws.data as any).sock = sock;
+        if (gone()) sock.end();
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }
@@ -4808,6 +4813,7 @@ const server = Bun.serve(scopeServe({
         return;
       }
       (ws.data as any)?.upstream?.close();
+      (ws.data as any).gone = true;
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },

@@ -11,6 +11,7 @@
 // Prints one JSON line per probe; the parent asserts on them.
 import postgres from 'postgres';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +28,7 @@ const cert = readFileSync(join(dir, 'host.crt'));
 const key = readFileSync(join(dir, 'host.key'));
 writeFileSync(join(dir, 'ca.pem'), cert);
 
-type Session = { request: string; after: string; afterBeforeReady: string };
+type Session = { request: string; after: string; afterBeforeReady: string; over: boolean };
 const sessions: Session[] = [];
 const ACK = (() => {
   const body = new TextEncoder().encode('{"ok":true,"exit_code":0}');
@@ -42,7 +43,8 @@ const fakeHost = Bun.listen<{ head: string; upgraded: boolean; s: Session }>({
   port: 0,
   tls: { cert, key },
   socket: {
-    open(sock) { sock.data = { head: '', upgraded: false, s: { request: '', after: '', afterBeforeReady: '' } }; sessions.push(sock.data.s); },
+    open(sock) { sock.data = { head: '', upgraded: false, s: { request: '', after: '', afterBeforeReady: '', over: false } }; sessions.push(sock.data.s); },
+    close(sock) { sock.data.s.over = true; },
     data(sock, chunk) {
       const st = sock.data;
       if (!st.upgraded) {
@@ -135,6 +137,37 @@ await probe('late-client', 'echo EARLY_LATE_CLIENT\n', { delayMs: 300 });
 // A 1 MiB paste as soon as the shell is there: more than one socket write takes.
 await probe('paste', 'echo BEFORE_PASTE\n', { delayMs: 300, paste: 1024 * 1024 });
 
+// A client that has gone before its terminal has reached the guest. The connect is held where it cannot be made slow
+// from outside: at its start, by the table the host is looked up in, and at its end, by the call itself.
+const pub = `late${process.pid}`, token = `pt_live_${pub}_${'0'.repeat(32)}`;
+await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${`key_${pub}`}, ${ORG}, ${`pt_live_${pub}`}, ${createHash('sha256').update(token).digest('hex')}, '["*"]'::jsonb, 'late')`;
+const { sandboxHoldStats } = await import('../sandboxHolds');
+const connect = Bun.connect, every = globalThis.setInterval, stop = globalThis.clearInterval, pings = new Set<unknown>();
+globalThis.setInterval = ((f: any, ms: number, ...a: any[]) => { const t = every(f, ms, ...a); if (ms === 25_000) pings.add(t); return t; }) as typeof setInterval;
+globalThis.clearInterval = ((t: any) => { pings.delete(t); stop(t); }) as typeof clearInterval;
+let made = 0;
+async function leaves(label: string, slow: boolean) {
+  await keepRunning();
+  const before = sessions.length, calls = made;
+  let connected!: () => void;
+  const reached = new Promise<void>((done) => { connected = done; });
+  (Bun as any).connect = async (o: any) => { made++; const s = await connect(o); connected(); if (slow) await Bun.sleep(700); return s; };
+  let free = () => {};
+  if (!slow) await new Promise<void>((locked) => { void pg.begin(async (tx) => { await tx`LOCK TABLE hosts IN ACCESS EXCLUSIVE MODE`; locked(); await new Promise<void>((r) => { free = r; }); }); });
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/v1/sandboxes/${VM}/terminal`, { headers: { authorization: `Bearer ${token}` } } as any);
+  await new Promise<void>((r, no) => { ws.onopen = () => r(); ws.onclose = (e: any) => no(new Error(`refused: ${e.code} ${e.reason}`)); });
+  if (slow) await reached; else await Bun.sleep(300);
+  const held = sandboxHoldStats().total, timers = pings.size;
+  await new Promise<void>((r) => { ws.onclose = () => r(); ws.close(); });
+  free();
+  await Bun.sleep(1500);
+  console.log(`PROBE ${JSON.stringify({ label, held, timers, connects: made - calls, guestsLeft: sessions.slice(before).filter((s) => !s.over).length, heldAfter: sandboxHoldStats().total, timersAfter: pings.size })}`);
+  (Bun as any).connect = connect;
+}
+await leaves('gone-before', false);
+await leaves('gone-during', true);
+
+await pg`DELETE FROM api_keys WHERE org_id = ${ORG}`;
 await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${VM}`;
 await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;
 await pg`DELETE FROM templates WHERE id = ${TPL}`;
