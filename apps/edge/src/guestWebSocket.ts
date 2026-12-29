@@ -35,13 +35,15 @@
 // the edge answers its own client 101, so a guest that refuses is a 502.
 import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
+import { endAfterDelivery, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import type { WsBudget } from './wsBudget';
 
 export const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 /** The guest's 101 response head, at most. Bun's client allowed about this much. */
 export const GUEST_WS_MAX_HANDSHAKE_BYTES = 64 * 1024;
-/** After the edge sends its close frame, how long the guest gets to close the TCP connection. */
+/** After the edge sends its close frame, how long the guest gets to close the TCP connection.
+ *  Once our own end is on its way behind that frame, endSocket.ts waits instead. */
 export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
 
 /**
@@ -518,6 +520,7 @@ export function prepareGuestWebSocket(
     let guestPaused = false;
     let clientQueued = 0;          // charge for messages Bun.serve is still holding for the client
     let linger: ReturnType<typeof setTimeout> | undefined;
+    let guestEnd: Ending | undefined;
     let reader: ServerFrameReader;
 
     const fail = (error: Error) => {
@@ -540,18 +543,18 @@ export function prepareGuestWebSocket(
       else terminal = { code, reason };
     };
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
-    // Bun (1.4.2) never closes a TLS socket that is paused when it is ended, and cannot
-    // cut it any more either: its descriptor and its charge stay. So read on first.
-    const endSocket = (g: Socket<GuestState>) => {
-      try { if (guestPaused) { guestPaused = false; g.resume(); } g.end(); } catch {}
-    };
     // Half-close once what is queued for the guest is written.
     const endGuest = () => {
       if (eof) return;
       const g = guest;
       if (!g) return;
-      if (g.data.queue.length === 0) endSocket(g);
+      if (g.data.queue.length === 0) finishGuest(g);
       else g.data.ending = true;
+    };
+    // The kernel has everything for the guest: end behind it. This leg holds nothing from here on.
+    const finishGuest = (g: Socket<GuestState>) => {
+      guestEnd ??= endAfterDelivery(g, `guest ${target.hostname}:${target.port}`);
+      finish();
     };
     const finish = () => {
       if (finished) return;
@@ -743,6 +746,7 @@ export function prepareGuestWebSocket(
             if (rest.byteLength) reader.push(rest);
             return;
           }
+          if (guestEnd) { guestEnd.drop(bytes); return; }
           reader.push(bytes);
         },
         drain(g) {
@@ -757,10 +761,11 @@ export function prepareGuestWebSocket(
             }
             st.queue.shift(); st.queued -= head.byteLength; hold(-head.byteLength);
           }
-          if (st.ending) endSocket(g);
+          if (st.ending) finishGuest(g);
         },
         close() {
           clearTimeout(tlsTimer);
+          guestEnd?.closed();
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
           eof = true;
           // Bun can deliver EOF while a slow client has paused parsing. The

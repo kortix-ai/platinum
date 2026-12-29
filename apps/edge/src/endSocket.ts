@@ -38,6 +38,8 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 /** By the inode of the socket: takes what the kernel still has to deliver (our end counts as a byte), if that is known. */
 const waiting = new Map<string, (left?: number) => void>();
 const paused = new Set<Socket<any>>();
+/** How many wait now. */
+export const endsWaiting = () => waiting.size;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let fullAt = -Infinity;
 
@@ -54,12 +56,16 @@ async function look() {
   if (waiting.size) timer = setTimeout(look, LOOK_MS);
 }
 
+/** What end() alone does for a plain socket. Over TLS that waits for the other side, and if that one never closes,
+ *  nothing can cut it any more (Bun 1.4.2). Nor does a paused TLS socket close. */
+const closeNow = (socket: Socket<any>) => { socket.resume(); socket.shutdown(); socket.end(); };
+
 /** End a socket that all bytes were written to. `who` is the other side, for the log. */
 export function endAfterDelivery(socket: Socket<any>, who: string, opts: { stallMs?: number; maxMs?: number } = {}): Ending {
   const fd = (socket as Socket<any> & { fd?: number }).fd ?? -1, began = performance.now();   // `fd` is not in Bun's types
   const full = waiting.size >= ENDING_MAX;
   if (full && began - fullAt > 60_000) { fullAt = began; console.warn(`[end-socket] ${ENDING_MAX} sockets wait for their end: more are closed at once and can lose their last bytes`); }
-  if (full || fd < 0) { socket.end(); return { drop() {}, closed() {} }; }
+  if (full || fd < 0) { closeNow(socket); return { drop() {}, closed() {} }; }
   const { stallMs = END_STALL_MS, maxMs = END_MAX_MS } = opts, inode = String(fstatSync(fd).ino);
   let least = Infinity, movedAt = began, dropped = 0;
   const closed = () => { waiting.delete(inode); paused.delete(socket); };
@@ -69,8 +75,7 @@ export function endAfterDelivery(socket: Socket<any>, who: string, opts: { stall
     if (now - movedAt < stallMs && now - began < maxMs) return;
     if (least > 1 && least < Infinity) console.warn(`[end-socket] ${who}: closed with ${least} bytes not delivered yet, ${Math.round((now - movedAt) / 1000)} s after the last progress, ${Math.round((now - began) / 1000)} s after its end`);
     closed();
-    socket.resume();   // a paused TLS socket does not close
-    socket.end();
+    closeNow(socket);
   });
   timer ??= setTimeout(look, LOOK_MS);
   socket.shutdown();   // without an argument: our side only

@@ -2,9 +2,16 @@
 // what waits for it bounded? Real sockets; the reader has the small receive buffer of the CI machines, so most of the
 // 4 MiB are still with the kernel of the sender when that one ends.
 import { afterEach, expect, spyOn, test } from 'bun:test';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Socket } from 'bun';
-import { endAfterDelivery, ENDING_MAX, type Ending } from './endSocket';
+import { loadOrMakeIdentity } from './cpTls';
+import { endAfterDelivery, endsWaiting, ENDING_MAX, type Ending } from './endSocket';
+import { prepareGuestWebSocket } from './guestWebSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
+import { prepareTcpTunnel } from './tcpTunnel';
+import type { ClientSocket } from './wsProxy';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
 const cleanups: Array<() => void> = [];
@@ -12,12 +19,12 @@ afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} })
 async function until(cond: () => boolean, ms = 5000) { for (const end = Date.now() + ms; !cond() && Date.now() < end;) await Bun.sleep(5); }
 
 /** Writes `size` bytes to a port, then ends as told. `gone` is when its own socket closed. */
-async function sender(port: number, size: number, end: (s: Socket<any>) => Ending | void, hostname = '127.0.0.1') {
+async function sender(port: number, size: number, end: (s: Socket<any>) => Ending | void, hostname = '127.0.0.1', tls = false) {
   const me = { gone: 0, dropped: 0, socket: undefined as unknown as Socket<any> };
   let left = size, ending: Ending | void;
   const push = (s: Socket<any>) => { while (left) { const n = s.write(new Uint8Array(Math.min(left, 1 << 20))); if (n <= 0) return; left -= n; } ending ??= end(s); };
-  me.socket = await Bun.connect({ hostname, port, socket: {
-    open: push, drain: push, data(_s, b) { me.dropped += b.byteLength; ending?.drop(b); }, close() { ending?.closed(); me.gone = performance.now(); },
+  me.socket = await Bun.connect({ hostname, port, ...(tls && { tls: { rejectUnauthorized: false } }), socket: {
+    ...(tls ? { open() {}, handshake: push } : { open: push }), drain: push, data(_s, b) { me.dropped += b.byteLength; ending?.drop(b); }, close() { ending?.closed(); me.gone = performance.now(); },
   } });
   cleanups.push(() => me.socket.terminate());   // it must not take a place in the next test
   return me;
@@ -132,6 +139,13 @@ test('only so many sockets wait: one more is closed at once, and there is room a
   await until(() => held.length === ENDING_MAX);
   expect(all.filter((x) => x.gone).length).toBe(0);
   expect((await one()).gone).toBeGreaterThan(0);
+  // Over TLS, end() alone would wait for the other side for ever.
+  const id = loadOrMakeIdentity(mkdtempSync(join(tmpdir(), 'pt-end-')));
+  const secure = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, tls: { cert: id.certPem, key: id.keyPem }, socket: { data() {}, end() {} } });
+  cleanups.push(() => secure.stop(true));
+  const overTls = await sender(secure.port, 10, (s) => endAfterDelivery(s, 'reader'), undefined, true);
+  await until(() => overTls.gone > 0, 1000);
+  expect(overTls.gone).toBeGreaterThan(0);
   for (const s of held.splice(0)) s.end();
   await until(() => all.every((x) => x.gone));
   const next = await one();
@@ -140,3 +154,19 @@ test('only so many sockets wait: one more is closed at once, and there is room a
   for (const s of held) s.end();
   await until(() => next.gone > 0);
 });
+
+for (const [who, prepare] of Object.entries({
+  'the TCP tunnel': (port: number) => prepareTcpTunnel({ hostname: '127.0.0.1', port }),
+  'the WebSocket leg': (port: number) => prepareGuestWebSocket({ hostname: '127.0.0.1', port, pathAndQs: '/', headers: {} }, { maxMessageBytes: 1 << 20 }),
+})) {
+  test(`${who} gives its place back as soon as the guest has closed`, async () => {
+    const guest = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req, s) => (s.upgrade(req) ? undefined : new Response('no')), websocket: { message() {} } });
+    cleanups.push(() => guest.stop(true));
+    const p = await prepare(guest.port!);
+    p.attach({ data: {}, send: () => 1, close() {} } as unknown as ClientSocket);
+    p.close(1000, 'client closed');
+    expect(endsWaiting()).toBe(1);
+    await until(() => endsWaiting() === 0, 1000);
+    expect(endsWaiting()).toBe(0);
+  });
+}

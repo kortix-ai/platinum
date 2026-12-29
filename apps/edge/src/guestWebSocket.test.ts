@@ -3,10 +3,15 @@
 // guest has to misbehave in ways Bun.serve will not.
 import { test, expect, afterAll } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
 import {
   prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
   type GuestWsTarget, type FrameEvent,
 } from './guestWebSocket';
+import { ciReceiveBuffer } from './receiveBuffer.fixture';
 import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
 
@@ -289,6 +294,69 @@ test('a client close reaches the guest with its code; a guest close reaches the 
   await until(() => d.closed !== null);
   expect(d.closed).toEqual([4001, 'relayed policy']);
 });
+
+// A guest on a raw socket that shakes hands, says `first`, and then looks at nothing for 100 ms: by then the client has left.
+// `pour`: what it does whenever it can write from then on.
+type Raw = import('bun').Socket<unknown>;
+async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean }) {
+  const id = tls ? loadOrMakeIdentity(mkdtempSync(join(tmpdir(), 'pt-leg-'))) : undefined;
+  let head = '', up = false, awake = false;
+  const leg = { gone: false, read: 0 };
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: then.allowHalfOpen, ...(id && { tls: { cert: id.certPem, key: id.keyPem } }), socket: {
+    open(s) { ciReceiveBuffer(s); },
+    data(s, b) {
+      if (up) return then.data?.(s, b);
+      head += b.toString('latin1'); up = head.endsWith('\r\n\r\n');
+      if (!up) return;
+      s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(/sec-websocket-key: (\S+)/i.exec(head)![1]!)}\r\n\r\n`);
+      if (then.first) s.write(then.first);
+      s.pause(); setTimeout(() => { awake = true; s.resume(); then.pour?.(s); }, 100);
+    },
+    drain(s) { if (awake) then.pour?.(s); },
+    end() {},
+    close(_s, e) { then.close?.(e); },
+  } });
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({ ...o, socket: { ...o.socket,
+    data(s, b) { leg.read += b.byteLength; o.socket.data!(s, b); }, close(s, e) { leg.gone = true; o.socket.close!(s, e); } } })) as typeof Bun.connect;
+  const budget = watchedBudget(), client = fakeClient();
+  const p = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guest.port, pathAndQs: '/', headers: {}, ...(id && { tls: { ca: id.certPem, serverName: CP_TLS_NAME } }) },
+    LIMITS, { log: () => {}, budget, sandboxKey: 's', connect });
+  p.attach(client);
+  return { leg, guest, budget, client, p };
+}
+
+// What a client sent just before it left is still on its way when the edge ends the guest's connection. Linux throws it
+// away if the guest says something then, unless the edge reads on.
+for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a client that sends and leaves${tls ? ', over TLS' : ''}: a guest that answers while it reads gets every message, the close, and a normal end`, async () => {
+  const message = new Uint8Array(64 * 1024), N = 64;
+  let got = 0, end = '';
+  const { leg, guest, budget, client, p } = await lateGuest(tls, {
+    data(s, b) { got += b.byteLength; s.write(frame(1, 'ok')); },
+    close(e) { end = e ? e.code ?? e.message : 'normal'; },
+  });
+  try {
+    for (let i = 0; i < N; i++) (client.data.upstream as WebSocket).send(message);
+    p.close(1000, 'client closed');
+    await until(() => end !== '' && leg.gone);
+    const want = N * encodeClientFrame(2, message).byteLength + encodeClientFrame(8, closePayload(1000, 'client closed')).byteLength;
+    expect({ got, end, held: budget.diagnostics().heldBytes }).toEqual({ got: want, end: 'normal', held: 0 });
+  } finally { guest.stop(true); }
+});
+
+test('a guest that never closes its side and sends for ever: its memory is given back at once, little of it is read, and it is let go after the wait, over TLS too', async () => {
+  const half = frame(2, new Uint8Array(60_000)).subarray(0, 30_000), flood = new Uint8Array(MiB);
+  const pour = (s: Raw) => { while (s.write(flood) === flood.byteLength); };
+  const legs = await Promise.all([false, true].map((tls) => lateGuest(tls, { allowHalfOpen: true, first: half, pour })));
+  try {
+    for (const l of legs) {
+      await until(() => l.budget.diagnostics().heldBytes > 0);   // the first half of a message
+      l.p.close(1000, 'client closed');
+      expect(l.budget.diagnostics().heldBytes).toBe(0);
+    }
+    await until(() => legs.every((l) => l.leg.gone), 8000);
+    for (const l of legs) expect(l.leg.read).toBeLessThan(32 * MiB);
+  } finally { for (const l of legs) l.guest.stop(true); }
+}, 10_000);
 
 test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
   scripts.set('/vanish', { script: (_w, end) => setTimeout(end, 30) });
