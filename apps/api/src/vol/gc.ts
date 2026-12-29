@@ -2452,7 +2452,8 @@ async function parkArchivedSandboxMountsHourly(): Promise<void> {
  * It stayed in that state for good, counted toward the sandbox's mount cap,
  * and blocked the volume's delete. The device is still attached as far as
  * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
- * the host's late 'unmounted' report (or the next stop's) still ends it.
+ * the host's late 'unmounted' report (or the next stop's) still ends it. The
+ * row names its detach (a Drive's carries no mountId), but not its pull.
  */
 async function settleStuckMountCommands(): Promise<void> {
   const rows = await db.execute(sql`
@@ -2463,7 +2464,7 @@ async function settleStuckMountCommands(): Promise<void> {
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
           WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')
-            AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
+            AND c.status IN ('pending', 'in_progress') AND (c.id = m.command_id OR c.payload->>'mountId' = m.id))
     RETURNING m.id
   `) as Array<{ id: string }>;
   for (const r of rows) notifyVol(mountKey(r.id));

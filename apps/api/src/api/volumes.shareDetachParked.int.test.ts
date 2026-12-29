@@ -124,3 +124,23 @@ dbTest('a parked share a host without the shared-volume client was never handed 
   expect(await shareDetaches(sbx)).toHaveLength(0);
   expect((await mountRow(mountId)).state).toBe('unmounted');
 }, 30_000);
+
+dbTest('a mount that waits two minutes for its host is given back only once its own detach or pull has ended', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const { sbx, mountId: leaving } = await parkedShare(sfsHost, 'running', '/drives/slow');
+  const { mountId: pulled } = await parkedShare(sfsHost, 'running', '/drives/pulled');
+  const detachCmd = `cmd_d_${leaving}`, pullCmd = `cmd_p_${pulled}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) VALUES
+    (${detachCmd}, ${sfsHost}, ${sbx}, 'volume.share.detach', ${pg.json({ sandboxId: sbx, attachmentId: leaving, mountPath: '/drives/slow' })}, 'in_progress'),
+    (${pullCmd}, ${sfsHost}, ${sbx}, 'volume.pull', ${pg.json({ sandboxId: sbx, mountId: pulled })}, 'in_progress')`;
+  await pg`UPDATE volume_mounts SET state = 'unmounting', command_id = ${detachCmd}, updated_at = now() - interval '3 minutes' WHERE id = ${leaving}`;
+  await pg`UPDATE volume_mounts SET state = 'pulling', sandbox_id = ${sbx}, updated_at = now() - interval '3 minutes' WHERE id = ${pulled}`;
+  const after = async (ended: string) => {
+    await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${ended}`;
+    await runReapers();
+    return [(await mountRow(leaving)).state, (await mountRow(pulled)).state];
+  };
+  expect(await after('none')).toEqual(['unmounting', 'pulling']);
+  expect(await after(detachCmd)).toEqual(['mounted', 'pulling']);
+  expect(await after(pullCmd)).toEqual(['mounted', 'mounted']);
+}, 30_000);
