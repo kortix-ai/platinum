@@ -29,8 +29,9 @@ import (
 
 // startJailCH runs a live decoy hypervisor bound to jailDir. The verifier reads
 // /proc and matches on isCHArgv0 + the jail path, so a decoy is indistinguishable
-// from a real VMM to the code under test.
-func startJailCH(t *testing.T, jailDir string) int {
+// from a real VMM to the code under test. ip is the guest address its argv names
+// ("": none).
+func startJailCH(t *testing.T, jailDir, ip string) int {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "cloud-hypervisor")
 	src, err := os.ReadFile("/bin/sh")
@@ -42,6 +43,9 @@ func startJailCH(t *testing.T, jailDir string) int {
 	}
 	cmd := exec.Command(bin, "-c", "sleep 300",
 		"--api-socket", filepath.Join(jailDir, "api.sock"), "--seccomp", "true")
+	if ip != "" {
+		cmd.Args = append(cmd.Args, "--cmdline", "console=ttyS0 pt_ip="+ip, "--net", "tap=tap0")
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +88,7 @@ func decoyKilledByOthers(pid int) bool {
 // externally (see decoyKilledByOthers). scenario returns what it found wrong,
 // "" when all held. The retry is bounded: an external sweeper fires at most
 // once a minute and an attempt is ~5s, so a second attempt is clean.
-func onSurvivingDecoy(t *testing.T, sandboxID string, scenario func(root, jailDir string, pid int) string) {
+func onSurvivingDecoy(t *testing.T, sandboxID, ip string, scenario func(root, jailDir string, pid int) string) {
 	t.Helper()
 	var problem string
 	for attempt := 0; attempt < 4; attempt++ {
@@ -93,7 +97,7 @@ func onSurvivingDecoy(t *testing.T, sandboxID string, scenario func(root, jailDi
 		if err := os.MkdirAll(jailDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		pid := startJailCH(t, jailDir)
+		pid := startJailCH(t, jailDir, ip)
 		withDeafKill(t)
 		problem = scenario(root, jailDir, pid)
 		if !decoyKilledByOthers(pid) {
@@ -108,7 +112,7 @@ func onSurvivingDecoy(t *testing.T, sandboxID string, scenario func(root, jailDi
 }
 
 func TestKillCHForJailVerifiedReportsSurvivors(t *testing.T) {
-	onSurvivingDecoy(t, "sbx_wedged", func(_, jailDir string, pid int) string {
+	onSurvivingDecoy(t, "sbx_wedged", "", func(_, jailDir string, pid int) string {
 		survivors, alive := killCHForJailVerified(jailDir)
 		if decoyKilledByOthers(pid) {
 			return ""
@@ -132,7 +136,7 @@ func TestKillCHForJailVerifiedReportsNoSurvivorsWhenItDies(t *testing.T) {
 	if err := os.MkdirAll(jailDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	startJailCH(t, jailDir)
+	startJailCH(t, jailDir, "")
 
 	if survivors, alive := killCHForJailVerified(jailDir); len(survivors) != 0 || alive != nil {
 		t.Fatalf("a killable hypervisor was reported as a survivor: %v, %v", survivors, alive)
@@ -144,11 +148,8 @@ func TestKillCHForJailVerifiedReportsNoSurvivorsWhenItDies(t *testing.T) {
 func TestForceKillHoldsTheAddressWhenTheVMMSurvives(t *testing.T) {
 	const sandboxID = "sbx_survives"
 	const ip = "10.42.1.101" // the prod address, sbx_01KZGZQ6WD…
-	onSurvivingDecoy(t, sandboxID, func(root, _ string, pid int) string {
+	onSurvivingDecoy(t, sandboxID, ip, func(root, _ string, pid int) string {
 		withPool(t, root)
-		// A stop-meta is how forceKillWedgedCHFromDisk recovers tap/ip when the argv
-		// carries neither — the restored-VM case.
-		writeStopMeta(t, root, sandboxID, ip)
 		oct, ok := recovery.IPOct(ip)
 		if !ok {
 			return "bad test ip"
@@ -202,13 +203,13 @@ func TestForceKillStillReleasesWhenTheVMMDies(t *testing.T) {
 	if err := os.MkdirAll(jailDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeStopMeta(t, root, sandboxID, ip)
 	oct, _ := recovery.IPOct(ip)
 	ipMu.Lock()
-	usedIPs[oct] = true
+	usedIPs[oct] = true // reserved for it by the look at the agent's start
+	liveHeldIP[oct] = struct{}{}
 	ipMu.Unlock()
 
-	startJailCH(t, jailDir)
+	startJailCH(t, jailDir, ip)
 
 	if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 		t.Fatalf("force-kill of a killable VMM must succeed: %v", err)
