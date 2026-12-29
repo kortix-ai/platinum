@@ -48,6 +48,8 @@ export type App = {
   release_cmd?: string[] | null;
   /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
   start_cmd?: string[] | null;
+  /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
+  ports?: Record<string, number>; port_urls?: Record<string, string>;
   /** The VMs that serve it now. An older API leaves it out. */
   vms?: Array<{ id: string; state: string }>;
   /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
@@ -348,6 +350,26 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
+/* ── an app's extra port ───────────────────────────────────────────────────── */
+
+/** A port beside the main one, as it is typed. Both blank: none. */
+export type PortForm = { name: string; port: string };
+export const portForm = (ports?: Record<string, number>): PortForm => { const [name, port] = Object.entries(ports ?? {})[0] ?? ['', '']; return { name, port: String(port) }; };
+export const portsValue = (f: PortForm): Record<string, number> | null => (f.name ? { [f.name]: Number(f.port) } : null);
+/** Where the app answers on a port of this name: the API puts the name behind the app's own. */
+export const portUrl = (a: Pick<App, 'url'>, name: string): string => (a.url && name ? a.url.replace('.', `--${name}.`) : '');
+/** Why its name cannot be one, by the API's rules (apps/api/src/apps/ports.ts). */
+export function portNameProblem(name: string, slug: string): string | null {
+  if (name && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return 'Use lowercase letters, digits and single hyphens.';
+  const most = 63 - slug.length - 2;
+  return name.length > most ? (most > 0 ? `Use at most ${most} characters.` : 'This app’s name leaves no room for one.') : null;
+}
+export function extraPortProblem(f: PortForm, main: string, slug: string): string | null {
+  if (!f.name && !f.port) return null;
+  if (!f.name) return 'Name the extra port. The name is part of its address.';
+  return portNameProblem(f.name, slug) ?? (!(+f.port >= 1 && +f.port <= 65535) ? 'Enter the extra port, from 1 to 65535.' : +f.port === +main ? `${main} is the main port already.` : null);
+}
+
 /* ── an app's commands ─────────────────────────────────────────────────────── */
 
 const PLAIN_WORD = /^[\w@%+=:,./-]+$/;

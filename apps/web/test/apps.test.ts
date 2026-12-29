@@ -8,6 +8,7 @@ import {
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
   accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
+  extraPortProblem, portUrl,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
@@ -184,6 +185,26 @@ describe('start and release command', () => {
     assert.ok(!names({ ...of('skipped'), source: { kind: 'static', bundle_s3_key: 'k' } }, true).includes('release'), 'a static site has nowhere to run one');
     assert.ok(!names(of('skipped')).includes('release')); assert.ok(!names(of('pending', 'queued')).includes('release')); assert.ok(!names(d({ status: 'live' }), true).includes('release'), 'an older API');
     assert.deepEqual(['[release] $ npm run fail', '[release] exited 0', '[release] exited 1'].map(lineTone), ['step', 'step', 'error']);
+  });
+});
+
+describe('extra port', () => {
+  const app: App = { id: 'a', slug: 'shop', state: 'running', port: 80, url: 'https://shop.apps.test/', ports: { admin: 9000 } };
+  test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
+    const patch = (a: App, name: string, port: string) => settingsPatch(a, { ...draftOf(a), extra: { name, port } });
+    assert.deepEqual(draftOf(app).extra, { name: 'admin', port: '9000' });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    assert.deepEqual(patch(app, 'admin', '9001'), { body: { ports: { admin: 9001 } }, deploys: true });
+    assert.deepEqual(patch({ ...app, ports: {} }, 'admin', '9000').body, { ports: { admin: 9000 } });
+    assert.deepEqual(patch(app, '', '').body, { ports: null });
+    assert.deepEqual(patch({ ...app, ports: undefined }, 'admin', '1').body, {}, 'an API that does not know it');
+  });
+  test('its name goes behind the app\'s own, and what the API refuses is said before it is sent', () => {
+    assert.equal(portUrl(app, 'admin'), 'https://shop--admin.apps.test/'); assert.equal(portUrl(app, ''), ''); assert.equal(portUrl({ url: '' }, 'admin'), '');
+    const problem = (name: string, port: string) => extraPortProblem({ name, port }, '80', 'shop');
+    assert.equal(problem('', ''), null); assert.equal(problem('admin', '9000'), null); assert.equal(problem('a'.repeat(57), '9000'), null);
+    for (const [name, port, why] of [['', '9000', /Name the extra port/], ['admin', '', /from 1 to 65535/], ['admin', '70000', /from 1 to 65535/], ['admin', '80', /80 is the main port/],
+      ['a--b', '9000', /single hyphens/], ['a_b', '9000', /single hyphens/], ['a'.repeat(58), '9000', /at most 57 characters/]] as const) assert.match(problem(name, port)!, why);
   });
 });
 

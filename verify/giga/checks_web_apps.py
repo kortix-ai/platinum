@@ -18,6 +18,7 @@ MARKERS = (
     "Folder in the volume",
     "Release command",
     "Start command",
+    "Whoever can open the app can open this address too.",
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
