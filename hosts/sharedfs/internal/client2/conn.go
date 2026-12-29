@@ -560,6 +560,13 @@ func (c *Client) callL(req wire2.ReqL) (*wire2.RespL, syscall.Errno) {
 }
 
 func (c *Client) callLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, syscall.Errno) {
+	if c.testCallL != nil {
+		return c.testCallL(req, func(q wire2.ReqL) (*wire2.RespL, syscall.Errno) { return c.callLNow(q, deadline) })
+	}
+	return c.callLNow(req, deadline)
+}
+
+func (c *Client) callLNow(req wire2.ReqL, deadline time.Time) (*wire2.RespL, syscall.Errno) {
 	c.stats.reqs.Add(1)
 	r, err := c.k.doLD(req, deadline)
 	if err != nil {
