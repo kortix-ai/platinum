@@ -24,6 +24,13 @@ export const TOMBSTONE_WRITE_ALLOW = new Set([
   '/v1/orgs', '/v1/orgs/switch', '/v1/orgs/leave',
 ]);
 
+/**
+ * The method a request is judged by. A shell in an app is asked for with GET, as every WebSocket is, and can do what a
+ * command there can (POST …/exec): what refuses a write refuses it.
+ */
+export const gatedMethod = (method: string, pth: string): string =>
+  method === 'GET' && /^\/v1\/apps\/[^/]+(?:\/vms\/[^/]+)?\/shell$/.test(normalizePath(pth)) ? 'POST' : method;
+
 /** Trailing slash is equivalent for routing, so normalise rather than enumerate. */
 export const normalizePath = (pth: string): string =>
   pth.length > 1 && pth.endsWith('/') ? pth.slice(0, -1) : pth;

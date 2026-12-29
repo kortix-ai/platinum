@@ -2,7 +2,8 @@
 //
 // The way to the guest is the one of a sandbox's terminal (server.ts), and so are its limits. An app's own is here: what
 // the caller is told, and when it ends. A sandbox's terminal ends with the sandbox. An app goes on in another VM, and a
-// shell that is left in the one before would show, and change, what no visitor sees any more.
+// shell that is left in the one before would show, and change, what no visitor sees any more. It also ends when
+// whoever opened it may open no other (apps/shellAccess.ts).
 //
 // A binary message is the terminal's bytes, either way. A text message from us is one JSON object:
 //   {"type":"opened","vm":…,"other_vms":0,"deployment":…,"release":12}   before all else
@@ -11,17 +12,19 @@ import { eq } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { apps } from './schema';
 import { servingVms } from './serving';
+import { mayStillOpen, type Opener } from './shellAccess';
 import { sleepMinutesOf } from './sleep';
 
-export type AppShell = { app: string; vm: string; others: number; deployment: string | null; release: number | null };
-export type ShellEnd = { reason: 'deleted' | 'stopped' | 'replaced' | 'vm_replaced' | 'sleeping' | 'vm_down'; release?: number };
+export type AppShell = { app: string; vm: string; others: number; deployment: string | null; release: number | null; opener: Opener };
+export type ShellEnd = { reason: 'deleted' | 'access' | 'stopped' | 'replaced' | 'vm_replaced' | 'sleeping' | 'vm_down'; release?: number };
 
 const LOOK_MS = 5_000;
 
-/** Why the shell's VM is not the app's any more, or null while it is. */
+/** Why the shell is over: its VM is not the app's any more, or who opened it may not. Null while neither. */
 export async function shellEnd(s: AppShell): Promise<ShellEnd | null> {
   const [app] = await dbGlobal.select().from(apps).where(eq(apps.id, s.app)).limit(1);
   if (!app || app.deletedAt) return { reason: 'deleted' };
+  if (!await mayStillOpen(s.opener, app.orgId)) return { reason: 'access' };
   if (app.stoppedAt) return { reason: 'stopped' };
   if (app.currentDeploymentId !== s.deployment) return { reason: 'replaced', ...(app.currentSeq === null ? {} : { release: app.currentSeq }) };
   const vm = (await servingVms(app)).find((v) => v.id === s.vm);

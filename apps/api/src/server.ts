@@ -177,7 +177,7 @@ import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
-import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
+import { gatedMethod, tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
@@ -2220,7 +2220,7 @@ const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks
 // Both allowlists live in writeGatePolicy.ts so they can be asserted without
 // booting the control plane. See that module for why each entry is there.
 app.use('/v1/*', async (c: any, next: any) => {
-  const method = c.req.method;
+  const method = gatedMethod(c.req.method, c.req.path);
   const auth = c.get('auth') as AuthCtx | undefined;
   // sandboxRegionRouter's host-region read starts now, beside the org gates
   // below, instead of after them (one sequential DB round trip fewer per
