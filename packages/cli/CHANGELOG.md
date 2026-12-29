@@ -20,6 +20,7 @@
   told apart, and nothing is deployed there.
 - `--extra-port admin=9000` on `pt app create`, `pt app deploy <folder>` and `pt app set` has an app answer on another port too, at
   an address of its own, which `pt` prints. `pt app set --clear-extra-port` takes it off. A server that cannot do it yet is told apart in the same way.
+  `extra_port = "admin=9000"` in `platinum.toml` does the same.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

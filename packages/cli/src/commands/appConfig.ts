@@ -3,6 +3,7 @@
 //
 //   name = "shop"              the app; its name on the first deploy
 //   port = 3000
+//   extra_port = "admin=9000"  another port it answers on, at an address of its own: name=port
 //   health_path = "/healthz"
 //   cpu = 2
 //   ram = 1024                 MB
@@ -25,7 +26,7 @@ import { appVolumes, isProtected } from './appSettings';
 export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
 const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }> = {
-  name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, health_path: { flag: 'health-path', type: 'string' },
+  name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, extra_port: { flag: 'extra-port', type: 'string' }, health_path: { flag: 'health-path', type: 'string' },
   cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };

@@ -16,6 +16,7 @@ const toml = (text: string | Uint8Array) => writeFileSync(join(dir, 'platinum.to
 const FULL = `# shop
 name = "shop"
 port = 3000
+extra_port = "admin=9000"
 health_path = "healthz"
 cpu = 2
 ram = 1024
@@ -34,7 +35,7 @@ EMPTY = ""
 test('the file reads as the flags it stands for, and its variables whole', () => {
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
-    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile',
+    args: { app: 'shop', port: '3000', 'extra-port': 'admin=9000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile',
       volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
@@ -111,7 +112,7 @@ beforeAll(() => {
     if (req.method === 'GET') return Response.json(app ? [app] : []);
     // An edit of a stopped app is kept for its start: it queues no release.
     if (req.method === 'PATCH') return Response.json(app!.stopped_at ? { ...app, redeploy_queued: false } : { ...app, redeploy_queued: true, deployment });
-    return Response.json({ id: 'app_9', slug: 'shop', deployment }, { status: 202 });
+    return Response.json({ id: 'app_9', slug: 'shop', deployment, ports: body.ports }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
@@ -133,13 +134,16 @@ test('the first deploy creates the app the file describes; a flag wins over it',
   toml(FULL.replace('access = "password"', 'access = "public"'));
   const r = await deploy();
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
-    slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
+    slug: 'shop', port: 3000, ports: { admin: 9000 }, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu',
     sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
-    runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } }]]);
+    runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } },
+    // Its code goes in once the answer has the setting: a server from before it would run the app without.
+    { method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: { ...NEW, dockerfile: 'docker/web.Dockerfile' } } }]]);
   calls = [];
   await deploy('--app', 'other', '--port', '81', '--dockerfile', 'Dockerfile', '--env', 'LOG_LEVEL=warn', '--secret', 'EMPTY=x');
-  expect(writes()[0]!.body).toMatchObject({ slug: 'other', port: 81, health_path: '/healthz', source: { dockerfile: 'Dockerfile' },
+  expect(writes()[0]!.body).toMatchObject({ slug: 'other', port: 81, health_path: '/healthz',
     runtime_env: { LOG_LEVEL: { value: 'warn' }, LIST: { value: 'a,b=c' }, EMPTY: { value: 'x', secret: true } } });
+  expect(writes()[1]!.body).toEqual({ source: { ...NEW, dockerfile: 'Dockerfile' } });
 }, 30_000);
 
 test('a later deploy changes what differs in the same release, says what, and leaves the rest', async () => {
@@ -220,6 +224,31 @@ test('sleep and access in the file change the app once, and a deploy with nothin
   calls = [];
   await deploy();
   expect(writes()[0]!.body).toEqual({ source: NEW, sleep_after_minutes: null });
+}, 60_000);
+
+test('the extra port in the file changes the app once; left out, it stays', async () => {
+  const has = { ...LIVE, ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } }, SAME = { method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } };
+  for (const [text, wrote] of [
+    ['extra_port = "admin=9000"', SAME], ['port = 8080', SAME],
+    ['extra_port = "admin=9001"', { method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, ports: { admin: 9001 } } }],
+  ] as const) {
+    app = has; calls = []; toml(`name = "shop"\n${text}\n`);
+    const r = await deploy();
+    expect([text, r.code, writes()]).toEqual([text, 0, [wrote]]);
+  }
+  for (const [on, text, says] of [
+    [LIVE, 'extra_port = "admin=9000"', 'this server does not support'], [has, 'port = 80\nextra_port = "admin=80"', 'platinum.toml line 3: --extra-port: 80 is the main port already'],
+    [has, 'port = 80\nextra_port = "Admin=9000"', 'platinum.toml line 3: --extra-port: its name is part of the address'],
+  ] as const) {
+    app = on; calls = []; toml(`name = "shop"\n${text}\n`);
+    const r = await deploy();
+    expect([text, r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([text, 1, true, ['GET']]);
+  }
+  // What is not name=port at all is said as for the flag.
+  toml('name = "shop"\nextra_port = "9000"\n');
+  calls = [];
+  const r = await deploy();
+  expect([r.code, r.err.includes('write it as NAME=PORT'), writes()]).toEqual([1, true, []]);
 }, 60_000);
 
 test('a volume named in the file is the one the app has by id: only a mount that differs is a change', async () => {
