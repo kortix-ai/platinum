@@ -95,12 +95,29 @@ func TestNoSandboxComesBackOnABuildVMsAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	trackFakeVM("sbx_old", "10.42.0.200")
+	vmsMu.Lock()
+	vms["sbx_old"].jailDir = filepath.Dir(disk)
+	vmsMu.Unlock()
 	_, err := restoreVM("sbx_old", "snap_old", 3, false, "", "/nowhere", "/nowhere", 0, nil)
-	if err == nil || !strings.Contains(err.Error(), "restore it as a new sandbox") {
+	if err == nil || !strings.Contains(err.Error(), "create a new sandbox from the snapshot") {
 		t.Errorf("restore: %v", err)
 	}
 	if b, _ := os.ReadFile(disk); string(b) != "the sandbox's" {
 		t.Errorf("a refused restore changed the disk: %q", b)
+	}
+	if _, runs := tracked("sbx_old"); !runs {
+		t.Error("a refused restore ended the sandbox")
+	}
+	restore := caseBody(t, srcOf(t, "main.go"), "sandbox.restore")
+	if ask, closes := strings.Index(restore, "refuseBuildVMAddress("), strings.Index(restore, "volFinalCommitAndClose("); ask < 0 || closes < ask {
+		t.Error("the volumes of the sandbox are closed before the restore is refused")
+	}
+	if err := os.WriteFile(filepath.Join(snap, "snap-meta.json"), []byte(`{"diskOnly":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseBuildVMAddress("sbx_old", "snap_old"); err != nil {
+		t.Errorf("a snapshot of the disk alone, which starts on a new address: %v", err)
 	}
 
 	// A fork wakes up with its template's address and leaves it for one of its own.

@@ -108,6 +108,8 @@ type guestFSTool struct {
 	// Timeout kills the tool (the whole jail: its PID namespace dies with its
 	// init) once it has run this long; 0 never does.
 	Timeout time.Duration
+	// Ctx, when set, kills it the same way when it ends.
+	Ctx context.Context
 	// Lines, when set, sees every line of the output as it streams past,
 	// including the middle that the returned output leaves out
 	// (guestFSOutput). line is only valid during the call; cut means it ran
@@ -243,6 +245,9 @@ func volImageTool(ctx context.Context, image string, argv ...string) ([]byte, er
 // readOnly marks a tool that only reads its image.
 func (t guestFSTool) readOnly() guestFSTool { t.ReadOnly = true; return t }
 
+// until makes the tool end with ctx.
+func (t guestFSTool) until(ctx context.Context) guestFSTool { t.Ctx = ctx; return t }
+
 // guestFSJailError is a failure to build the jail: the tool never ran.
 type guestFSJailError struct{ err error }
 
@@ -333,7 +338,10 @@ func (t guestFSTool) reclaimForJail() {
 
 // direct is the run as it was before the jail.
 func (t guestFSTool) direct() ([]byte, error) {
-	ctx := context.Background()
+	ctx := t.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if t.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.Timeout)
@@ -462,6 +470,9 @@ func (t guestFSTool) jailed(bin string) ([]byte, error) {
 	if t.Timeout > 0 {
 		timer := time.AfterFunc(t.Timeout, func() { _ = cmd.Process.Kill() })
 		defer timer.Stop()
+	}
+	if t.Ctx != nil {
+		defer context.AfterFunc(t.Ctx, func() { _ = cmd.Process.Kill() })()
 	}
 	werr := cmd.Wait()
 	// The child has exited: whatever it wrote is in the pipe buffer.

@@ -160,8 +160,8 @@ var checkBuildVM = func(ctx context.Context) error {
 		},
 		Cmd: []string{"sh", "-c", `for b in /sys/block/vd*; do
 			[ "$(cat "$b/serial")" != pt-build-out ] || exec mkfs.ext4 -q "/dev/${b##*/}" >&2; done; echo "no disk" >&2; exit 1`},
-		Collect: func(_ context.Context, jail string, _ []byte) error {
-			said, err := guestFS(filepath.Join(jail, out), "dumpe2fs", "-h", filepath.Join(jail, out)).readOnly().combinedOutput()
+		Collect: func(ctx context.Context, jail string, _ []byte) error {
+			said, err := guestFS(filepath.Join(jail, out), "dumpe2fs", "-h", filepath.Join(jail, out)).readOnly().until(ctx).combinedOutput()
 			if err != nil {
 				return fmt.Errorf("read its disk: %w: %.200s", err, said)
 			}

@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,7 +88,7 @@ type buildVMJob struct {
 	Cmd   []string
 	// Stdin is the command's input, asked for once the command runs.
 	Stdin func(ctx context.Context) ([]byte, error)
-	// Log gets the command's output as it comes.
+	// Log gets the command's output as it comes. It must not block.
 	Log func([]byte)
 	// Collect takes what the build made out of the jail. The VM is dead by then:
 	// nothing writes the disks any more. It is called only for a command that
@@ -111,8 +112,8 @@ var buildVMOps = struct {
 	ready func(id string) bool
 	call  func(ctx context.Context, id string, req buildVMReq) (buildVMResp, error)
 	alive func(id string) bool
-	kill  func(id string) (gone bool)
-	cids  func() map[uint32]bool
+	proc  func(id string) buildVMProc
+	kill  func(id string, proc buildVMProc) (gone bool)
 }{
 	boot: func(id string, cid uint32, ipIdx, rootDiskGb int) error {
 		_, err := startVMAt(id, buildVMCPU(runtime.NumCPU()), buildVMRamGiB()<<10, 0, rootDiskGb, canonicalKernelPath(), buildVMImage(), cid, ipIdx, buildVMEgress())
@@ -125,8 +126,44 @@ var buildVMOps = struct {
 		defer vmsMu.Unlock()
 		return vms[id] != nil
 	},
+	proc: buildVMProcOf,
 	kill: killBuildVM,
-	cids: liveCHCids,
+}
+
+// buildVMProc is the hypervisor of a build VM: its pid, and when that process started, as
+// a pid is used again. The zero value is one that is not known.
+type buildVMProc struct {
+	pid   int
+	start uint64
+}
+
+// buildVMProcOf looks the hypervisor up while the VM is there to be asked. Later its pid
+// is all that finds it: a VM leaves vms before its process ends (teardownVM), and a
+// process inside its own exit shows no arguments any more (scanCHProcs).
+func buildVMProcOf(id string) buildVMProc {
+	pid := 0
+	vmsMu.Lock()
+	if v := vms[id]; v != nil && v.cmd != nil && v.cmd.Process != nil {
+		pid = v.cmd.Process.Pid
+	}
+	vmsMu.Unlock()
+	if pid == 0 {
+		procs, _ := scanCHProcs()
+		pid = procs[filepath.Join(dataRoot, "vms", id, "api.sock")]
+	}
+	if pid == 0 {
+		return buildVMProc{}
+	}
+	return buildVMProc{pid: pid, start: volStartTime(pid)}
+}
+
+// lives: the process is there, in whatever state.
+func (p buildVMProc) lives() bool {
+	if p.pid == 0 || !procExists(itoa(p.pid)) {
+		return false
+	}
+	now := volStartTime(p.pid)
+	return now == 0 || p.start == 0 || now == p.start // unread is no proof
 }
 
 // buildVMKillWait bounds one try to end a build VM. A var for the tests.
@@ -134,22 +171,14 @@ var buildVMKillWait = 3 * time.Second
 
 // killBuildVM ends a build VM and keeps its jail, which Collect still needs. False is a
 // hypervisor that outlived SIGKILL, or a /proc that does not say: it may still write the
-// disks. That a VM is not in vms proves nothing, as it leaves that before its process
-// ends (teardownVM); its process is known by its --api-socket.
-func killBuildVM(id string) (gone bool) {
-	known := 0
-	vmsMu.Lock()
-	if v := vms[id]; v != nil && v.cmd != nil && v.cmd.Process != nil {
-		known = v.cmd.Process.Pid
-	}
-	vmsMu.Unlock()
+// disks.
+func killBuildVM(id string, proc buildVMProc) (gone bool) {
 	stopVMKeepDisk(id)
 	sock := filepath.Join(dataRoot, "vms", id, "api.sock")
 	for deadline := time.Now().Add(buildVMKillWait); ; time.Sleep(50 * time.Millisecond) {
 		procs, ok := scanCHProcs()
 		pid := procs[sock]
-		// One inside its own exit has no arguments left to be found by.
-		if ok && pid == 0 && (known == 0 || !procExists(itoa(known))) {
+		if ok && pid == 0 && !proc.lives() {
 			return true
 		}
 		if pid > 0 {
@@ -161,21 +190,23 @@ func killBuildVM(id string) (gone bool) {
 	}
 }
 
-// liveCHCids is the vsock CIDs of the hypervisors that run, by their arguments: one that
-// an earlier agent left is in no map of this one.
-func liveCHCids() map[uint32]bool {
+// buildVMCidsInUse is the CIDs of the build VMs that have a jail. A jail goes only when
+// its VM is gone, so this knows a VM of an earlier agent that did not end too. The end of
+// a jail's name says the CID (newBuildVMID).
+func buildVMCidsInUse() (map[uint32]bool, error) {
+	jails, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("build VM: which CIDs are taken is not known: %w", err)
+	}
 	cids := map[uint32]bool{}
-	procs, _ := scanCHProcs()
-	for _, pid := range procs {
-		argv, _ := procCmdline(itoa(pid))
-		for _, arg := range strings.Split(string(argv), "\x00") {
-			var cid uint32
-			if n, _ := fmt.Sscanf(arg, "cid=%d,", &cid); n == 1 {
-				cids[cid] = true
+	for _, jail := range jails {
+		if name := jail.Name(); isBuildVM(name) {
+			if n, err := strconv.ParseUint(name[strings.LastIndexByte(name, '-')+1:], 10, 32); err == nil {
+				cids[buildVMFirstCid+uint32(n)] = true
 			}
 		}
 	}
-	return cids
+	return cids, nil
 }
 
 // buildVMImageVersion is the one builder image this agent boots: what
@@ -216,6 +247,7 @@ type buildVMRun struct {
 	made     bool // the jail is this run's
 	booted   bool // there may be a hypervisor
 	tracked  bool // whoever ends the VM gives the address back (teardownVM, releaseDeadVM)
+	proc     buildVMProc
 
 	job  buildVMJob
 	mine sync.Mutex // held while a function of the job runs
@@ -244,17 +276,13 @@ func runBuildVM(ctx context.Context, job buildVMJob) error {
 	if err := takeBuildVMPlace(ctx); err != nil {
 		return err
 	}
-	if buildVMDiskShort() {
-		<-buildVMPlaces
-		return errBuildVMDiskFull
-	}
 	go watchBuildVMDisk(ctx, cancel, buildVMDiskLook, buildVMDiskShort)
 
-	v, cid := newBuildVMRun(job)
+	v := &buildVMRun{job: job}
 	ended := make(chan error, 1)
 	go func() {
 		defer guard("build_vm")
-		err := v.build(ctx, cid)
+		err := v.build(ctx)
 		gone := v.end()
 		if gone {
 			<-buildVMPlaces
@@ -280,7 +308,7 @@ func runBuildVM(ctx context.Context, job buildVMJob) error {
 		case <-time.After(buildVMLetGo):
 			v.mine.Lock()
 			defer v.mine.Unlock()
-			log.Printf("[build-vm] %s: its build is over (%v), it is not gone yet", v.id, context.Cause(ctx))
+			log.Printf("[build-vm] a build is over (%v), and its VM is not gone yet", context.Cause(ctx))
 			return context.Cause(ctx)
 		}
 	}
@@ -290,17 +318,20 @@ func runBuildVM(ctx context.Context, job buildVMJob) error {
 	return err
 }
 
-func newBuildVMRun(job buildVMJob) (v *buildVMRun, cid uint32) {
-	taken := buildVMOps.cids()
+// build is the life of the VM up to Collect; end is the rest of it.
+func (v *buildVMRun) build(ctx context.Context) (err error) {
+	if buildVMDiskShort() {
+		return errBuildVMDiskFull
+	}
+	taken, err := buildVMCidsInUse()
+	if err != nil {
+		return err
+	}
 	id, cid := newBuildVMID()
 	for taken[cid] {
 		id, cid = newBuildVMID()
 	}
-	return &buildVMRun{id: id, jail: filepath.Join(dataRoot, "vms", id), job: job}, cid
-}
-
-// build is the life of the VM up to Collect; end is the rest of it.
-func (v *buildVMRun) build(ctx context.Context, cid uint32) (err error) {
+	v.id, v.jail = id, filepath.Join(dataRoot, "vms", id)
 	if v.ipIdx, err = takeBuildVMIP(); err != nil {
 		return fmt.Errorf("build VM: %w", err)
 	}
@@ -319,7 +350,9 @@ func (v *buildVMRun) build(ctx context.Context, cid uint32) (err error) {
 		return context.Cause(ctx)
 	}
 	v.booted = true
-	if err := buildVMOps.boot(v.id, cid, v.ipIdx, v.job.RootDiskGb); err != nil {
+	err = buildVMOps.boot(v.id, cid, v.ipIdx, v.job.RootDiskGb)
+	v.proc = buildVMOps.proc(v.id)
+	if err != nil {
 		v.tracked = buildVMOps.alive(v.id)
 		return fmt.Errorf("build VM: %w", err)
 	}
@@ -344,19 +377,23 @@ func (v *buildVMRun) build(ctx context.Context, cid uint32) (err error) {
 	if code != 0 {
 		return &buildVMExit{Code: code, Result: result}
 	}
-	if !buildVMOps.kill(v.id) {
+	if !buildVMOps.kill(v.id, v.proc) {
 		return errors.New("build VM: it does not end, so its disks cannot be read")
 	}
-	return v.ask(ctx, func() error { return v.job.Collect(ctx, v.jail, result) })
+	// What Collect took counts only if ctx is still there when it returns. A cancel
+	// after that, while the VM is cleared away, is too late: the build is a success.
+	return cmp.Or(v.ask(ctx, func() error { return v.job.Collect(ctx, v.jail, result) }), context.Cause(ctx))
 }
 
 // end removes what there is of the VM. False is a VM that does not end: then all of it
 // stays, to be ended again. The next start of the agent tries too (build_vm_leftovers.go).
 func (v *buildVMRun) end() bool {
-	if v.booted && !buildVMOps.kill(v.id) {
+	if v.booted && !buildVMOps.kill(v.id, v.proc) {
 		return false
 	}
-	if v.ipIdx > 0 && !v.tracked {
+	if v.tracked {
+		giveBackHeldIP(v.ipIdx)
+	} else if v.ipIdx > 0 {
 		releaseIP(v.ipIdx)
 	}
 	if v.made {
