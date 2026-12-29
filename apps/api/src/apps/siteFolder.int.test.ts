@@ -109,6 +109,13 @@ dbTest('no address for a release that was cancelled, has failed, was replaced or
     expect(r, status).toEqual(OVER);
     await pg`UPDATE app_deployments SET status = ${was!.status} WHERE id = ${a.d}`;
   }
+  // Its command has ended, or waits for a host again, and the release does not know yet.
+  const [ran] = await pg`SELECT status, picked_at, finished_at FROM host_commands WHERE id = ${a.c.id}`;
+  for (const [status, picked, finished] of [['failed', ran!.picked_at, new Date()], ['done', ran!.picked_at, new Date()], ['pending', null, null]] as const) {
+    await pg`UPDATE host_commands SET status = ${status}, picked_at = ${picked}, finished_at = ${finished} WHERE id = ${a.c.id}`;
+    expect(await ask(a.c.id), `its command is ${status}`).toEqual(OVER);
+  }
+  await pg`UPDATE host_commands SET status = ${ran!.status}, picked_at = ${ran!.picked_at}, finished_at = NULL WHERE id = ${a.c.id}`;
   await pg`UPDATE apps SET deleted_at = now() WHERE id = ${a.id}`;
   expect(await ask(a.c.id), 'the app is deleted').toEqual(OVER);
   await pg`UPDATE apps SET deleted_at = NULL WHERE id = ${a.id}`;
