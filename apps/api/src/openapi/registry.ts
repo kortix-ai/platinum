@@ -3807,6 +3807,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+    size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
+      properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
     watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
     deploy_hook: { type: ['object', 'null'], description: 'Whether the app has a deploy hook. Its address is shown once, when it is made.', properties: { created_at: { type: 'string', format: 'date-time' } }, required: ['created_at'] },
@@ -3816,7 +3818,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
-  }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  }, required: ['id', 'slug', 'size'] }, '404': ref('ApiError') },
   'POST /v1/apps/{id}/deploy-hook': { '201': { type: 'object', description: 'The hook, and the end of the one before it.', properties: {
     path: { type: 'string', description: 'Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address.' }, created_at: { type: 'string', format: 'date-time' },
   }, required: ['path', 'created_at'] }, '404': ref('ApiError') },

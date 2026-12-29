@@ -137,9 +137,13 @@ export interface AppInfo {
   start_cmd?: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
+  /** The size its owner set; null: not set. What it then gets is in `size`. */
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** What each VM of its next release gets, with the platform's usual size for what is not set. null: a static site, which
+   *  has no VM. Absent: this API does not say it yet. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   region: string | null;
   /** How many VMs it is to run on, each of its whole size. */
   replicas: number;
