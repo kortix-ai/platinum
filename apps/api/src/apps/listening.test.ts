@@ -14,8 +14,15 @@ test('what listens, and whether a visitor can come by it', () => {
 });
 
 test('one other port is named, and nothing is guessed', () => {
-  expect(listensInstead({ open: [80], local: [9229] }, 3000)).toBe(80);
-  for (const on of [null, { open: [], local: [] }, { open: [80, 443], local: [] }, { open: [80], local: [3000] }, { open: [3000], local: [] }]) expect([on, listensInstead(on, 3000)]).toEqual([on, null]);
+  expect(listensInstead({ open: [80], local: [9229] }, { port: 3000 })).toBe(80);
+  for (const on of [null, { open: [], local: [] }, { open: [80, 443], local: [] }, { open: [80], local: [3000] }, { open: [3000], local: [] }]) expect([on, listensInstead(on, { port: 3000 })]).toEqual([on, null]);
+});
+
+test('a port the app has beside the main one is not a guess: another one is still named, and it never is', () => {
+  const cfg = { port: 3000, ports: { admin: 9000 } };
+  expect(listensInstead({ open: [80, 9000], local: [] }, cfg)).toBe(80);
+  expect(listensInstead({ open: [80], local: [] }, cfg)).toBe(80);
+  for (const on of [{ open: [9000], local: [] }, { open: [80, 443, 9000], local: [] }, { open: [80, 9000], local: [3000] }]) expect([on, listensInstead(on, cfg)]).toEqual([on, null]);
 });
 
 test('a closed port beside the main one is named, and one only its own VM can reach; an open one is not, nor anything when the app is not up', () => {
