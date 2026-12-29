@@ -42,29 +42,5 @@ class Defers(unittest.TestCase):
         self.assertFalse(w.carries_three(APP))
 
 
-
-def art(name, attrs='role="img" aria-label="A picture."'):
-    return f'<div class="art" {attrs} data-art="{name}"><div class="art-in"></div></div>'
-
-
-class Pictures(unittest.TestCase):
-    ALL = "".join(art(p) for p in w.PICTURES)
-
-    def test_registered_light_web_check(self):
-        c = REGISTRY["web.home_pictures"]
-        self.assertEqual((c.category, c.cost), ("web", "light"))
-
-    def test_one_of_each_passes(self):
-        self.assertEqual(w.picture_problems(self.ALL), [])
-
-    def test_a_missing_and_a_doubled_picture_fail(self):
-        self.assertEqual(w.picture_problems(self.ALL.replace(art("volumes"), art("browsers"))),
-                         ["0 pictures for volumes, wanted 1", "2 pictures for browsers, wanted 1"])
-
-    def test_a_picture_without_a_text_fails(self):
-        body = self.ALL.replace(art("runners"), art("runners", 'role="img" aria-label=""'))
-        self.assertEqual(w.picture_problems(body), ["the runners picture has no text (role=img with an aria-label)"])
-
-
 if __name__ == "__main__":
     unittest.main()

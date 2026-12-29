@@ -57,7 +57,7 @@ class CatchScene extends Component<{ fallback: ReactNode; children: ReactNode },
  */
 export const NEAR_MARGIN = '150% 0px';
 
-export default function WebGLOnly({ children, fallback = null, near = NEAR_MARGIN }: { children: ReactNode; fallback?: ReactNode; near?: string }) {
+export default function WebGLOnly({ children, fallback = null }: { children: ReactNode; fallback?: ReactNode }) {
   // null until the box is near the viewport: the children are client-only (dynamic, ssr: false) and render
   // nothing on the server either, and a dynamic import only fetches its chunk once it renders. The wrapper is an
   // absolute inset-0 box like both scenes it holds, so it only gives the observer something to watch.
@@ -70,10 +70,10 @@ export default function WebGLOnly({ children, fallback = null, near = NEAR_MARGI
       if (!entries.some((e) => e.isIntersecting)) return;
       io.disconnect();
       setOk(canUseWebGL());
-    }, { rootMargin: near });
+    }, { rootMargin: NEAR_MARGIN });
     io.observe(el);
     return () => io.disconnect();
-  }, [near]);
+  }, []);
   return (
     <div ref={box} style={{ position: 'absolute', inset: 0 }}>
       {ok === null ? null : ok ? <CatchScene fallback={fallback}>{children}</CatchScene> : fallback}

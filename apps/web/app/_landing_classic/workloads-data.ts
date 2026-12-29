@@ -3,7 +3,7 @@
 // The repository README lists the same products.
 
 export type Workload = {
-  id: 'sandboxes' | 'volumes' | 'browsers' | 'runners' | 'ai-gateway';
+  id: string;
   name: string;
   title: string;
   sub: string;
