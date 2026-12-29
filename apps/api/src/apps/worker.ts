@@ -35,7 +35,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
+import { NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -44,6 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
+import { LOGIN_HINT } from './imageLogin';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -440,14 +441,19 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   if (why?.startsWith(NO_RAILPACK_HOST)) {
     return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
   }
-  const noHost = why?.startsWith(NO_ROOM_HOST) ? 'has room for' : why?.startsWith(NO_OWN_STORE_HOST) ? 'can take' : null;
+  const noHost = why?.startsWith(NO_ROOM_HOST) ? 'has room for' : why?.startsWith(NO_OWN_STORE_HOST) || why?.startsWith(NO_LOGIN_HOST) ? 'can take' : null;
   if (noHost) {
     return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
   }
   return end(c, 'failed', {
     code: 'build_failed',
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
-    hint: 'The build log shows the command that failed.',
+    hint: /^the (registry refused the )?login for /.test(why ?? '') ? LOGIN_HINT
+      : why?.startsWith('the registry has no image ') ? 'Check the repository, the tag or digest, and that there is an image for linux/amd64.'
+      : why?.startsWith('the registry is at a private address, ') ? 'Use a registry that can be reached from the internet.'
+        // The host's own words for any other pull with a login (host-agent registry_login.go): it passes nothing else on.
+        : /^the (image could not be pulled|registry [a-z ,]+): /.test(why ?? '') ? 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.'
+          : 'The build log shows the command that failed.',
   }, close);
 }
 

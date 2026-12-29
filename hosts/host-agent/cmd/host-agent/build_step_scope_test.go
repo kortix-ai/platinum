@@ -153,7 +153,7 @@ func TestEveryBuildScopesItsSteps(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			argv, done, err := podmanBuildArgv("tpl_steps", c.scope, work, df)
+			argv, done, err := podmanBuildArgv("tpl_steps", c.scope, work, df, nil)
 			if err != nil {
 				t.Fatalf("%s: %v", c.name, err)
 			}
@@ -314,7 +314,7 @@ func TestStepScopeE2E(t *testing.T) {
 			}
 			return image(t, tag)
 		}
-		argv, done, err := podmanBuildArgv("tpl_step", scope, work, df)
+		argv, done, err := podmanBuildArgv("tpl_step", scope, work, df, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

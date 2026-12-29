@@ -143,6 +143,8 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // disk than the store has, which is the same on every host. What follows can
   // say "no space left on device", which alone would be one host's full disk.
   { name: 'own_store_full', re: /the build ran out of disk space, of which it can use \d+ gib: /, sample: 'the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125' },
+  // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
+  { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
 
 /**
@@ -342,6 +344,8 @@ const OWN_STORE_FULL = /^the build ran out of disk space, of which it can use \d
 export const NO_RAILPACK_HOST = 'The host that took this build cannot build an app without a Dockerfile yet';
 /** The same of a build that must have a store of its own, on a host that gives none. */
 export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a store of its own';
+/** The same of an image that is pulled with a login, on a host that cannot. */
+export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
 /** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
 export const NO_ROOM_HOST = 'The host that took this build has no room for it';
 
@@ -363,8 +367,12 @@ const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): bool
  * fence may be left, so the whole sentence is what tells. It is never about a path of the
  * tenant's: the API takes none that leaves the source (buildPaths.ts).
  */
-export function hostRefusal(payload: unknown, errorMessage?: string | null): string | null {
+export function hostRefusal(payload: unknown, errorMessage?: string | null, buildLogs?: string | null): string | null {
   const said = errorMessage ?? '';
+  // Each older agent in its own words. One from before a build had a store of its own gives the whole reference to podman,
+  // which quotes it.
+  if ((payload as { login?: unknown } | null)?.login === true
+    && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
   if ((payload as { store?: unknown } | null)?.store === 'own') {
     if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
     if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
@@ -372,16 +380,20 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null): str
   return hostLacksRailpack(payload, said) ? NO_RAILPACK_HOST : null;
 }
 
+// An image that its registry does not give (host-agent registry_login.go; apps/imageLogin.ts loginGone): the
+// host's own words, at the start.
+const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app)/;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
   // a .tar.gz, the host refused their Containerfile before podman ran, or the
-  // build outgrew its own store.
+  // build outgrew its own store, or the registry did not give the image.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
     || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
-    || OWN_STORE_FULL.test(errorMessage ?? '');
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
