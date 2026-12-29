@@ -2,11 +2,12 @@
 // tunnel, the exact PROXY v1 bytes a guest receives, and that a client's last
 // bytes reach a slow guest before the guest socket ends.
 import { test, expect, afterEach, describe } from 'bun:test';
-import { endsWaiting } from './endSocket';
+import type { ServerWebSocket, Socket } from 'bun';
+import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
-import { PREVIEW_WS_BACKPRESSURE_BYTES } from './guestWebSocket';
-import { ciReceiveBuffer } from './receiveBuffer.fixture';
-import type { ClientSocket } from './wsProxy';
+import { PREVIEW_WS_BACKPRESSURE_BYTES, PREVIEW_WS_SERVE_LIMITS, prepareGuestWebSocket } from './guestWebSocket';
+import { ciReceiveBuffer, slowLinkSendBuffer } from './receiveBuffer.fixture';
+import { makeWsProxyHandlers, type ClientSocket } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -58,6 +59,13 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(ended).toBe(true);
   for (let i = 0; i < 40 && endsWaiting(); i++) await Bun.sleep(25);
   expect(endsWaiting()).toBe(0);   // the guest has closed, so nothing waits for it any more
+});
+
+test.skipIf(process.platform !== 'linux')('tunnels to two ports of a sandbox share its places among those that wait for their end', async () => {
+  const quiet = [0, 1].map(() => Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } }));
+  cleanups.push(...quiet.map((l) => () => l.stop(true)));
+  await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, async (_, i) => (await prepareTcpTunnel({ hostname: '127.0.0.1', port: quiet[i % 2]!.port }, { sandboxKey: 'two-ports' })).close()));
+  expect(endsWaiting()).toBe(ENDING_MAX_EACH);
 });
 
 // ── LM2: only the CP may name the client ─────────────────────────────────────
@@ -312,50 +320,77 @@ test('bytes queued for a guest that is not reading are charged to the sandbox bu
 // the guest again each time: 512 KiB more for the 64 KiB that went out, up to the
 // limit at which send() drops the bytes and says so only with a 0.
 describe('a link slower than the guest: every byte arrives before the close, and the edge holds a read or two', () => {
-  /** The guest writes `total` bytes and closes. The client is attached `late` ms after the guest connected. */
-  const download = async (total: number, late: number) => {
-    const chunk = crypto.getRandomValues(new Uint8Array(64 << 10));
-    const sent = new Bun.CryptoHasher('sha256'), got = new Bun.CryptoHasher('sha256');
-    for (let n = 0; n < total; n += chunk.byteLength) sent.update(chunk);
-    let guestClosed = false;
-    const pump = (s: any) => {
+  /** A guest that writes `total` bytes, no two words of them alike, and closes. */
+  const sends = (total: number) => {
+    const all = new Uint8Array(new Uint32Array(total / 4).map((_, i) => i).buffer);
+    const pump = (s: Socket<{ off: number }>) => {
       while (s.data.off < total) {
-        const rest = chunk.subarray(s.data.off % chunk.byteLength), n = s.write(rest);
+        const rest = all.subarray(s.data.off, s.data.off + (64 << 10)), n = s.write(rest);
         s.data.off += Math.max(n, 0);
         if (n < rest.byteLength) return;
       }
-      s.end(); guestClosed = true;
+      s.end(); guest.closed = true;
     };
-    const guest = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {} } });
-    cleanups.push(() => guest.stop(true));
-    const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
-    if (late) await Bun.sleep(late);
-    const closedBefore = guestClosed;
-    // Bun's ServerWebSocket as measured on 1.4.2: it queues while less than the limit is held, and drops from there on.
-    // The player gets what leaves the queue, 64 KiB at a time, and the close behind the last of it.
-    const queue: Uint8Array[] = [];
-    let held = 0, most = 0, closed: [number, string] | undefined;
-    prepared.attach({
-      data: {}, getBufferedAmount: () => held, close(code: number, reason: string) { closed ??= [code, reason]; },
-      send(b: Uint8Array) { if (closed || held >= PREVIEW_WS_BACKPRESSURE_BYTES) return 0; queue.push(b); most = Math.max(most, held += b.byteLength); return -1; },
-    } as any);
-    for (const end = Date.now() + 15_000; (held || !closed) && Date.now() < end; await Bun.sleep(0)) {
-      if (!held) continue;
-      for (let room = 64 << 10; room && queue.length;) {
-        const out = queue[0]!.subarray(0, room);
-        got.update(out); held -= out.byteLength; room -= out.byteLength;
-        if (out.byteLength < queue[0]!.byteLength) queue[0] = queue[0]!.subarray(out.byteLength); else queue.shift();
-      }
-      if (!closed) prepared.drain();
-    }
-    return { closed, whole: got.digest('hex') === sent.digest('hex'), most: most <= 2 << 20, closedBefore };
+    const l = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {} } });
+    cleanups.push(() => l.stop(true));
+    const guest = { port: l.port, closed: false, hash: new Bun.CryptoHasher('sha256').update(all).digest('hex') };
+    return guest;
   };
-  const good = { closed: [1000, 'guest closed'], whole: true, most: true };
+  /** What is sent to this player waits in a queue, of which it takes 64 KiB at a time. `left`: what is still in there when the close comes. */
+  const slowPlayer = (limit: number) => {
+    const queue: Uint8Array[] = [], got = new Bun.CryptoHasher('sha256');
+    const p = {
+      data: {}, held: 0, most: 0, left: -1, closed: undefined as [number, string] | undefined, hash: () => got.digest('hex'),
+      getBufferedAmount: () => p.held,
+      send(b: Uint8Array) { if (p.closed || p.held >= limit) return 0; queue.push(b.slice()); p.most = Math.max(p.most, p.held += b.byteLength); return -1; },
+      close(code: number, reason: string) { p.closed ??= [code, reason]; p.left = p.held; },
+      /** Until all of it has arrived, or 15 s. `drain`: something has left the queue. */
+      async takes(drain: () => void) {
+        for (const end = Date.now() + 15_000; (p.held || !p.closed) && Date.now() < end; await Bun.sleep(0)) {
+          if (!p.held) continue;
+          for (let room = 64 << 10; room && queue.length;) {
+            const out = queue[0]!.subarray(0, room);
+            got.update(out); p.held -= out.byteLength; room -= out.byteLength;
+            if (out.byteLength < queue[0]!.byteLength) queue[0] = queue[0]!.subarray(out.byteLength); else queue.shift();
+          }
+          if (!p.closed) drain();
+        }
+      },
+    };
+    return p;
+  };
+  /** The client is attached `late` ms after the guest connected. It is Bun's ServerWebSocket as measured on 1.4.2: it queues while less than the limit is held, and drops from there on. */
+  const download = async (total: number, late: number) => {
+    const guest = sends(total), prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
+    if (late) await Bun.sleep(late);
+    const closedBefore = guest.closed, client = slowPlayer(PREVIEW_WS_BACKPRESSURE_BYTES);
+    prepared.attach(client as any);
+    await client.takes(() => prepared.drain());
+    return { closed: client.closed, left: client.left, whole: client.hash() === guest.hash, most: client.most <= 2 << 20, closedBefore };
+  };
+  const good = { closed: [1000, 'guest closed'], left: 0, whole: true, most: true };
 
   test('48 MiB', async () => { expect(await download(48 << 20, 0)).toMatchObject(good); }, 20_000);
   test('24 MiB, the client attached late', async () => { expect(await download(24 << 20, 100)).toMatchObject(good); }, 20_000);
   test('640 KiB from a guest that had closed before the client was attached', async () => {
     expect(await download(640 << 10, 100)).toEqual({ ...good, closedBefore: true } as any);
+  }, 20_000);
+  test('48 MiB through a real WebSocket, served as the edge serves it, to the control plane\'s end of the tunnel', async () => {
+    const guest = sends(48 << 20), prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
+    const handlers = makeWsProxyHandlers({ pendingBufferBytes: 1 << 20, log: () => {} });
+    let ws: ServerWebSocket<any> | undefined, most = 0;
+    const edge = Bun.serve<any>({
+      hostname: '127.0.0.1', port: 0,
+      fetch: (req, srv) => srv.upgrade(req, { data: { prepared } }) ? undefined : new Response('not a WebSocket', { status: 400 }),
+      websocket: { ...handlers, ...PREVIEW_WS_SERVE_LIMITS, open(s) { ws = s; handlers.open(s as any); } },
+    });
+    cleanups.push(() => edge.stop(true));
+    slowLinkSendBuffer(edge.port!);
+    const leg = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: edge.port!, pathAndQs: '/', headers: {} }, { maxMessageBytes: 8 << 20, pendingBufferBytes: 1 << 20 }, { log: () => {} });
+    const player = slowPlayer(Infinity);
+    leg.attach(player as any);
+    await player.takes(() => { most = Math.max(most, ws!.getBufferedAmount()); if (!player.held) leg.drain(); });
+    expect({ closed: player.closed, left: player.left, whole: player.hash() === guest.hash, most: most <= 2 << 20 }).toEqual(good as any);
   }, 20_000);
 });
 
