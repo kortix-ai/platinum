@@ -5485,6 +5485,11 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		if vmRunsUntracked(p.SandboxID) {
+			errMsg = fmt.Sprintf("resize_boot: %v", errEarlierVMRuns)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		resizeMounts := volParseMounts(p.VolMounts)
 		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
@@ -6237,6 +6242,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // instead of a fresh allocIP. The address stays the caller's on failure: it is
 // never released here, so the caller can put its reservation back.
 func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error) {
+	// Not beside a VM of the same sandbox that still runs, or may: an attempt
+	// before this one whose guest did not answer can outlive its kill.
+	if isPendingRecovery(sandboxID) {
+		return "", errEarlierVMRuns
+	}
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -8076,9 +8086,15 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	adoptMu.Lock()
+	if isPendingRecovery(sandboxID) {
+		adoptMu.Unlock()
+		return nil, errors.New("its kill has failed meanwhile, and it is ended again")
+	}
 	markAdoptedUnhydrated(sandboxID)
 	trackVM(sandboxID, v)
 	rehydrateAdoptedVM(sandboxID)
+	adoptMu.Unlock()
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
 		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
@@ -8143,11 +8159,10 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	// A tracked child's TAP goes while the kernel tears the killed VM down.
 	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
 	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
-	// wait behind it (2026-10-29). For a tracked child the Wait inside
-	// killCHAndWait is proof of death, and the only survivor it can report is
-	// one wedged in its own exit with no vCPU left, so taking its TAP early
-	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
-	// has no such proof and keeps the old order below.
+	// wait behind it (2026-10-29). Nobody takes that kill back: a guest that
+	// outlives it goes on without a network, and its held entry names no TAP,
+	// so that nothing takes down one of the same name later. A recovery-rebuilt
+	// entry (cmd == nil) keeps the old order below.
 	var tapGone chan struct{}
 	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil && !deferNet {
 		tapGone = make(chan struct{})
@@ -8173,11 +8188,10 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		<-tapGone
 	}
 	if len(survivors) > 0 || alive != nil {
-		// A hypervisor on this jail outlived SIGKILL, so the VM is still
-		// running. For a tracked child the Wait inside killCHAndWait is proof of
-		// death and this never fires; it is the recovery-rebuilt entries
-		// (cmd == nil, which skip that Wait entirely) that used to walk straight
-		// into the teardown below and free a live VM's address and NIC.
+		// A hypervisor on this jail outlived SIGKILL, or nothing proves that none
+		// did, so the VM may still run. The recovery-rebuilt entries (cmd == nil)
+		// used to walk straight into the teardown below and free a live VM's
+		// address and NIC.
 		//
 		// Everything past this point describes a machine that is gone: deleting
 		// its TAP, returning its address to the pool, removing its disk. Do none

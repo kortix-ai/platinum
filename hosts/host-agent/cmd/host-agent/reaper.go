@@ -37,6 +37,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -596,6 +597,9 @@ var chKillVerifyTimeout = 5 * time.Second // a var so tests need not wait
 // population was a strict SUPERSET of the killer's, and callers released the
 // addresses of the difference. One predicate for both is the only way that
 // asymmetry stays fixed.
+//
+// chUnreadPid is the last process that such a look could neither read nor place
+// in a VM's scope (-1: /proc itself).
 func liveCHPidsForJail(jailDir string) (pids []int, known bool) {
 	var procs []string
 	if sbx := sandboxOfSock(filepath.Join(jailDir, "api.sock")); sbx != "" && chScopeExact.Load() {
@@ -604,6 +608,7 @@ func liveCHPidsForJail(jailDir string) (pids []int, known bool) {
 	if !known {
 		ents, err := os.ReadDir(chProcRoot)
 		if err != nil {
+			chUnreadPid.Store(-1)
 			return nil, false
 		}
 		for _, e := range ents {
@@ -620,10 +625,16 @@ func liveCHPidsForJail(jailDir string) (pids []int, known bool) {
 		if is {
 			pids = append(pids, pid)
 		}
-		known = known && sure
+		if !sure {
+			chUnreadPid.Store(int64(pid))
+			known = false
+		}
 	}
 	return pids, known
 }
+
+// chUnreadTold is the chUnreadPid that was last alerted about.
+var chUnreadPid, chUnreadTold atomic.Int64
 
 // isCHOfJail reports whether a process is a live hypervisor of jailDir, by its
 // --api-socket argument. known is false when nothing tells.
