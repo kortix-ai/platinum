@@ -629,4 +629,30 @@ describe('custom domains at the edge', () => {
     const both = await Promise.all([send(a.id, one!, two!.host), send(a.id, two!, one!.host)]);
     expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
   });
+
+  dbTest('a domain removed while a redirect from or to it is set: one after the other, and never an error of ours', async () => {
+    const { a, d: [from, to, last] } = await withDomains(3);
+    const remove = (d: { id: string }) => rig.call('DELETE', `/${a.id}/domains/${d.id}`);
+    const waits = (n: number) => rig.until(`${n} to wait`, async () => (await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0]!.n >= n);
+    /** Both under way before either can write `d`: the first is there first. */
+    const at = async (d: { id: string }, first: () => Promise<any>, second: () => Promise<any>) => {
+      let letGo!: () => void, held!: () => void;
+      const open = new Promise<void>((r) => { letGo = r; }), has = new Promise<void>((r) => { held = r; });
+      const holder = pg.begin(async (t: any) => { await t`SELECT 1 FROM app_custom_domains WHERE id = ${d.id} FOR UPDATE`; held(); await open; });
+      await has;
+      const one = first();
+      await waits(1);
+      const two = second();
+      await Promise.race([two, waits(2)]);
+      letGo();
+      await holder;
+      return (await Promise.all([one, two])).map((r) => r.status);
+    };
+    // The target goes while the redirect is written: it is written, and then lost with its target.
+    expect(await at(from!, () => send(a.id, from!, to!.host), () => remove(to!))).toEqual([200, 200]);
+    expect((await rig.call('GET', `/${a.id}/domains`)).body.map((x: any) => [x.hostname, x.redirect_to])).toEqual([[from!.host, null], [last!.host, null]]);
+    // The domain itself goes first: there is none to set.
+    expect(await at(from!, () => remove(from!), () => send(a.id, from!, last!.host))).toEqual([200, 404]);
+    expect((await send(a.id, last!, to!.host)).status).toBe(409);
+  });
 });
