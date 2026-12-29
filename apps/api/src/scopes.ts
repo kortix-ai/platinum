@@ -111,8 +111,9 @@ export const SCOPE_PRESETS = [
 export function normalizeScopes(input: string[]): string[] {
   const out = new Set<string>();
   const volumeConfined = input.some((raw) => /^volume:/i.test(String(raw).trim()));
-  // `app:<id or slug>[:read]` (SINGULAR) binds the key to the apps it names, and to nothing else (appScope.ts). Before
-  // '*' below, which would drop it and make the key one for everything. The mint route turns a slug into the app's id.
+  // `app:<id or slug>[:read]` (SINGULAR) binds the key to the app it names, and to nothing else (appScope.ts). Before
+  // '*' below, which would drop it and make the key one for everything. The mint route turns a slug into the app's id,
+  // and refuses more than one app (apps/keys.ts).
   const bound = input.map((raw) => String(raw).trim()).filter(Boolean);
   if (bound.some((s) => /^app:/i.test(s))) {
     for (const s of bound) {
