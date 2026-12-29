@@ -36,6 +36,7 @@ import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
 import type { AppRow, DeploymentRow } from './state';
+import { portVars } from './ports';
 import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
@@ -135,7 +136,7 @@ export async function sourceAccess(orgId: string, source: AppRow['source'], only
 }
 
 /** What a release's VM is created with: the POST /v1/sandboxes body. */
-export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
+export function vmCreateBody(app: Pick<AppRow, 'id' | 'slug'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
   const mounts = Object.keys(cfg.volumes ?? {});
   return {
     template: d.templateId,
@@ -150,6 +151,8 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // Last, so that no variable of the app's replaces them: its start command, and what its image waits for before
     // it starts the app (hosts/invm-agent volwait.go). The host mounts them just as the image starts.
     envVars: {
+      // Where its other port answers. The user's own wins too.
+      ...portVars({ slug: app.slug, ports: cfg.ports ?? null }),
       PORT: String(cfg.port), ...decryptEnv(d.envSnapshot),
       ...(cfg.start_cmd?.length ? { PT_APP_CMD: ptAppCmd(cfg.start_cmd) } : {}),
       ...(mounts.length ? { PT_APP_AFTER: JSON.stringify(mounts) } : {}),
