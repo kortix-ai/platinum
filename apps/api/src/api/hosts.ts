@@ -11,11 +11,11 @@ import { pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline'
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCapacityGivebacks, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql, scheduleCapacityFold } from '../scheduler';
 import { HOT_PAUSE_KEPT_OPS, dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -92,7 +92,7 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
-import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled } from '../config';
+import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled, capacityGivebackSetwiseEnabled } from '../config';
 import { takeGatedDelete, withDeleteSlot } from '../deletePoolShare';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
@@ -153,6 +153,8 @@ const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_ob
   'host_alive', h.last_heartbeat > now() - interval '60 seconds',
   'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
+// hosts.capacity_giveback_setwise: each counter of a host and its column in host_capacity_givebacks.
+const GIVEBACK_COLUMN: Record<string, string> = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' };
 // What the one-trip completion reads of the sandbox row it locks (completeRunningInOneTrip): its org (the
 // audit row, the exec prime), its runtime (a cell resets the peer cache), and its relocation origin and stop
 // epoch. The lock is the same with 4 columns as with 77, and the other 73 were built into the statement,
@@ -5074,6 +5076,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // flags.delete_pool_share: the report of a delete this process sent for an org with the setting holds one of the
     // deletes' slots with its transaction (it waits on its host's row to give the capacity back, deletePoolShare.ts).
     const deleteSlot = origCmd?.op === 'sandbox.delete' && origCmd.sandboxId && takeGatedDelete(origCmd.sandboxId);
+    // hosts.capacity_giveback_setwise: the host whose given-back row this report's transaction wrote, folded after its commit.
+    let foldHostAfterCommit: string | null = null;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5604,6 +5608,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // the recomputes from taking it back before then.
           if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
           // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
+          // hosts.capacity_giveback_setwise: a delete's report of an org with the setting writes its give-back as a row,
+          // folded into the host's counters per host after the commit (scheduler.ts foldCapacityGivebacksSql), instead
+          // of an UPDATE of the host's row that every report of a burst waits for in turn. The row holds what that UPDATE
+          // would take off now: the sandbox's room, or less when the host has less booked than it once the rows not
+          // folded yet are counted (GREATEST(... - room, 0) floors there), read without locking the row. No host row,
+          // no row, as the UPDATE would change nothing. The command's finalize above makes this once per command.
+          else if (sbx?.hostId && !freed && origCmd?.op === 'sandbox.delete' && capacityGivebackSetwiseEnabled(sbx.orgId)) {
+            const left = (col: string, own: number) => sql`LEAST(${own}::int, GREATEST(h.${sql.raw(col)}
+              - COALESCE((SELECT sum(g.${sql.raw(GIVEBACK_COLUMN[col]!)}) FROM ${hostCapacityGivebacks} g WHERE g.host_id = h.id), 0), 0))`;
+            await tx.execute(sql`
+              INSERT INTO ${hostCapacityGivebacks} (command_id, host_id, cpu, ram_mb, disk_gb, gpus)
+              SELECT ${origCmd.id}, h.id, ${left('cpu_allocated', sbx.cpu)}, ${left('ram_allocated_mb', sbx.ramMb)},
+                     ${left('disk_allocated_gb', sbx.diskGb)}, ${left('gpu_allocated', sbx.gpus ?? 0)}
+                FROM ${hostsTable} h WHERE h.id = ${sbx.hostId}
+              ON CONFLICT (command_id) DO NOTHING`);
+            foldHostAfterCommit = sbx.hostId;
+          }
           else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
@@ -5729,7 +5750,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }), 'report').then(
       // Committed: the prime may store, what the stop wrote off counts. Rolled back (or no slot came): neither.
-      (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
+      (v) => { settlePrime?.(primed); countWriteOff?.(); if (foldHostAfterCommit) scheduleCapacityFold(foldHostAfterCommit); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
     );
     // A branch above that never ran the transaction settles with nothing.

@@ -38,7 +38,7 @@ import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
-import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCapacityGivebacks, hostCommands, hosts, sandboxReplicas } from './db/schema';
 import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
 import { sql, eq, and, inArray, isNull, type SQL } from 'drizzle-orm';
@@ -50,7 +50,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
-import { GUEST_RAM_SQL, expiredRecentReservations, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { GUEST_RAM_SQL, expiredRecentReservations, givebacksTakenFor, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
@@ -3151,6 +3151,15 @@ async function cycle(): Promise<void> {
   // here, otherwise the reconciler undoes the release on its next tick
   // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
   // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
+  await recomputeRegionHostCapacity();
+}
+
+/**
+ * The cycle's capacity step (4 above): every host of this region's *_allocated counters from the live sandboxes on it
+ * and its recent reservations, taking the room its delete reports gave back and no fold took yet (givebacksTakenFor,
+ * hosts.capacity_giveback_setwise) in the same statements. Exported for its tests.
+ */
+export async function recomputeRegionHostCapacity(): Promise<void> {
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
@@ -3163,34 +3172,44 @@ async function cycle(): Promise<void> {
        WHERE deleted_at IS NULL
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT h1.id FROM hosts h1 JOIN live l1 ON l1.host_id = h1.id WHERE ${regionScope(sql`h1.region`)}`)}
     UPDATE hosts h
-       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
   `);
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id
+            AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+         AND ${regionScope(sql`h0.region`)}
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id
-          AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
-       AND ${regionScope(sql`h.region`)}
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
   // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
   await db.execute(expiredRecentReservations());
+  // Given-back rows of a host no longer in the fleet: nothing would take them.
+  await db.execute(sql`DELETE FROM ${hostCapacityGivebacks} g WHERE NOT EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = g.host_id)`);
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-

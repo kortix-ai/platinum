@@ -1393,9 +1393,11 @@ func main() {
 	ensureRootlessBuildDirs()
 	go func() {
 		defer guard("reapOrphanedBuilds")
+		sweepBuildStores() // here: the start does not wait for it
 		t := time.NewTicker(5 * time.Minute)
 		for range t.C {
 			reapOrphanedBuilds("periodic")
+			sweepBuildStores()
 		}
 	}()
 	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
@@ -1801,6 +1803,8 @@ func register() (string, error) {
 			// Builds of apps that have no Dockerfile (build_railpack.go). Dropped by
 			// the control plane at every register, as cpuBurstV.
 			"railpackV": railpackCapability(),
+			// A git or context build with a store of its own (build_store.go).
+			"ownStoreV": ownStoreCapability(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -5596,8 +5600,14 @@ func handle(ctx context.Context, c hostCommand) {
 			MaxSizeMb    int              `json:"maxSizeMb"`
 			RootfsPath   string           `json:"rootfsPath"`
 			CacheScope   string           `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
+			Store        string           `json:"store"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if err := refuseOwnStore(p.Store); err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
 		res, err := buildTemplateFromSpec(p.TemplateID, p.CacheScope, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
@@ -5639,6 +5649,7 @@ func handle(ctx context.Context, c hostCommand) {
 			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
+			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -5649,8 +5660,13 @@ func handle(ctx context.Context, c hostCommand) {
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
+		var store *buildStore
 		if err == nil {
-			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
+		}
+		if err == nil {
+			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
@@ -5686,13 +5702,19 @@ func handle(ctx context.Context, c hostCommand) {
 			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
+			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
+		var store *buildStore
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
+		}
+		if err == nil {
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
@@ -5713,8 +5735,14 @@ func handle(ctx context.Context, c hostCommand) {
 			SizeMb       int    `json:"sizeMb"`
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
+			Store        string `json:"store"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if err := refuseOwnStore(p.Store); err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
 		res, err := buildTemplateFromImage(p.TemplateID, p.TemplateName, p.Image, p.Entrypoint, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
