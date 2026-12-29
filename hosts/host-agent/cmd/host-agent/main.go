@@ -2644,7 +2644,11 @@ func reapStaleVM(sandboxID string, reported reportedVM) error {
 		//
 		// A stopped/deleted sandbox has no vmEntry either. Do not infer that from
 		// a missing map entry alone: endUntrackedVM asks for its hypervisor.
-		return endUntrackedVM(sandboxID, held)
+		if err := endUntrackedVM(sandboxID, held); err != nil {
+			return err
+		}
+		releaseCellS3Identity(sandboxID) // bound to the address that went back, as below
+		return nil
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
 	if survivors, alive := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 || alive != nil {
@@ -8166,8 +8170,8 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 		//
 		// Everything past this point describes a machine that is gone: deleting
 		// its TAP, returning its address to the pool, removing its disk. Do none
-		// of it. Hold the address and report; a later teardown, or the next agent
-		// start, reclaims it once the process is actually dead.
+		// of it. Hold it all and report; the retry loop goes on ending the VM and
+		// gives these back once the process is actually dead (endLater).
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		t.net = time.Since(tNet)
 		if alive == nil {

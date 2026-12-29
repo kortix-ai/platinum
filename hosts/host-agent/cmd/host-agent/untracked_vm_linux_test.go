@@ -36,7 +36,8 @@ const untrackedIP = "10.42.1.7"
 
 func newUntrackedVM(t *testing.T, id string, held bool) untrackedVM {
 	t.Helper()
-	withPool(t, t.TempDir())
+	guestLog(t, id, nil) // its guest answers, in a dataRoot of its own
+	withPool(t, dataRoot)
 	v := untrackedVM{id: id, jail: sweepTestJail(t, id), aliveAtCommit: new(bool)}
 	if err := os.WriteFile(filepath.Join(v.jail, "api.sock"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -60,14 +61,18 @@ func newUntrackedVM(t *testing.T, id string, held bool) untrackedVM {
 // ended: the process is gone, or a zombie of this test.
 func (v untrackedVM) ended() bool { return decoyKilledByOthers(v.pid) }
 
+// wantGone: the VM has ended and gave back what it ran on.
+func (v untrackedVM) wantGone(t *testing.T) {
+	t.Helper()
+	if !v.ended() || isPendingRecovery(v.id) || isReserved(untrackedIP) {
+		t.Fatalf("ended=%v held=%v address reserved=%v", v.ended(), isPendingRecovery(v.id), isReserved(untrackedIP))
+	}
+}
+
+// wantEnded: and nothing of its volumes was lost.
 func (v untrackedVM) wantEnded(t *testing.T) {
 	t.Helper()
-	if !v.ended() {
-		t.Fatal("the VM still runs")
-	}
-	if isPendingRecovery(v.id) || isReserved(untrackedIP) {
-		t.Fatalf("held=%v address reserved=%v after the VM ended", isPendingRecovery(v.id), isReserved(untrackedIP))
-	}
+	v.wantGone(t)
 	if got := strings.Join(v.calls(), ","); !strings.HasPrefix(got, "commit,") || !strings.HasSuffix(got, "close") || !*v.aliveAtCommit {
 		t.Fatalf("volume calls %q, VM up at the commit: %v; want a commit with a freeze while it is up, the close last", got, *v.aliveAtCommit)
 	}
@@ -268,6 +273,17 @@ func TestDeleteWaitsWhileNothingProvesTheVMGone(t *testing.T) {
 	}
 }
 
+// The walk of /proc passes over a process whose argv did not answer once. That
+// does not say that it has ended.
+func TestAHeldVMThatTheWalkPassesOverIsKept(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedpassed", true)
+	pid := strconv.Itoa(v.pid)
+	wedgedPIDs.Store(pid, time.Now())
+	t.Cleanup(func() { wedgedPIDs.Delete(pid) })
+	v.retryPass(t)
+	v.wantKept(t)
+}
+
 // Its scope names the sandbox of a process whose argv cannot be read. In no
 // VM's scope, nothing tells.
 func TestAnUnreadableHypervisorIsKnownByItsScope(t *testing.T) {
@@ -338,12 +354,11 @@ func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
 	if err := pauseAndSave(v.id, "tok"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if !v.ended() || isReserved(untrackedIP) {
-		t.Fatalf("ended=%v address reserved=%v", v.ended(), isReserved(untrackedIP))
-	}
+	v.wantGone(t)
 }
 
 // A kill that has not worked yet: none of these may say that the VM has ended.
+// The host's next pass ends it.
 func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 	for name, end := range map[string]func(t *testing.T, v untrackedVM) string{
 		"delete": func(t *testing.T, v untrackedVM) string {
@@ -379,6 +394,9 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackeddeaf", true)
+			resetCellS3(t)
+			mustMintCellS3(t, v.id, "org_1", untrackedIP)
+			kill := killPid
 			quickDeafKill(t)
 			why := end(t, v)
 			if v.ended() {
@@ -388,6 +406,12 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 				t.Fatalf("the answer does not say why: %q", why)
 			}
 			v.wantKept(t)
+			killPid = kill
+			v.retryPass(t)
+			v.wantGone(t)
+			if isCellSandbox(v.id) {
+				t.Fatal("its storage identity outlived the address it was bound to")
+			}
 		})
 	}
 }

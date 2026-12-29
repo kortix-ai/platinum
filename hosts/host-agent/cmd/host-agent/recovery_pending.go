@@ -546,9 +546,10 @@ func pendingRetryOnce(budget time.Duration) {
 			return
 		}
 		pid := sockIdx[p.apiSock]
-		if lookupOK && pid == 0 {
-			// The hypervisor died on its own while we were holding it. Now the
-			// socket IS stale, so clean up exactly as recovery would have.
+		if lookupOK && pid == 0 && !jailMayHaveCH(p.jailDir) {
+			// The hypervisor died on its own while we were holding it, and is not
+			// one that the walk passed over because its argv did not answer. Now
+			// the socket IS stale, so clean up exactly as recovery would have.
 			q := takePending(id)
 			if q == nil {
 				return
