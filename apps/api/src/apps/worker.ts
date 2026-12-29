@@ -448,7 +448,9 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   return end(c, 'failed', {
     code: 'build_failed',
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
-    hint: /^the (registry refused the )?login for /.test(why ?? '') ? LOGIN_HINT : 'The build log shows the command that failed.',
+    hint: /^the (registry refused the )?login for /.test(why ?? '') ? LOGIN_HINT
+      : why?.startsWith('the registry has no image ') ? 'Check the repository, the tag or digest, and that there is an image for linux/amd64.'
+        : 'The build log shows the command that failed.',
   }, close);
 }
 

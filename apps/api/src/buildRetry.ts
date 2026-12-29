@@ -369,9 +369,10 @@ const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): bool
  */
 export function hostRefusal(payload: unknown, errorMessage?: string | null, buildLogs?: string | null): string | null {
   const said = errorMessage ?? '';
-  // An older agent gives the whole reference to podman, which quotes it.
+  // Each older agent in its own words. One from before a build had a store of its own gives the whole reference to podman,
+  // which quotes it.
   if ((payload as { login?: unknown } | null)?.login === true
-    && (/^this host cannot (pull an image with a login|give a build a store of its own)/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
+    && (/^this host cannot (pull an image with a login|give a build a store of its own)|^only a git or a context build can have a store of its own/.test(said) || `${said}\n${buildLogs ?? ''}`.includes('this-host-agent-cannot-give-a-build-its-own-store'))) return NO_LOGIN_HOST;
   if ((payload as { store?: unknown } | null)?.store === 'own') {
     if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
     if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
