@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,7 @@ type file struct {
 	// Reroot moving the file (rehome), which must not close the fd under a
 	// write it has not flushed yet.
 	io       sync.RWMutex
-	mu       sync.Mutex // reopen, suspend and release
+	mu       sync.Mutex // reopen and release
 	gone     bool       // a reopen failed: ESTALE for good
 	released bool
 
@@ -158,17 +159,29 @@ func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
 	return h, 0
 }
 
-// suspend closes the host fd (releasing its locks); the next use reopens.
-// An op running on the old fd keeps it open until it returns (os.File
-// defers the close), so no op ever lands on a reused fd number.
-func (f *file) suspend() {
-	f.mu.Lock()
-	h := f.cur.Swap(nil)
-	f.mu.Unlock()
-	if h != nil {
-		h.lf.Release(context.Background())
+// lockGrant is the lock a reply says the guest has: it is one of host fd h of
+// f, and gone once f has another (dormancy, a Reroot).
+type lockGrant struct {
+	f *file
+	h *hostFile
+}
+
+// check makes msg, which says that g is granted, say ENOLCK if g is gone. The
+// guest may get msg long after it was made, on its next connection.
+func (g *lockGrant) check(msg []byte) {
+	if g != nil && g.f.cur.Load() != g.h {
+		errno := int32(syscall.ENOLCK)
+		binary.LittleEndian.PutUint32(msg[4:], uint32(-errno))
 	}
-	f.gateLeave() // the guest's locks on the file are gone with the fd
+}
+
+// noteGrant: the SETLK or SETLKW under ctx took a lock on h.
+func (f *file) noteGrant(ctx context.Context, h *hostFile) {
+	if fc, ok := ctx.(*fuse.Context); ok {
+		if g, ok := f.n.s.locking.Load(fc.Cancel); ok {
+			*g.(*lockGrant) = lockGrant{f, h}
+		}
+	}
 }
 
 // withHostFd runs fn on the raw host fd, holding it open meanwhile.
@@ -289,7 +302,7 @@ func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 	if errno := f.gate(ctx, lk, false); errno != 0 {
 		return errno
 	}
-	return f.locked(lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
+	return f.locked(ctx, lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
 }
 
 // gate takes the -shm gate for this guest before a lock on an SQLite
@@ -313,23 +326,27 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 	if errno := f.gate(ctx, lk, true); errno != 0 {
 		return errno
 	}
-	return f.locked(lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
+	return f.locked(ctx, lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
 }
 
 // locked runs a lock request on the host fd and makes a grant a cache
 // barrier for the guest (lockCache): its pages of a file another writer
 // changed since it last unlocked are dropped before the grant is answered.
-func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
+func (f *file) locked(ctx context.Context, lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
 	fd := int(h.f.Fd())
 	if lk.Typ == syscall.F_UNLCK {
 		f.n.lock.unlocking(fd)
 		return op()
 	}
 	errno := op()
-	if errno == 0 && f.n.lock.granted(fd) {
+	if errno != 0 {
+		return errno
+	}
+	if f.n.lock.granted(fd) {
 		f.n.NotifyContent(0, 0)
 	}
-	return errno
+	f.noteGrant(ctx, h)
+	return 0
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
