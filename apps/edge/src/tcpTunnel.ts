@@ -248,7 +248,7 @@ export function prepareTcpTunnel(
   // Set once the client has left, `guestEnd` once the guest was given everything as well.
   let linger: ReturnType<typeof setTimeout> | undefined;
   let guestEnd: Ending | undefined;
-  const finish = (guest: Socket<GuestState>) => { clearTimeout(linger); guestEnd ??= endAfterDelivery(guest, opts.closeLingerMs); };
+  const finish = (guest: Socket<GuestState>) => { clearTimeout(linger); guestEnd ??= endAfterDelivery(guest, `guest ${target.hostname}:${target.port}`, { stallMs: opts.closeLingerMs }); };
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
