@@ -362,7 +362,9 @@ test.skipIf(process.platform !== 'linux')('players on two ports of a sandbox sha
   })));
   cleanups.push(() => players.forEach((p) => p.terminate()));
   await until('every player has seen the end', () => over === players.length);
-  expect(endsWaiting()).toBe(ENDING_MAX_EACH);
+  // Fewer once the leg to the edge waits as well (guestWebSocket.ts): it takes a place of its sandbox until the edge has closed.
+  expect(endsWaiting()).toBeLessThanOrEqual(ENDING_MAX_EACH);
+  expect(endsWaiting()).toBeGreaterThanOrEqual(ENDING_MAX_EACH / 2);
 }, 20_000);
 
 test('a client that never closes its side and sends for ever: it holds no place on the port, is not read at full speed, and is let go after the wait', async () => {
