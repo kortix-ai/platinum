@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-shell-cli",
   "pr": 5527,
-  "commit": "ab009c7ec8db37cb6ea5e526759e54bcdebacb04",
+  "commit": "7ae03b09d0e978e11d8e60420eb47a03f8451f64",
   "claim": "pt app shell opens a shell in a running app, says its release and VM, and of a stopped app says why there is none.",
   "metrics": [
     {
@@ -37,9 +37,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ab009c7ec8db37cb6ea5e526759e54bcdebacb04",
+      "commit": "7ae03b09d0e978e11d8e60420eb47a03f8451f64",
       "result": "pass",
-      "detail": "apps.cli_shell passed once on a control plane with one VM host, in 87.3 s.",
+      "detail": "apps.cli_shell passed once on a control plane with one VM host, in 91.9 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_shell"
     }
   ],
