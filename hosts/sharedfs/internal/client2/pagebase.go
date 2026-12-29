@@ -12,7 +12,7 @@ package client2
 // later publish drops the other's change. So this mount keeps, for a small
 // file open for writing, each page as the kernel last read it (base), and
 // a write-back sends only the runs that differ from it: a publish then lays
-// only those over another mount's version (mergeSpans), as for write(2).
+// only those over another mount's version (rebase), as for write(2).
 
 import (
 	"os"

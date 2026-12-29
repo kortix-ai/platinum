@@ -36,6 +36,7 @@ package client2
 // uses the classic publish for good.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sort"
@@ -172,37 +173,48 @@ func (fd *fileData) fill(idx []int) error {
 	if first != nil {
 		return first
 	}
-	f := fd.fhFor(fd.size)
 	for k, i := range todo {
-		off := int64(i) * cs
-		l := min(cs, fd.size-off)
-		if l <= 0 {
-			delete(fd.unfilled, i)
-			continue
-		}
-		buf := make([]byte, l)
-		copy(buf, base[k])
-		ours := [][]span{fd.spans[i]}
-		for _, fl := range fd.flights {
-			ours = append(ours, fl.spans[i])
-		}
-		for _, ss := range ours {
-			for _, s := range ss {
-				if s.a >= l {
-					continue
-				}
-				if _, err := f.ReadAt(buf[s.a:min(s.b, l)], off+s.a); err != nil && err != io.EOF {
-					return err
-				}
-			}
-		}
-		if _, err := f.WriteAt(buf, off); err != nil {
+		if err := fd.lay(i, base[k]); err != nil {
 			return err
 		}
-		delete(fd.unfilled, i)
 		fd.c.stats.chunkFetch.Add(1)
 		fd.c.stats.fills.Add(1)
 	}
+	return nil
+}
+
+// lay makes chunk i in the cache base (nil: zeros) with every range this
+// mount wrote (in flight or not) over it. fd.mu held.
+func (fd *fileData) lay(i int, base []byte) error {
+	off := int64(i) * cs
+	l := min(cs, fd.size-off)
+	if l <= 0 {
+		delete(fd.unfilled, i)
+		return nil
+	}
+	f := fd.fhFor(fd.size)
+	old, buf := make([]byte, l), make([]byte, l)
+	if _, err := f.ReadAt(old, off); err != nil && err != io.EOF {
+		return err
+	}
+	copy(buf, base)
+	ours := [][]span{fd.spans[i]}
+	for _, fl := range fd.flights {
+		ours = append(ours, fl.spans[i])
+	}
+	for _, ss := range ours {
+		for _, s := range ss {
+			if s.a < l {
+				copy(buf[s.a:min(s.b, l)], old[s.a:])
+			}
+		}
+	}
+	if !bytes.Equal(buf, old) { // zeros past the end of the file take no room
+		if _, err := f.WriteAt(buf, off); err != nil {
+			return err
+		}
+	}
+	delete(fd.unfilled, i)
 	return nil
 }
 
@@ -332,7 +344,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	snap := map[string][]byte{}
 	pub := map[int][]span{}
 	full := map[int]bool{}
-	floor := fd.grown
+	floor := fd.grown // the size to ask for: what we wrote ends there (the file may be cut at metad)
 	f := fd.fh()
 	nfull := 0
 	var fresh []int
@@ -349,7 +361,6 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		if len(data) >= mergeMaxData || nfull >= mergeMaxChunks {
 			break
 		}
-		floor = max(floor, off+l)
 		if !fd.holes[i] && l == cs && fd.spanFull(i) { // a short last chunk goes as a delta: the file may be longer at metad
 			sha, ok := fd.wbTake(i)
 			switch {
@@ -368,6 +379,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 			ents = append(ents, wire2.PatchEnt{I: i, S: sha})
 			full[i] = true
+			floor = max(floor, off+l)
 		} else {
 			e := wire2.PatchEnt{I: i, M: true}
 			if !fd.holes[i] { // a chunk only zero-filled keeps the other writers' bytes
@@ -377,6 +389,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 						continue
 					}
 					e.R = append(e.R, a, b)
+					floor = max(floor, off+b)
 					p := len(data)
 					data = append(data, make([]byte, b-a)...)
 					if _, err := f.ReadAt(data[p:], off+a); err != nil && err != io.EOF {
@@ -390,6 +403,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	}
 	if len(ents) == 0 {
 		return 0
+	}
+	if i := ents[len(ents)-1].I; int64(i)*cs >= floor { // zeros before a write that the next publish carries
+		floor = int64(i)*cs + min(cs, fd.size-int64(i)*cs)
 	}
 	for i := range pub { // writes from here on start new ranges
 		delete(fd.spans, i)
@@ -520,7 +536,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	// fetched when something needs it (ensureShas keeps the chunks whose
 	// names did not change against the list our cache holds)
 	if fd.shasKnown {
-		fd.oldShas, fd.oldLeaves = fd.shas, fd.leaves
+		fd.oldShas, fd.oldLeaves, fd.others = fd.shas, fd.leaves, false
 	}
 	fd.shas, fd.leaves, fd.shasKnown = nil, nil, false
 	// other writers' versions came in between: the merged chunks hold
@@ -532,6 +548,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	// lays our ranges over the new version's chunk).
 	mixed := in.Ver != fd.ver+1
 	if mixed {
+		fd.others = true
 		c.notif.content(fd.ino)
 		for i := range fd.dirty {
 			if !fd.spanFull(i) {
