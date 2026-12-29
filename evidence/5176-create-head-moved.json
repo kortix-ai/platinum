@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "create-head-moved",
+  "pr": 5176,
+  "commit": "6c13ce2d3e52",
+  "claim": "A sandbox no longer starts on an older version of a disk only it writes: the create answers 409 base_changed, retryable. Live, main failed 2 of 2 runs and this commit passed 5 of 5.",
+  "metrics": [
+    {
+      "name": "runs of the live check in which a sandbox came up on an older version than its disk",
+      "unit": "runs",
+      "before": 2,
+      "after": 0,
+      "n_before": 2,
+      "n_after": 5,
+      "where": "local",
+      "source": "volume.create_while_restored on main ead916898 and with this commit's code, on real VMs; in all 5 runs with the change a restore met a create, which was refused, sent again and saved"
+    },
+    {
+      "name": "statements the single-writer checks of a create send for a root volume and two more mounts",
+      "unit": "statements",
+      "before": 10,
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/vol/rootVolume.int.test.ts, 'the single-writer checks send each statement once', on main ead916898 and on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/exclusiveMountsRoutes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/vol/exclusiveMountsRoutes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With rootVolume.ts of main ead916898, 1 of 11 fails, the new one: the create beside a restore answers 201 with no code where 409 base_changed, retryable, retry_after 1 is expected."
+    },
+    {
+      "id": "verify/giga/checks_volume_create_restore.py::volume.create_while_restored",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match volume.create_while_restored",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main ead916898, 2 of 2 runs, both in round 0: the sandbox opened the Disk at version 'two', and the Disk is at 'one'"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6c13ce2d3e52",
+      "result": "pass",
+      "detail": "volume.create_while_restored passed on real VMs: 2 of 2 runs on this commit, 3 of 3 with its code on main ead916898. Each time a restore met the create of a sandbox that mounts the Disk exclusively: it was refused, sent again, opened the restored version, and its write was read back through the API. The same by hand for a sandbox that boots from the disk. A new Disk, a fork, a restored Disk and one that grew from 10 to 50 GiB during the create were created at the first try.",
+      "source": "the giga command in tests[], on a local stack with real VMs, 2026-12-27 08:51 to 08:59 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "how often a restore, a files API write or a late save meets a create on a busy system",
+      "why": "the fault was found by reading the code and shown by steering a restore and a create together; no running system counts it"
+    },
+    {
+      "what": "a disk given to a stopped sandbox for its next start (POST /v1/sandboxes/:id/layout) beside a restore",
+      "why": "it goes through the same check; only creates were raced"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored; a create whose disk got a new version meanwhile opens the older one again, as before."
+}

@@ -1912,6 +1912,90 @@
       "when": 1798232000000,
       "tag": "0284_spawn_admit_pool_batch",
       "breakpoints": true
+    },
+    {
+      "idx": 285,
+      "version": "7",
+      "when": 1798324958370,
+      "tag": "0285_app_alerts",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798326000000,
+      "tag": "0286_sandbox_gpu_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798326001000,
+      "tag": "0287_segment_gpu_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1798342842047,
+      "tag": "0288_app_start_cmd",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1798350055073,
+      "tag": "0289_app_previews",
+      "breakpoints": true
+    },
+    {
+      "idx": 290,
+      "version": "7",
+      "when": 1798350056000,
+      "tag": "0290_gpu_model_of_one_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 291,
+      "version": "7",
+      "when": 1798350057000,
+      "tag": "0291_usage_hourly_gpu_seconds",
+      "breakpoints": true
+    },
+    {
+      "idx": 292,
+      "version": "7",
+      "when": 1798360121965,
+      "tag": "0292_app_alert_ref_seq",
+      "breakpoints": true
+    },
+    {
+      "idx": 293,
+      "version": "7",
+      "when": 1798388130807,
+      "tag": "0293_deletion_diagnostics_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 294,
+      "version": "7",
+      "when": 1798395434760,
+      "tag": "0294_youthful_frank_castle",
+      "breakpoints": true
+    },
+    {
+      "idx": 295,
+      "version": "7",
+      "when": 1798415330218,
+      "tag": "0295_app_ports",
+      "breakpoints": true
+    },
+    {
+      "idx": 296,
+      "version": "7",
+      "when": 1798470985403,
+      "tag": "0296_host_capacity_givebacks",
+      "breakpoints": true
     }
   ]
 }

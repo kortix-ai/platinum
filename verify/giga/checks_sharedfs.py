@@ -698,6 +698,7 @@ def direct_io_parallel_reads_back(ctx):
         if not r.get("whole") or r.get("bad") or r.get("n") != 4000:
             raise Fail(f"direct I/O on a shared volume read back wrong bytes: {r}")
         ctx.metric("shared_direct_4k_16t_iops", float(r["iops"]))
+    _run(ctx, body)
 
 
 FSYNC_WRITE = """import hashlib, os, random, statistics, time
@@ -1026,6 +1027,7 @@ def sqlite_two_hosts(ctx):
                 raise Fail(f"check on {h}: {out[:200]!r}")
             if chk["integrity"] != ["ok"] or chk["bad"]:
                 raise Fail(f"on {h}: integrity {chk['integrity']}, writers missing acked commits {chk['bad']} (expected {expect})")
+    _run(ctx, body)
 
 
 CRREAD = """import os,time

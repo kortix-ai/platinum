@@ -9,7 +9,7 @@
 // and pinned by the same guard webhooks use (webhookEmitter.ts), on every hop.
 import { callGitHub } from '../github/client';
 import { assertDeliverableUrl } from '../webhookEmitter';
-import { sourceToken } from './platform';
+import { sourceAccess, type SourceAccess } from './platform';
 import type { AppSource, DeployCommit } from './schema';
 
 /** The source cannot be resolved: the caller's to fix (4xx) or the git host's (502). */
@@ -122,22 +122,39 @@ export async function readRef(repo: string, ref: string | undefined, token?: str
   throw new GitSourceError(400, 'ref_not_found', first ? 'the repository is empty' : `the repository has no branch or tag named ${ref}`);
 }
 
-/** The commit a deploy of `source` builds; null for a source that is not git. `known`: one whose message and author need not be asked for. */
-export async function resolveCommit(orgId: string, source: AppSource, known?: DeployCommit | null): Promise<DeployCommit | null> {
+/**
+ * The commit a deploy of `source` builds; null for a source that is not git. `known`: one whose message and author need
+ * not be asked for, nor its repository if it names that. `until`: when to go on without what GitHub's API has not said.
+ */
+export async function resolveCommit(orgId: string, source: AppSource, known?: DeployCommit | null, until = Infinity): Promise<DeployCommit | null> {
   if (source.kind !== 'git') return null;
-  const token = await sourceToken(orgId, source);
-  const at = source.ref && SHA.test(source.ref) ? { sha: source.ref, branch: null } : await readRef(source.repo, source.ref, token);
-  if (known?.sha === at.sha) return known;
-  return { ...at, ...await describe(source.repo, at.sha, token) };
+  const access = await sourceAccess(orgId, source);
+  const at = source.ref && SHA.test(source.ref) ? { sha: source.ref, branch: null } : await readRef(source.repo, source.ref, access.token);
+  if (known?.sha !== at.sha) return { ...at, ...await describe(source.repo, at.sha, access, until) };
+  if (known.repo?.installationId === access.installationId) return known;
+  return { ...known, repo: (await describe(source.repo, at.sha, access, until)).repo };
 }
 
-/** A commit's message and author, where the host has an API for it. Nice to have: never fails a deploy. */
-async function describe(repo: string, sha: string, token: string | undefined): Promise<{ message: string | null; author: string | null }> {
+/** How long GitHub's API has to say more of a commit, in one request or two. */
+const DESCRIBE_MS = 10_000;
+/**
+ * A commit's message and author, where the host has an API for it, and with an installation the repository it is in. Nice
+ * to have: never fails a deploy, and what is not certain is left out.
+ */
+async function describe(repo: string, sha: string, { token, installationId }: SourceAccess, until: number): Promise<Pick<DeployCommit, 'message' | 'author' | 'repo'>> {
   const m = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(repo);
   // Unauthenticated, the API's quota is one for the whole control plane: not worth spending here.
   if (!m || !token) return { message: null, author: null };
+  const signal = AbortSignal.timeout(Math.max(0, Math.min(DESCRIBE_MS, until - Date.now())));
+  const ask = (path: string) => callGitHub(path, token, { userAgent: 'Platinum-Apps', signal });
+  const named = `/repos/${m[1]}/${m[2]}`;
   try {
-    const c = await callGitHub(`/repos/${m[1]}/${m[2]}/commits/${sha}`, token, { userAgent: 'Platinum-Apps' });
-    return { message: String(c?.commit?.message ?? '').slice(0, 2000) || null, author: c?.author?.login ?? c?.commit?.author?.name ?? null };
+    const id = installationId && (await ask(named).catch(() => null))?.id;
+    // By its number, or the address could be another repository's by the second request.
+    const c = await ask(`${id ? `/repositories/${id}` : named}/commits/${sha}`);
+    return {
+      message: String(c?.commit?.message ?? '').slice(0, 2000) || null, author: c?.author?.login ?? c?.commit?.author?.name ?? null,
+      ...(installationId && id && c?.sha === sha ? { repo: { repositoryId: id, installationId } } : {}),
+    };
   } catch { return { message: null, author: null }; }
 }

@@ -39,6 +39,8 @@ export interface Message {
   blocks: MessageBlock[];
   usage?: Usage;
   model?: string;
+  /** The client's own id for a user message, when it gave one. */
+  client_id?: string;
   created_at: string;
   updated_at: string;
   rev: number;
@@ -73,6 +75,7 @@ export class MessageView {
         this.close();
         const m = this.open('user', e);
         m.blocks.push(...(e.content ?? []));
+        if (e.client_id) m.client_id = e.client_id;
         m.status = 'complete';
         touch(m);
         this.current = null;

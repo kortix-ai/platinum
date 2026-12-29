@@ -1,22 +1,23 @@
 // HMAC-signed webhook deliveries for cluster events.
 //
-// Two pieces:
+// Three pieces:
 //   1. fireWebhook() — called from lifecycle paths. Writes a 'pending' row to
 //      webhook_deliveries, attempts POST, updates the row with the result.
 //      Out-of-band so it never blocks the caller.
 //   2. startWebhookRetryLoop() — every RETRY_TICK_MS, scans webhook_deliveries
 //      for failed-but-eligible rows and retries them with exponential backoff.
 //      After MAX_ATTEMPTS, marks dead_letter so the panel shows it.
+//   3. startWebhookRetention() — deletes deliveries older than
+//      DELIVERY_RETENTION_DAYS that no attempt can still touch.
 //
-// History persists in the table forever (caller deletes when needed); the
-// dashboard renders deliveries.
+// The dashboard renders deliveries, so it shows that many days of history.
 
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { sql, inArray } from 'drizzle-orm';
-import { createHmac } from 'node:crypto';
-import { ulid } from 'ulid';
+import { createHash, createHmac } from 'node:crypto';
+import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
 import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
@@ -69,6 +70,8 @@ export const WEBHOOK_EVENTS = [
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
+  // An app is in trouble, or out of it again (apps/alertNotify.ts).
+  'app.alert_fired', 'app.alert_resolved',
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
@@ -400,6 +403,11 @@ function deliveryBody(deliveryId: string, event: string, orgId: string, payload:
   return JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), delivery_id: deliveryId, data: payload });
 }
 
+/** Write down one delivery as pending. False when one with this id is there already. */
+const openDelivery = async (id: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<boolean> =>
+  (await dbGlobal.insert(webhookDeliveries).values({ id, webhookId: sub.id, orgId, event, payload, status: 'pending', attempt: 0 })
+    .onConflictDoNothing({ target: webhookDeliveries.id }).returning({ id: webhookDeliveries.id })).length > 0;
+
 // Insert one 'pending' delivery row, POST it, and record the outcome. Shared by
 // fireWebhook's fan-out and the "send test" endpoint. Returns the delivery id
 // (or null if the row couldn't be inserted, e.g. the hook was just deleted).
@@ -407,13 +415,34 @@ export async function deliverToHook(
   sub: any, orgId: string, event: string, payload: Record<string, unknown>,
 ): Promise<string | null> {
   const dlvId = `whd_${ulid()}`;
+  try { await openDelivery(dlvId, sub, orgId, event, payload); } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
+  await firstAttempt(dlvId, sub, orgId, event, payload);
+  return dlvId;
+}
+
+/** The webhooks of the org that take `event` now. Throws when that cannot be read. */
+export const subscribersOf = async (orgId: string, event: WebhookEvent): Promise<string[]> =>
+  (await enabledSubscriptions(orgId)).filter((s) => subscribesTo(s, event)).map((s) => s.id);
+
+/**
+ * Hand an event to the webhooks `to`, for a caller that writes down whom it owes
+ * what before it asks. However often it asks with the same `key` and `at`, each
+ * gets one delivery: its id is made of them, and begins with the time as every
+ * delivery's does. When this returns they are written, and the retry loop sees to
+ * them; the first attempts are not waited for. Throws when one could not be
+ * written: ask again. Returns those that have it: not one switched off since.
+ */
+export async function deliverOnce(to: string[], orgId: string, event: WebhookEvent, payload: Record<string, unknown>, key: string, at: Date): Promise<string[]> {
+  const subs = (await enabledSubscriptions(orgId)).filter((s) => to.includes(s.id) && subscribesTo(s, event));
+  await Promise.all(subs.map(async (sub) => {
+    const id = `whd_${encodeTime(at.getTime(), 10)}${createHash('sha256').update(`${key}/${sub.id}`).digest('hex').slice(0, 16).toUpperCase()}`;
+    if (await openDelivery(id, sub, orgId, event, payload)) void firstAttempt(id, sub, orgId, event, payload).catch(() => {});
+  }));
+  return subs.map((s) => s.id);
+}
+
+async function firstAttempt(dlvId: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<void> {
   const body = deliveryBody(dlvId, event, orgId, payload);
-  try {
-    await dbGlobal.insert(webhookDeliveries).values({
-      id: dlvId, webhookId: sub.id, orgId, event, payload,
-      status: 'pending', attempt: 0,
-    });
-  } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
   const r = await deliver(sub.id, dlvId, sub.url, whSecret(sub), event, body);
   // Fenced on the row still being 'pending': a first fire slower than the
   // orphan re-arm below has been handed to the retry loop, whose outcome wins.
@@ -431,7 +460,56 @@ export async function deliverToHook(
       nextRetryAt: retryAt,
     }).catch(() => {});
   }
-  return dlvId;
+}
+
+// ── retention ───────────────────────────────────────────────────────────────
+
+export const DELIVERY_RETENTION_DAYS = 30;
+export const DELIVERY_PRUNE_BATCH = 1000;
+const DELIVERY_PRUNE_EVERY_MS = 10 * 60_000;
+/** How long one prune keeps taking batches; the next one takes the rest. */
+const DELIVERY_PRUNE_BUDGET_MS = 10_000;
+
+/** Its own timer, so neither a delivery nor the retry loop waits for it. `isLeader` is checked per tick. */
+export function startWebhookRetention(isLeader: () => boolean): void {
+  setInterval(() => {
+    if (!isLeader()) return;
+    pruneWebhookDeliveries().catch((e) => console.warn(`[webhooks] delivery prune: ${(e as Error).message}`));
+  }, DELIVERY_PRUNE_EVERY_MS).unref();
+}
+
+/**
+ * Delete finished deliveries past the retention, in batches of DELIVERY_PRUNE_BATCH, until a
+ * batch comes back short or the budget is spent. Returns how many rows went.
+ *
+ * No index leads with created_at, but every id is 'whd_' + ULID (deliverToHook, the only insert),
+ * so ids sort by time and the primary key reads the old ones. created_at still decides: an id that
+ * sorts early never deletes a recent row.
+ *
+ * Only the terminal states go (webhookDeliveryState.ts). 'pending' and 'failed' rows still have an
+ * attempt coming, and so does a dead letter a user retried, which is 'failed' again. The row lock
+ * re-checks that on the row's latest version, and SKIP LOCKED passes over a row that a manual
+ * retry or another control plane's prune holds.
+ */
+export async function pruneWebhookDeliveries(budgetMs = DELIVERY_PRUNE_BUDGET_MS): Promise<number> {
+  const end = Date.now() + budgetMs;
+  const before = `whd_${encodeTime(Date.now() - DELIVERY_RETENTION_DAYS * 86_400_000, 10)}`;
+  let total = 0;
+  for (;;) {
+    const rows = await dbGlobal.execute(sql`
+      DELETE FROM ${webhookDeliveries} WHERE id = ANY(ARRAY(
+        SELECT id FROM ${webhookDeliveries}
+         WHERE id < ${before}
+           AND created_at < now() - make_interval(days => ${DELIVERY_RETENTION_DAYS})
+           AND status IN ('success', 'dead_letter')
+         ORDER BY id
+         LIMIT ${DELIVERY_PRUNE_BATCH}
+         FOR UPDATE SKIP LOCKED))
+      RETURNING id
+    `) as unknown as unknown[];
+    total += rows.length;
+    if (rows.length < DELIVERY_PRUNE_BATCH || Date.now() >= end) return total;
+  }
 }
 
 let retryStarted = false;

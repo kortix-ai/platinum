@@ -445,13 +445,7 @@ func TestRebootKeepsClosedMounts(t *testing.T) {
 // Fast-acked blocks whose S3 PUT is still pending are the only durable copy
 // besides the L2: eviction and disk-pressure reclaim must skip them.
 func TestL1KeepsPinnedBlocks(t *testing.T) {
-	l, err := newL1(t.TempDir(), 0, [][2]string{{"org", sum([]byte{1}).String()}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for l.scanned.Load() == false {
-		time.Sleep(time.Millisecond)
-	}
+	l := openL1(t, t.TempDir(), 0, [2]string{"org", sum([]byte{1}).String()})
 	blocks := map[string][]byte{}
 	for i := byte(1); i <= 4; i++ {
 		raw := make([]byte, BlockSize)
@@ -680,10 +674,7 @@ func TestResubmitRefusesADamagedCopy(t *testing.T) {
 // inherit the readahead's failure: readahead reads S3 only, and a fast-acked
 // block is on the L2 before it is in S3.
 func TestL1JoinerRefetchesAfterSharedFailure(t *testing.T) {
-	l1, err := NewL1(t.TempDir(), 1<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openL1(t, t.TempDir(), 1<<30)
 	raw := bytes.Repeat([]byte{7}, BlockSize)
 	sha := sum(raw).String()
 	started, release := make(chan struct{}), make(chan struct{})

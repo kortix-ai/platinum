@@ -613,6 +613,9 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
+      // CPRT_FOREIGN_REPORT=1: the report reaches a process that did not send the boot (another CP node or
+      // colour): no boot hint here (bootOrgHint.ts), as for a create served by one process and reported to another.
+      if (process.env.CPRT_FOREIGN_REPORT === '1') (await import('../src/bootOrgHint')).forgetBoot(sandboxId);
       reporting = completion ?? null;
       const res = completion ? await als.run(completion, report) : await report();
       reporting = null;

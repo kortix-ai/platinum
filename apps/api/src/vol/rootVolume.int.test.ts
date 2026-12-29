@@ -367,7 +367,7 @@ dbTest('the single-writer checks send each statement once', async () => {
   }
   const prepared = rows.map(([id, mountPath, readOnly]) => ({
     vol: { id, name: id.toLowerCase(), deleteWithSandbox: false }, mountPath, readOnly, subPath: '',
-    commit: { commitId: '' }, baseCommitId: '', ...(mountPath === '/' ? { ownedRoot: false } : {}),
+    commit: { commitId: '' }, baseCommitId: id === root.id ? root.head : '', ...(mountPath === '/' ? { ownedRoot: false } : {}),
   })) as any[];
   let runs = 0;
   await db.transaction(async (tx: any) => {
