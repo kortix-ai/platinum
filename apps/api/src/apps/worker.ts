@@ -44,7 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
-import { listensInstead } from './listening';
+import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
@@ -80,6 +80,10 @@ export const TUNING = {
   releaseVmEndMaxMs: 5 * 60_000,
   /** A first start can run migrations or unpack itself before it serves. */
   healthMaxMs: 180_000,
+  /** What the app listens on is looked at this long after its release went live: a program opens its ports one by one. */
+  portsLookMs: 30_000,
+  /** And no later than this, as after a restart of ours: by then a closed port says nothing of the release. */
+  portsLookMaxMs: 2 * 60_000,
   /** A step that keeps failing on our side is given up after this many tries in a row. */
   maxAttempts: 10,
   /** Releases whose template is kept to roll back to, per app. */
@@ -872,7 +876,24 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;
   if (came || going.length) await refreshAppState(app.id);
+  const look = await lookAtPorts(c, cfg, rows);
+  if (look !== null) wait.push(look);
   return wait.length ? Math.max(0, Math.min(...wait)) : null;
+}
+
+/**
+ * The health check asks the main port alone. Of the others the release's log says, once, that nothing listens there: it is
+ * a note, and the release stays live. Returns how long until it is time to look; null when there is nothing to look at.
+ */
+async function lookAtPorts(c: Claim, cfg: ReleaseConfig, rows: VmRow[]): Promise<number | null> {
+  const vm = rows.find((v) => v.deploymentId === c.d.id && v.state === 'serving')?.sandboxId;
+  if (!vm || !c.d.finishedAt || !Object.keys(cfg.ports ?? {}).length) return null;
+  const since = Date.now() - c.d.finishedAt.getTime();
+  if (since < TUNING.portsLookMs) return TUNING.portsLookMs - since;
+  if (since > TUNING.portsLookMaxMs) return null;
+  const note = notListening(await on.listening(vm), cfg);
+  if (note) await c.whileOurs(async (tx) => { if (!await logHas(tx, c.d.id, note)) await appendLog(tx, c.d.id, note); });
+  return null;
 }
 
 /** A VM of the live release passed its check: it serves, if it is still wanted. */

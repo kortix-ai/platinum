@@ -1,6 +1,6 @@
 // The tables have the rows Linux prints for a program that listens there. Run: bun test src/apps/listening.test.ts
 import { expect, test } from 'bun:test';
-import { listeningIn, listensInstead } from './listening';
+import { listeningIn, listensInstead, notListening } from './listening';
 
 const HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n';
 const row = (local: string, state = '0A') => `   0: ${local} 00000000:0000 ${state} 00000000:00000000 00:00000000 00000000     0        0 24681 1 0000000000000000 100 0 0 10 0\n`;
@@ -16,4 +16,12 @@ test('what listens, and whether a visitor can come by it', () => {
 test('one other port is named, and nothing is guessed', () => {
   expect(listensInstead({ open: [80], local: [9229] }, 3000)).toBe(80);
   for (const on of [null, { open: [], local: [] }, { open: [80, 443], local: [] }, { open: [80], local: [3000] }, { open: [3000], local: [] }]) expect([on, listensInstead(on, 3000)]).toEqual([on, null]);
+});
+
+test('a closed port beside the main one is named, and one only its own VM can reach; an open one is not, nor anything when the app is not up', () => {
+  const cfg = { port: 3000, ports: { admin: 9000 } };
+  expect(notListening({ open: [3000], local: [] }, cfg)).toContain('Nothing listened on port 9000 (admin)');
+  expect(notListening({ open: [3000], local: [9000] }, cfg)).toContain('port 9000 (admin) only for its own VM');
+  for (const on of [null, { open: [], local: [] }, { open: [8000], local: [3000] }, { open: [3000, 9000], local: [9000] }]) expect([on, notListening(on, cfg)]).toEqual([on, null]);
+  expect(notListening({ open: [3000], local: [] }, { port: 3000 })).toBeNull();
 });
