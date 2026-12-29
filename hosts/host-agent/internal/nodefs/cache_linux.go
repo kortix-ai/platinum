@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -53,7 +54,7 @@ type cacheState struct {
 	used    bool
 	storing chan struct{}
 	sole    uint64 // the lease the guest's pages have been current under; 0 = none
-	around  bool   // a handle wrote past the guest's pages (O_APPEND): never sole
+	around  bool   // the guest's pages may lack its own changes: never sole
 }
 
 type stamp struct {
@@ -161,7 +162,8 @@ func (c *cacheState) usedBy() {
 	c.mu.Unlock()
 }
 
-// bypassed: the guest has a way past its pages to the object (usedBy).
+// bypassed: the guest's pages may not be what it made of the object (usedBy,
+// spoiled).
 func (c *cacheState) bypassed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -172,7 +174,7 @@ func (c *cacheState) bypassed() bool {
 // the object does not.
 func (c *cacheState) spoiled() {
 	c.mu.Lock()
-	c.valid, c.sole = false, 0
+	c.valid, c.around, c.sole = false, true, 0
 	c.mu.Unlock()
 }
 
@@ -223,22 +225,22 @@ func (h *cacheHold) release() {
 // in the times. And of another host's change it may for a moment show the times
 // and not yet the bytes, until a lock is granted that was asked for after it.
 type lockCache struct {
-	mu   sync.Mutex
-	sole uint64 // the lease the guest's pages are the file's under; 0 = none
+	sole atomic.Uint64 // the lease the guest's pages are the file's under; 0 = none
 }
 
-// granted calls drop if the guest's pages may be stale now that it holds a
-// lock. asked and now are the leases under which nobody else changes the file,
-// as the lock was asked for and since it is granted (file.sole). A second grant
-// waits here until the pages the first one drops are on their way out.
-func (l *lockCache) granted(asked, now uint64, drop func()) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// stay: the guest's pages may stay now that it holds a lock. asked and now are
+// the leases under which nobody else changes the file (file.sole), as the lock
+// was asked for and since it is granted.
+func (l *lockCache) stay(asked, now uint64) bool {
+	return now != 0 && now == asked && now == l.sole.Load()
+}
+
+// dropped: the pages from before that lock are gone. A lease's id never comes
+// again, so whatever another grant notes meanwhile costs one drop too many at
+// worst.
+func (l *lockCache) dropped(asked, now uint64) {
 	if now != asked {
 		now = 0
 	}
-	if now == 0 || now != l.sole {
-		drop()
-	}
-	l.sole = now
+	l.sole.Store(now)
 }

@@ -34,6 +34,8 @@ import (
 //     after the last Seq the relay reports in HELLO. A request in flight
 //     when the connection dropped is answered when it completes, to
 //     whichever connection is current;
+//   - a kept reply that a lock is granted says ENOLCK once that lock is gone
+//     (lockGrant): the guest was away for so long that its locks were freed;
 //   - notifications (unique 0) carry Seq 0 and are never kept: they only
 //     speed up cache expiry, and a disconnected guest misses them.
 //
@@ -64,6 +66,7 @@ type channel struct {
 	linger      *time.Timer
 	expiry      *time.Timer
 	dormant     bool
+	freed       chan struct{} // closed once the locks of a session gone dormant are free
 
 	// wmu serializes writes to the connection and reply numbering.
 	wmu     sync.Mutex
@@ -105,6 +108,8 @@ type channel struct {
 	// the bytes of the WRITEs with go-fuse until rawFS.Write takes them.
 	reads  map[uint64][]byte
 	writes map[uint64][]byte
+	// grants holds what the replies to come say was granted, by unique.
+	grants map[uint64]*lockGrant
 
 	recvSeqA  atomic.Uint64 // copy of recvSeq for writers
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
@@ -117,8 +122,9 @@ type channel struct {
 }
 
 type retainedReply struct {
-	seq uint64
-	msg []byte // a bufPool buffer, sliced
+	seq  uint64
+	msg  []byte     // a bufPool buffer, sliced
+	lock *lockGrant // msg says that this lock is granted
 }
 
 type queuedReq struct {
@@ -188,6 +194,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.behind = make(map[uint64]behindReq)
 	c.reads = make(map[uint64][]byte)
 	c.writes = make(map[uint64][]byte)
+	c.grants = make(map[uint64]*lockGrant)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -234,7 +241,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	if c.expiry != nil {
 		c.expiry.Stop()
 	}
-	wasDormant := c.dormant
+	wasDormant, freed := c.dormant, c.freed
 	c.dormant = false
 	c.cmu.Unlock()
 	c.wake()
@@ -245,6 +252,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 		<-oldDone
 	}
 	if wasDormant {
+		<-freed // so that no reply below grants one of them
 		s.opts.Logger.Printf("nodefs: session %x resumed from dormant: files reopen by path", s.id)
 	}
 
@@ -258,6 +266,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 		pending := append([]retainedReply(nil), c.retained...)
 		c.rmu.Unlock()
 		for _, r := range pending {
+			r.lock.check(r.msg)
 			if err = writeFrame(conn, nodefswire.Reply, r.seq, recv, r.msg); err != nil {
 				break
 			}
@@ -322,10 +331,12 @@ func (c *channel) goDormant(gen uint64) {
 		return
 	}
 	c.dormant = true
+	freed := make(chan struct{})
+	c.freed = freed
 	c.expiry = time.AfterFunc(c.s.hub.cfg.DormantTTL, func() { c.expire(gen) })
 	c.cmu.Unlock()
 	c.s.opts.Logger.Printf("nodefs: session %x dormant: host fds and locks released", c.s.id)
-	c.s.suspendFiles()
+	c.s.suspendFiles(func() { close(freed) })
 }
 
 func (c *channel) expire(gen uint64) {
@@ -542,7 +553,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		c.received(seq)
 		c.qmu.Unlock()
 		if reply != nil {
-			c.s.emit(reply)
+			c.s.emit(reply, nil)
 		}
 		if forward {
 			c.toFuse(p)
@@ -794,6 +805,8 @@ func (c *channel) pump() {
 			msg = errReply(unique, syscall.EIO)
 		}
 		c.qmu.Lock()
+		lock := c.grants[unique]
+		delete(c.grants, unique)
 		if c.inflight[unique] {
 			delete(c.inflight, unique)
 			c.qcond.Broadcast()
@@ -815,7 +828,7 @@ func (c *channel) pump() {
 			c.toFuse(q.msg)
 			putBuf(q.msg)
 		}
-		c.s.emit(msg)
+		c.s.emit(msg, lock)
 	}
 }
 
@@ -894,16 +907,18 @@ func (c *channel) takeReady() []queuedReq {
 }
 
 // emit numbers a reply, keeps it until the guest acknowledges it and sends
-// it if connected. It takes ownership of msg (a pooled buffer).
-func (s *Session) emit(msg []byte) {
+// it if connected. It takes ownership of msg (a pooled buffer). lock is what
+// msg grants, if it does.
+func (s *Session) emit(msg []byte, lock *lockGrant) {
 	c := &s.ch
 	c.wmu.Lock()
 	c.sendSeq++
 	seq := c.sendSeq
+	lock.check(msg)
 	c.rmu.Lock()
 	over, peerOver := false, false
 	if !c.released {
-		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg, lock: lock})
 		c.retainedBytes += cap(msg)
 		over = c.retainedBytes > s.hub.cfg.MaxRetained
 		peerOver = c.peerRetained.add(cap(msg)) > int64(s.hub.cfg.MaxRetainedPerPeer)

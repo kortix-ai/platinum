@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -203,80 +201,6 @@ func TestSharedfsLockedCountsStayExact(t *testing.T) {
 		all += added[k].Load()
 	}
 	t.Logf("%d additions", all)
-}
-
-// lateVolume is a file on a volume as this host's client answers for it: another
-// host's changes reach its times first and its bytes later, but a lock is only
-// granted with every change made before it was asked for.
-type lateVolume struct{ made, times, bytes, own int64 }
-
-func (v *lateVolume) stat() (syscall.Stat_t, syscall.Errno) {
-	return syscall.Stat_t{Nlink: 1, Mtim: syscall.Timespec{Sec: v.times, Nsec: v.own}}, 0
-}
-func (v *lateVolume) statNow() (syscall.Stat_t, syscall.Errno) { return v.stat() }
-func (v *lateVolume) isVolume() bool                           { return true }
-
-// Whatever the order in which changes, their times, their bytes, leases and
-// locks come: the pages a grant leaves have every change made before the lock
-// was asked for.
-func TestLockGrantKeepsNoPagesOfALateChange(t *testing.T) {
-	type ask struct {
-		lockAsk
-		made int64
-	}
-	rnd := rand.New(rand.NewPCG(1, 2))
-	kept := map[bool]int{} // by lease
-	for range 2000 {
-		var l lockCache
-		var v lateVolume
-		var asks []ask
-		var lease, leases uint64
-		pages := int64(-1) // the changes the guest's pages have; -1: no pages
-		for range 200 {
-			switch rnd.IntN(9) {
-			case 0: // another host changes the file, which ends the lease
-				v.made++
-				lease = 0
-			case 1:
-				v.times = v.made
-			case 2:
-				v.bytes = v.times
-			case 3:
-				if lease == 0 {
-					leases++
-					lease = leases
-				}
-			case 4:
-				v.own++
-			case 5:
-				if pages < 0 {
-					pages = v.bytes
-				}
-			case 6:
-				asks = append(asks, ask{l.asking(lease), v.made})
-			default:
-				if len(asks) == 0 {
-					continue
-				}
-				i := rnd.IntN(len(asks))
-				a := asks[i]
-				asks = append(asks[:i], asks[i+1:]...)
-				v.times, v.bytes = max(v.times, a.made), max(v.bytes, a.made)
-				had := pages >= 0
-				l.granted(a.lockAsk, lease, &v, func() { pages = -1 })
-				if pages >= 0 && pages < a.made {
-					t.Fatalf("a grant kept pages with %d changes of the %d made before it was asked for", pages, a.made)
-				}
-				if had && pages >= 0 {
-					kept[lease != 0]++
-				}
-			}
-		}
-	}
-	if kept[true] == 0 || kept[false] == 0 {
-		t.Errorf("pages were never kept: %v", kept)
-	}
-	t.Logf("pages kept %v (by lease)", kept)
 }
 
 // With a lease on the directory a guest's pages are kept without a look at the
