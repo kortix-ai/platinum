@@ -418,6 +418,25 @@ test('a chart of several lines names each, says which one has no sample, and bre
   });
 });
 
+test('the login of an image is asked for behind Private image, kept by its user name, and its password never comes back', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = body.source; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
+  const labels = (node: any) => [...node.querySelectorAll('label')].map((l: any) => l.textContent);
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    assert.ok(!labels(node).some((l) => /^User name/.test(l)), 'closed until it is asked for');
+    await press(/^Private image$/); await type('User name', 'robot'); await press(/^Save/);
+    assert.match(node.textContent, /Enter the password or access token/); assert.deepEqual(sent, []);
+    await type('Password or access token', 'open sesame'); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    const secret = node.querySelector('input[type="password"][autocomplete="new-password"][placeholder^="Stored"]');
+    assert.equal(secret.value, ''); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    await type('Image', 'r.example.com/acme/web:2'); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }]);
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
