@@ -55,7 +55,7 @@ type registryLogin struct {
 
 // askRegistryLogin is a seam for tests.
 var askRegistryLogin = func(ctx context.Context, templateID, commandID string) (l registryLogin, err error) {
-	err = askForBuild(ctx, templateID, commandID, "the login of the registry", &l)
+	err = askForBuild(ctx, templateID, commandID, "build-login", "the login of the registry", nil, &l)
 	return l, err
 }
 

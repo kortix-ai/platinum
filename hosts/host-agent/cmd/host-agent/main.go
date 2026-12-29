@@ -1809,6 +1809,8 @@ func register() (string, error) {
 			"registryLoginV": registryLoginCapability(),
 			// A repository's token, asked for when the build starts (repo_token.go).
 			"repoTokenV": repoTokenWireVersion,
+			// One folder of a git build kept, as a static site (build_folder.go).
+			"siteFolderV": siteFolderCapability(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -5710,6 +5712,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
 
 			TokenSealed json.RawMessage `json:"tokenSealed"` // the token is asked for (repo_token.go)
+			StaticDir   string          `json:"staticDir"`   // only this folder is kept (build_folder.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
@@ -5719,12 +5722,16 @@ func handle(ctx context.Context, c hostCommand) {
 		if err == nil {
 			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
 		}
+		var site *siteFolder
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoTokenOf(c.ID, p.Token, p.TokenSealed), railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			site, p.Dockerfile, err = startSiteFolder(p.StaticDir, c.ID, p.Dockerfile)
+		}
+		if err == nil {
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoTokenOf(c.ID, p.Token, p.TokenSealed), site, railpack, store, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		if err == nil {
+		if err == nil && site == nil {
 			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
 		}
 		if err != nil {

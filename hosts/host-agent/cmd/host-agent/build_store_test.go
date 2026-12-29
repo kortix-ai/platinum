@@ -312,7 +312,7 @@ func TestFailedGitBuildEndsItsStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := buildTemplateFromGit(context.Background(), "", "", "t", "file:///nowhere", "", "", "", df, repoToken{}, nil, s, buildEnv{}, 0, 0, "/nowhere"); err == nil {
+	if _, err := buildTemplateFromGit(context.Background(), "", "", "t", "file:///nowhere", "", "", "", df, repoToken{}, nil, nil, s, buildEnv{}, 0, 0, "/nowhere"); err == nil {
 		t.Fatal("built")
 	}
 	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {

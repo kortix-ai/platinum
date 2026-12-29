@@ -52,7 +52,7 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
 		_ = os.RemoveAll(filepath.Dir(rootfs))
-		logs, err := buildTemplateFromGit(context.Background(), id, testCacheScope, id, repo, "", "", "", df, repoToken{}, railpack, s, buildEnv{}, 0, 0, rootfs)
+		logs, err := buildTemplateFromGit(context.Background(), id, testCacheScope, id, repo, "", "", "", df, repoToken{}, nil, railpack, s, buildEnv{}, 0, 0, rootfs)
 		if err == nil && !there(rootfs) {
 			t.Errorf("%s: no rootfs", id)
 		}

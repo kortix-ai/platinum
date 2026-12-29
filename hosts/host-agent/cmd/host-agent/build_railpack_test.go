@@ -250,7 +250,7 @@ func TestRailpackEnv(t *testing.T) {
 	if strings.Contains(string(out), "s3cr3t") || strings.Contains(string(out), "LD_PRELOAD") {
 		t.Errorf("the planner has a value it does not read:\n%s", out)
 	}
-	plan, build := railpackPlanArgs("n", "/r", "/p", "/e", "/src", flags), railpackBuildArgs("n", "/r", "/p", "/e", "/o", "/src", names)
+	plan, build := railpackPlanArgs("n", "/r", "/p", "/e", "/src", flags, false), railpackBuildArgs("n", "/r", "/p", "/e", "/o", "/src", names)
 	for _, args := range [][]string{plan, build} {
 		if strings.Contains(strings.Join(args, " "), "s3cr3t") || slices.Contains(args, "/e:/env:ro") && &args[0] == &plan[0] {
 			t.Errorf("a value is within reach: %q", args)
@@ -271,7 +271,7 @@ func TestRailpackEnv(t *testing.T) {
 
 func TestRailpackRefusesASharedBuilder(t *testing.T) {
 	t.Setenv(buildRootlessEnv, "")
-	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", buildEnv{}, nil, nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
+	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", buildEnv{}, nil, false, nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
 		t.Fatalf("a host that builds as root ran it: %v", err)
 	}
 }
@@ -426,7 +426,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, repoToken{}, railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, repoToken{}, nil, railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
 		}
 		done()
 		if err == nil {
@@ -540,7 +540,7 @@ func TestRailpackKillIsConfirmed(t *testing.T) {
 }
 
 func TestRailpackContainers(t *testing.T) {
-	plan := strings.Join(railpackPlanArgs("n", "/w/repo", "/w/plan", "/w/env", "/src/a b", nil), "\x00") + "\x00"
+	plan := strings.Join(railpackPlanArgs("n", "/w/repo", "/w/plan", "/w/env", "/src/a b", nil, false), "\x00") + "\x00"
 	for _, want := range []string{"--cap-drop=all", "--read-only", "/w/repo:/src:ro", "--error-missing-start"} {
 		if !strings.Contains(plan, want+"\x00") {
 			t.Errorf("plan: no %s", want)
