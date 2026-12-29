@@ -30,12 +30,12 @@ export function appScopeLabel(scope: string, apps: KeyApp[] | null): string | nu
   return id ? `app ${apps?.find((a) => a.id === id)?.slug ?? id}${read ? ': read' : ''}` : null;
 }
 
-export function AppKeyApp({ apps: { list, error, load }, value, onChange }: { apps: KeyApps; value: string | null; onChange: (id: string) => void }) {
+export function AppKeyApp({ apps: { list, error, load }, value, onChange }: { apps: KeyApps; value: string | null; onChange: (id: string | null) => void }) {
   if (error) return <p role="alert" className="text-[12px] text-red-400">Your apps could not be loaded: {error} <Button variant="ghost" size="sm" onClick={load}>Try again</Button></p>;
   if (list && !list.length) return <p className="text-[12px] text-zinc-500">You have no app yet. A key like this is for one that is there.</p>;
   return (
     <Combobox aria-label="App" options={(list ?? []).map((a) => ({ value: a.id, label: a.slug, hint: a.name && a.name !== a.slug ? a.name : undefined }))}
-      value={value} placeholder="Pick an app" emptyText={list ? 'No app by that name.' : 'Loading your apps…'} onValueChange={(id) => { if (id) onChange(id); }} />
+      value={value} placeholder="Pick an app" emptyText={list ? 'No app by that name.' : 'Loading your apps…'} onValueChange={onChange} />
   );
 }
 
@@ -43,7 +43,7 @@ export const AppKeyCan = ({ readOnly }: { readOnly: boolean }) => (
   <div className="text-[12px] text-zinc-500 space-y-1.5">
     {readOnly ? <p>Sees this app, its releases, logs and metrics, and nothing else in the organization. Of its variables it sees the names, not the values.</p> : <>
       <p>Deploys this app, changes its settings and runs commands in it. Nothing else in the organization.</p>
-      <p>It can read all variables of the app, secret ones too, because it can run commands in it.</p>
+      <p>Because it runs commands in the app, it can read all its variables, secret ones too, and all that is on its disks.</p>
       <p>It can raise the app’s machine size and its number of VMs, within your organization’s limits.</p>
     </>}
   </div>

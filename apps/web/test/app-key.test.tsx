@@ -36,10 +36,22 @@ test('the apps are offered once they are there; none, and a list that failed, sa
   });
 });
 
+test('clearing the field takes the app away, so that no key is made for the one that was picked before', async () => {
+  const Picked = () => {
+    const [id, setId] = useState<string | null>('app_2');
+    return <><AppKeyApp apps={{ list: APPS, error: '', load: () => {} }} value={id} onChange={setId} /><output>{String(id)}</output></>;
+  };
+  await mount({}, <Picked />, async ({ field, text, settle, type }) => {
+    assert.deepEqual([field('App').value, text()], ['blog', 'app_2']);
+    await type('App', ''); await settle();
+    assert.deepEqual([field('App').value, text()], ['', 'null']);
+  });
+});
+
 test('what the key can do besides is said before it is made', async () => {
   await mount({}, null, async ({ text, show }) => {
     await show(<AppKeyCan readOnly={false} />);
-    assert.match(text(), /can read all variables of the app, secret ones too/); assert.match(text(), /machine size and its number of VMs, within your organization’s limits/);
+    assert.match(text(), /can read all its variables, secret ones too, and all that is on its disks/); assert.match(text(), /machine size and its number of VMs, within your organization’s limits/);
     await show(<AppKeyCan readOnly />);
     assert.match(text(), /the names, not the values/); assert.doesNotMatch(text(), /runs commands/);
   });

@@ -31,7 +31,7 @@ MARKERS = (
     "No recent data",
     "An open pull request gets one with its next push.",
     "There is no monthly maximum.",
-    "secret ones too, because it can run commands in it.",  # the form for an API key
+    "secret ones too, and all that is on its disks.",  # the form for an API key
 )
 
 
