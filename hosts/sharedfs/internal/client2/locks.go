@@ -67,6 +67,11 @@ type lockTable struct {
 	// of one (judged lost by its bound while a renew was in flight), so
 	// one a renew reports live is unlocked
 	stray map[lockKey]int64
+	// asks: requests for a lock that are under way. leaving: one whose
+	// program waits no more (askLock), closed once metad has answered it
+	// and a grant is given back; no other of its key is sent until then
+	asks    map[lockKey]int
+	leaving map[lockKey]chan struct{}
 	// strayMu orders the unlock of a lost or stray lock before a new lock
 	// of the same key is sent (it never holds mu while waiting on metad)
 	strayMu sync.Mutex
@@ -503,12 +508,21 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	// metad holds a blocking request up to LockWaitMs; repeat until granted
 	// or the caller is interrupted
 	waitMs := int64(min(10*time.Second, c.cfg.ReqTimeout/2) / time.Millisecond)
+	asked, errno := c.lockTurn(ctx, k)
+	if errno != 0 {
+		return errno
+	}
+	defer asked()
 	c.claimStray(k)
 	for {
 		q := wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: kind, LockType: typ,
 			LockStart: start, LockLen: ln, LockOwner: owner, LockWait: wait, LockWaitMs: waitMs}
 		sent := time.Now()
-		r, errno := c.callLD(q, sent.Add(time.Duration(waitMs)*time.Millisecond+c.cfg.ReqTimeout))
+		r, errno, left := c.askLock(ctx, k, q, sent.Add(time.Duration(waitMs)*time.Millisecond+c.cfg.ReqTimeout), done)
+		if left {
+			done = nil
+			return syscall.EINTR
+		}
 		if errno == 0 {
 			var until time.Time
 			switch {
@@ -540,6 +554,95 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 		default:
 		}
 	}
+}
+
+// lockTurn counts a request for a lock of k as under way, until asked is
+// called. It first waits for one whose program left: a grant of that is given
+// back, which must not take a newer lock along.
+func (c *Client) lockTurn(ctx context.Context, k lockKey) (asked func(), errno syscall.Errno) {
+	t := &c.locks
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for t.leaving[k] != nil {
+		over := t.leaving[k]
+		t.mu.Unlock()
+		select {
+		case <-over:
+		case <-ctx.Done():
+			errno = syscall.EINTR
+		}
+		t.mu.Lock()
+		if errno != 0 {
+			return nil, errno
+		}
+	}
+	if t.asks == nil {
+		t.asks, t.leaving = map[lockKey]int{}, map[lockKey]chan struct{}{}
+	}
+	t.asks[k]++
+	return func() {
+		t.mu.Lock()
+		if t.asks[k]--; t.asks[k] == 0 {
+			delete(t.asks, k)
+		}
+		t.mu.Unlock()
+	}, 0
+}
+
+// askLock sends metad the request q for a lock of k. metad may hold it for
+// LockWaitMs and cannot be told that the program waits no more. If ctx is done
+// first, left is true and the rest happens without the program: a grant that
+// still comes is given back, then done is called. Not if the owner has, or asks
+// for, another lock of the file, which giving this one back could take along.
+func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline time.Time, done func()) (r *wire2.RespL, errno syscall.Errno, left bool) {
+	if !q.LockWait {
+		r, errno = c.callLD(q, deadline)
+		return r, errno, false
+	}
+	type answer struct {
+		r     *wire2.RespL
+		errno syscall.Errno
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		r, errno := c.callLD(q, deadline)
+		answered <- answer{r, errno}
+	}()
+	select {
+	case a := <-answered:
+		return a.r, a.errno, false
+	case <-ctx.Done():
+	}
+	t := &c.locks
+	over := make(chan struct{})
+	t.mu.Lock()
+	if left = t.asks[k] == 1 && t.held[k] == nil; left {
+		t.leaving[k] = over
+	}
+	t.mu.Unlock()
+	if !left {
+		a := <-answered
+		return a.r, a.errno, false
+	}
+	go func() {
+		if a := <-answered; a.errno == 0 {
+			q.Op, q.LockWait, q.LockWaitMs = wire2.OUnlock, false, 0
+			if errno := c.unlockRetry(q); errno != 0 && errno != syscall.ENOENT {
+				t.mu.Lock()
+				if t.stray == nil {
+					t.stray = map[lockKey]int64{}
+				}
+				t.stray[k] = a.r.LockGen // the next renew tries again
+				t.mu.Unlock()
+			}
+		}
+		t.mu.Lock()
+		delete(t.leaving, k)
+		t.mu.Unlock()
+		close(over)
+		done()
+	}()
+	return nil, syscall.EINTR, true
 }
 
 // The scope of a lock is the locked file and the other files of its
