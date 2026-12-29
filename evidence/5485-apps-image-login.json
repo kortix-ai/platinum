@@ -1,0 +1,72 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login",
+ "pr": 5485,
+ "commit": "f84861796eb867dc99903ecf52749118369338a7",
+ "claim": "An app stores 1 login for its image's registry when it is created with one, where the control plane before it stores none, and 0 answers say the password.",
+ "metrics": [
+  {
+   "name": "logins an app has after it was created with one",
+   "unit": "logins",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login, against a control plane of #5484 and against this commit"
+  },
+  {
+   "name": "answers of the API that say a password it was given",
+   "unit": "answers",
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login (metric apps_image_login_answers_with_password)"
+  },
+  {
+   "name": "logins that cannot be used and are refused",
+   "unit": "requests",
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login (metric apps_image_login_refused)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_image_login.py::apps.image_login",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against a control plane of #5484: after a create the app shows no user name and no password"
+  },
+  {
+   "id": "apps/api/src/apps/imageLoginApi.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/imageLoginApi.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the routes before this commit take no user name and no password, so none is stored"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "f84861796eb867dc99903ecf52749118369338a7",
+   "result": "pass",
+   "detail": "apps.image_login passed in 45.4 s against a local control plane on Postgres with a stand-in host: a login was taken by a create, an edit and a deploy, kept for another tag, dropped for another repository, removed when asked, and 4 that cannot be used were refused.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login, run 20261229T125902-7a5f00"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a pull from a registry on the internet, over a real host, to a VM that serves",
+   "why": "no host has the agent for it yet; that run comes before the release"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  }
+ ],
+ "rollback": "Revert the commit. There is no setting and no migration. Apps that have a login keep it, and need a control plane with #5484."
+}
