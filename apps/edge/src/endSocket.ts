@@ -91,8 +91,8 @@ async function ask() {
   const began = clock.now(), table = new Map<string, number>();
   let whole = true;
   for (const half of ['tcp', 'tcp6']) {
-    const [header, ...rows] = (await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '')).split('\n');   // not Linux: no rows
-    if (!header || rows.pop() !== '') whole = false;   // it breaks off
+    const [, ...rows] = (await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '')).split('\n');   // not Linux: no rows
+    if (rows.pop() !== '') whole = false;   // it breaks off
     for (const line of rows) {
       // ` 0: 0100007F:1F90 0100007F:B3C2 04 0027BD07:00000000 01:00000014 00000000  1000        0 48213 ...`: to deliver:to read, ..., inode.
       const row = /^ *\d+: \S+ \S+ \S+ ([0-9A-F]{8}):\S+ \S+ \S+ +\d+ +\d+ (\d+) /.exec(line);
