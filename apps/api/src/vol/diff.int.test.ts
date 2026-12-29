@@ -32,10 +32,12 @@ const { newCommitId, newVolumeId } = await import('./paths');
 const { loadConfig } = await import('../config');
 
 const seen: URLSearchParams[] = [];
+let failure: (() => Response) | null = null; // what the gateway answers instead
 const gateway = Bun.serve({
   hostname: '127.0.0.1', port,
   tls: { cert: readFileSync(join(dir, 'cert.pem')), key: readFileSync(join(dir, 'key.pem')) },
   fetch(req) {
+    if (failure) return failure();
     const u = new URL(req.url);
     if (u.pathname !== '/v1/vol-gw/diff') return Response.json({ code: 'unavailable', error: 'stand-in gateway' }, { status: 503 });
     seen.push(u.searchParams);
@@ -176,3 +178,35 @@ dbTest('refs that do not name a whole-volume commit are refused before the gatew
   expect(lf.status).toBe(404);
   expect(seen.length).toBe(0);
 });
+
+dbTest("a gateway's failure is told in our words, and its own answers as they are", async () => {
+  const a = await app();
+  const ask = async (f: () => Response) => {
+    failure = f;
+    try {
+      const r = await a.request(`/v1/volumes/${volId}/diff?from=v1&to=${c2}`);
+      return { status: r.status, body: await r.json() as any };
+    } finally { failure = null; }
+  };
+  const envelope = (status: number, code: string, error: string, extra = {}) => () => Response.json({ code, error, ...extra }, { status });
+  const RAW = 'load index: hostword: connection refused';
+  expect(await ask(envelope(503, 'unavailable', RAW))).toEqual({ status: 503, body: { code: 'unavailable', error: "the volume's host could not do it; retry shortly" } });
+  expect(await ask(envelope(500, 'internal', RAW))).toEqual({ status: 500, body: { code: 'internal', error: "the volume's host could not do it" } });
+  expect(await ask(envelope(500, 'internal', `scratch image over budget: ${RAW}`))).toMatchObject({ status: 500, body: { error: expect.stringMatching(/^the change needs more scratch space/) } });
+  // Not from the gateway itself, but from what stands before it, or one that does not know the route.
+  expect(await ask(() => new Response(RAW, { status: 502 }))).toEqual({ status: 503, body: { code: 'unavailable', error: "the volume's host could not do it; retry shortly" } });
+  expect(await ask(() => new Response(RAW, { status: 404 }))).toEqual({ status: 404, body: { code: 'bad_request', error: "the volume's host does not take this request (status 404)" } });
+  // What the gateway says to the caller stays, with its fields.
+  const busy = "the volume is busy merging other writers' commits; retry shortly";
+  expect(await ask(envelope(503, 'unavailable', busy, { retryable: true }))).toEqual({ status: 503, body: { code: 'unavailable', error: busy, retryable: true } });
+  expect(await ask(envelope(404, 'path_not_found', 'no such path: /docs'))).toEqual({ status: 404, body: { code: 'path_not_found', error: 'no such path: /docs' } });
+});
+
+dbTest('a gateway that does not answer: its address is not told', async () => {
+  const a = await app();
+  await pg`UPDATE hosts SET internal_ip = '127.0.0.2' WHERE id = ${hostId}`; // nobody listens there
+  try {
+    const r = await a.request(`/v1/volumes/${volId}/diff?from=v1&to=${c2}`);
+    expect({ status: r.status, body: await r.json() as any }).toEqual({ status: 503, body: { code: 'unavailable', error: 'the storage of the volume did not answer; retry shortly' } });
+  } finally { await pg`UPDATE hosts SET internal_ip = '127.0.0.1' WHERE id = ${hostId}`; }
+}, 30_000);

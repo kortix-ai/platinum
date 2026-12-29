@@ -36,6 +36,8 @@ describe('classifyMountFailure', () => {
   test('a gateway outage is gateway_unavailable; an unknown error is held pending, never thrown', () => {
     const gw = Object.assign(new Error('no volume gateway host is available; retry shortly'), { name: 'GatewayError', status: 503, code: 'unavailable' });
     expect(classifyMountFailure(gw)).toMatchObject({ state: 'pending', code: 'gateway_unavailable' });
+    // The row keeps what the host said, not the message for the caller.
+    expect(classifyMountFailure(Object.assign(gw, { raw: 'volume gateway unreachable: timed out' })).error).toBe('volume gateway unreachable: timed out');
     expect(classifyMountFailure(new Error('connection terminated unexpectedly'))).toMatchObject({ state: 'pending', code: 'unavailable', error: 'connection terminated unexpectedly' });
     expect(classifyMountFailure(undefined)).toMatchObject({ state: 'pending', code: 'unavailable' });
   });
