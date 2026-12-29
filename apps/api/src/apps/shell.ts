@@ -19,6 +19,8 @@ export type AppShell = { app: string; vm: string; others: number; deployment: st
 export type ShellEnd = { reason: 'deleted' | 'access' | 'stopped' | 'replaced' | 'vm_replaced' | 'sleeping' | 'vm_down'; release?: number };
 
 const LOOK_MS = 5_000;
+/** How long a caller whose shell is over waits to hear why. */
+const LAST_LOOK_MS = 3_000;
 
 /** Why the shell is over: its VM is not the app's any more, or who opened it may not. Null while neither. */
 export async function shellEnd(s: AppShell): Promise<ShellEnd | null> {
@@ -56,13 +58,14 @@ export function shellOpened(ws: Socket): void {
   d.look = setTimeout(look, LOOK_MS);
 }
 
-/** The guest's side has ended: the shell by itself, or with its VM. True when this has closed the socket, and said why. */
+/** The guest's side has ended: the shell by itself, or with its VM. True when the socket is closed already, and was told why if there is a reason. */
 export async function shellCutOff(ws: Socket): Promise<boolean> {
   const d = ws.data as Data;
   if (!d.shell || d.over) return !!d.over;
-  const e = await shellEnd(d.shell).catch(() => null);
+  // Not known in time: closed as a shell that ended by itself.
+  const e = await Promise.race([shellEnd(d.shell).catch(() => null), Bun.sleep(LAST_LOOK_MS).then(() => null)]);
   if (e && !d.over) end(ws, e);
-  return !!e;
+  return !!d.over;
 }
 
 /** The socket is closed. */

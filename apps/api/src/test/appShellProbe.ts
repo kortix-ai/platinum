@@ -66,6 +66,7 @@ async function liveApp(more: Record<string, unknown> = {}) {
   return { id, vm, release };
 }
 
+const { flushAudit } = await import('../audit');
 const srv = (await import('../server')).default as { port: number };
 await Bun.sleep(1500);
 const full = await keyOf(ORG, ['*']), runs = await keyOf(ORG, ['apps:write']), reads = await keyOf(ORG, ['apps:read', 'sandboxes:write']), theirs = await keyOf(OTHER, ['*']);
@@ -127,7 +128,7 @@ const stopped = await liveApp({ stopped_at: new Date() }), asleep = await liveAp
 await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${asleep.vm}`;
 say('notRunning', { stopped: await refused(`/v1/apps/${stopped.id}/shell`, full), asleep: await refused(`/v1/apps/${asleep.id}/shell`, full), asked: await refused(`/v1/apps/${asleep.id}/shell`, full, { upgrade: 'h2c' }) });
 say('refusedOpenedNothing', tunnels.length === opened);
-say('audit', (await (async () => { const { flushAudit } = await import('../audit'); await flushAudit(); return pg`SELECT metadata FROM audit_events WHERE org_id = ${ORG} AND action = 'app.shell' AND resource_id = ${a.id} ORDER BY created_at`; })()).map((r) => r.metadata));
+say('audit', (await (async () => { await flushAudit(); return pg`SELECT metadata FROM audit_events WHERE org_id = ${ORG} AND action = 'app.shell' AND resource_id = ${a.id} ORDER BY created_at`; })()).map((r) => r.metadata));
 
 // What ends one from our side. The guest's stays as it is: a VM of the release before goes on for a while.
 const next = await vmOf();
@@ -171,10 +172,27 @@ oauth.push(await mayStillOpen(o, ORG));
 await pg`UPDATE bauth_oauth_client SET disabled = false WHERE id = ${CLIENT}`; await pg`DELETE FROM bauth_session WHERE id = ${app2.session}`;
 say('oauth', [...oauth, await mayStillOpen(o, ORG)]);
 // A look that the database does not answer (it takes no NUL) ends nobody's.
-const { shellClosed, shellOpened } = await import('../apps/shell');
+const { shellClosed, shellCutOff, shellOpened } = await import('../apps/shell');
 const heard: string[] = [], ws = { data: { shell: { app: g.id, vm: g.vm, others: 0, deployment: `dpl_${g.id}_12`, release: 12, opener: { by: 'key', key: '\0' } } }, send: (t: string) => heard.push(t), close: () => heard.push('closed') };
 shellOpened(ws as any); await Bun.sleep(5_600); shellClosed(ws.data);
 say('noAnswer', heard.map((t) => (t === 'closed' ? t : JSON.parse(t).type)));
+// The guest has gone, and the database does not answer why: closed as a shell that ended by itself, and not much later.
+const locked = () => { let free!: () => void; const held = new Promise<void>((r) => { free = r; }); return new Promise<() => void>((ready) => { void pg.begin(async (tx) => { await tx`LOCK TABLE apps IN ACCESS EXCLUSIVE MODE`; ready(free); await held; }); }); };
+let free = () => {}, wentAt = 0;
+const silent = await shell(`/v1/apps/${g.id}/shell`, full, async () => { free = await locked(); wentAt = Date.now(); lastTunnel().end(); });
+say('noReason', [silent.notices.length, silent.code, Date.now() - wentAt < 4_500]); free();
+// The guest goes while a look is on its way: both find that the release was replaced.
+const r = await liveApp(), both: string[] = [], ws2 = { data: { shell: { app: r.id, vm: r.vm, others: 0, deployment: `dpl_${r.id}_12`, release: 12, opener: { by: 'operator' } } }, send: (t: string) => both.push(JSON.parse(t).type), close: () => both.push('closed') };
+await r.release(13, next); shellOpened(ws2 as any); await Bun.sleep(4_500); free = await locked(); await Bun.sleep(1_000);
+const cut = shellCutOff(ws2 as any); await Bun.sleep(300); free();
+say('atOnce', [await cut, (await Bun.sleep(1_000), both)]);
+// What is refused at the very end was no shell, and is not on record as one.
+const h = await liveApp(), at = `/v1/apps/${h.id}/shell`, { acquireSandboxHold } = await import('../sandboxHolds'), taken: (() => void)[] = [];
+for (;;) { const one = acquireSandboxHold(h.vm, 'terminal', { orgId: ORG, role: 'org' } as any); if (!one.ok) break; taken.push(one.release); }
+const full32 = await refused(at, full); taken.forEach((release) => release());
+const malformed = await refused(at, full, { 'sec-websocket-version': '1' }), rows = async () => { await flushAudit(); return Number((await pg`SELECT count(*) AS n FROM audit_events WHERE action = 'app.shell' AND resource_id = ${h.id}`)[0]!.n); };
+const none = await rows(); await shell(at, full, () => lastTunnel().end()); await Bun.sleep(300);
+say('onRecord', [taken.length, full32.status, malformed.status, none, await rows()]);
 // An organization that is suspended: as with a command, no new one, and an open one ends.
 say('suspended', [await access(full, () => pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${ORG}, 'test', now() + interval '1 hour')`.execute()), await refused(`/v1/apps/${g.id}/shell`, full)]);
 await pg`DELETE FROM org_suspensions WHERE org_id = ${ORG}`;

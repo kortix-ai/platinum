@@ -57,3 +57,14 @@ dbTest('and when whoever opened it may not any more', () => {
   expect(of('suspended')).toEqual([ended, { status: 403, code: 'organization_suspended', state: null }]);
   expect(of('noAnswer')).toEqual(['opened']);
 });
+
+dbTest('a guest that has gone closes it once, and without a reason when the database does not give one in time', () => {
+  expect(of('noReason')).toEqual([1, 1000, true]);
+  // The guest went while a look was on its way.
+  expect(of('atOnce')).toEqual([true, ['opened', 'ended', 'closed']]);
+});
+
+dbTest('what was refused at the last step is not on record as a shell', () => {
+  // One place more than the VM has, and a handshake that is none.
+  expect(of('onRecord')).toEqual([32, 429, 400, 0, 1]);
+});
