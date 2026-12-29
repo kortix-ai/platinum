@@ -332,13 +332,21 @@ describe('a link slower than the guest: every byte arrives before the close, and
     if (late) await Bun.sleep(late);
     const closedBefore = guestClosed;
     // Bun's ServerWebSocket as measured on 1.4.2: it queues while less than the limit is held, and drops from there on.
+    // The player gets what leaves the queue, 64 KiB at a time, and the close behind the last of it.
+    const queue: Uint8Array[] = [];
     let held = 0, most = 0, closed: [number, string] | undefined;
     prepared.attach({
       data: {}, getBufferedAmount: () => held, close(code: number, reason: string) { closed ??= [code, reason]; },
-      send(b: Uint8Array) { if (closed || held >= PREVIEW_WS_BACKPRESSURE_BYTES) return 0; got.update(b); most = Math.max(most, held += b.byteLength); return -1; },
+      send(b: Uint8Array) { if (closed || held >= PREVIEW_WS_BACKPRESSURE_BYTES) return 0; queue.push(b); most = Math.max(most, held += b.byteLength); return -1; },
     } as any);
-    for (const end = Date.now() + 15_000; !closed && Date.now() < end; await Bun.sleep(0)) {
-      if (held) { held -= Math.min(held, 64 << 10); prepared.drain(); }
+    for (const end = Date.now() + 15_000; (held || !closed) && Date.now() < end; await Bun.sleep(0)) {
+      if (!held) continue;
+      for (let room = 64 << 10; room && queue.length;) {
+        const out = queue[0]!.subarray(0, room);
+        got.update(out); held -= out.byteLength; room -= out.byteLength;
+        if (out.byteLength < queue[0]!.byteLength) queue[0] = queue[0]!.subarray(out.byteLength); else queue.shift();
+      }
+      if (!closed) prepared.drain();
     }
     return { closed, whole: got.digest('hex') === sent.digest('hex'), most: most <= 2 << 20, closedBefore };
   };
