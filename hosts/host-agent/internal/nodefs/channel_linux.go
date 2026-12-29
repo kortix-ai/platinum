@@ -48,9 +48,10 @@ import (
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
 // occupy every server thread of a root other guests share. A request that waits
-// for a lock takes no place and never queues (waitsForLock): what ends the wait
-// may be a request of the same guest, and that must not queue behind it. So the
-// ones that have a place all end by themselves. FORGETs and
+// for a lock takes no place and never queues (waitsForLock), and one that waits
+// until the guest has dropped its pages gives its place back (park): what ends
+// the wait may be a request of the same guest, and that must not queue behind
+// it. So the ones that have a place all end by themselves. FORGETs and
 // INTERRUPTs skip the queue; an INTERRUPT of a request still queued
 // answers that request EINTR on the spot.
 type channel struct {
@@ -58,6 +59,10 @@ type channel struct {
 
 	fuseFd int // go-fuse's end of the pair; go-fuse owns it
 	pumpFd int // ours
+	// askFd is go-fuse's end too, for the questions the host asks the guest's
+	// kernel (question); -1 once go-fuse is gone.
+	askMu sync.Mutex
+	askFd int
 
 	// cmu guards the connection state. Never held while writing.
 	cmu         sync.Mutex
@@ -299,6 +304,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	c.readerDone = done
 	c.attachedGen.Store(gen)
 	c.cmu.Unlock()
+	s.notes.connected()
 	c.wmu.Unlock()
 	go c.reader(conn, gen, done)
 	return nil
@@ -542,6 +548,13 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		return false, "request sequence gap"
 	}
 
+	if op == nodefswire.OpNotifyReply { // the answer to a question of the host's
+		c.received(seq)
+		c.qmu.Unlock()
+		c.s.notes.answered(unique)
+		putBuf(p)
+		return true, ""
+	}
 	if nodefswire.NoReply(op) {
 		var reply []byte
 		forward := true
@@ -642,6 +655,17 @@ func (c *channel) take(unique uint64, place bool) {
 	if place {
 		c.placed++
 		c.peak = max(c.peak, c.placed)
+	}
+}
+
+// park: request unique, which go-fuse has, waits for the guest from here on.
+func (c *channel) park(unique uint64) {
+	c.qmu.Lock()
+	defer c.qmu.Unlock()
+	if c.inflight[unique] {
+		c.inflight[unique] = false
+		c.placed--
+		c.qcond.Broadcast()
 	}
 }
 

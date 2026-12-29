@@ -48,6 +48,9 @@ type shmGate struct {
 	held  bool
 	fd    int                // the host fd holding the gate lock, while held
 	users map[*file]struct{} // this guest's handles that took a lock on the file
+	// turn counts the times this guest took the gate; clean is the last of
+	// them that found its older pages dropped (gateDrop).
+	turn, clean uint64
 }
 
 // isShm: the node is an SQLite shared-memory file.
@@ -102,7 +105,7 @@ func (f *file) gateTry() syscall.Errno {
 			return fs.ToErrno(err)
 		}
 		g.fd, g.held = fd, true
-		n.gateGranted()
+		g.turn++
 	}
 	if g.users == nil {
 		g.users = map[*file]struct{}{}
@@ -130,19 +133,32 @@ func (f *file) gateLeave() {
 	g.fd, g.held = -1, false
 }
 
-// gateGranted drops this guest's cached pages of the -shm file and of the
-// database and -wal file next to it: another guest may have changed all
-// three since this one last held the gate.
-func (n *node) gateGranted() {
-	n.NotifyContent(0, 0)
-	_, parent := n.Parent()
-	if parent == nil {
-		return
+// gateDrop drops this guest's cached pages of the -shm file and of the
+// database and -wal file next to it if none did since it took the gate:
+// another guest may have changed all three since it last held it. g.mu is not
+// held meanwhile (gateLeave: a guest that went away must let go of the gate).
+func (n *node) gateDrop(by time.Time) bool {
+	g := &n.gate
+	g.mu.Lock()
+	turn, clean := g.turn, g.clean
+	g.mu.Unlock()
+	if turn == clean {
+		return true
 	}
-	db := strings.TrimSuffix(path.Base(n.rel()), "-shm")
-	for _, name := range []string{db, db + "-wal"} {
-		if ch := parent.GetChild(name); ch != nil {
-			ch.NotifyContent(0, 0)
+	ns := []*fs.Inode{n.EmbeddedInode()}
+	if _, parent := n.Parent(); parent != nil {
+		db := strings.TrimSuffix(path.Base(n.rel()), "-shm")
+		for _, name := range []string{db, db + "-wal"} {
+			if ch := parent.GetChild(name); ch != nil {
+				ns = append(ns, ch)
+			}
 		}
 	}
+	if !n.s.dropPages(by, ns...) {
+		return false
+	}
+	g.mu.Lock()
+	g.clean = max(g.clean, turn)
+	g.mu.Unlock()
+	return true
 }

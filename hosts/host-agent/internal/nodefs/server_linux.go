@@ -325,6 +325,7 @@ type Session struct {
 	events  chan event
 	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
+	notes   notes // what the guest's kernel has done of what was sent (confirm_linux.go)
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
@@ -569,6 +570,13 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
+	askFd, err := unix.FcntlInt(uintptr(pair[0]), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(rootFd)
+		unix.Close(pair[0])
+		unix.Close(pair[1])
+		return nil, fmt.Errorf("nodefs: dup: %w", err)
+	}
 	bigOK := growSocketBuffers(pair[0])
 	bigOK = growSocketBuffers(pair[1]) && bigOK
 
@@ -601,6 +609,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 	if bigIO && bigOK {
 		s.maxIO = nodefswire.BigIO
 	}
+	s.ch.askFd = askFd
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
 
@@ -659,6 +668,7 @@ func (s *Session) start() {
 		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
 		s.end(nodefswire.RejectClosed, "init failed")
 		close(s.served)
+		s.ch.noQuestions()
 		s.closeRoot()
 		close(s.done)
 		return
@@ -669,6 +679,7 @@ func (s *Session) start() {
 	go s.notifier()
 	s.server.Serve()
 	close(s.served)
+	s.ch.noQuestions()
 	s.tearDown()
 	// Only now is no handler running, so the root fd can no longer be in
 	// use by a resolve: closing it earlier could hand its number to another
@@ -885,7 +896,7 @@ func (s *Session) lockWait() (over func()) {
 }
 
 func (r *rawFS) setLk(cancel <-chan struct{}, in *fuse.LkIn, set func(<-chan struct{}, *fuse.LkIn) fuse.Status) fuse.Status {
-	var g lockGrant
+	g := lockGrant{unique: in.Unique}
 	r.s.locking.Store(cancel, &g)
 	defer r.s.locking.Delete(cancel)
 	st := set(cancel, in)
