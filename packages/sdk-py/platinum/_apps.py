@@ -189,6 +189,8 @@ def _body(fields: Dict[str, Any]) -> Dict[str, Any]:
             body[k] = _env(body[k], k)
     if body.get("volumes") is not None and not isinstance(body["volumes"], dict):
         raise _refused("volumes", "volumes must be a dict of path: volume, or None")
+    if body.get("ports") is not None and not isinstance(body["ports"], dict):
+        raise _refused("ports", "ports must be a dict of name: port, or None")
     for k in ("release_cmd", "start_cmd"):
         if body.get(k) is not None:
             body[k] = _argv(body[k], k)
@@ -418,7 +420,8 @@ class _Apps:
                region: Optional[str] = None, replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
                access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
                volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
-               start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+               start_cmd: Optional[List[str]] = None, ports: Optional[Dict[str, int]] = None,
+               wait_for_live: bool = False) -> Dict[str, Any]:
         """Create an app; with a ``source`` its first release is queued (``deployment``).
 
         - ``slug``: one DNS label, the first part of the app's URL.
@@ -443,13 +446,16 @@ class _Apps:
         - ``release_cmd``: a command run once for each release before it serves (a migration, say), in a VM of its own. If
           it fails the release does not go live.
         - ``start_cmd``: the program the app starts with, in place of its image's command, word for word: no shell reads it.
+        - ``ports``: a port beside ``port``, by name (``{"admin": 9000}``), at most one. The app answers on it at an address
+          of its own, which :meth:`get` shows in ``port_urls``, to whom it lets in on the main one.
         """
         return self._release("POST", "/v1/apps", _body(_compact({
             "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
             "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
             "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
             "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
-            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd, "ports": ports})),
+            wait_for_live)
 
     def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED, port: int = OMITTED,
                runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
@@ -459,7 +465,7 @@ class _Apps:
                sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
                access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
                release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
-               wait_for_live: bool = False) -> Dict[str, Any]:
+               ports: Optional[Dict[str, int]] = OMITTED, wait_for_live: bool = False) -> Dict[str, Any]:
         """Edit the app; the arguments mean what they do in :meth:`create`. One left out is not changed, and ``None``
         clears one that can be empty. An edit of what runs queues a release, and the live one serves until it is replaced;
         the name, ``replicas``, sleep, access and ``auto_deploy`` apply without one.
@@ -473,7 +479,7 @@ class _Apps:
             "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
             "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
             "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
-            "start_cmd": start_cmd}, env_mode), wait_for_live)
+            "start_cmd": start_cmd, "ports": ports}, env_mode), wait_for_live)
 
     def delete(self, app_id: str) -> Dict[str, Any]:
         """Delete the app, its releases and its VMs."""
@@ -726,13 +732,15 @@ class _AsyncApps:
                      replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
                      access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
                      volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
-                     start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+                     start_cmd: Optional[List[str]] = None, ports: Optional[Dict[str, int]] = None,
+                     wait_for_live: bool = False) -> Dict[str, Any]:
         return await self._release("POST", "/v1/apps", _body(_compact({
             "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
             "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
             "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
             "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
-            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd, "ports": ports})),
+            wait_for_live)
 
     async def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED,
                      port: int = OMITTED, runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
@@ -742,14 +750,14 @@ class _AsyncApps:
                      sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
                      access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
                      release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
-                     wait_for_live: bool = False) -> Dict[str, Any]:
+                     ports: Optional[Dict[str, int]] = OMITTED, wait_for_live: bool = False) -> Dict[str, Any]:
         path = _app(app_id)
         return await self._release("PATCH", path, _update_body({
             "name": name, "source": source, "port": port, "runtime_env": runtime_env, "build_env": build_env,
             "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
             "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
             "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
-            "start_cmd": start_cmd}, env_mode), wait_for_live)
+            "start_cmd": start_cmd, "ports": ports}, env_mode), wait_for_live)
 
     async def delete(self, app_id: str) -> Dict[str, Any]:
         return cast("Dict[str, Any]", await _send(self._c, "DELETE", _app(app_id)))
