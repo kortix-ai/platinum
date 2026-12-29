@@ -137,7 +137,7 @@ func (f *file) gateLeave() {
 // database and -wal file next to it if none did since it took the gate:
 // another guest may have changed all three since it last held it. g.mu is not
 // held meanwhile (gateLeave: a guest that went away must let go of the gate).
-func (n *node) gateDrop() bool {
+func (n *node) gateDrop(by time.Time) bool {
 	g := &n.gate
 	g.mu.Lock()
 	turn, clean := g.turn, g.clean
@@ -154,7 +154,7 @@ func (n *node) gateDrop() bool {
 			}
 		}
 	}
-	if !n.s.dropPages(ns...) {
+	if !n.s.dropPages(by, ns...) {
 		return false
 	}
 	g.mu.Lock()

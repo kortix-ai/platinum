@@ -2,10 +2,12 @@ package nodefs
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -39,7 +41,7 @@ type file struct {
 	// Reroot moving the file (rehome), which must not close the fd under a
 	// write it has not flushed yet.
 	io       sync.RWMutex
-	mu       sync.Mutex // reopen, suspend and release
+	mu       sync.Mutex // reopen and release
 	gone     bool       // a reopen failed: ESTALE for good
 	released bool
 
@@ -67,19 +69,11 @@ type hostFile struct {
 	// found by path on the new one). Under file.mu.
 	root *rootRef
 	kept bool
-	// onVolume: the fd is on a volume client's mount, not on a local file
-	// system. Asked of the client the first time.
-	onVolume func() bool
 }
 
 func newHostFile(fd int, root *rootRef) *hostFile {
 	f := os.NewFile(uintptr(fd), "")
-	h := &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
-	h.onVolume = sync.OnceValue(func() bool {
-		var st unix.Statfs_t
-		return h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(unix.Fstatfs(fd, &st)) }) == 0 && st.Type == unix.FUSE_SUPER_MAGIC
-	})
-	return h
+	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
 }
 
 func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
@@ -166,18 +160,41 @@ func (f *file) reopenAt(r *rootRef) (*hostFile, syscall.Errno) {
 	return h, 0
 }
 
-// suspend closes the host fd (releasing its locks); the next use reopens.
-// An op running on the old fd keeps it open until it returns (os.File
-// defers the close), so no op ever lands on a reused fd number.
-func (f *file) suspend() {
-	f.mu.Lock()
-	h := f.cur.Swap(nil)
-	f.mu.Unlock()
-	if h != nil {
-		h.lf.Release(context.Background())
-	}
-	f.gateLeave() // the guest's locks on the file are gone with the fd
+// lockGrant is the lock a reply says the guest has: it is one of host fd h of
+// f, and gone once f has another (dormancy, a Reroot).
+type lockGrant struct {
+	f      *file // nil: nothing is granted yet
+	h      *hostFile
+	unique uint64 // of the request
 }
+
+// check makes msg, which says that g is granted, say ENOLCK if g is gone. The
+// guest may get msg long after it was made, on its next connection.
+func (g *lockGrant) check(msg []byte) {
+	if g != nil && g.f.cur.Load() != g.h {
+		errno := int32(syscall.ENOLCK)
+		binary.LittleEndian.PutUint32(msg[4:], uint32(-errno))
+	}
+}
+
+// lockAnswer is where the SETLK or SETLKW under ctx keeps what it grants.
+func (f *file) lockAnswer(ctx context.Context) *lockGrant {
+	if fc, ok := ctx.(*fuse.Context); ok {
+		if g, ok := f.n.s.locking.Load(fc.Cancel); ok {
+			return g.(*lockGrant)
+		}
+	}
+	return new(lockGrant)
+}
+
+// noteGrant: the request under ctx took a lock on h.
+func (f *file) noteGrant(ctx context.Context, h *hostFile) {
+	g := f.lockAnswer(ctx)
+	g.f, g.h = f, h
+}
+
+// parks: the request under ctx waits for the guest from here on, if for anything.
+func (f *file) parks(ctx context.Context) { f.n.s.ch.park(f.lockAnswer(ctx).unique) }
 
 // withHostFd runs fn on the raw host fd, holding it open meanwhile.
 func (h *hostFile) withHostFd(fn func(fd int) syscall.Errno) syscall.Errno {
@@ -320,58 +337,96 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 		if errno == 0 {
 			errno = f.gate(ctx, lk, wait)
 		}
-		a := f.n.lock.asking(f.lease())
+		var asked uint64
+		if errno == 0 && lk.Typ != syscall.F_UNLCK {
+			asked = f.sole(h)
+		}
 		if errno == 0 && wait {
 			errno = h.lf.Setlkw(ctx, owner, lk, flags)
 		} else if errno == 0 {
 			errno = h.lf.Setlk(ctx, owner, lk, flags)
 		}
 		if !wait {
-			done() // nor does the guest dropping its pages
+			done()
 		}
 		if lk.Typ == syscall.F_UNLCK {
 			return errno
 		}
+		f.parks(ctx)
 		if errno != 0 {
-			// The relay would hold this answer, and every one behind it,
-			// for the notifications sent before it: hold it here instead.
-			f.n.s.notesIn(f.n.EmbeddedInode())
+			// The relay would hold this answer, and every one behind it, for
+			// the notifications sent before it: hold it here instead.
+			f.n.s.settled(f.n.s.note(), time.Now().Add(lateNotes))
 			return errno
 		}
-		if !f.fresh(h, a) {
-			f.lose()
-			return syscall.ESTALE
-		}
+		fresh := f.fresh(h, asked, time.Now().Add(dropLimit))
 		if f.cur.Load() == h {
+			if !fresh {
+				f.lose()
+				return syscall.ESTALE
+			}
+			f.noteGrant(ctx, h)
 			return 0
 		}
 		// The host fd closed meanwhile (dormancy, a Reroot), and the lock
-		// went with it: once more, on the new one.
+		// went with it: once more, on the new one, but not for a guest that
+		// is away.
+		if !f.n.s.back(time.Now().Add(f.n.s.hub.cfg.DormantTTL)) {
+			return syscall.ENOLCK
+		}
 	}
 }
+
+// lateNotes is how long the answer to a refused lock waits for them.
+const lateNotes = 500 * time.Millisecond
 
 // fresh returns once the guest has no page of f older than the lock just
-// granted on h, which was asked for at a, or false if it does not say so.
-func (f *file) fresh(h *hostFile, a lockAsk) bool {
+// granted on h, or false if it does not say so until by, or h is closed. asked
+// is the lease as that lock was asked for (sole).
+func (f *file) fresh(h *hostFile, asked uint64, by time.Time) bool {
 	n := f.n
-	if !n.gateDrop() {
+	if f.cur.Load() != h || !n.gateDrop(by) {
 		return false
 	}
-	return n.lock.granted(a, f.lease(), h,
-		func() bool { return n.s.dropPages(n.EmbeddedInode()) })
+	now := f.sole(h)
+	if n.lock.stay(asked, now) {
+		return true
+	}
+	if !n.s.dropPages(by, n.EmbeddedInode()) {
+		return false
+	}
+	n.lock.dropped(asked, now)
+	return true
 }
-
-// lease is the one the guest holds on f's directory (soleLease).
-func (f *file) lease() uint64 { return f.n.s.soleLease(parentOf(f.n.volPath())) }
 
 // lose gives f's locks back, for a guest that does not say it is ready for
 // them. The handle answers ESTALE from then on: another writer may have the
-// lock next, so what the guest did under those it held must not go on.
+// lock next, so what the guest did under those it held must not go on. If the
+// guest is there and only silent, its connection is cut.
 func (f *file) lose() {
 	f.mu.Lock()
 	f.gone = true
 	f.mu.Unlock()
-	f.suspend()
+	if h := f.cur.Swap(nil); h != nil {
+		h.lf.Release(context.Background())
+	}
+	f.gateLeave()
+	f.n.s.Disconnect()
+}
+
+// sole is the lease under which nobody but the guest changes f, and the guest
+// only through its pages; 0 = none. It is the one on f's directory, if f has no
+// name in another.
+func (f *file) sole(h *hostFile) uint64 {
+	lease := f.n.s.soleLease(parentOf(f.n.volPath()))
+	if lease == 0 || f.n.cache.bypassed() {
+		return 0
+	}
+	var st syscall.Stat_t
+	if h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) }) != 0 || st.Nlink != 1 {
+		return 0
+	}
+	return lease
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {

@@ -85,10 +85,10 @@ func granted(t *testing.T, c <-chan error) {
 	}
 }
 
-// holdRead makes the guest read page 0 through its second handle and holds the
-// READ on the host until release is called: a notification for the file's pages
-// waits for it in the guest's kernel.
-func (l *sharedFile) holdRead(t *testing.T) (release func()) {
+// holdRead makes the guest read page 0 through fd, the handle it opened last,
+// and holds the READ on the host until release is called: a notification for
+// the file's pages waits for it in the guest's kernel.
+func (l *sharedFile) holdRead(t *testing.T, fd int) (release func()) {
 	t.Helper()
 	s := l.g.sess
 	var held *file
@@ -104,7 +104,7 @@ func (l *sharedFile) holdRead(t *testing.T) (release func()) {
 	before, done := s.Requests(opRead), make(chan struct{})
 	go func() {
 		defer close(done)
-		unix.Pread(l.fd2, make([]byte, 1), 0)
+		unix.Pread(fd, make([]byte, 1), 0)
 	}()
 	waitFor(t, "the READ", 5*time.Second, func() bool { return s.Requests(opRead) > before })
 	return sync.OnceFunc(func() { held.io.Unlock(); <-done })
@@ -117,7 +117,7 @@ func TestLockGrantWaitsForTheDrop(t *testing.T) {
 		return
 	}
 	l := newSharedFile(t, Config{})
-	release := l.holdRead(t)
+	release := l.holdRead(t, l.fd2)
 	defer release()
 	l.write(t, 'B')
 	time.AfterFunc(time.Second, release)
@@ -218,21 +218,25 @@ func TestAnAnswerCoversOnlyWhatWasSentBefore(t *testing.T) {
 		return
 	}
 	l := newSharedFile(t, Config{})
-	release := l.holdRead(t)
+	release := l.holdRead(t, l.fd2)
 	defer release()
 	s := l.g.sess
 	n := s.known("f")
 	if n == nil {
 		t.Fatal("no node")
 	}
-	s.note(func() {
-		if !s.notesIn(n) { // another program's
+	by := time.Now().Add(20 * time.Second)
+	drop := s.note(func() {
+		if in, _ := s.settled(s.note(), by); !in { // another program's
 			t.Error("no answer")
 		}
 		n.NotifyContent(0, 0) // waits for the page that is being read
 	})
 	in := make(chan bool, 1)
-	go func() { in <- s.notesIn(n) }()
+	go func() {
+		arrived, _ := s.settled(drop, by)
+		in <- arrived
+	}()
 	select {
 	case <-in:
 		t.Error("the notification counts as done while the page is there")
