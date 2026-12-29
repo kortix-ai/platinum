@@ -291,7 +291,11 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 	return f
 }
 
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+// buildTemplateFromImage makes a template of an image it pulls. With a store of its own
+// the image is pulled into that, and no other build finds it. loginOf is the command
+// whose login the pull needs, or "" (registry_login.go).
+func buildTemplateFromImage(ctx context.Context, templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
 	// template-from-docker.sh ship (or the script's own guard hard-fail with a
@@ -303,7 +307,10 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// script materializes the ext4 from it). Prune it — and any other unused build
 	// images — as soon as we're done so the image store can't accumulate and fill
 	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
-	defer prunePodmanImages()
+	// One in the build's own store goes with that.
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -324,8 +331,18 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
+	if loginOf != "" {
+		if err := pullWithLogin(asking, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+			return err.Error(), err
+		}
+	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -333,6 +350,12 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
+	}
+	if store != nil {
+		args = append(args, builderRootlessArgs(store)...)
+	}
+	if loginOf != "" {
+		args = append(args, "--skip-pull")
 	}
 	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)
@@ -856,7 +879,7 @@ func missingDockerfile(dfPath, name, where string) error {
 // nixpacks (framework auto-detect → generated Dockerfile), or for an app to
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
@@ -864,6 +887,8 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if store == nil {
 		defer prunePodmanImages()
 	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
 	defer store.end()
@@ -871,6 +896,10 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return err.Error(), err
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	token, err := repoTok.get(asking, templateID)
+	if err != nil {
 		return err.Error(), err
 	}
 	work, err := store.workDir("aec-git-*")

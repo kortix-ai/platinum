@@ -18,7 +18,9 @@ export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
-export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
+  /** The port the app listens on in place of its own, when that failed the health check. */
+  listens_on?: number };
 
 export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;
@@ -34,6 +36,8 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
@@ -574,6 +578,18 @@ export function metricPoints(raw: any): Point[] {
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
 
+/** What it gets where its owner set no size, in words; nothing for what they did set, or that the API does not say. */
+export const usualSize = ({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>) => size ? {
+  ...(cpu == null ? { cpu: `${size.cpu} vCPU (default)` } : {}), ...(ramMb == null ? { ram: `${fmtMem(size.ram_mb)} (default)` } : {}), ...(diskGb == null ? { disk: `${size.disk_gb} (default)` } : {}),
+} : {};
+/** The size on one line: "2 vCPU, 2 GiB, 5 GiB disk". */
+export function sizeText({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>): string {
+  const none = cpu == null && ramMb == null && diskGb == null, mark = (set: unknown) => (set == null && !none ? ' (default)' : '');
+  const has = { cpu: cpu ?? size?.cpu, ram: ramMb ?? size?.ram_mb, disk: diskGb ?? size?.disk_gb };
+  const parts = [has.cpu && `${has.cpu} vCPU${mark(cpu)}`, has.ram && `${fmtMem(has.ram)}${mark(ramMb)}`, has.disk && `${has.disk} GiB disk${mark(diskGb)}`].filter(Boolean).join(', ');
+  return parts ? `${parts}${none ? ' (default)' : ''}` : 'Default';
+}
+
 /* ── alerts ───────────────────────────────────────────────────────────────── */
 
 /** One of the alerts of an app. `threshold` and `for_minutes` are null for a kind that has none. `no_data`: it is on, and
@@ -592,7 +608,7 @@ export type AppAlertEvent = {
 /** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
 export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
 
-type AlertKind = { label: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
+type AlertKind = { label: string; note?: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
 const round = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1 });
 const percent = { min: 1, max: 100, step: 1, unit: '%', fmt: (v: number) => `${round(v)}%` };
 /** The kinds this page knows, with the limits the API takes. */
@@ -602,7 +618,7 @@ const ALERT_KINDS: Record<string, AlertKind> = {
   error_rate: { label: 'Error rate', ...percent },
   latency: { label: 'p95 latency', min: 10, max: 120_000, step: 10, unit: 'ms', fmt: (v) => `${round(v)} ms` },
   requests: { label: 'Requests', min: 0.1, max: 100_000, step: 0.1, unit: 'per second', fmt: (v) => `${round(v)}/s` },
-  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', ...percent }, disk: { label: 'Disk', ...percent },
+  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', note: 'Files in /tmp count: they are kept in memory.', ...percent }, disk: { label: 'Disk', ...percent },
 };
 /** A kind from a newer API still reads as words. */
 export const alertKind = (kind: string): AlertKind => ALERT_KINDS[kind] ?? { label: (kind[0] ?? '').toUpperCase() + kind.slice(1).replaceAll('_', ' ') };

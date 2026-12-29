@@ -2990,7 +2990,7 @@ export interface components {
     schemas: {
         AppAlert: {
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
+            kind: "app_down" | "deploy_failed" | "cpu" | "memory" | "disk";
             on: boolean;
             /** @description Nothing about it was changed, or it was changed back. */
             is_default: boolean;
@@ -3019,7 +3019,7 @@ export interface components {
         AppAlertEvent: {
             id: string;
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
+            kind: "app_down" | "deploy_failed" | "cpu" | "memory" | "disk";
             /** @description For `deploy_failed`, the deployment that failed. */
             ref: string | null;
             /** Format: date-time */
@@ -3031,7 +3031,7 @@ export interface components {
              * @enum {string|null}
              */
             resolution: "recovered" | "asleep" | "stopped" | "off" | null;
-            /** @description For `cpu` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
+            /** @description For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so. */
             value: number | null;
             limit: number | null;
             detail: string | null;
@@ -5495,7 +5495,7 @@ export interface operations {
             content: {
                 "application/json": {
                     on?: boolean;
-                    /** @description Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it. */
+                    /** @description Percent, for `cpu` (the average over the app's VMs), `memory` (its fullest VM, without what is only file cache; files in /tmp count, as they are kept in memory) and `disk` (its fullest VM). It fires above it. */
                     threshold?: number;
                     /**
                      * @description Not for `deploy_failed`.

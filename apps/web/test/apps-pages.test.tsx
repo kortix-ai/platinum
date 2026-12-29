@@ -29,6 +29,34 @@ test('a new app takes no edits while it is being created, and takes them again w
   });
 });
 
+test('a new app from a repository is created without a port unless one is typed; one from an image has 8080', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await type('Repository', 'https://github.com/acme/site');
+    assert.match(text(), /sizeAutomatic, /);
+    await deploy();
+    await type('Port', '80'); assert.match(text(), /size:80\/, /); await deploy();
+    await type('Port', '0'); await deploy();
+    await type('Port', ''); await deploy();
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await deploy();
+    assert.deepEqual(sent.map((b) => ('port' in b ? b.port : 'none')), ['none', 80, 'none', 8080]);
+  });
+});
+
+test('the form for a new app says the size it sends, also with the disk left empty', async () => {
+  const sent: any[] = [];
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, field }) => {
+    const said = () => [...node.querySelectorAll('summary')].find((s: any) => /size/.test(s.textContent)).querySelector('.ap-more-hint').textContent.replaceAll('\u00a0', ' ');
+    const deploy = () => act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 4 GiB disk'); await deploy();
+    await type('Disk', '10'); assert.equal(said(), ':8080/, 2 vCPU, 2 GiB, 10 GiB disk'); await deploy();
+    await type('Disk', ''); assert.deepEqual([said(), field('Disk').placeholder], [':8080/, 2 vCPU, 2 GiB, 4 GiB disk', '4']); await deploy();
+    assert.deepEqual(sent.map((b) => [b.cpu, b.ram_mb, b.disk_gb]), [[2, 2048, 4], [2, 2048, 10], [2, 2048, 4]]);
+  });
+});
+
 test('a new app is given a password or a token with its create; one that will not do is said beside the closed section, and nothing is sent', async () => {
   const sent: any[] = [];
   await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type }) => {
@@ -118,6 +146,23 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
 });
+
+test('a deployment that failed on the wrong port offers the one the app listens on, and only where that still helps', async () => {
+  const failed = { id: 'dpl_2', seq: 2, status: 'failed', trigger: 'manual', steps: [], error: { code: 'health_failed', message: 'the app listens on port 80, but it is set to 3000', hint: null, listens_on: 80 } };
+  const sent: any[] = [];
+  const show = (app: Partial<App>, d: any, look: (offered: boolean, press: (what: RegExp) => Promise<void>) => Promise<void> | void) => mount({
+    get: async (p: string) => (p === '/v1/apps/app_1' ? { ...APP, port: 3000, deployments: [failed], ...app } : p.endsWith('/logs?cursor=0') ? { text: '', cursor: 0, done: true } : p.endsWith(`/deployments/${d.id}`) ? d : []),
+    patch: async (p: string, body: any) => { sent.push([p, body]); return { ...APP, port: 80, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } }; },
+  }, <AppPage route={{ page: 'deployment', id: 'app_1', deployment: d.id }} />, async ({ text, press }) => {
+    assert.match(text(), /The app listens on port 80, but it is set to 3000/);
+    await look(/Use port 80/.test(text()), press);
+  });
+  await show({}, failed, async (offered, press) => { assert.equal(offered, true); await press(/^Use port 80$/); assert.match((globalThis as any).window.location.hash, /dpl_3/); });
+  assert.deepEqual(sent, [['/v1/apps/app_1', { port: 80 }]]);
+  for (const [app, d] of [[{ port: 80 }, failed], [{ deployments: [{ ...failed, id: 'dpl_9', seq: 9 }, failed] }, failed], [{ preview_of: { app_id: 'app_0', pull_request: 7 } }, failed],
+    [{}, { ...failed, error: { ...failed.error, listens_on: undefined } }]] as any[]) await show(app, d, (offered) => assert.equal(offered, false, JSON.stringify(app)));
+});
+
 test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
   const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
   const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
@@ -430,6 +475,29 @@ for (const [label, field] of [['Release command', 'release_cmd'], ['Start comman
   assert.deepEqual(sent, [{ [field]: ['npm', 'run', 'migrate'] }]);
 });
 
+test('an app without a size shows the one it gets, marked as the default, and only what its owner set without the mark', async () => {
+  const seen = async (more: Partial<App>) => {
+    let app: App = { ...APP, cpu: null, ramMb: null, diskGb: null, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live', source: APP.source!, steps: [] } as any], ...more }; const sent: any[] = [];
+    let fields: unknown[] = [], line = '';
+    const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+    await mount({ get: reads(() => app), patch }, page('settings'), async ({ field, type, press, show, node }) => {
+      const [cpu, ram] = [...node.querySelectorAll('.ap-three .pt-select-trigger')].map((x: any) => x.textContent);
+      fields = [cpu, ram, field('Disk').value || field('Disk').placeholder || ''];
+      await type('Display name', 'Shop'); await press(/^Save/);
+      await show(page('overview'));
+      line = [...node.querySelectorAll('.ap-facts div')].find((x: any) => x.textContent.startsWith('Size')).querySelector('dd').textContent;
+    });
+    assert.deepEqual(sent, [{ name: 'Shop' }], 'a default is shown, not sent');
+    return [...fields, line];
+  };
+  const size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
+  assert.deepEqual(await seen({ size }), ['1 vCPU (default)', '512 MiB (default)', '2 (default)', '1 vCPU, 512 MiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ ramMb: 1024, size: { ...size, ram_mb: 1024 } }), ['1 vCPU (default)', '1 GiB', '2 (default)', '1 vCPU (default), 1 GiB, 2 GiB disk (default)']);
+  assert.deepEqual(await seen({ cpu: 2, ramMb: 2048, diskGb: 5, size: { cpu: 2, ram_mb: 2048, disk_gb: 5 } }), ['2 vCPU', '2 GiB', '5', '2 vCPU, 2 GiB, 5 GiB disk']);
+  // An API that does not say it.
+  assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
   let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
@@ -507,6 +575,17 @@ test('alerts: the switch turns one on, an edit sends only what changed, and Rese
     await press(/^Edit App down/);
     assert.throws(() => field('Above'), /no field/);
     await assert.rejects(press(/^Reset to default$/), /no button/);
+  });
+});
+
+test('the memory alert says that files in /tmp count, where it is set, and no other alert does', async () => {
+  const rows = [CPU, { ...CPU, kind: 'memory' }];
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: rows, events: [] } : undefined)) }, page('alerts'), async ({ press, settle, text }) => {
+    await settle();
+    await press(/^Edit CPU/);
+    assert.doesNotMatch(text(), /\/tmp/);
+    await press(/^Edit Memory/);
+    assert.match(text(), /Files in \/tmp count: they are kept in memory\./);
   });
 });
 

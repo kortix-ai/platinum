@@ -6,10 +6,17 @@
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
   The default stays `control`.
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.
+- `apps.logsSearch` and `apps.logsSummary`: find and count an app's saved lines, also of VMs that are gone. `apps.requests`:
+  its visits, how they were answered and how long they waited. `apps.traces` and `apps.trace`: the requests it sent traces of,
+  and one step by step. `apps.telemetry`: how long that is kept and how much of the day's room is used.
+- `vm` on `apps.logs` and `apps.exec`: which of the app's VMs. Both answers say the VM they are of, and how many more there are.
 - `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
+- `apps.alerts`: what an app's owner is alerted about and what set an alert off (`list`), change one (`set`), and put one
+  back to its default (`reset`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
+- `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.

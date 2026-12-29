@@ -40,6 +40,7 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
+import { ASK } from './askToEnd';
 import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
@@ -52,7 +53,7 @@ import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
-import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
@@ -450,6 +451,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
     hint: /^the (registry refused the )?login for /.test(why ?? '') ? LOGIN_HINT
       : why?.startsWith('the registry has no image ') ? 'Check the repository, the tag or digest, and that there is an image for linux/amd64.'
+      : why?.startsWith('the registry is at a private address, ') ? 'Use a registry that can be reached from the internet.'
         // The host's own words for any other pull with a login (host-agent registry_login.go): it passes nothing else on.
         : /^the (image could not be pulled|registry [a-z ,]+): /.test(why ?? '') ? 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.'
           : 'The build log shows the command that failed.',
@@ -790,6 +792,8 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
   let vms = 0;
+  // Without an address there are no requests to finish, and two of a queue's consumers can do the same work twice.
+  const drainMs = app.accessMode === 'none' ? 0 : TUNING.drainMs;
   const r = await c.whileOurs(async (tx) => {
     // Another control plane may have booted its VM, or checked it, and known nothing of the row.
     const now = await appOf(c.d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
@@ -801,7 +805,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     if (!r.ok) return r;
     await pause('switch:moved', c.d);
     // Whatever else was live was replaced by this, however many switches ago.
-    await tx.update(appDeployments).set({ status: 'superseded', runAt: later(TUNING.drainMs), attempts: 0 })
+    await tx.update(appDeployments).set({ status: 'superseded', runAt: later(drainMs), attempts: 0 })
       .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'live'), ne(appDeployments.id, c.d.id)));
     const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
@@ -809,7 +813,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     // Their VMs keep serving the requests they have until the drain ends. One that a release still waiting has taken
     // over, to go back to what the app ran before, was not replaced by this: it is that one's to switch to.
     await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
-      AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, TUNING.drainMs);
+      AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, drainMs);
     await markLive(tx, c.d, vms = mine.length);
     c.d = row;
     return r;
@@ -820,6 +824,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
       : end(c, 'cancelled', { code: 'cancelled', message: r.reason === 'gone' ? 'its VMs were deleted' : `the app was ${r.reason}` });
   }
   appRouteChanged(r.app);
+  await pause('switch:done', c.d);
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   // The count may have changed while it was on its way.
@@ -861,7 +866,9 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   await Promise.all(going.map(async (v) => {
     const left = (v.drainUntil?.getTime() ?? 0) - now;
     if (left > 0) return void wait.push(left);
-    if (!await discard(c, v)) wait.push(backoffMs(v.deleteFailures) / 4);
+    const gone = await discard(c, v);
+    if (gone === 'asked') wait.push(ASK.againMs);
+    else if (!gone) wait.push(backoffMs(v.deleteFailures) / 4);
     // It may have been the last the rows had to decide about (vms.ts layOut).
     else if (v.perVm) wait.push(0);
   }));
@@ -896,6 +903,7 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
     await repoint(tx, a);
     return true;
   });
+  if (serves) await pause('vm:serves', c.d);
   // In place of one that was lost, or did not come up.
   if (serves && v.restarts > 0) platformLine({ orgId: c.d.orgId, id: v.appId }, v.id, { what: 'recovered' }, { vm: v.sandboxId, release: c.d.seq });
   return serves;
@@ -919,9 +927,16 @@ async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
   return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
 }
 
-/** Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. */
-async function discard(c: Claim, v: VmRow): Promise<boolean> {
+/**
+ * Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. 'asked' = its
+ * program is still ending. That of a release that never served is not asked: it did not start, or nobody has used it.
+ */
+async function discard(c: Claim, v: VmRow): Promise<boolean | 'asked'> {
   await db.transaction((tx) => c.hold(tx));
+  if (v.sandboxId && served(c.d)) {
+    if (!await on.askToEnd(v.sandboxId)) return 'asked';
+    await db.transaction((tx) => c.hold(tx));
+  }
   // What a failed release printed last says why it failed: worth a wait, once.
   try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
   catch (e: any) {
@@ -937,15 +952,23 @@ async function discard(c: Claim, v: VmRow): Promise<boolean> {
  * Rows whose release gave its VM back, or is gone, with nobody left to look at them: a control plane from before app_vms
  * ended a release this one had booted, or deleted an app. Their VMs are deleted, if they are still there, and the rows
  * then. A live app's own worker does this for what drains there (tend). One that cannot be deleted now is as if it were
- * new, and comes after all the others: it never keeps them waiting. Returns the rows deleted.
+ * new, and comes after all the others: it never keeps them waiting. Nor does one whose program does not end: those are
+ * asked side by side, and each has its ten seconds and no more (platform.ts askToEnd). Returns the rows deleted.
  */
 export async function sweepVms(limit = 50): Promise<number> {
   const left = await db.select({ v: appVms, d: appDeployments, orgId: apps.orgId }).from(appVms).innerJoin(apps, eq(apps.id, appVms.appId)).leftJoin(appDeployments, eq(appDeployments.id, appVms.deploymentId))
     .where(and(or(isNull(appDeployments.id), isNotNull(appDeployments.vmRetiredAt)), sql`${appVms.stateAt} < ${later(-TUNING.orphanMs)}`)).orderBy(asc(appVms.stateAt)).limit(limit);
   let gone = 0;
-  const putOff = (v: VmRow['id'], failed?: string) => db.update(appVms)
-    .set({ stateAt: sql`now()`, ...(failed === undefined ? {} : { deleteFailures: sql`${appVms.deleteFailures} + 1`, error: failed }) }).where(eq(appVms.id, v));
-  for (const { v, d, orgId } of left) {
+  const putOff = (v: VmRow['id'], error?: string) => db.update(appVms)
+    .set({ stateAt: sql`now()`, ...(error === undefined ? {} : { deleteFailures: sql`${appVms.deleteFailures} + 1`, error }) }).where(eq(appVms.id, v));
+  const failed = async ({ v, d }: (typeof left)[number], e: any) => {
+    const why = String(e?.message ?? e).slice(0, 500);
+    console.warn(`[apps] ${v.appId}: a VM no release has could not be deleted: ${why}`);
+    await putOff(v.id, d ? storable(why, d) : why).catch(() => {});
+  };
+  let going: typeof left = [];
+  for (const o of left) {
+    const { v } = o;
     try {
       const go = await db.transaction(async (tx) => {
         await lockApp(tx, v.appId);
@@ -961,14 +984,24 @@ export async function sweepVms(limit = 50): Promise<number> {
         return true;
       });
       if (go === false) await putOff(v.id);
-      if (!go) continue;
-      if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
-      gone += (await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id })).length;
-    } catch (e: any) {
-      const why = String(e?.message ?? e).slice(0, 500);
-      console.warn(`[apps] ${v.appId}: a VM no release has could not be deleted: ${why}`);
-      await putOff(v.id, d ? storable(why, d) : why).catch(() => {});
-    }
+      if (go) going.push(o);
+    } catch (e) { await failed(o, e); }
+  }
+  while (going.length) {
+    const next = going.values(), ending: typeof left = [];
+    await Promise.all(Array.from({ length: 10 }, async () => {
+      for (const o of next) {
+        const { v, d, orgId } = o;
+        try {
+          if (v.sandboxId && !await on.askToEnd(v.sandboxId)) { ending.push(o); continue; }
+          if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
+          const [row] = await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id });
+          if (row) gone++;
+        } catch (e) { await failed(o, e); }
+      }
+    }));
+    going = ending;
+    if (going.length) await Bun.sleep(ASK.againMs);
   }
   return gone;
 }
@@ -982,7 +1015,7 @@ const ERROR_MAX = 500;
 async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
-  const said = e && { message: headBytes(storable(e.message.replaceAll('\0', ''), c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
+  const said = e && { message: headBytes(storable(e.message, c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
   const patch: Patch = {
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
     error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
@@ -1016,6 +1049,7 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
       return discard(c, v);
     }));
     if (gone.includes(false)) throw new Error('a VM could not be deleted');
+    if (gone.includes('asked')) return ASK.againMs;
     // One from before app_vms.
     const id = d.sandboxId && mine.some((v) => v.sandboxId === d.sandboxId) ? null : d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.

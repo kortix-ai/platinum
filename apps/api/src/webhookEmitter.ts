@@ -20,7 +20,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { encodeTime, ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
-import { embeddedV4, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
+import { embeddedV4, firstBytes, isBlockedIp, v4Int, v6Hextets } from './net/publicEgress';
 
 // Resolve a webhook row's HMAC signing secret: prefer the encrypted column
 // (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
@@ -214,31 +214,11 @@ const RESPONSE_READ_MAX_BYTES = 4096;
 export const COMPRESSED_BODY_NOTE = '[compressed response body]';
 
 async function readResponseSample(res: Response): Promise<string> {
-  const body = res.body;
-  if (!body) return '';
-  const reader = body.getReader();
   // Fetched with decompress: false and accept-encoding: identity, so an encoded
   // body is a receiver that ignored that: its bytes are not text, say so instead.
   const enc = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
-  if (enc && enc !== 'identity') { reader.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < RESPONSE_READ_MAX_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      const take = Math.min(value.byteLength, RESPONSE_READ_MAX_BYTES - total);
-      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
-      total += take;
-    }
-  } catch { /* reset or timed out mid-body: keep what arrived */ }
-  // Stop pulling: the rest is never read, and cancelling closes the connection.
-  reader.cancel().catch(() => {});
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
-  return new TextDecoder().decode(out);
+  if (res.body && enc && enc !== 'identity') { res.body.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
+  return new TextDecoder().decode(await firstBytes(res, RESPONSE_READ_MAX_BYTES));
 }
 
 // `p`, or an AbortError the moment `signal` aborts, whichever is first. The DNS

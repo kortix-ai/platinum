@@ -1,0 +1,384 @@
+"""Apps: a long-running service built from an image, a git repository or an uploaded build context, or a static site,
+behind a stable URL::
+
+    app = pt.apps.create(slug="api", port=8080, wait_for_live=True,
+                         source={"kind": "git", "repo": "https://github.com/acme/api", "ref": "main"})
+    pt.apps.update(app["id"], env_mode="merge", runtime_env={       # queues a release
+        "LOG_LEVEL": "debug", "API_KEY": {"value": "...", "secret": True}})
+    pt.apps.rollback(app["id"])                                     # back to the one before
+
+Answers are the API's JSON objects as they are. Both the sync and the async (``platinum.aio``) surfaces live here, so
+the wire shapes are defined once.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union, cast
+
+import httpx
+
+from . import ServerError, ValidationError, _compact, _resource_id_segment
+
+if TYPE_CHECKING:
+    from . import Platinum
+    from .aio import AsyncPlatinum
+
+#: Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time.
+_WAIT_FOR_LIVE_S = 21 * 60.0
+
+#: One environment value: a bare string is a plain value; ``{"value": "...", "secret": True}`` is never shown again. An
+#: update also takes ``{"keep": True}`` (leave a stored one as it is) and ``None`` (remove it).
+AppEnv = Dict[str, Union[str, Dict[str, Any], None]]
+#: Path in the app to a volume (its name or id), or to ``{"volume", "read_only", "subdir"}``.
+AppVolumes = Dict[str, Union[str, Dict[str, Any]]]
+#: Who may open the app's URL: anyone, or whoever sends the app's password or token (``access_secret``).
+AppAccessMode = Literal["public", "password", "token"]
+
+
+class _Omitted:
+    def __repr__(self) -> str:
+        return "OMITTED"
+
+
+#: The default of an ``update`` argument: it is left out, where ``None`` is sent.
+OMITTED: Any = _Omitted()
+
+
+class AppDeploymentNotLiveError(ServerError):
+    """A waited release (``wait_for_live=True``) that ended without going live, or was still under way when the API
+    stopped waiting. ``.code`` is ``release_not_live`` whichever call queued it, ``.body`` the whole answer and
+    ``.deployment`` the release (None when the answer named none)."""
+
+    def __init__(self, body: Any):
+        d = _release_in(body)
+        why = f": {d['error']}" if d and d.get("error") else ""
+        super().__init__(502, body, f"release {d['seq']} ({d['id']}) did not go live: {d['status']}{why}" if d else
+                         "the release the call queued did not go live: the answer names no live release", "release_not_live")
+        self.deployment: Optional[Dict[str, Any]] = d
+
+
+def _release_in(body: Any) -> Optional[Dict[str, Any]]:
+    """The release an answer names, when it has its id, number and status."""
+    d = body.get("deployment") if isinstance(body, dict) else None
+    return d if isinstance(d, dict) and d.get("id") and isinstance(d.get("seq"), int) and d.get("status") else None
+
+
+def _refused(field: str, message: str) -> ValidationError:
+    return ValidationError(0, {"field": field}, message, "bad_request")
+
+
+def _app(app_id: str, *rest: str) -> str:
+    return "/".join(("/v1/apps", _resource_id_segment(app_id, "app id"), *rest))
+
+
+def _deployment(app_id: str, deployment_id: str, *rest: str) -> str:
+    return _app(app_id, "deployments", _resource_id_segment(deployment_id, "deployment id"), *rest)
+
+
+def _send(c: Any, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
+          query: Optional[Dict[str, Any]] = None, read_s: Optional[float] = None) -> Any:
+    """One Apps request, of the sync client or (awaited) of the async one.
+
+    A change is sent once, never again on its own: a 503 or a dropped connection does not say whether it was made, and a
+    second deploy, rollback or create is not the same as one. A redirect is refused: one to another host would carry the
+    body (a git token, secret values) there. ``read_s`` is how long the answer may take; the client's own is kept when longer."""
+    timeout: Optional[httpx.Timeout] = None
+    if read_s is not None:
+        t: httpx.Timeout = c._http.timeout
+        timeout = httpx.Timeout(connect=t.connect, write=t.write, pool=t.pool, read=None if t.read is None else max(t.read, read_s))
+    return c._call(c._retries, method, path, json=body, query=query, timeout=timeout, single=method != "GET", redirects=False)
+
+
+def _wait(wait_for_live: bool) -> Dict[str, Any]:
+    return {"query": {"wait_for_state": "live"}, "read_s": _WAIT_FOR_LIVE_S} if wait_for_live else {}
+
+
+def _waited_error(e: ServerError, wait_for_live: bool) -> ServerError:
+    """Create, deploy and rollback answer a release that did not go live with a 502 carrying it. Any other 502
+    (``git_unreachable``) stays what it is."""
+    d = e.body.get("deployment") if isinstance(e.body, dict) else None
+    return AppDeploymentNotLiveError(e.body) if wait_for_live and e.status == 502 and isinstance(d, dict) and d.get("id") else e
+
+
+def _live(answer: Any, wait_for_live: bool) -> Dict[str, Any]:
+    """A waited answer, refused unless its release went live. Only one that names no release and queued none (an edit
+    that changed nothing, a create without a source) passes without."""
+    out = cast("Dict[str, Any]", answer)
+    if wait_for_live and isinstance(out, dict) and (out.get("deployment") is not None or out.get("redeploy_queued") is True):
+        d = _release_in(out)
+        if d is None or d["status"] != "live":
+            raise AppDeploymentNotLiveError(out)
+    return out
+
+
+def _body(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """The create or update body: what was left out dropped, bare environment strings made ``{"value"}``, and what the API
+    would take for something else refused."""
+    body = {k: v for k, v in fields.items() if v is not OMITTED}
+    for k in ("runtime_env", "build_env"):
+        if body.get(k) is not None:
+            body[k] = _env(body[k], k)
+    if body.get("volumes") is not None and not isinstance(body["volumes"], dict):
+        raise _refused("volumes", "volumes must be a dict of path: volume, or None")
+    for k in ("release_cmd", "start_cmd"):
+        if body.get(k) is not None:
+            body[k] = _argv(body[k], k)
+    return body
+
+
+def _env(env: Any, field: str) -> Dict[str, Any]:
+    if not isinstance(env, dict):
+        raise _refused(field, f"{field} must be a dict of KEY: value")
+    for k, v in env.items():
+        if not (v is None or isinstance(v, str) or (isinstance(v, dict) and (isinstance(v.get("value"), str) or v.get("keep") is True))):
+            raise _refused(f"{field}.{k}", f'{field}.{k} must be a string, {{"value", "secret"}}, {{"keep": True}} or None')
+    return {k: {"value": v} if isinstance(v, str) else v for k, v in env.items()}
+
+
+def _argv(cmd: Any, field: str) -> List[str]:
+    if not isinstance(cmd, (list, tuple)) or not cmd or not all(isinstance(w, str) for w in cmd):
+        raise _refused(field, f'{field} must be the program and its arguments as a list of strings; for a shell line, ["sh", "-c", line]')
+    return list(cmd)
+
+
+def _update_body(fields: Dict[str, Any], env_mode: Any) -> Dict[str, Any]:
+    body = _body(fields)
+    if not body:
+        raise _refused("options", "apps.update needs at least one field to change")
+    if env_mode is not None:
+        if env_mode not in ("replace", "merge"):
+            raise _refused("env_mode", 'env_mode must be "replace" or "merge"')
+        body["env_mode"] = env_mode
+    return body
+
+
+def _rollback_body(to_release: Optional[int], to_deployment_id: Optional[str]) -> Dict[str, Any]:
+    if to_deployment_id is not None:
+        _resource_id_segment(to_deployment_id, "deployment id")
+    return _compact({"to_release": to_release, "to_deployment_id": to_deployment_id})
+
+
+class _Apps:
+    """``client.apps``. Each create, edit, deploy or rollback queues a release: the API builds it, boots it, checks its
+    health path and switches the URL to it. With ``wait_for_live=True`` the call answers once that release has ended, and
+    raises :class:`AppDeploymentNotLiveError` when it did not go live.
+
+    ``release_cmd_may_have_run`` in an answer says that a release ended without going live after its release command was
+    sent: the command (a migration, say) may have run."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
+        try:
+            answer = _send(self._c, method, path, body, **_wait(wait_for_live))
+        except ServerError as e:
+            raise _waited_error(e, wait_for_live)
+        return _live(answer, wait_for_live)
+
+    def list(self) -> List[Dict[str, Any]]:
+        """The organization's apps, newest first."""
+        return cast("List[Dict[str, Any]]", _send(self._c, "GET", "/v1/apps"))
+
+    def get(self, app_id: str) -> Dict[str, Any]:
+        """The app, its latest releases (``deployments``) and, for a git app, its push webhook (``git_webhook``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _app(app_id)))
+
+    def create(self, *, slug: str, port: Optional[int] = None, source: Optional[Dict[str, Any]] = None,
+               name: Optional[str] = None, health_path: Optional[str] = None, health_allow_auth: Optional[bool] = None,
+               auto_deploy: Optional[bool] = None, build_env: Optional[AppEnv] = None, runtime_env: Optional[AppEnv] = None,
+               cpu: Optional[int] = None, ram_mb: Optional[int] = None, disk_gb: Optional[int] = None,
+               region: Optional[str] = None, replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
+               access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
+               volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
+               start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+        """Create an app; with a ``source`` its first release is queued (``deployment``).
+
+        - ``slug``: one DNS label, the first part of the app's URL.
+        - ``port``: the port the app serves HTTP on. A static site needs none.
+        - ``source``, one of:
+          ``{"kind": "image", "image"}``: pinned, by a tag other than ``latest`` or by digest;
+          ``{"kind": "git", "repo", "ref", "subdir", "dockerfile", "token", "connection_id"}``: a private repository needs
+          ``token`` (never shown again) or ``connection_id``;
+          ``{"kind": "source", "context_s3_key", "dockerfile"}``: a build context uploaded with
+          ``POST /v1/templates/from-build/presign``;
+          ``{"kind": "static", "bundle_s3_key", "spa"}``: a folder's files served as they are, with no VM, uploaded as a
+          ``.tar.gz`` with ``POST /v1/apps/static/presign``.
+        - ``health_path`` (default ``/``); ``health_allow_auth`` lets it answer 401 or 403 and still pass.
+        - ``auto_deploy``: deploy on every push to a git app's branch (default on).
+        - ``runtime_env``, ``build_env``: ``{"KEY": "value"}``, or ``{"KEY": {"value": "...", "secret": True}}``.
+        - ``replicas``: how many VMs the app runs on (1 to 10), each of the whole ``cpu``, ``ram_mb`` and ``disk_gb``.
+        - ``sleep_after_minutes``: without traffic for that long (at most 1440) the app sleeps, and the next request wakes
+          it; 0 or None: always on.
+        - ``access_mode``: ``"public"`` (default), ``"password"`` or ``"token"``; the last two need ``access_secret``, 8 to
+          512 characters, never shown again.
+        - ``volumes``: path in the app to a volume. One mounted writable must be a shared volume.
+        - ``release_cmd``: a command run once for each release before it serves (a migration, say), in a VM of its own. If
+          it fails the release does not go live.
+        - ``start_cmd``: the program the app starts with, in place of its image's command, word for word: no shell reads it.
+        """
+        return self._release("POST", "/v1/apps", _body(_compact({
+            "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
+            "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
+            "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
+            "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+
+    def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED, port: int = OMITTED,
+               runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
+               env_mode: Optional[Literal["replace", "merge"]] = None, health_path: str = OMITTED,
+               health_allow_auth: bool = OMITTED, auto_deploy: bool = OMITTED, cpu: Optional[int] = OMITTED,
+               ram_mb: Optional[int] = OMITTED, disk_gb: Optional[int] = OMITTED, replicas: int = OMITTED,
+               sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
+               access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
+               release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
+               wait_for_live: bool = False) -> Dict[str, Any]:
+        """Edit the app; the arguments mean what they do in :meth:`create`. One left out is not changed, and ``None``
+        clears one that can be empty. An edit of what runs queues a release, and the live one serves until it is replaced;
+        the name, ``replicas``, sleep, access and ``auto_deploy`` apply without one.
+
+        ``env_mode`` says how ``runtime_env`` and ``build_env`` apply. ``"replace"`` (the API's default): a plain value the
+        edit does not name is removed, a secret it does not name is kept. ``"merge"``: only the keys named change. In both,
+        ``None`` removes a key."""
+        path = _app(app_id)
+        return self._release("PATCH", path, _update_body({
+            "name": name, "source": source, "port": port, "runtime_env": runtime_env, "build_env": build_env,
+            "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
+            "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
+            "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
+            "start_cmd": start_cmd}, env_mode), wait_for_live)
+
+    def delete(self, app_id: str) -> Dict[str, Any]:
+        """Delete the app, its releases and its VMs."""
+        return cast("Dict[str, Any]", _send(self._c, "DELETE", _app(app_id)))
+
+    def deploy(self, app_id: str, *, source: Optional[Dict[str, Any]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+        """Queue a release from the app's source, or from ``source``, which becomes the app's. Starts a stopped app."""
+        return self._release("POST", _app(app_id, "deploy"), _compact({"source": source}), wait_for_live)
+
+    def rollback(self, app_id: str, *, to_release: Optional[int] = None, to_deployment_id: Optional[str] = None,
+                 wait_for_live: bool = False) -> Dict[str, Any]:
+        """Restore an earlier release: the one before the live one, or the one with this number or id. Pushes do not deploy
+        again until the next :meth:`deploy`."""
+        path = _app(app_id, "rollback")
+        return self._release("POST", path, _rollback_body(to_release, to_deployment_id), wait_for_live)
+
+    def stop(self, app_id: str) -> Dict[str, Any]:
+        """Stop the app; only a start or a deploy brings it back."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _app(app_id, "stop"), {}))
+
+    def start(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", _send(self._c, "POST", _app(app_id, "start"), {}))
+
+    def restart(self, app_id: str) -> Dict[str, Any]:
+        """A cold restart of the live release."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _app(app_id, "restart"), {}))
+
+    def list_deployments(self) -> List[Dict[str, Any]]:
+        """The organization's latest 100 releases across its apps, newest first, each with its ``app``."""
+        return cast("List[Dict[str, Any]]", _send(self._c, "GET", "/v1/apps/deployments"))
+
+    def deployments(self, app_id: str) -> List[Dict[str, Any]]:
+        """The app's releases, newest first."""
+        return cast("List[Dict[str, Any]]", _send(self._c, "GET", _app(app_id, "deployments")))
+
+    def get_deployment(self, app_id: str, deployment_id: str) -> Dict[str, Any]:
+        """One release with its whole build log (``build_logs``)."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _deployment(app_id, deployment_id)))
+
+    def deployment_logs(self, app_id: str, deployment_id: str, *, cursor: Optional[int] = None) -> Dict[str, Any]:
+        """A release's build log from ``cursor`` on: ``{"text", "cursor", "done"}``. Pass ``cursor`` back for what comes
+        next, until ``done``."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _deployment(app_id, deployment_id, "logs"), query={"cursor": cursor}))
+
+    def cancel_deployment(self, app_id: str, deployment_id: str) -> Dict[str, Any]:
+        """Stop a release before it switches the URL (409 once it has)."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))
+
+
+class _AsyncApps:
+    """``client.apps``: the async mirror of :class:`_Apps`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
+        try:
+            answer = await _send(self._c, method, path, body, **_wait(wait_for_live))
+        except ServerError as e:
+            raise _waited_error(e, wait_for_live)
+        return _live(answer, wait_for_live)
+
+    async def list(self) -> List[Dict[str, Any]]:
+        return cast("List[Dict[str, Any]]", await _send(self._c, "GET", "/v1/apps"))
+
+    async def get(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _app(app_id)))
+
+    async def create(self, *, slug: str, port: Optional[int] = None, source: Optional[Dict[str, Any]] = None,
+                     name: Optional[str] = None, health_path: Optional[str] = None,
+                     health_allow_auth: Optional[bool] = None, auto_deploy: Optional[bool] = None,
+                     build_env: Optional[AppEnv] = None, runtime_env: Optional[AppEnv] = None, cpu: Optional[int] = None,
+                     ram_mb: Optional[int] = None, disk_gb: Optional[int] = None, region: Optional[str] = None,
+                     replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
+                     access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
+                     volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
+                     start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+        return await self._release("POST", "/v1/apps", _body(_compact({
+            "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
+            "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
+            "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
+            "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+
+    async def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED,
+                     port: int = OMITTED, runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
+                     env_mode: Optional[Literal["replace", "merge"]] = None, health_path: str = OMITTED,
+                     health_allow_auth: bool = OMITTED, auto_deploy: bool = OMITTED, cpu: Optional[int] = OMITTED,
+                     ram_mb: Optional[int] = OMITTED, disk_gb: Optional[int] = OMITTED, replicas: int = OMITTED,
+                     sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
+                     access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
+                     release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
+                     wait_for_live: bool = False) -> Dict[str, Any]:
+        path = _app(app_id)
+        return await self._release("PATCH", path, _update_body({
+            "name": name, "source": source, "port": port, "runtime_env": runtime_env, "build_env": build_env,
+            "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
+            "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
+            "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
+            "start_cmd": start_cmd}, env_mode), wait_for_live)
+
+    async def delete(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "DELETE", _app(app_id)))
+
+    async def deploy(self, app_id: str, *, source: Optional[Dict[str, Any]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+        return await self._release("POST", _app(app_id, "deploy"), _compact({"source": source}), wait_for_live)
+
+    async def rollback(self, app_id: str, *, to_release: Optional[int] = None, to_deployment_id: Optional[str] = None,
+                       wait_for_live: bool = False) -> Dict[str, Any]:
+        path = _app(app_id, "rollback")
+        return await self._release("POST", path, _rollback_body(to_release, to_deployment_id), wait_for_live)
+
+    async def stop(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _app(app_id, "stop"), {}))
+
+    async def start(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _app(app_id, "start"), {}))
+
+    async def restart(self, app_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _app(app_id, "restart"), {}))
+
+    async def list_deployments(self) -> List[Dict[str, Any]]:
+        return cast("List[Dict[str, Any]]", await _send(self._c, "GET", "/v1/apps/deployments"))
+
+    async def deployments(self, app_id: str) -> List[Dict[str, Any]]:
+        return cast("List[Dict[str, Any]]", await _send(self._c, "GET", _app(app_id, "deployments")))
+
+    async def get_deployment(self, app_id: str, deployment_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _deployment(app_id, deployment_id)))
+
+    async def deployment_logs(self, app_id: str, deployment_id: str, *, cursor: Optional[int] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _deployment(app_id, deployment_id, "logs"), query={"cursor": cursor}))
+
+    async def cancel_deployment(self, app_id: str, deployment_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _deployment(app_id, deployment_id, "cancel"), {}))

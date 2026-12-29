@@ -24,6 +24,11 @@ import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './sch
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
+
+/** Minutes the app's VM may idle before it sleeps; 0 = always on, as an app without an address is: nobody could wake it. */
+export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes' | 'accessMode'>): number =>
+  a.accessMode !== 'none' && a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
+
 export type DeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
 /** The worker is on it; at most one per app (app_deployments_one_active). */
@@ -197,7 +202,7 @@ async function servingStates(list: AppRow[]): Promise<Map<string, { vm: string |
     const mine = many ? rows.filter((r) => r.appId === a.id && r.deploymentId === a.currentDeploymentId) : [];
     // Of several with none that serves, the one the app's row names is not asked: it does not serve either.
     const states = many && mine.length ? mine.map(stateOf) : [!a.currentSandboxId ? null : many ? 'gone' : stateOf(named.find((s) => s.id === a.currentSandboxId))];
-    const sleeps = (a.sleepAfterMinutes ?? 0) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
+    const sleeps = sleepMinutesOf(a) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
     return [a.id, {
       vm: sleeps.find((x) => x === 'gone') ?? sleeps.find((x) => x !== 'running') ?? sleeps[0]!, health, restarting,
       short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.replicas),
@@ -228,7 +233,7 @@ export async function refreshAppStates(ids: string[]): Promise<Map<string, AppSt
     const r = of.get(a.id)!, now = serving.get(a.id)!;
     states.set(a.id, appStateOf({
       stopped: !!a.stoppedAt, pending: r.pending, latest: r.latest ? { status: r.latest } : null, vm: now.vm, health: now.health, short: now.short,
-      sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !now.restarting,
+      sleepEnabled: sleepMinutesOf(a) > 0 && !now.restarting,
       isStatic: r.static,
     }));
   }

@@ -41,6 +41,7 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -157,6 +158,21 @@ func unregisterBuildPG(pgid int, templateID string) {
 	}
 }
 
+// buildWaits maps a template id to what ends the wait of its build for an answer of the
+// control plane. A build that waits has no process that a cancel could kill.
+var buildWaits sync.Map
+
+// cancellableWait is ctx until cancelTemplateBuild is called for templateID. Taken before
+// the build waits for its slot, so that a cancel that comes then counts too.
+func cancellableWait(ctx context.Context, templateID string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	buildWaits.Store(templateID, &cancel)
+	return ctx, func() {
+		buildWaits.CompareAndDelete(templateID, &cancel)
+		cancel()
+	}
+}
+
 // cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
 // build roots it targeted; 0 means no build is currently running for that template
 // (already finished, never started here, or a stale/duplicate cancel) — a SUCCESS
@@ -182,6 +198,9 @@ func cancelTemplateBuild(templateID string) int {
 		return 0
 	}
 	cancelRailpack(templateID)
+	if cancel, ok := buildWaits.Load(templateID); ok {
+		(*cancel.(*context.CancelFunc))()
+	}
 	buildPGMu.Lock()
 	roots := make([]int, 0, len(buildTplPGs[templateID]))
 	for pgid := range buildTplPGs[templateID] {
