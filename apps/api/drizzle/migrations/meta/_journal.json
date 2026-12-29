@@ -1996,6 +1996,13 @@
       "when": 1798470985403,
       "tag": "0296_host_capacity_givebacks",
       "breakpoints": true
+    },
+    {
+      "idx": 297,
+      "version": "7",
+      "when": 1798471045403,
+      "tag": "0297_app_projects",
+      "breakpoints": true
     }
   ]
 }

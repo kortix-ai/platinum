@@ -75,7 +75,7 @@
 //     browser_profiles (and their archive objects, through
 //     browsers/profiles.ts deleteProfile; an archive in a bucket this region
 //     holds no credentials for stays, unreadable, its sealed data key deleted
-//     with the row), browser_credentials, app_pull_requests,
+//     with the row), browser_credentials, app_pull_requests, app_projects,
 //     browser_signing_keys, browser_extensions, browser_site_routes,
 //     sealed_profile_tombstones, bauth_invitation, bauth_member, the org as
 //     the active org of its members' sessions (bauth_session.active_organization_id,
@@ -408,6 +408,7 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'bauth_oauth_client', count: byOrg('bauth_oauth_client', 'reference_id') },
   { kind: 'apps', count: byOrg('apps') },
   { kind: 'app_pull_requests', count: byOrg('app_pull_requests') },
+  { kind: 'app_projects', count: byOrg('app_projects') },
   { kind: 'browser_profiles', count: byOrg('browser_profiles') },
   { kind: 'browser_credentials', count: byOrg('browser_credentials') },
   { kind: 'browser_signing_keys', count: byOrg('browser_signing_keys') },
@@ -1060,7 +1061,7 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
   bump(ctx.erased, 'webhook_deliveries', deliveries.length);
   await deleteRows(g, ctx, 'webhook_create_receipts');
   if (deliveries.length < ROW_BATCH) await deleteRows(g, ctx, 'webhooks');
-  for (const t of ['chatgpt_logins', 'agent_profiles', 'oidc_trusts', 'app_pull_requests', 'browser_credentials', 'browser_signing_keys', 'browser_extensions', 'browser_site_routes']) {
+  for (const t of ['chatgpt_logins', 'agent_profiles', 'oidc_trusts', 'app_pull_requests', 'app_projects', 'browser_credentials', 'browser_signing_keys', 'browser_extensions', 'browser_site_routes']) {
     await deleteRows(g, ctx, t);
   }
   try { await deleteRows(g, ctx, 'org_secrets'); }       // versions cascade

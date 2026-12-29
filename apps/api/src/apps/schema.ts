@@ -146,6 +146,21 @@ export type PullRequestApp = { preview?: string; waits?: string; held?: string; 
  */
 export type PullRequestComment = { id?: number; hash: string; at: string; gone?: true; went?: string };
 
+// Apps that belong together (apps/projects.ts), and the variables that all of them are given: the same maps as an
+// app's own. Bounded: MAX_PROJECTS rows an organization, deleted for good with the project.
+export const appProjects = pgTable('app_projects', {
+  id: text('id').primaryKey(),                    // prj_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  name: text('name').notNull(),
+  runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdBy: text('created_by'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  nameUniq: uniqueIndex('app_projects_org_name_uniq').on(t.orgId, sql`lower(${t.name})`),
+}));
+
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;
 
@@ -156,6 +171,8 @@ export const apps = pgTable('apps', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   slug: text('slug').notNull(),                   // DNS label → <slug>.apps.<domain>
   name: text('name'),
+  // The project it is in; null = none. No foreign key: a deleted app keeps its row, and would keep its project.
+  projectId: text('project_id'),
   source: jsonb('source').$type<AppSource>().notNull(),
   // Build-time variables (apps/env.ts). Rows from before a build value could be
   // secret hold plain strings.

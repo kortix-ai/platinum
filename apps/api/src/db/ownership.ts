@@ -46,6 +46,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // the pull requests an org's app previews are made for. Read and written through dbGlobal only (apps/schema.ts):
   // no region reads a copy.
   'app_pull_requests',
+  // the projects an org groups its apps in, with the variables they share. The same (apps/projects.ts).
+  'app_projects',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
   // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through
