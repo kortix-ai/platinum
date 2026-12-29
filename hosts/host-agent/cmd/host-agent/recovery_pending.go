@@ -557,6 +557,10 @@ func pendingRetryOnce(budget time.Duration) {
 	}
 	// One /proc walk for the whole pass, not one per held VM.
 	sockIdx, lookupOK := scanCHProcs()
+	// Every end goes through the stale reap: the VM's address, its TAP and its
+	// volumes go back once it is gone, and nobody else would close the volumes
+	// before the agent's next start. One it leaves alone (a command is on the
+	// sandbox) is asked about again at the next pass.
 	retryOne := func(id string) {
 		// Another path (a handler's recover-on-demand) may have adopted it
 		// already. Then it is a normal tracked VM and nothing here applies:
@@ -579,19 +583,16 @@ func pendingRetryOnce(budget time.Duration) {
 		pid := sockIdx[p.apiSock]
 		if lookupOK && pid == 0 && !jailMayHaveCH(p.jailDir) {
 			// The hypervisor died on its own while we were holding it, and is not
-			// one that the walk passed over because its argv did not answer. Now
-			// the socket IS stale, so clean up exactly as recovery would have.
-			q := takePending(id)
-			if q == nil {
-				return
-			}
-			q.release()
-			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
+			// one that the walk passed over because its argv did not answer.
+			log.Printf("[recover-retry] %s: CH exited while held → releasing ip=%s tap=%s", id, p.ip, p.tap)
+			staleReap(id, now)
 			return
 		}
 		v, err := entryFromDiskT(id, budget)
 		if err == nil {
-			if ghost, _ := killIfGhost(id, v); ghost {
+			if isGhost(v) {
+				log.Printf("[recover-retry] %s answered state=%s, the leftover of a stop → ending it", id, v.chState)
+				staleReap(id, now)
 				return
 			}
 			if !adoptPending(id, v) {
@@ -610,25 +611,13 @@ func pendingRetryOnce(budget time.Duration) {
 				id, n, budget, time.Since(p.firstSeen).Round(time.Second), err)
 			return
 		}
-		q := takePending(id)
-		if q == nil {
-			return // a stop or delete has it
-		}
 		// Alive but has not answered for PendingMaxHeld: a genuinely wedged
 		// VMM. Bound the RAM, TAP and IP leak instead of holding it forever.
 		log.Printf("[recover-retry] %s still unreachable after %d attempts over %s (%v) → force-killing the wedged VMM",
 			id, n, time.Since(p.firstSeen).Round(time.Second), err)
 		captureErr(fmt.Errorf("wedged VMM force-killed after %d recovery retries: %w", n, err),
 			"pendingRetry", map[string]string{"sandbox": id})
-		// Same ownership rule as reapStaleVM: the force-kill releases the
-		// address only when it proved the VM is dead. This is the population
-		// MOST likely to be wedged in uninterruptible I/O, so it is the last
-		// place that should free an address on an unverified kill.
-		if err := forceKillUntracked(id, q); err != nil {
-			// Held, not leaked: the address stays reserved for as long as the
-			// hypervisor is alive (endLater).
-			log.Printf("[recover-retry] %s: %v", id, err)
-		}
+		staleReap(id, now)
 	}
 	sem := make(chan struct{}, pendingRetryParallel)
 	var wg sync.WaitGroup

@@ -1122,6 +1122,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if _, kerr := killIfGhost(sandboxID, ghost); kerr != nil {
 				return kerr
 			}
+			closeVolumesOfKilledVM(sandboxID)
 			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
 		}
 		if aerr != nil {
@@ -1197,6 +1198,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
 				return killErr
 			}
+			closeVolumesOfKilledVM(sandboxID)
 			if stampErr := stampForceTerminatedStop(filepath.Join(dataRoot, "vms", sandboxID), token); stampErr != nil {
 				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
 			}
@@ -1809,6 +1811,20 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
+// closeVolumesOfKilledVM commits and closes what a VM left open that a stop
+// killed unpaused: nobody else would before the agent's next start. Not when a
+// start had the sandbox first: the open mounts are its own by then.
+func closeVolumesOfKilledVM(sandboxID string) {
+	unlock := lockSnapLifecycle(sandboxID)
+	defer unlock()
+	vmsMu.Lock()
+	_, started := vms[sandboxID]
+	vmsMu.Unlock()
+	if !started {
+		volFinalCommitAndClose(sandboxID, false, false)
+	}
+}
+
 // stampForceTerminatedStop makes the jail's local stop capture describe the
 // stop that just force-terminated a wedged hypervisor. That stop completes as
 // 'stopped' with its own command id as the row's capture token, but it wrote

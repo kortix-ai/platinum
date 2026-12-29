@@ -259,10 +259,8 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 			}
 		},
 		"unanswering for too long": func(t *testing.T, v untrackedVM) {
-			pendingMu.Lock()
-			pendingVMs[v.id].firstSeen = time.Now().Add(-recovery.PendingMaxHeld)
-			pendingMu.Unlock()
-			pendingRetryOnce(time.Second)
+			v.heldTooLong()
+			v.retryPass(t)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -312,9 +310,7 @@ func TestAHeldVMsNetworkGoesBackOnceTheTAPFirst(t *testing.T) {
 // all the same, and nobody is there to freeze.
 func TestDeleteOfAHeldVMThatEndedByItself(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedended", true)
-	_ = syscall.Kill(v.pid, syscall.SIGKILL)
-	for end := time.Now().Add(5 * time.Second); !v.ended() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-	}
+	v.endByItself(t)
 	if done, why := deleteAnswer(t, v.id); !done {
 		t.Fatalf("not deleted: %s", why)
 	}
@@ -341,6 +337,33 @@ func (v untrackedVM) unreadable(t *testing.T) (readable func()) {
 	readable = func() { procReadFile, chKillVerifyTimeout = prev, wait }
 	t.Cleanup(readable)
 	return readable
+}
+
+// heldTooLong: the retry loop gives up on it at its next look.
+func (v untrackedVM) heldTooLong() {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	pendingVMs[v.id].firstSeen = time.Now().Add(-recovery.PendingMaxHeld)
+}
+
+// endByItself is what its guest's shutdown or the kernel does to the hypervisor.
+func (v untrackedVM) endByItself(t *testing.T) {
+	t.Helper()
+	_ = syscall.Kill(v.pid, syscall.SIGKILL)
+	for end := time.Now().Add(5 * time.Second); !v.ended() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	}
+	stubPing(t, false)
+}
+
+// leftover makes it one that a stop left behind paused: its stop-meta is newer
+// than its socket.
+func (v untrackedVM) leftover(t *testing.T) {
+	t.Helper()
+	answeringCH(t, v, "Paused")
+	launched := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // retryPass is one pass of the retry loop, with the reaps it starts.
@@ -457,6 +480,9 @@ func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
 				t.Fatalf("stop: %v", err)
 			}
 			v.wantGone(t)
+			if got := strings.Join(v.calls(), ","); got != "commit without a freeze,close" {
+				t.Fatalf("volume calls %q", got)
+			}
 		})
 	}
 }
@@ -604,6 +630,62 @@ func TestAVMThatOutlivesItsLastDeleteIsEndedByTheHost(t *testing.T) {
 	}
 }
 
+// However a VM ends that the host still holds, nobody else closes its volumes
+// before the agent's next start. Until then its sandbox cannot start again with
+// a one-writer disk, and its last writes stay on the host (rig 2026-12-29).
+func TestAHeldVMThatEndsClosesItsVolumes(t *testing.T) {
+	for name, c := range map[string]struct {
+		end   func(t *testing.T, v untrackedVM)
+		calls string
+	}{
+		"by itself":                 {func(t *testing.T, v untrackedVM) { v.endByItself(t) }, "commit without a freeze,hold,close"},
+		"as the leftover of a stop": {func(t *testing.T, v untrackedVM) { v.leftover(t); stubPing(t, false) }, "commit without a freeze,hold,close"},
+		"not answering for too long, though its guest does": {func(_ *testing.T, v untrackedVM) { v.heldTooLong() }, "commit,hold,close"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedend", true)
+			c.end(t, v)
+			done := lockSnapLifecycle(v.id) // a command is on the sandbox: the next pass asks again
+			v.retryPass(t)
+			if !isPendingRecovery(v.id) || !isReserved(untrackedIP) || len(v.calls()) != 0 {
+				t.Fatalf("held=%v address reserved=%v, volume calls %v", isPendingRecovery(v.id), isReserved(untrackedIP), v.calls())
+			}
+			done()
+			v.retryPass(t)
+			v.wantGone(t)
+			if got := strings.Join(v.calls(), ","); got != c.calls {
+				t.Fatalf("volume calls %q, want %q", got, c.calls)
+			}
+		})
+	}
+}
+
+func TestAStopThatFindsTheLeftoverOfAnEarlierOneClosesItsVolumes(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedghost", true)
+	v.leftover(t)
+	if err := pauseAndSave(v.id, "tok"); !errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("stop: %v", err)
+	}
+	v.wantGone(t)
+	if got := strings.Join(v.calls(), ","); got != "commit without a freeze,close" {
+		t.Fatalf("volume calls %q", got)
+	}
+}
+
+// A start that has the sandbox by then opened the mounts for its own VM.
+func TestAStopLeavesTheVolumesOfTheNextVMOpen(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackednext", false)
+	started, over := lockSnapLifecycle(v.id), make(chan struct{})
+	go func() { closeVolumesOfKilledVM(v.id); close(over) }()
+	time.Sleep(50 * time.Millisecond) // it would have closed them by now
+	v.track(t)
+	started()
+	<-over
+	if len(v.calls()) != 0 {
+		t.Fatalf("volume calls %v", v.calls())
+	}
+}
+
 func TestStopOfARootVolumeEndsAVMThatIsNotTracked(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedroot", true)
 	handlerTestCP(t)
@@ -677,13 +759,7 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 			answeringCH(t, v, "Running")
 			endLater(v.id, dropPending(v.id))
 		},
-		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
-			answeringCH(t, v, "Paused")
-			launched := time.Now().Add(-time.Hour) // its stop-meta is newer
-			if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
-				t.Fatal(err)
-			}
-		},
+		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) { v.leftover(t) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackeddetach", true)
@@ -692,9 +768,7 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 			if code, _ := detachAnswer(v); code != "volume_unavailable" || len(v.calls()) != 0 {
 				t.Fatalf("answer %v, volume calls %v", code, v.calls())
 			}
-			_ = syscall.Kill(v.pid, syscall.SIGKILL)
-			for end := time.Now().Add(5 * time.Second); !v.ended() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-			}
+			v.endByItself(t)
 			if _, errorMessage := detachAnswer(v); errorMessage != "" || !strings.HasSuffix(strings.Join(v.calls(), ","), "close") {
 				t.Fatalf("after the VM ended: %q, volume calls %v", errorMessage, v.calls())
 			}
