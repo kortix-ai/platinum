@@ -6,7 +6,7 @@
  "claim": "pt app set --clear-image-login removes the login of an app's image: 6 of 6 steps of a login with pt on a running control plane, 4 with the pt before it.",
  "metrics": [
   {
-   "name": "steps of an image's login with pt app: create, a deploy that keeps it, another user name refused, a new one, its removal, a second removal refused",
+   "name": "steps of an image's login with pt app that work, its removal and a second one included",
    "unit": "steps",
    "before": 4,
    "after": 6,
@@ -29,7 +29,8 @@
    "kind": "unit",
    "command": "cd packages/cli && bun test test/app.test.ts",
    "result": "pass",
-   "fails_without_change": false
+   "fails_without_change": true,
+   "without_change": "there is no --clear-image-login, so pt has nothing to change and exits 1"
   }
  ],
  "eval": [
