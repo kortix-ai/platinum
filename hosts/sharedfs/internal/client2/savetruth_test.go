@@ -556,7 +556,7 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			if inside {
 				s.n = min(s.n, size-s.off)
 			}
-		case k < 8:
+		case k < 7 || k < 8 && !inside:
 			s.do, s.n = "append", []int64{70, 5000, appendChunkMax + 500}[r.Intn(3)]
 		case k < 9 || k < 11 && !inside:
 			s.do, s.n = "truncate", at()
