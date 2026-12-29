@@ -18,7 +18,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections, isSite } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -113,6 +113,8 @@ const SourceZ = z.discriminatedUnion('kind', [
     // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
     // at build time. Preferred over an inline token.
     connection_id: z.string().min(1).max(64).optional(),
+    // Left out of the source without a word, the app would get a VM. Not every control plane builds a site yet.
+    static_dir: z.never({ message: 'not available yet; build the folder yourself and deploy it as a static site' }).optional(),
   }),
   // static: files served as they are, no VM. A key from POST /v1/apps/static/presign, for this org.
   z.object({ kind: z.literal('static'), bundle_s3_key: uploadKeyField(), spa: z.boolean().optional() }),
@@ -1368,7 +1370,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const target = await rollbackTarget(x, body);
       if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
-      if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (target.source.kind === 'static' ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+      if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (isSite(target.source) ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
       if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);

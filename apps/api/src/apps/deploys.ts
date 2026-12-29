@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
@@ -49,8 +49,9 @@ export const onEnqueued = (fn: () => void): void => { wake = fn; };
 function buildSource(source: AppSource): unknown {
   if (source.kind === 'image') return { kind: 'image', image: source.image };
   if (source.kind !== 'git') return source;
-  const { repo, subdir, dockerfile } = source;
-  return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null };
+  const { repo, subdir, dockerfile, static_dir } = source;
+  // Not named where there is none, so that the key of what was built before stays what it was.
+  return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null, ...(static_dir !== undefined ? { static_dir } : {}) };
 }
 /** What gets built, without the build variables. */
 const builtFrom = (source: AppSource, commit: DeployCommit | null) => [buildSource(source), commit?.sha ?? null, source.kind === 'git' && !commit ? source.ref ?? null : null];
@@ -105,7 +106,7 @@ export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.c
  * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
  * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
  */
-export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (source.kind === 'static' ? undefined : config.volumes);
+export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (isSite(source) ? undefined : config.volumes);
 /** Whether a VM of this release holds a volume. Two of them at once can be worse than none. */
 export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(mountsOf(d.source, releaseConfig(d, a)) ?? {}).length > 0;
 /** Everything a release is made from. */
@@ -147,7 +148,7 @@ export class RestoreRefused extends Error {
  * Inside an action, `ex` is its transaction.
  */
 export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
-  if (d.source.kind === 'static' || !releaseConfig(d, a).release_cmd?.length) return false;
+  if (isSite(d.source) || !releaseConfig(d, a).release_cmd?.length) return false;
   if (d.templateId && !d.templateDeletedAt) {
     const [t] = await ex.select({ state: templates.state }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
     if (t?.state === 'ready') return false;
@@ -365,8 +366,9 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
   const { app_url: was, ...config } = made.config;
   // The live release booted again is told what it was, and a VM that is taken over knows it. A rollback is told where the app is now.
-  const at = made.source.kind === 'static' ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
-  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
+  const at = isSite(made.source) ? undefined : adopted || (o.restore && !o.rollbackOf) ? was : await addressOf(g, app);
+  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id)
+    : isSite(made.source) && !o.restore?.templateDeletedAt ? o.restore?.siteId ?? null : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
     source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,

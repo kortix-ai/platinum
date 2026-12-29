@@ -149,7 +149,7 @@ export function given(of: AppRow, number: number) {
   const about = { PT_PREVIEW_PR: { value: String(number) }, PT_PREVIEW_URL: { value: `${appScheme()}://${appAuthority(previewSlug(of, number))}` } };
   return {
     // Which commit is said by each release, so no branch is named here.
-    source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile },
+    source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile, static_dir: source.static_dir, spa: source.spa },
     // One that was chosen under the same name wins, as with PORT.
     runtimeEnv: { ...about, ...on.runtime_env }, buildEnv: { ...about, ...on.build_env },
     port: of.port, portTaken: of.portTaken, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, healthCmd: of.healthCmd, ports: of.ports,
