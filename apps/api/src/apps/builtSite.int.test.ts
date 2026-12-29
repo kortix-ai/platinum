@@ -45,6 +45,7 @@ const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await
 
 dbTest('is gone back to from a VM: its own files, no build and no VM, whatever the app has for one', async () => {
   const a = await built('one');
+  expect((await rig.call('GET', `/${a.id}`)).body.size).toBeNull();
   expect((await image(a.id, 'web:1')).status).toBe('live');
   expect((await rig.visit(a.slug)).body).toStartWith('sandbox sbx_');
   const before = (await rig.templates()).length;

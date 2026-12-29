@@ -269,7 +269,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     runtime_env: maskEnv(runtimeEnv),
     // What a VM of its next release gets, by the same call: cpu, ramMb and diskGb with the usual size for each that is null.
     // A static site has no VM.
-    size: a.source.kind === 'static' ? null : vmSize(configOf(a)),
+    size: isSite(a.source) ? null : vmSize(configOf(a)),
     health_allow_auth: healthAllowAuth,
     // The secret is write-only: whether one is set, never it or its ciphertext.
     access_mode: accessMode,
