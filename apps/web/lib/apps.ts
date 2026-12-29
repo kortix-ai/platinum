@@ -8,7 +8,7 @@
 /* ── types ────────────────────────────────────────────────────────────────── */
 
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */

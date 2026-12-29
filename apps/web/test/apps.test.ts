@@ -11,7 +11,7 @@ import {
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
-import { formOf } from '../app/dashboard/_apps/source-fields';
+import { formOf, sourceOf, sourceProblem } from '../app/dashboard/_apps/source-fields';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
 
 const d = (p: Partial<Deployment>): Deployment => ({ id: 'dpl', seq: 1, status: 'live', ...p });
@@ -305,4 +305,21 @@ describe('the dev tools mock', () => {
     const tools = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools.tsx'), 'utf8');
     assert.ok(tools.includes("export const DEVTOOLS_ON = process.env.NODE_ENV === 'development';")); assert.ok(tools.includes('if (!DEVTOOLS_ON || installed || !isLocal()) return;'));
   });
+});
+
+test('an image with a login: what is saved, kept, changed and removed, and what is asked for', () => {
+  const image = 'r.example.com/acme/web:1', blank = { ...formOf(), kind: 'image' as const, image }, kept = formOf({ kind: 'image', image, username: 'robot', has_token: true });
+  expect(kept).toMatchObject({ user: 'robot', password: '', stored: 'robot' });
+  expect(sourceOf(blank)).toEqual({ kind: 'image', image });
+  for (const [form, source, problem] of [
+    [{ ...blank, user: ' robot ', password: ' p ' }, { kind: 'image', image, username: 'robot', token: ' p ' }, null],
+    [kept, { kind: 'image', image, username: 'robot' }, null],
+    [{ ...kept, password: 'new' }, { kind: 'image', image, username: 'robot', token: 'new' }, null],
+    [{ ...kept, user: '' }, { kind: 'image', image, token: null }, null],
+    [{ ...kept, user: 'eve' }, { kind: 'image', image, username: 'eve' }, 'Enter the password or access token.'],
+    [{ ...blank, password: 'p' }, { kind: 'image', image }, 'Enter the user name.'],
+    [{ ...blank, user: 'a:b', password: 'p' }, { kind: 'image', image, username: 'a:b', token: 'p' }, 'A user name has no colon.'],
+  ] as const) expect([sourceOf(form), sourceProblem(form)]).toEqual([source, problem] as any);
+  // A token typed for a repository is not sent to a registry, nor the other way round.
+  expect(JSON.stringify([sourceOf({ ...blank, token: 'git' }), sourceOf({ ...formOf(), repo: 'https://github.com/a/b', user: 'u', password: 'reg' })])).not.toMatch(/"git"|reg"/);
 });
