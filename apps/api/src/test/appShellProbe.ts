@@ -194,7 +194,7 @@ const malformed = await refused(at, full, { 'sec-websocket-key': 'none' }), rows
 const none = await rows(); await shell(at, full, () => lastTunnel().end()); await Bun.sleep(300);
 say('onRecord', [taken.length, full32.status, malformed.status, none, await rows()]);
 // An organization that is suspended: as with a command, no new one, and an open one ends.
-say('suspended', [await access(full, () => pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${ORG}, 'test', now() + interval '1 hour')`.execute()), await refused(`/v1/apps/${g.id}/shell`, full)]);
+say('suspended', [await access(full, () => pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${ORG}, 'test', now() + interval '1 hour')`.execute()), await refused(`/v1/apps/${g.id}/shell`, full), await refused(`/v1/apps/${g.id}/%73hell`, full)]);
 await pg`DELETE FROM org_suspensions WHERE org_id = ${ORG}`;
 
 await pg`DELETE FROM bauth_oauth_client WHERE id = ${CLIENT}`;

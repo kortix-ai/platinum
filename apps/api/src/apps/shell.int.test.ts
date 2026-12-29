@@ -54,7 +54,9 @@ dbTest('and when whoever opened it may not any more', () => {
   expect(of('access')).toEqual(Object.fromEntries(['revoked', 'expired', 'left', 'keyOfWhoLeft', 'signedOut', 'sessionOver', 'keyOfBanned'].map((k) => [k, ended])));
   // While all holds, in another organization, with the client switched off, signed out.
   expect(of('oauth')).toEqual([true, false, false, false]);
-  expect(of('suspended')).toEqual([ended, { status: 403, code: 'organization_suspended', state: null }]);
+  // However its path is written.
+  const no = { status: 403, code: 'organization_suspended', state: null };
+  expect(of('suspended')).toEqual([ended, no, no]);
   expect(of('noAnswer')).toEqual(['opened']);
 });
 
