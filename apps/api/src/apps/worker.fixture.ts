@@ -7,6 +7,7 @@
 // that. A command that was run before is over when it is asked for.
 import { appendFileSync, readFileSync } from 'node:fs';
 import { loadConfig } from '../config';
+import { platform } from './platform';
 import { TUNING, __setAppsPauseForTests, __setAppsPlatformForTests, kickApps } from './worker';
 
 const stopAt = async (point: string) => {
@@ -19,7 +20,8 @@ if (ran) {
   __setAppsPlatformForTests({ runReleaseCmd: async (id, cmd, _ms, run) => {
     // Whoever sent it is gone: its VM has it if it was run, and nothing is run for this.
     if (run.before) {
-      if (!run.process && !readFileSync(ran, 'utf8').includes(id)) return { exitCode: null, stdout: '', stderr: '', error: 'its VM does not have it' };
+      const has = run.process || ((await platform.vmState(id)).state !== 'gone' && readFileSync(ran, 'utf8').includes(id));
+      if (!has) return { exitCode: null, stdout: '', stderr: '', error: 'its VM does not say that it has it' };
       return { exitCode: 0, stdout: `${run.process ?? 'found by its name,'} ended meanwhile\n`, stderr: '', error: null };
     }
     appendFileSync(ran, `${id} ${cmd.join(' ')}\n`);

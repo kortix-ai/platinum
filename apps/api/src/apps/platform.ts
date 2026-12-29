@@ -433,7 +433,7 @@ export const platform = {
   async findCmd(sandboxId: string, name: string, until: number): Promise<string | null> {
     for (;;) {
       const all = await procList(sandboxId).catch(() => null);
-      const found = all?.procs?.find((p) => p.cmd[3] === name);
+      const found = all?.procs?.find((p) => p.cmd?.[3] === name);
       if (found || Date.now() >= until) return found?.handle ?? null;
       await Bun.sleep(CMD.everyMs);
     }
@@ -458,7 +458,7 @@ export const platform = {
     let process = run.process;
     if (!process) {
       // Whether it came, when nobody said so, only its VM can tell: under its name it is there, or it is not known.
-      let why = 'the deploy stopped as it was sent, and its VM does not have it';
+      let why = 'the deploy stopped as it was sent, and its VM does not say that it has it';
       if (!run.before) {
         try { process = await this.startCmd(sandboxId, cmd, timeoutMs, run.name); }
         catch (e: any) { if (e instanceof Refused) return { exitCode: 127, stdout: '', stderr: '', error: e.message }; why = e?.message ?? String(e); }
