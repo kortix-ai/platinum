@@ -52,6 +52,7 @@ type stub struct {
 	refuse   bool              // Reject every resume
 	down     bool              // refuse to connect at all
 	sessions int
+	file     *stubFile // the root's only file, if there is one
 }
 
 func newStub() *stub {
@@ -145,16 +146,20 @@ func (s *stub) reply(unique uint64, errno syscall.Errno, body []byte) {
 func (s *stub) handle(p []byte) {
 	op := binary.LittleEndian.Uint32(p[4:])
 	unique := binary.LittleEndian.Uint64(p[8:])
+	if s.file != nil && s.file.handle(op, unique, p) {
+		return
+	}
 	switch op {
 	case opInit:
 		out := make([]byte, 64)
 		binary.LittleEndian.PutUint32(out[0:], 7)  // major
 		binary.LittleEndian.PutUint32(out[4:], 31) // minor
 		binary.LittleEndian.PutUint32(out[8:], 128<<10)
-		binary.LittleEndian.PutUint16(out[16:], 16)       // max_background
-		binary.LittleEndian.PutUint16(out[18:], 12)       // congestion_threshold
-		binary.LittleEndian.PutUint32(out[20:], MaxWrite) // max_write
-		binary.LittleEndian.PutUint32(out[24:], 1)        // time_gran
+		binary.LittleEndian.PutUint32(out[12:], 1<<5|1<<22) // FUSE_BIG_WRITES, FUSE_MAX_PAGES
+		binary.LittleEndian.PutUint16(out[16:], 16)         // max_background
+		binary.LittleEndian.PutUint16(out[18:], 12)         // congestion_threshold
+		binary.LittleEndian.PutUint32(out[20:], MaxWrite)   // max_write
+		binary.LittleEndian.PutUint32(out[24:], 1)          // time_gran
 		binary.LittleEndian.PutUint16(out[28:], MaxWrite/4096)
 		s.reply(unique, 0, out)
 	case opGetattr:

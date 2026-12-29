@@ -32,6 +32,9 @@
 // joined to the ones that follow it (writebehind_linux.go,
 // nodefswire.FeatureWriteBehind).
 //
+// The answer to a WRITE waits, if need be, until the kernel holds no older
+// bytes where it wrote (ownwrites_linux.go).
+//
 // Notifications are written to the kernel from a goroutine of their own,
 // except one that only invalidates an inode's attributes and a store of a
 // file's bytes, which are written in line, before any reply after them
@@ -148,7 +151,8 @@ type Relay struct {
 	flushBehinds atomic.Uint64
 	behindOK     atomic.Bool // the server takes FLUSHes answered here (WelcomeMsg.FlushBehind)
 
-	wb writeBehind // small WRITEs answered here (writebehind_linux.go)
+	wb  writeBehind // small WRITEs answered here (writebehind_linux.go)
+	own ownWrites   // answers to WRITEs that wait (ownwrites_linux.go)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -204,6 +208,9 @@ func Mount(opts Options) (*Relay, error) {
 	}
 	r.leaseInit()
 	r.wb.init()
+	if err := r.own.init(); err != nil {
+		return nil, fmt.Errorf("nodefsrelay: %w", err)
+	}
 	conn, w, err := r.connect()
 	if err != nil {
 		return nil, err
@@ -405,7 +412,7 @@ func (r *Relay) trim(ack uint64) {
 	r.rmu.Lock()
 	i := 0
 	for i < len(r.retained) && r.retained[i].seq <= ack {
-		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize {
+		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize && !r.own.keeps(b) {
 			bufPool.Put(&b)
 		}
 		r.retained[i] = retainedReq{}
@@ -501,6 +508,9 @@ func (r *Relay) toServer() {
 			return
 		}
 		msg := buf[:n]
+		if r.own.answered(bp, msg) {
+			continue // the buffer goes with it
+		}
 		if r.writeLocally(msg) {
 			bufPool.Put(bp)
 			continue
@@ -521,6 +531,7 @@ func (r *Relay) toServer() {
 			bufPool.Put(bp)
 			bp = nil
 		}
+		r.own.request(msg)
 		r.writeBarrier(msg)
 		if r.flushBehind(msg) {
 			continue // sent: the message is retained
@@ -653,15 +664,17 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
 		}
-		if r.writeReply(p) || r.behindReply(p) {
+		if r.writeReply(p) || r.behindReply(p) || r.holdWrite(p) {
 			r.recvSeq.Store(h.Seq)
 			r.kickAck()
 			continue
 		}
-		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
+		unique := binary.LittleEndian.Uint64(p[8:])
+		if _, ok := r.lockReqs.LoadAndDelete(unique); ok {
 			r.lockReply()
 		}
 		r.leaseReply(p)
+		r.own.opened(p)
 		err = writeDev(r.dev, p)
 		switch err {
 		case nil, unix.ENOENT:
@@ -677,6 +690,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 			// itself), this write finds no request (ENOENT) and does nothing.
 			_ = writeDev(r.dev, eioReply(p))
 		}
+		r.own.readDone(unique)
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
 	}
@@ -876,6 +890,7 @@ func (r *Relay) Close() error {
 		unix.Unmount(r.target, unix.MNT_DETACH)
 		r.wg.Wait()
 		unix.Close(r.dev)
+		unix.Munmap(r.own.noByte)
 		r.rmu.Lock()
 		r.retained = nil
 		r.rmu.Unlock()

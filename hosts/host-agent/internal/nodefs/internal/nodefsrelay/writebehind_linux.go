@@ -189,7 +189,11 @@ func (r *Relay) writeLocally(msg []byte) bool {
 		return false
 	}
 	for {
-		if run == nil {
+		// The kernel may hold older bytes where this one wrote: the server
+		// answers it (ownwrites_linux.go). A READ asked for from here on
+		// waits for the run (writeBarrier), so it brings none.
+		older := !r.own.takes(node, off, size)
+		if run == nil && !older {
 			if len(w.runs) >= wbFiles {
 				w.mu.Unlock()
 				return false
@@ -198,7 +202,7 @@ func (r *Relay) writeLocally(msg []byte) bool {
 			w.runs[fh] = run
 			break
 		}
-		if off != run.end {
+		if older || off != run.end {
 			// Elsewhere in the file while the handle's writes are out: it
 			// waits for them, and then for the server as the first of a
 			// handle does, so a failure is told by the write that met it.
@@ -572,13 +576,15 @@ func (r *Relay) answer(unique uint64, errno syscall.Errno, body []byte) {
 // WriteStats is how many WRITEs the relay answered itself and how many it
 // made of them.
 // Dropped is how many failed writes' pages it had the kernel drop, and
-// Pending how many it has yet to.
-type WriteStats struct{ Taken, Sent, Dropped, Pending uint64 }
+// Pending how many it has yet to. Checked is how many WRITEs' pages it looked
+// at before their answer, and Older how many of those pages held older bytes.
+type WriteStats struct{ Taken, Sent, Dropped, Pending, Checked, Older uint64 }
 
 // Writes reports them.
 func (r *Relay) Writes() WriteStats {
 	r.wb.mu.Lock()
 	pending := uint64(len(r.wb.inval))
 	r.wb.mu.Unlock()
-	return WriteStats{Taken: r.wb.taken.Load(), Sent: r.wb.sent.Load(), Dropped: r.wb.dropped.Load(), Pending: pending}
+	return WriteStats{Taken: r.wb.taken.Load(), Sent: r.wb.sent.Load(), Dropped: r.wb.dropped.Load(), Pending: pending,
+		Checked: r.own.checked.Load(), Older: r.own.older.Load()}
 }
