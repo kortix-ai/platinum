@@ -472,13 +472,48 @@ dbTest('a duplicate completion is never tried: answers duplicate lock-free, one 
   expect(r.on.cmds[0].attempts).toBe(1);
 }, 30_000);
 
-dbTest('two concurrent completions of one boot: one applies, the other answers duplicate, one audit row, as the ordinary path', async () => {
-  const both: Act = async (f) => Promise.all([complete(f.hostId, f.body), complete(f.hostId, f.body)]);
-  const r = await twin('concurrent', boot('sandbox.create', 'provisioning'), noted, both);
-  expect(r.path).toBe('one-trip');
+/** Two reports at the same time, both past the check for a finished command and waiting for its row, which they get in the order they came. */
+function both(between: (f: Fixture) => void = () => {}): Act {
+  return async (f) => {
+    const waiter = async (pid: number): Promise<number> => {
+      for (let i = 0; i < 500; i++) {
+        const [w] = await pg!`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND ${pid}::int = ANY(pg_blocking_pids(pid))`;
+        if (w) return w.pid;
+        await Bun.sleep(10);
+      }
+      throw new Error(`nothing waits for backend ${pid}`);
+    };
+    let reports: Promise<Response>[] = [];
+    await pg!.begin(async (t: any) => {
+      const [{ pid }] = await t`SELECT pg_backend_pid() AS pid FROM host_commands WHERE id = ${f.cmdId} FOR UPDATE`;
+      reports = [complete(f.hostId, f.body)];
+      const first = await waiter(pid);
+      between(f);
+      reports.push(complete(f.hostId, f.body));
+      await waiter(first);
+    });
+    return Promise.all(reports);
+  };
+}
+const oneApplied = (r: { on: any }) => {
   expect(r.on.answers).toEqual([{ status: 200, body: { ok: true, duplicate: true } }, { status: 200, body: { ok: true } }]);
+  expect(r.on.sbx.state).toBe('running');
+  expect(r.on.cmds).toEqual([expect.objectContaining({ status: 'done', attempts: 1, finished: true })]);
   expect(r.on.audits.length).toBe(1);
   expect(r.on.webhooks.length).toBe(1);
+};
+
+dbTest('two concurrent completions of one boot, the one-trip one first: it applies, the other answers duplicate, as the ordinary path', async () => {
+  const r = await twin('concurrent', boot('sandbox.create', 'provisioning'), noted, both());
+  expect(r.path).toBe('one-trip');
+  oneApplied(r);
+}, 30_000);
+
+dbTest('two concurrent completions of one boot, the ordinary one first: it applies, the one-trip one keeps nothing and answers duplicate', async () => {
+  // Noted only once the first report is under way, so that the second takes the note.
+  const r = await twin('concurrent2', boot('sandbox.create', 'provisioning'), () => setFlag(true), both((f) => noteBoot(f.sbxId, orgId, f.cmdId)));
+  expect(r.path).toBe('fell-back');
+  oneApplied(r);
 }, 30_000);
 
 dbTest('two completions of one boot in the same millisecond, both tried: the second finds the first\'s finalize and hands back, never overwriting a stop', async () => {
