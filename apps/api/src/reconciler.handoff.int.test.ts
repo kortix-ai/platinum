@@ -11,8 +11,11 @@
 //
 // The ping is the one input faked: it answers exactly what production got for a
 // VM the host has not been asked for yet.
-import { afterAll, afterEach, beforeAll, expect, mock } from 'bun:test';
+import { afterAll, afterEach, beforeAll, expect, mock, spyOn } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import type postgres from 'postgres';
+import { dbControl } from './db/client';
+import { prepareHostCommand } from './hostCommandPolicy';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate, cleanupOrg } from './test/factories';
 
@@ -95,3 +98,29 @@ dbTest('an abandoned claim with no start command still reverts to stopped, as be
   await reconcileStuckTransitions(id);
   expect(await stateOf(id)).toBe('stopped');
 });
+
+// The pass reads all its rows at once, then handles them one after another and
+// pings guests on the way. A start that took longer than its claim's grace (a
+// copy to another host) can send its command in between. Marked failed-start,
+// its host would kill the VM as stale; marked stopped, it would run unseen.
+for (const [after, op, status] of [
+  ['a stop', 'sandbox.stop', 'done'], ['a failed start', 'sandbox.start', 'failed'], ['a start that worked', 'sandbox.start', 'done'],
+] as const) {
+  dbTest(`a slow start after ${after} sends its command once the pass has read the row: it goes on`, async () => {
+    const id = await claimedStart(91_000);
+    const before = new Date(Date.now() - DAY);
+    await makeHostCommand(pg!, { hostId: HOST, sandboxId: id }, { op, status, createdAt: before, finishedAt: before });
+    await pg!`UPDATE hosts SET cpu_allocated = 8 WHERE id = ${HOST}`;
+    ping = 'guest-dead';
+    const execute = dbControl.execute.bind(dbControl);
+    const read = spyOn(dbControl, 'execute').mockImplementationOnce((async (q: any) => {
+      const rows = await execute(q);
+      const start = prepareHostCommand({ hostId: HOST, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+      expect(await start.insertStartIfClaim(sql`state = 'starting'`)).toBe(true);
+      return rows;
+    }) as any);
+    try { await reconcileStuckTransitions(id); } finally { read.mockRestore(); }
+    expect((await pg!`SELECT state, error_message FROM sandboxes WHERE id = ${id}`)[0]).toEqual({ state: 'starting', error_message: null });
+    expect((await pg!`SELECT cpu_allocated FROM hosts WHERE id = ${HOST}`)[0]!.cpu_allocated).toBe(8);
+  });
+}

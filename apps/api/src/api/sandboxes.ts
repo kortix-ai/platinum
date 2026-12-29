@@ -13242,7 +13242,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const queued = await db.transaction(async (tx) => {
         const ours = await tx.execute(sqlExpr`
           UPDATE ${sandboxes}
-             SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
+             SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk}, lifecycle_claimed_at = NOW(),
                  metadata = (COALESCE(metadata, '{}'::jsonb) - 'diskGrow') || jsonb_build_object(
                    'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
            WHERE id = ${id} AND state = 'starting' AND host_id = ${sbx.hostId} AND deleted_at IS NULL

@@ -268,8 +268,10 @@ dbTest('a boot written off frees its GPU once its host says it failed, or once t
   expect((await create()).status).toBe(201);
 });
 
-/** What the reconciler does to a start claim older than its grace with no boot command yet. */
-const revert = (id: string) => revertStaleStartWithoutCommand({ id, state: 'starting', cmd_op: 'sandbox.stop', cmd_status: 'done', claim_fresh: false });
+/** What the reconciler reads of a start claim older than its grace with no boot command yet. */
+const staleRow = async (id: string) => ({ id, state: 'starting', cmd_op: 'sandbox.stop', cmd_status: 'done', claim_fresh: false,
+  claim: (await pg`SELECT extract(epoch from lifecycle_claimed_at)::text AS claim FROM sandboxes WHERE id = ${id}`)[0]!.claim });
+const revert = async (id: string) => revertStaleStartWithoutCommand(await staleRow(id));
 const held = () => orgGpusHeld(db, ORG);
 
 dbTest('resize: held up past its claim, it finds the GPU given to another sandbox and boots nothing', async () => {
@@ -289,6 +291,16 @@ dbTest('resize: held up past its claim, it finds the GPU given to another sandbo
   } finally { slow.mockRestore(); }
   expect([await stateOf(id!), await commands(id!), await held(), await booked()]).toEqual(['stopped', 0, 2, 2]);
   expect((await pg`SELECT cpu, metadata->'resize_prev' AS prev FROM sandboxes WHERE id = ${id!}`)[0]).toMatchObject({ cpu: 1, prev: null });
+});
+
+dbTest('resize: its boot goes out between the reconciler\'s read and its write, and goes on', async () => {
+  const [id] = await made(1, 'stopped');
+  const real = billing.finalizeInterval;
+  let read: Awaited<ReturnType<typeof staleRow>>;
+  const slow = spyOn(billing, 'finalizeInterval').mockImplementation(async (args) => { slow.mockRestore(); read = await staleRow(id!); return real(args); });
+  try { expect((await post(`/${id}/resize`, { cpu: 2 })).status).toBe(200); } finally { slow.mockRestore(); }
+  await revertStaleStartWithoutCommand(read!);
+  expect([await stateOf(id!), await commands(id!), await held()]).toEqual(['starting', 1, 1]);
 });
 
 dbTest('start of a root volume: held up past its claim, it boots nothing either', async () => {
