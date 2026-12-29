@@ -1,0 +1,56 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login-cli",
+ "pr": 5487,
+ "commit": "50e304bf22bc4ea8de965e1cf8c13df67b6f4951",
+ "claim": "pt app gives an app the login of its image's registry: 4 of 4 steps on a running control plane, where the pt before it has no such flag, and 0 lines pt prints say a password.",
+ "metrics": [
+  {
+   "name": "steps of an image's login with pt app: create, a deploy that keeps it, another user name refused, a new one",
+   "unit": "steps",
+   "before": 0,
+   "after": 4,
+   "n": 4,
+   "where": "local",
+   "source": "apps.cli_image_login on a control plane of the API's change with Postgres and no VM host; before: the same check with the packages/cli of the API's change, which failed at the first step"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_image_login_cli.py::apps.cli_image_login",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_image_login",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the command line of the API's change: pt app create exited 1, want 0"
+  },
+  {
+   "id": "packages/cli/test/app.test.ts",
+   "kind": "unit",
+   "command": "cd packages/cli && bun test test/app.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "there is no --image-user, so the image is sent without a login"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "50e304bf22bc4ea8de965e1cf8c13df67b6f4951",
+   "result": "pass",
+   "detail": "apps.cli_image_login passed in 46.3 s, of which most is switching Apps on and off. The password came once from the environment and once from the flag, and was in nothing pt printed.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_image_login, run 20261229T144549-ec0c12"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "an image really pulled with a login given this way",
+   "why": "the check runs without a VM host; the run of the host's change pulled one from a registry with a login, given over the API"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  }
+ ],
+ "rollback": "Revert the commit. Apps keep the login they have, and the API still takes one."
+}
