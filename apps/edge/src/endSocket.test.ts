@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Socket } from 'bun';
 import { loadOrMakeIdentity } from './cpTls';
-import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, TURN_ALL, TURN_EACH, type Ending } from './endSocket';
+import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, TURN_ALL, type Ending } from './endSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
@@ -29,20 +29,45 @@ async function sender(port: number, size: number, end: (s: Socket<any>) => Endin
   return me;
 }
 
-/** `n` sockets that have ended, each to a program that says nothing and never closes. `e` is what its handlers would call,
- *  `log` how it was paused and resumed since. `before`: what is done to it before its end. */
-async function ended(n: number, opts: Parameters<typeof endAfterDelivery>[2] = { stallMs: 60_000 }, who: (i: number) => string = () => 'reader', before?: (s: Socket<any>) => void) {
+/** `n` sockets of a sandbox that have ended, each to a program that says nothing and never closes. `e` is what its handlers
+ *  would call, `log` how it was paused and resumed since. `before`: what is done to it before its end. */
+async function ended(n: number, { sandbox = 'a', before, by = endAfterDelivery, stallMs = 60_000, maxMs }: { sandbox?: string; before?: (s: Socket<any>) => void; by?: typeof endAfterDelivery; stallMs?: number; maxMs?: number } = {}) {
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } });
   cleanups.push(() => l.stop(true));
-  return Promise.all(Array.from({ length: n }, async (_, i) => {
+  return Promise.all(Array.from({ length: n }, async () => {
     let e!: Ending;
-    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); return (e = endAfterDelivery(s, who(i), opts)); }), { e, log: '' });
+    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); return (e = by(s, sandbox, 'reader', { stallMs, maxMs })); }), { e, log: '' });
     for (const what of ['pause', 'resume'] as const) { const plain = me.socket[what]; me.socket[what] = () => { me.log += what[0]; return plain.call(me.socket); }; }
     return me;
   }));
 }
 /** drop() only counts them. */
 const mib = (n: number) => ({ byteLength: n * (1 << 20) }) as Uint8Array;
+
+let copies = 0;
+/** endSocket.ts with a clock that stands still until it is moved, so that nothing depends on how busy the machine is. It is
+ *  a copy of its own: no timer and no bytes of the tests before. */
+async function byHand() {
+  const { endAfterDelivery: by, endsWaiting, clock } = await import(`./endSocket.ts?${++copies}`) as typeof import('./endSocket');
+  const jobs = new Set<{ at: number; run(): void }>(), warn = spyOn(console, 'warn').mockImplementation(() => {});
+  cleanups.push(() => warn.mockRestore());
+  let now = 0;
+  clock.now = () => now;
+  clock.later = (run, ms) => { const job = { at: now + ms, run }; jobs.add(job); return job; };
+  return {
+    by, endsWaiting, warn,
+    /** Something takes so long, and no timer runs meanwhile. */
+    takes(ms: number) { now += ms; },
+    async forward(ms: number) {
+      for (const end = now + ms; ;) {
+        const [next] = [...jobs].filter((j) => j.at <= end).sort((a, b) => a.at - b.at);
+        if (!next) { now = Math.max(now, end); return; }
+        now = Math.max(now, next.at); jobs.delete(next); next.run();
+        await Bun.sleep(1);   // what it began (reading the table, closing a socket) goes on
+      }
+    },
+  };
+}
 
 const block = new Uint8Array(1 << 20);
 
@@ -78,7 +103,7 @@ for (const [who, opts] of Object.entries<Parameters<typeof reader>[0]>({
 })) {
   onLinux(`${who} gets every byte and a normal end`, async () => {
     const r = reader(opts), t0 = performance.now();
-    await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'reader', { stallMs: WAIT }), opts.hostname);
+    await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT }), opts.hostname);
     await until(() => r.saw.end !== '');
     expect(r.saw).toEqual({ got: SIZE, end: 'normal' });
     if (who.includes('longer')) expect(performance.now() - t0).toBeGreaterThan(WAIT * 2);
@@ -103,7 +128,7 @@ print(got, 'gave up' if failed.is_set() else 'normal end', flush=True)
 onLinux('a program that streams, reads slowly and gives up at its first failed write gets every byte and a normal end', async () => {
   const p = Bun.spawn(['python3', '-c', strict], { stdout: 'pipe' }), lines = p.stdout.pipeThrough(new TextDecoderStream()).getReader();
   cleanups.push(() => p.kill());
-  await sender(Number((await lines.read()).value), SIZE, (s) => endAfterDelivery(s, 'reader', { stallMs: WAIT * 10 }));
+  await sender(Number((await lines.read()).value), SIZE, (s) => endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT * 10 }));
   expect((await lines.read()).value).toBe(`${SIZE} normal end\n`);
 });
 
@@ -111,11 +136,11 @@ onLinux('a reader that takes its last bytes in crumbs cannot hold a socket for e
   const warn = spyOn(console, 'warn').mockImplementation(() => {}), t0 = performance.now();
   cleanups.push(() => warn.mockRestore());
   let pause = 1000;
-  const r = reader({ pause: () => pause }), s = await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'reader', { maxMs: WAIT * 2 }));
+  const r = reader({ pause: () => pause }), s = await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'a', 'reader', { maxMs: WAIT * 2 }));
   await until(() => s.gone > 0);
   pause = 5;
   expect(s.gone - t0).toBeGreaterThan(WAIT * 2);
-  expect(warn.mock.calls.flat().join()).toMatch(/reader: closed with \d{6,} bytes not delivered yet, \d s after the last progress, \d s after its end/);
+  expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with \d{6,} bytes not delivered yet, \d s after the last progress, \d s after its end/);
   await until(() => r.saw.end !== '');
   expect(r.saw).toEqual({ got: SIZE, end: 'normal' });   // it says nothing, so the kernel goes on delivering
 });
@@ -127,7 +152,7 @@ onLinux('a program that does not close is let go after the wait, and one that se
   const endless = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open: count, drain: count, data() {}, end() {}, close() { stopped = true; } } });
   cleanups.push(() => quiet.stop(true), () => endless.stop(true));
   const t0 = performance.now();
-  const [a, b] = await Promise.all([quiet.port, endless.port].map((port) => sender(port, 1000, (s) => endAfterDelivery(s, 'reader', { stallMs: WAIT * 5 }))));
+  const [a, b] = await Promise.all([quiet.port, endless.port].map((port) => sender(port, 1000, (s) => endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT * 5 }))));
   await until(() => a!.gone > 0 && stopped);
   for (const x of [a!, b!]) expect(x.gone - t0).toBeGreaterThan(WAIT * 5);
   expect(sent / (b!.gone - t0)).toBeLessThan(100_000);   // bytes per ms
@@ -148,7 +173,7 @@ onLinux('a socket that sends more than it may is paused until the next turn, and
 
 onLinux('many programs that end at the same moment and still send a few MB: each gets every byte and a normal end', async () => {
   const all = Array.from({ length: PAUSED_MAX * 2 }, () => reader({ pours: 5, pause: () => 5 }));
-  await Promise.all(all.map((r) => sender(r.port, SIZE / 4, (s) => endAfterDelivery(s, 'reader'))));
+  await Promise.all(all.map((r) => sender(r.port, SIZE / 4, (s) => endAfterDelivery(s, 'a', 'reader'))));
   await until(() => all.every((r) => r.saw.end !== ''));
   for (const r of all) expect(r.saw).toEqual({ got: SIZE / 4, end: 'normal' });
 });
@@ -159,7 +184,7 @@ onLinux('a program that sent on and on and has closed now is done with after the
   const read = spyOn(files, 'readFile').mockImplementation((() => table) as unknown as typeof files.readFile);
   cleanups.push(() => { goOn(''); read.mockRestore(); });
   // With a small buffer here too: what the program has sent at its end does not fit in, so its end stays behind that.
-  const r = reader({ pours: Infinity, pause: () => 20 }), s = await sender(r.port, SIZE, (s) => { ciReceiveBuffer(s); return endAfterDelivery(s, 'reader'); });
+  const r = reader({ pours: Infinity, pause: () => 20 }), s = await sender(r.port, SIZE, (s) => { ciReceiveBuffer(s); return endAfterDelivery(s, 'a', 'reader'); });
   await until(() => r.saw.end !== '');
   const closed = performance.now();
   await until(() => s.gone > 0);
@@ -167,20 +192,43 @@ onLinux('a program that sent on and on and has closed now is done with after the
   expect(s.dropped).toBeGreaterThan(10 << 20);   // so its socket had been paused
 });
 
-onLinux('many that send a bit less than one may: together they are read so much at once and so much in each turn, and all have a share in it', async () => {
-  const [clock, ...all] = await ended(PAUSED_MAX), piece = mib(.5), turns = 6, shares: number[] = [];
-  let read = 0;
-  for (let turn = 0; turn < turns; turn++) {
-    const had = all.map(() => 0);
-    for (let i = 0; i < 18; i++) all.forEach((x, n) => { if (!x.log.endsWith('p')) { x.e.drop(piece); read += piece.byteLength; had[n]!++; } });
-    shares.push(Math.min(...had));
-    clock!.e.drop(mib(11));   // more than one may: it goes on when the next turn begins
-    await until(() => clock!.log.endsWith('r'));
-  }
-  expect(read).toBeLessThanOrEqual(ALL_AT_ONCE + (turns - 1) * TURN_ALL + all.length * piece.byteLength);   // they had 3.3 GiB for us
-  expect(read).toBeGreaterThan(ALL_AT_ONCE);
-  expect(Math.min(...shares)).toBeGreaterThan(0);
-  expect([clock!, ...all].filter((x) => x.gone).length).toBe(0);
+onLinux('one sandbox has used all that may be read at once: the other one is not paused for it, and none of its sockets closed', async () => {
+  const { by } = await byHand(), a = await ended(128, { by }), b = await ended(65, { by, sandbox: 'b' });
+  const saw = async () => { await Bun.sleep(50); return [a, b].map((all) => ({ paused: all.filter((x) => x.log).length, closed: all.filter((x) => x.gone).length })); };
+  for (const x of a) x.e.drop(mib(10));   // 1.25 GiB, and none of them is past what a socket may take
+  for (const x of b) x.e.drop({ byteLength: 2 } as Uint8Array);
+  expect(await saw()).toEqual([{ paused: 0, closed: 0 }, { paused: 0, closed: 0 }]);
+  for (const x of a) x.e.drop(mib(1));
+  expect(await saw()).toEqual([{ paused: 128, closed: 128 - PAUSED_MAX }, { paused: 0, closed: 0 }]);
+});
+
+onLinux('two sandboxes over several turns, the reads in any order: one floods and gets what is left, the other gets all it sends and keeps its sockets', async () => {
+  const { by, forward } = await byHand(), a = await ended(100, { by }), b = await ended(10, { by, sandbox: 'b' });
+  const piece = mib(.5), open = (x: (typeof a)[number]) => !x.gone && !x.log.endsWith('p');
+  let seed = 1, all = 0;
+  const any = () => (seed = (seed * 48271) % 2147483647);
+  const turn = async (bPieces: number) => {
+    const got = new Map([...a, ...b].map((x) => [x, 0]));
+    // In each turn 15 MiB for every socket of A, `bPieces` for one of B, shuffled.
+    const reads = [...a.flatMap((x) => Array(30).fill(x)), ...b.flatMap((x) => Array(bPieces).fill(x))].map((x) => [any(), x] as const).sort(([x], [y]) => x - y);
+    for (const [, x] of reads) if (open(x)) { x.e.drop(piece); got.set(x, got.get(x)! + .5); }
+    await Bun.sleep(20);   // those that were closed say so
+    all += [...got.values()].reduce((x, y) => x + y);
+    const left = a.filter((x) => !x.gone);
+    await forward(500);
+    return { left: left.length, least: Math.min(...left.map((x) => got.get(x)!)), a: a.reduce((n, x) => n + got.get(x)!, 0), b: b.map((x) => got.get(x)!) };
+  };
+  const turns = [];
+  for (let i = 0; i < 10; i++) turns.push(await turn(8));
+  for (const t of turns) expect(t).toMatchObject({ left: PAUSED_MAX, b: b.map(() => 4) });   // all of B, in every turn
+  expect(b.map((x) => x.log + (x.gone ? 'closed' : '')).join('')).toBe('');
+  expect(Math.min(...turns.map((t) => t.least))).toBeGreaterThan(0);
+  expect(all * (1 << 20)).toBeGreaterThan(ALL_AT_ONCE);
+  expect(all * (1 << 20)).toBeLessThanOrEqual(ALL_AT_ONCE + (turns.length - 1) * TURN_ALL + (PAUSED_MAX * .5 + 40) * (1 << 20));   // A had 9.4 GiB for us
+  // Sockets of B that are past their own share are paused too. For the places they need, A pays.
+  const { left, b: gotB } = await turn(30);
+  expect({ left, gotB }).toEqual({ left: PAUSED_MAX - b.length, gotB: b.map(() => 10.5) });
+  expect(b.map((x) => x.log + (x.gone ? 'closed' : ''))).toEqual(b.map(() => 'pr'));
 });
 
 onLinux('only so many are paused at a time: for one more the one that has sent most is closed, and the next turn has room again', async () => {
@@ -200,14 +248,15 @@ onLinux('only so many are paused at a time: for one more the one that has sent m
   expect(gone()).toEqual([most!]);
 });
 
-onLinux('only so many sockets wait, a quarter of them for one other side: one more is closed at once, and there is room again when the others have closed', async () => {
+onLinux('only so many sockets wait, a quarter of them for one sandbox, whatever its ports: one more is closed at once, and there is room again when the others have closed', async () => {
   const held: Socket<any>[] = [];
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { held.push(s); }, data() {}, end() {} } });
   cleanups.push(() => l.stop(true));
-  const one = (who: string) => sender(l.port, 10, (s) => endAfterDelivery(s, who)), all: Awaited<ReturnType<typeof one>>[] = [];
-  for (const who of ['a', 'b', 'c', 'd']) {
-    all.push(...await Promise.all(Array.from({ length: ENDING_MAX_EACH }, () => one(who))));
-    if (who === 'a') expect((await one(who)).gone).toBeGreaterThan(0);
+  let ports = 0;
+  const one = (sandbox: string) => sender(l.port, 10, (s) => endAfterDelivery(s, sandbox, `port ${ports++ % 4}`)), all: Awaited<ReturnType<typeof one>>[] = [];
+  for (const sandbox of ['a', 'b', 'c', 'd']) {
+    all.push(...await Promise.all(Array.from({ length: ENDING_MAX_EACH }, () => one(sandbox))));
+    if (sandbox === 'a') expect((await one(sandbox)).gone).toBeGreaterThan(0);
   }
   await until(() => held.length === ENDING_MAX + 1);
   expect(all.filter((x) => x.gone).length).toBe(0);
@@ -217,7 +266,7 @@ onLinux('only so many sockets wait, a quarter of them for one other side: one mo
   rmSync(dir, { recursive: true });
   const secure = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, tls: { cert: id.certPem, key: id.keyPem }, socket: { data() {}, end() {} } });
   cleanups.push(() => secure.stop(true));
-  const overTls = await sender(secure.port, 10, (s) => endAfterDelivery(s, 'e'), undefined, true);
+  const overTls = await sender(secure.port, 10, (s) => endAfterDelivery(s, 'e', 'reader'), undefined, true);
   await until(() => overTls.gone > 0);
   expect(overTls.gone).toBeGreaterThan(0);
   for (const s of held.splice(0)) s.end();
@@ -252,40 +301,43 @@ onLinux('a socket that cannot wait is closed at once and holds no place', async 
     (s: Socket<any>) => { s.shutdown = fails; },
     (s: Socket<any>) => { const plain = s.resume; s.resume = () => { s.resume = plain; return fails(); }; },
   ]) {
-    const [x] = await ended(1, {}, undefined, breaks);
+    const [x] = await ended(1, { before: breaks });
     expect(x!.gone).toBeGreaterThan(0);
     expect(endsWaiting()).toBe(others);
   }
 });
 
-onLinux('the table of the kernel is read only if an end takes long, and the longer that takes, the less often', async () => {
-  const read = spyOn(files, 'readFile').mockImplementation((async () => { await Bun.sleep(50); return ''; }) as unknown as typeof files.readFile);
+onLinux('the table of the kernel is read only if an end takes long, and the longer that takes, the less often. The longest wait holds in between', async () => {
+  const { by, endsWaiting, takes, forward } = await byHand();
+  const read = spyOn(files, 'readFile').mockImplementation((async () => { takes(50); return ''; }) as unknown as typeof files.readFile);
   cleanups.push(() => read.mockRestore());
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } });
-  cleanups.push(() => l.stop(true));
-  const looks = () => read.mock.calls.filter(([file]) => file === '/proc/self/net/tcp').length;
-  const quick = reader({ pause: () => 0 });
-  await sender(quick.port, 10, (s) => endAfterDelivery(s, 'reader'));
-  await Bun.sleep(700);
-  expect([quick.saw.end, looks()]).toEqual(['normal', 0]);
-  await sender(l.port, 10, (s) => endAfterDelivery(s, 'reader'));
-  await until(() => looks() > 0);
-  await Bun.sleep(1500);
-  expect(looks()).toBe(1);   // the two halves of it take 100 ms, so it is left alone for 2 s
+  const [quick] = await ended(1, { by });
+  quick!.e.closed();
+  await forward(700);
+  expect(read).toHaveBeenCalledTimes(0);
+  const [long] = await ended(1, { by, maxMs: 750 }), [quiet] = await ended(1, { by });
+  await forward(600);
+  expect(read).toHaveBeenCalledTimes(2);   // the two halves of it took 100 ms, so it is left alone for 2 s
+  await forward(500);
+  expect([read.mock.calls.length, endsWaiting()]).toEqual([2, 1]);
+  await forward(1000);
+  expect(read).toHaveBeenCalledTimes(2);
+  await forward(1000);
+  expect(read).toHaveBeenCalledTimes(4);
+  await Bun.sleep(20);
+  expect([long!.gone > 0, quiet!.gone]).toEqual([true, 0]);
 });
 
 onLinux('a table that never comes: the limits hold without it', async () => {
-  const warn = spyOn(console, 'warn').mockImplementation(() => {}), plain = performance.now.bind(performance);
-  let goOn!: (rows: string) => void, later = 0;
-  const table = new Promise<string>((r) => { goOn = r; });
-  const read = spyOn(files, 'readFile').mockImplementation((() => table) as unknown as typeof files.readFile), now = spyOn(performance, 'now').mockImplementation(() => plain() + later);
-  cleanups.push(() => { goOn(''); for (const x of [warn, read, now]) x.mockRestore(); });
-  const [stalled] = await ended(1, { stallMs: WAIT }), [crumbs] = await ended(1, { stallMs: 60_000, maxMs: WAIT });
-  await until(() => crumbs!.gone > 0);
-  expect([crumbs!.gone > 0, stalled!.gone]).toEqual([true, 0]);   // an answer may still say that bytes were taken
-  later = END_STALL_MS;
-  await until(() => stalled!.gone > 0);
-  expect(stalled!.gone).toBeGreaterThan(0);
+  const { by, warn, forward } = await byHand();
+  const read = spyOn(files, 'readFile').mockImplementation((() => new Promise(() => {})) as unknown as typeof files.readFile);
+  cleanups.push(() => read.mockRestore());
+  const [stalled] = await ended(1, { by, stallMs: 1000 }), [crumbs] = await ended(1, { by, maxMs: 1000 });
+  const gone = async () => { await Bun.sleep(20); return [stalled!, crumbs!].map((x) => x.gone > 0); };
+  await forward(1000);
+  expect(await gone()).toEqual([false, true]);   // an answer may still say that bytes were taken
+  await forward(END_STALL_MS);
+  expect(await gone()).toEqual([true, true]);
   expect(read).toHaveBeenCalledTimes(1);
-  expect(warn.mock.calls.flat().join()).toMatch(/reader: closed with an unknown number of bytes not delivered yet, \d s after the last progress/);
+  expect(warn.mock.calls.flat().join()).toMatch(/sandbox a, reader: closed with an unknown number of bytes not delivered yet, 6 s after the last progress/);
 });

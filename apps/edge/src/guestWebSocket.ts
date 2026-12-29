@@ -553,8 +553,7 @@ export function prepareGuestWebSocket(
     };
     // The kernel has everything for the guest: end behind it. This leg holds nothing from here on.
     const finishGuest = (g: Socket<GuestState>) => {
-      // By sandbox: on the control plane the other side is the host, for all sandboxes on it.
-      guestEnd ??= endAfterDelivery(g, `sandbox ${sandboxKey || '?'} at ${target.hostname}:${target.port}`);
+      guestEnd ??= endAfterDelivery(g, sandboxKey, `WebSocket to ${target.hostname}:${target.port}`);
       finish();
     };
     const finish = () => {
