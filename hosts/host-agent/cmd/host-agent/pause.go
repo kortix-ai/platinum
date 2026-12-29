@@ -1108,7 +1108,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// that still does not answer gets the refusal.
 	//
 	// Not for one that a kill has already failed on: that one is killed again.
-	if held := pendingCopy(sandboxID); !ok && held != nil && !held.ending {
+	if !ok && isAdoptable(sandboxID) {
 		ghost, aerr := adoptHeldNow(sandboxID, "stop")
 		if ghost {
 			if aerr != nil {

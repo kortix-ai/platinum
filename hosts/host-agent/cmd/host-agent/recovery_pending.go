@@ -186,6 +186,13 @@ func pendingCopy(sandboxID string) *pendingVM {
 	return &c
 }
 
+// isAdoptable reports whether the retry loop would still adopt the VM: it holds
+// it, and no kill has failed on it (endLater).
+func isAdoptable(sandboxID string) bool {
+	p := pendingCopy(sandboxID)
+	return p != nil && !p.ending
+}
+
 // bumpPendingAttempts increments and returns the new attempt count (0 if the
 // entry vanished meanwhile).
 func bumpPendingAttempts(sandboxID string) int {

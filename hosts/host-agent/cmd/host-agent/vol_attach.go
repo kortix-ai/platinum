@@ -1614,11 +1614,11 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 // sends the detach again instead (vol/hostApi.ts).
 var errDetachDaemonUnavailable = &vold.CodedError{Code: "volume_unavailable", Msg: "volume daemon unavailable on this host; the detach changed nothing", Retryable: true}
 
-// errDetachVMRecovering: the VM runs and this agent could not adopt it yet
+// errDetachVMNotTracked: the VM may run and this agent has not adopted it
 // (recovery_pending.go), so its disk cannot be taken out. Taken for stopped, the
 // final commit missed what the guest had not written back, and its programs lost
 // the disk under them. The control plane sends the detach again.
-var errDetachVMRecovering = &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "the sandbox's VM is still being recovered on this host; the detach changed nothing", Retryable: true}
+var errDetachVMNotTracked = &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "this host cannot reach the sandbox's VM yet; the detach changed nothing", Retryable: true}
 
 func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var p struct {
@@ -1676,7 +1676,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	}
 	commit := !mi.ReadOnly && (p.Commit == nil || *p.Commit)
 	discard := p.Commit != nil && !*p.Commit
-	if isPendingRecovery(p.SandboxID) {
+	if isAdoptable(p.SandboxID) {
 		// Picked up on the spot if its hypervisor answers by now, as for a stop.
 		if _, err := adoptHeldNow(p.SandboxID, "detach"); err != nil {
 			log.Printf("[host-agent] sandbox %s: detach of %s arrived while recovery is still holding it: %v", p.SandboxID, p.MountID, err)
@@ -1684,7 +1684,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	}
 	apiSock, err := volChAPISock(p.SandboxID)
 	if err != nil && vmMayRun(p.SandboxID) {
-		return nil, errDetachVMRecovering
+		return nil, errDetachVMNotTracked
 	}
 	running := err == nil && !mi.Closed
 	g := volGuest{}

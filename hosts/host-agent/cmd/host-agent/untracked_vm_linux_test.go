@@ -545,9 +545,18 @@ func detachAnswer(v untrackedVM) (code any, errorMessage string) {
 // The disk of a VM that cannot be adopted yet cannot be taken out either: the
 // detach changes nothing until the VM is adopted or gone.
 func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
-	for name, held := range map[string]bool{"held for recovery": true, "not known at all": false} {
+	for name, state := range map[string]func(t *testing.T, v untrackedVM){
+		"held for recovery": func(*testing.T, untrackedVM) {},
+		"not known at all":  func(_ *testing.T, v untrackedVM) { dropPending(v.id) },
+		"its socket gone":   func(t *testing.T, v untrackedVM) { v.loseSocket(t) },
+		"being ended, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
+			answeringCH(t, v)
+			endLater(v.id, dropPending(v.id))
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
-			v := newUntrackedVM(t, "sbx_untrackeddetach", held)
+			v := newUntrackedVM(t, "sbx_untrackeddetach", true)
+			state(t, v)
 			// volume_unavailable is what the control plane sends again (vol/hostApi.ts).
 			if code, _ := detachAnswer(v); code != "volume_unavailable" || len(v.calls()) != 0 {
 				t.Fatalf("answer %v, volume calls %v", code, v.calls())
@@ -562,11 +571,9 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 	}
 }
 
-// Its hypervisor answers by now: the VM is adopted on the spot and the detach
-// goes to its guest, which is not there in this test.
-func TestDetachAdoptsAHeldVMThatAnswers(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackedanswers", true)
-	handlerTestCP(t)
+// answeringCH makes the VM's hypervisor answer, so that it can be adopted.
+func answeringCH(t *testing.T, v untrackedVM) {
+	t.Helper()
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ch-remote"), []byte(`#!/bin/sh
 echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:01:07"}],"cpus":{"boot_vcpus":1},"memory":{"size":536870912}}}'
@@ -583,6 +590,17 @@ echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:0
 		markLeaseHydrated(v.id)
 		egressRehydrateRetrying.Store(false)
 	})
+}
+
+// Its hypervisor answers by now: the VM is adopted on the spot and the detach
+// goes to its guest, which is not there in this test.
+func TestDetachAdoptsAHeldVMThatAnswers(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedanswers", true)
+	handlerTestCP(t)
+	if err := os.Remove(filepath.Join(v.jail, "vsock.sock")); err != nil {
+		t.Fatal(err)
+	}
+	answeringCH(t, v)
 	code, _ := detachAnswer(v)
 	if _, ok := tracked(v.id); !ok || isPendingRecovery(v.id) || code != errGuestUnavailable || len(v.calls()) != 0 {
 		t.Fatalf("adopted=%v held=%v, answer %v, volume calls %v", ok, isPendingRecovery(v.id), code, v.calls())
