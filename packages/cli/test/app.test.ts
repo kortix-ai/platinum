@@ -104,6 +104,7 @@ beforeAll(() => {
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d, ...ran }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d, ...ran }, { status: 202 });
+    if (req.method === 'PATCH' && u.pathname.includes('/domains/')) return Response.json({ id: 'dom_1', hostname: 'shop.dev', status: 'active', redirect_to: body.redirect_to });
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
@@ -476,6 +477,19 @@ describe('pt app', () => {
       expect([args[0], r.code, r.err.includes('this server has no previews of pull requests yet, or this organization has no apps')]).toEqual([args[0], 1, true]);
     }
   }, 30_000);
+
+  test('domain redirect sends one domain to another, and --off serves the app on it again; neither or both is refused', async () => {
+    const path = '/v1/apps/app_1/domains/dom_1';
+    const on = await pt('domain', 'redirect', 'app_1', 'dom_1', 'www.shop.dev');
+    expect([on.code, last('PATCH')]).toEqual([0, { method: 'PATCH', path, body: { redirect_to: 'www.shop.dev' } }]);
+    expect(on.err).toContain('shop.dev redirects to www.shop.dev');
+    const off = await pt('domain', 'redirect', 'app_1', 'dom_1', '--off');
+    expect([off.code, last('PATCH')]).toEqual([0, { method: 'PATCH', path, body: { redirect_to: null } }]);
+    expect(off.err).toContain('shop.dev serves the app');
+    const sent = calls.length;
+    for (const bad of [[], ['www.shop.dev', '--off']]) expect((await pt('domain', 'redirect', 'app_1', 'dom_1', ...bad)).code).not.toBe(0);
+    expect(calls.slice(sent).filter((c) => c.method === 'PATCH')).toEqual([]);
+  });
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
     const bad = await pt('domain', 'verify', 'app_1', 'dom_1');

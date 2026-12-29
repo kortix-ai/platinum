@@ -11,6 +11,7 @@
   opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
 - `pt app traces ID [--since 1h] [--slow 1s] [--errors] [--route R] [--cursor C]` lists the requests an app sent traces of, and
   `pt app trace ID TRACE` shows one step by step.
+- `pt app domain redirect ID DOMAIN www.example.com` sends visitors of one of an app's domains to another; `--off` ends it.
 - `pt app alert ls ID` lists an app's alerts, `pt app alert set ID KIND [--on] [--off] [--above N] [--for 5m] [--email on|off]
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
