@@ -6,15 +6,17 @@
   "claim": "A host can pull an image with a login that it asks for when the pull starts: 0 copies of it in arguments, environments, files, logs or reports, during the pull and after.",
   "metrics": [
     {
-      "name": "addresses other than the registry's token address that got the login",
+      "name": "addresses without TLS that got the login, when the registry sends the pull to one",
       "unit": "addresses",
       "after": 0,
-      "n": 9,
       "where": "local",
-      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v (9 cases: redirect to another host, redirect to plain http, plain http token address, mirror, and 5 more)"
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRegistryLoginE2E -v, cases 'to plain http' and 'http realm'; before is a build of the test with --https-only left out of the pull",
+      "before": 1,
+      "n_before": 2,
+      "n_after": 2
     },
     {
-      "name": "places with the login on the machine: arguments and environment of each process, files, agent log, bodies sent to the control plane",
+      "name": "arguments, environments, files, agent log and reports to the control plane that hold the login",
       "unit": "places",
       "after": 0,
       "n": 9,
