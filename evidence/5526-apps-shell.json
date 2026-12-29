@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-shell",
   "pr": 5526,
-  "commit": "8b7f61f447812b773c78fd4eaeaf4eee0c1bd4d6",
+  "commit": "52e65362ae28d1e0880d2260cc42be6c6dbdf37c",
   "claim": "GET /v1/apps/{id}/shell opens a shell in the VM of a running app, says which VM and release it is in, and ends when another release goes live, naming that one.",
   "metrics": [
     {
@@ -37,9 +37,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "8b7f61f447812b773c78fd4eaeaf4eee0c1bd4d6",
+      "commit": "52e65362ae28d1e0880d2260cc42be6c6dbdf37c",
       "result": "pass",
-      "detail": "apps.shell passed once on a control plane with one VM host, in 108.3 s. The shell read the app's variable 0.04 s after it opened. One whose key was revoked ended 5.0 s later, with reason access.",
+      "detail": "apps.shell passed twice on a control plane with one VM host, in 85.6 s and 92.4 s. In the first run the shell read the app's variable 0.02 s after it opened, and one whose key was revoked ended 5.0 s later, with reason access.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell"
     }
   ],
