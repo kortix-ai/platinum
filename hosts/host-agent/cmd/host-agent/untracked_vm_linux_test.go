@@ -1191,10 +1191,10 @@ func TestAStopLeavesTheVolumesOfTheNextVMOpen(t *testing.T) {
 		v := newUntrackedVM(t, "sbx_untrackednext", false)
 		started := lockSnapLifecycle(v.id)
 		go func() {
-			for !v.ended() {
+			for !v.ended() || isReserved(untrackedIP) {
 				time.Sleep(10 * time.Millisecond)
 			}
-			time.Sleep(50 * time.Millisecond) // the stop would have closed them by now
+			time.Sleep(100 * time.Millisecond) // the stop would have closed them by now
 			v.track(t)
 			started()
 		}()
@@ -1406,13 +1406,33 @@ func TestStopOfARootVolumeEndsAVMThatIsNotTracked(t *testing.T) {
 	v.wantEnded(t)
 }
 
+// A restore in place closes the volumes while the VM can still freeze them, also
+// of one that is only held. One that a kill did not end has to end first.
 func TestRestoreInPlaceEndsAVMThatIsNotTracked(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackedrestore", true)
-	if _, err := restoreVM(v.id, "snap_none", 3, false, "", "", "", 0, nil); err == nil {
-		t.Fatal("restored a snapshot that does not exist")
-	}
-	if !v.ended() || isPendingRecovery(v.id) {
-		t.Fatalf("ended=%v held=%v: a second VM would start beside it", v.ended(), isPendingRecovery(v.id))
+	for name, c := range map[string]struct {
+		ending, stays, aliveAtCommit bool
+		calls                        string
+	}{
+		"held":                            {aliveAtCommit: true, calls: "commit,close"},
+		"being ended":                     {ending: true, calls: "commit without a freeze,close"},
+		"being ended, and it goes on now": {ending: true, stays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedrestore", true)
+			if c.ending {
+				endLater(v.id, dropPending(v.id))
+			}
+			if c.stays {
+				quickDeafKill(t)
+			}
+			done, state, _, why := answer(t, v.id, "sandbox.restore", `,"snapshotId":"snap_none"`)
+			if done || state != "failed-start" || v.ended() == c.stays || isPendingRecovery(v.id) != c.stays {
+				t.Fatalf("done=%v, state %v, %q; ended=%v held=%v: a second VM would start beside it", done, state, why, v.ended(), isPendingRecovery(v.id))
+			}
+			if got := strings.Join(v.calls(), ","); got != c.calls || *v.aliveAtCommit != c.aliveAtCommit {
+				t.Fatalf("volume calls %q, VM up at the commit: %v", got, *v.aliveAtCommit)
+			}
+		})
 	}
 }
 

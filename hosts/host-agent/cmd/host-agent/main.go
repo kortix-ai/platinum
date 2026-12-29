@@ -3725,8 +3725,16 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		if isBeingEnded(p.SandboxID) {
+			// Not one that an earlier kill did not end: its volumes close after it.
+			if kill := stopVMKeepDisk(p.SandboxID); kill != nil {
+				errMsg = fmt.Sprintf("restore: %v", kill)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
+			}
+		}
 		if len(open) > 0 {
-			volFinalCommitAndClose(p.SandboxID, true, false)
+			volFinalCommitAndClose(p.SandboxID, vmMayRun(p.SandboxID), false)
 		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
 		restoreMounts := volParseMounts(p.VolMounts)
