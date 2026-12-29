@@ -11,7 +11,7 @@ import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
 
 const MiB = 1024 * 1024;
-const LIMITS = { maxMessageBytes: 16 * MiB, pendingBufferBytes: 4 * MiB };
+const LIMITS = { maxMessageBytes: 16 * MiB };
 const settle = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 5000) {
   const end = Date.now() + ms;
@@ -78,7 +78,7 @@ const T = (path: string, headers: Record<string, string> = {}): GuestWsTarget =>
 
 // ── misbehaving guests: a raw socket that answers the handshake, then runs a script ──
 type Script = (write: (b: Uint8Array | string) => void, end: () => void) => void;
-const scripts = new Map<string, { script: Script; handshake?: (key: string) => string }>();
+const scripts = new Map<string, { script: Script; handshake?: (key: string) => string | Uint8Array }>();
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 type RawState = { buf: string; done: boolean; out: Uint8Array[]; ending: boolean };
 // Socket writes can be partial: queue the rest and finish it on drain.
@@ -150,8 +150,8 @@ test('the edge offers the guest no extension, so a deflating guest sends what it
   expect(seen.extensions.at(-1)).toBeNull();
   expect(c.closed).toEqual([1009, 'guest message too big']);
   expect(c.sent).toEqual([]);
-  // Refused from the frame header: not one payload byte was held.
-  expect(budget.peak()).toBe(0);
+  // Refused from the frame header: all that was held is what came in one read with the guest's 101.
+  expect(budget.peak()).toBeLessThanOrEqual(512 * 1024);
   expect(budget.diagnostics().heldBytes).toBe(0);
 });
 
@@ -355,6 +355,48 @@ test('EOF while paused preserves buffered messages and the close frame across dr
   expect(c.closed).toBeNull();
   p.drain();
   expect(c.closed).toEqual([1000, 'done']);
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
+// The guest's 101, its messages, its close and its end can come in one packet, before there is a client to tell.
+test('what the guest says before the client is attached arrives, and its close only after it', async () => {
+  const says = (path: string, ...frames: Uint8Array[]) => scripts.set(path, {
+    handshake: (key) => Buffer.concat([Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`), ...frames]),
+    script: (_write, end) => end(),
+  });
+  says('/bye', frame(1, 'one'), frame(1, 'two'), frame(1, 'three'), frame(8, closePayload(1000, 'done')));
+  says('/gone', frame(1, 'one'), frame(1, 'two'), frame(1, 'three'));
+  for (const [path, close] of [['/bye', [1000, 'done']], ['/gone', [1006, '']]] as const) {
+    for (const late of [0, 50]) {
+      const budget = watchedBudget();
+      const p = await prepareGuestWebSocket(R(path), LIMITS, { budget, log: () => {} });
+      if (late) await settle(late);
+      const c = fakeClient(); p.attach(c);
+      await until(() => c.closed !== null);
+      expect({ path, late, sent: c.sent, closed: c.closed, held: budget.diagnostics().heldBytes }).toEqual({ path, late, sent: ['one', 'two', 'three'], closed: [...close], held: 0 });
+      // The same for a client that is backed up from the first message on.
+      const q = await prepareGuestWebSocket(R(path), LIMITS, { log: () => {} });
+      if (late) await settle(late);
+      const slow = fakeClient(); slow.nextSend = [-1]; q.attach(slow);
+      await settle(20);
+      expect({ sent: slow.sent, closed: slow.closed }).toEqual({ sent: ['one'], closed: null });
+      q.drain();
+      await until(() => slow.closed !== null);
+      expect({ sent: slow.sent, closed: slow.closed }).toEqual({ sent: ['one', 'two', 'three'], closed: [...close] });
+    }
+  }
+});
+
+test('a client that never comes: the guest gets the close, and its leg is gone with it, not after the linger', async () => {
+  let gone = false;
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({
+    ...o, socket: { ...o.socket, close(s, e) { gone = true; o.socket.close!(s, e); } },
+  })) as typeof Bun.connect;
+  const budget = watchedBudget(), before = seen.closeCodes.length;
+  const p = await prepareGuestWebSocket(T('/many'), LIMITS, { connect, budget, log: () => {} });
+  p.close(1011, 'client upgrade failed');
+  await until(() => gone && seen.closeCodes.length > before, 2000);   // GUEST_WS_CLOSE_LINGER_MS is 5 s
+  expect(seen.closeCodes.at(-1)).toBe(1011);
   expect(budget.diagnostics().heldBytes).toBe(0);
 });
 

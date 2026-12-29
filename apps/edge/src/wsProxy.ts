@@ -53,7 +53,6 @@ export type PreparedWsProxy = {
 };
 
 export type PrepareWsOptions = {
-  pendingBufferBytes: number;
   log?: (line: string) => void;
   /** Whose budget the connection's held bytes are charged to (the sandbox short id). */
   sandboxKey?: string;
@@ -64,8 +63,8 @@ export type PrepareWsOptions = {
 /**
  * Establish the guest leg before the edge sends HTTP 101 to its client.
  * A refused/failed guest handshake is therefore an ordinary edge 502 rather
- * than a misleading successful upgrade followed by 1011. Guest frames that
- * arrive in the tiny open→upgrade window are bounded and flushed on attach.
+ * than a misleading successful upgrade followed by 1011. The guest is read
+ * only once the client is attached: what it says before that waits.
  * `protocol` is the subprotocol the guest selected, for the client's 101.
  */
 export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal?: AbortSignal): Promise<PreparedGuestWebSocket> {
@@ -78,7 +77,7 @@ export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal
   }
   return prepareGuestWebSocket(
     target,
-    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES, pendingBufferBytes: opts.pendingBufferBytes },
+    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES },
     {
       log: opts.log,
       sandboxKey: opts.sandboxKey,
@@ -187,7 +186,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       // a client already open whose guest leg is dialled now. Frames it sends
       // meanwhile wait in pendingFromClient, capped.
       log(`[edge-ws] open → ${data.upstreamUrl}`);
-      prepareWsProxy(data, { pendingBufferBytes: opts.pendingBufferBytes, log }).then((prepared) => {
+      prepareWsProxy(data, { log }).then((prepared) => {
         if (data.clientClosed) { prepared.close(data.clientClosed.code, data.clientClosed.reason); return; }
         data.prepared = prepared;
         prepared.attach(ws);

@@ -664,7 +664,7 @@ async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c
   const release = c.direct?.release ? () => { if (released) return; released = true; admitted(); c.direct!.release!(); } : admitted;
   const prepareTo = (url: string, signal: AbortSignal) => prepareWsProxy({
     upstreamUrl: url, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-  }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, signal);
+  }, { sandboxKey: parsed.shortId }, signal);
   let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
   try {
     if (justWoke || !GUEST_RECHECK_MS) {
