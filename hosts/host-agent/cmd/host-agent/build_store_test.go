@@ -323,6 +323,32 @@ func TestFailedGitBuildEndsItsStore(t *testing.T) {
 	}
 }
 
+// An image goes into the build's store too: the script is told of it, and the store goes with the build.
+func TestImageBuildHasItsStore(t *testing.T) {
+	free := int64(500)
+	ran := withStores(t, &free)
+	launcherDir(t)
+	script := filepath.Join(t.TempDir(), "script") // systemd-run or sudo is asked to run it, and only says so
+	if err := os.WriteFile(script, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_TEMPLATE_BUILDER", script)
+	s, image, err := startBuildStore(ownStore, ownStoreFence+"registry.test/acme/web:1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildTemplateFromImage("tpl_img", "t", image, "", s, 0, 0, "/nowhere"); err == nil {
+		t.Fatal("built")
+	}
+	if _, live := buildStores.Load(s.name); live || left(s.name) != nil {
+		t.Errorf("left %q, in use: %v", left(s.name), live)
+	}
+	b, _ := os.ReadFile(ran)
+	if said := string(b); !strings.Contains(said, script+" registry.test/acme/web:1 t ") || !strings.Contains(said, "--rootless --store "+s.name+" ") || strings.Contains(said, "prune") {
+		t.Errorf("ran %s", said)
+	}
+}
+
 // The next agent finds what a dead one left, and touches nothing else.
 func TestSweepBuildStores(t *testing.T) {
 	free := int64(500)
@@ -411,13 +437,14 @@ func TestStoreInACommand(t *testing.T) {
 		{"template.build_from_git", "own", ownStoreFence, "cannot give a build a store of its own"},
 		{"template.build_from_git", "own", "", "fence"},
 		{"template.build_from_git", "", ownStoreFence, "escapes the build context"},
-		{"template.build_from_image", "own", "", "only a git or a context build"},
-		{"template.build_from_spec", "own", "", "only a git or a context build"},
+		{"template.build_from_image", "own", "", "fence"},
+		{"template.build_from_image", "own", ownStoreFence, "cannot give a build a store of its own"},
+		{"template.build_from_spec", "own", "", "only a git, a context or an image build"},
 		{"template.build_from_git", "", "", "podman build: "},
 		{"template.build_from_spec", "", "", "podman build: "},
 	} {
 		_ = os.Remove(ran)
-		payload := map[string]any{"templateId": "tpl_store", "templateName": "store", "repo": repo, "image": "x:1", "baseImage": "x:1", "dockerfile": c.dockerfile}
+		payload := map[string]any{"templateId": "tpl_store", "templateName": "store", "repo": repo, "image": c.dockerfile + "x:1", "baseImage": "x:1", "dockerfile": c.dockerfile}
 		if c.store != "" {
 			payload["store"] = c.store
 		}
