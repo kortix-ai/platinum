@@ -42,7 +42,7 @@ import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
-import { APPS_PAGE_MAX, appsPage, parseCursor } from '../apps/list';
+import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -853,6 +853,16 @@ async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> =
   return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
 }
 
+/**
+ * The page that is asked for, or the refusal of a cursor that is not ours. Asked for one (`paged`), a list says where the
+ * next begins. A client from before asks for none and gets a plain list, the newest.
+ */
+function pageAsked(c: any, max: number) {
+  const limit = c.req.query('limit'), cursor = c.req.query('cursor'), after = cursor ? parseCursor(cursor) : null;
+  if (cursor && !after) return c.json({ error: 'cursor: pass next_cursor from an earlier page unchanged', code: 'bad_request' }, 400) as Response;
+  return { paged: limit !== undefined || cursor !== undefined, limit: finiteInt(limit, { min: 1, max, fallback: max })!, after };
+}
+
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', (c) => refusals(c, async () => {
@@ -941,13 +951,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth'), limit = c.req.query('limit'), cursor = c.req.query('cursor');
-    // Asked for a page, it says where the next one begins. A client from before asks for none and gets a list, the newest.
-    const paged = limit !== undefined || cursor !== undefined, after = cursor ? parseCursor(cursor) : null;
-    if (cursor && !after) return c.json({ error: 'cursor: pass next_cursor from an earlier page unchanged', code: 'bad_request' }, 400);
-    const { rows, next } = await appsPage(orgScope(auth, apps), finiteInt(limit, { min: 1, max: APPS_PAGE_MAX, fallback: APPS_PAGE_MAX })!, after);
+    const auth = c.get('auth'), ask = pageAsked(c, APPS_PAGE_MAX);
+    if (ask instanceof Response) return ask;
+    const { rows, next } = await appsPage(orgScope(auth, apps), ask.limit, ask.after);
     const views = await viewsOf(rows);
-    return c.json(paged ? { apps: views, next_cursor: next } : views);
+    return c.json(ask.paged ? { apps: views, next_cursor: next } : views);
   })
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
@@ -986,17 +994,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // '/connections': it outranks '/:id'.
   .get('/deployments', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    // Through the org's apps: releases are indexed by app, not by org.
-    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt), isNull(apps.previewOf))).limit(1000);
-    if (!mine.length) return c.json([]);
-    const rows = await db.select().from(appDeployments).where(inArray(appDeployments.appId, mine.map((a) => a.id)))
-      .orderBy(desc(appDeployments.createdAt)).limit(100);
-    const byId = new Map(mine.map((a) => [a.id, a]));
-    return c.json(rows.map((d) => {
-      const a = byId.get(d.appId)!;
-      return { ...deploymentView(d), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
-    }));
+    const auth = c.get('auth'), ask = pageAsked(c, DEPLOYMENTS_PAGE_MAX);
+    if (ask instanceof Response) return ask;
+    const { rows, next } = await deploymentsPage(auth.orgId, ask.limit, ask.after);
+    const views = rows.map(({ d, app }) => ({ ...deploymentView(d), app }));
+    return c.json(ask.paged ? { deployments: views, next_cursor: next } : views);
   })
 
   .post('/connections', async (c) => {
