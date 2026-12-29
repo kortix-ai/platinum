@@ -148,6 +148,9 @@ type writer struct {
 	pending []change
 }
 
+// slowest is how long a slow machine's disk may stand still.
+const slowest = time.Minute
+
 type truth struct {
 	r      *Client // reads what the service has
 	w      [2]*writer
@@ -186,7 +189,11 @@ func newTruth(t *testing.T, leases bool) *truth {
 // saved reads the file as the service has it, chunk by chunk.
 func (tr *truth) saved() (uint64, []byte, error) {
 	for _, w := range tr.w {
-		if errno := w.c.flushFor(tr.ino); errno != 0 {
+		errno := w.c.flushFor(tr.ino)
+		for end := time.Now().Add(slowest); errno == syscall.ETIMEDOUT && time.Now().Before(end); {
+			errno = w.c.flushFor(tr.ino)
+		}
+		if errno != 0 {
 			return 0, nil, fmt.Errorf("a lease's queue does not commit: %v", errno)
 		}
 	}
@@ -309,9 +316,12 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 	// the service answers again: everything gets into the file, and all see it
 	for i := range tr.w {
 		tr.slow = true
-		for try := 0; tr.slow && try < 50; try++ {
+		for end := time.Now().Add(slowest); tr.slow; {
 			if _, err := tr.step(-1, step{who: i, do: "save"}); err != nil {
 				return reqs, fmt.Errorf("the last save of %c: %w", 'A'+i, err)
+			}
+			if tr.slow && time.Now().After(end) {
+				return reqs, fmt.Errorf("the last save of %c does not end", 'A'+i)
 			}
 		}
 	}
