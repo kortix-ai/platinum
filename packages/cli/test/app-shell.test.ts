@@ -1,0 +1,74 @@
+// pt app shell: what it says it opened, whose bytes go where, how it ends, and what it says when there is none.
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { join } from 'node:path';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+const OPENED = { type: 'opened', vm: 'sbx_a', other_vms: 0, deployment: 'dpl_a', release: 12 };
+let server: ReturnType<typeof Bun.serve>, asked: string[] = [], typed = '';
+
+beforeAll(() => {
+  server = Bun.serve<{ app: string }, never>({
+    port: 0,
+    fetch(req, srv) {
+      const { pathname } = new URL(req.url), app = pathname.split('/')[3]!;
+      asked.push(`${pathname} ${req.headers.get('authorization')}`);
+      const no = (status: number, body: object) => Response.json(body, { status });
+      if (app === 'app_asleep') return no(409, { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' });
+      if (app === 'app_reader') return no(403, { error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' });
+      if (app === 'app_old') return no(404, { error: 'no such route', code: 'not_found' });
+      if (pathname.includes('/vms/sbx_z/')) return no(404, { error: 'no such VM', code: 'vm_not_found', vms: ['sbx_a', 'sbx_b'] });
+      return srv.upgrade(req, { data: { app } }) ? undefined : no(426, { error: 'use websocket upgrade', code: 'upgrade_required' });
+    },
+    websocket: {
+      open(ws) {
+        ws.send(JSON.stringify(ws.data.app === 'app_several' ? { ...OPENED, other_vms: 2 } : OPENED));
+        ws.send(new TextEncoder().encode('$ '));
+        if (ws.data.app === 'app_replaced') { ws.send(JSON.stringify({ type: 'ended', reason: 'replaced', release: 13 })); ws.close(1000); }
+        if (ws.data.app === 'app_later') { ws.send(JSON.stringify({ type: 'ended', reason: 'something new' })); ws.close(1000); }
+      },
+      message(ws, m) {
+        typed += typeof m === 'string' ? m : new TextDecoder().decode(m);
+        if (typed.includes('exit')) { ws.send(new TextEncoder().encode('bye')); ws.close(1000); }
+      },
+    },
+  });
+});
+afterAll(() => { server?.stop(true); });
+
+async function pt(args: string[], stdin = ''): Promise<{ code: number; out: string; err: string }> {
+  asked = []; typed = '';
+  const p = Bun.spawn([process.execPath, MAIN, 'app', 'shell', ...args], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test_key', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' },
+  });
+  p.stdin.write(stdin); p.stdin.end();
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, out, err };
+}
+
+test('it says which release and VM it is in, on stderr, and the shell has stdin and stdout', async () => {
+  const r = await pt(['app_a'], 'exit\n');
+  expect([r.code, r.out, asked, typed.startsWith('exit\n')]).toEqual([0, '$ bye', Array(2).fill('/v1/apps/app_a/shell Bearer pt_live_test_key'), true]);
+  expect(r.err).toContain('in release 12, VM sbx_a ');
+  expect((await pt(['app_several', '--vm', 'sbx_a'], 'exit\n')).err).toContain('VM sbx_a, one of 3; --vm picks another');
+  expect(asked).toEqual(Array(2).fill('/v1/apps/app_several/vms/sbx_a/shell Bearer pt_live_test_key'));
+}, 30_000);
+
+test('when the app ends it, it says why and does not exit as if the shell had', async () => {
+  const r = await pt(['app_replaced']);
+  expect([r.code, r.out]).toEqual([1, '$ ']);
+  expect(r.err).toContain('the shell has ended: release 13 is live now, and this was a shell in release 12   (pt app shell app_replaced)');
+  // A reason that a newer API gives.
+  const later = await pt(['app_later']);
+  expect([later.code, later.err.includes('the shell has ended: the app no longer uses the VM')]).toEqual([1, true]);
+}, 30_000);
+
+test('no shell, and why', async () => {
+  for (const [args, says] of [
+    [['app_asleep'], 'the app is asleep, so there is nothing to open a shell in'], [['app_reader'], 'insufficient scope'],
+    [['app_old'], 'this API has no shells in apps yet'], [['app_a', '--vm', 'sbx_z'], 'it has sbx_a, sbx_b'], [['app_a', 'ls'], ''],
+  ] as const) {
+    const r = await pt([...args]);
+    expect([args, r.code === 0, r.out]).toEqual([args, false, '']);
+    expect(r.err).toContain(says);
+  }
+}, 40_000);

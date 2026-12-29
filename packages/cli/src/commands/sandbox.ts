@@ -1457,9 +1457,18 @@ export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
-export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
+export const openTerminal = (ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> => attachTerminal(ctx, id, terminalWsUrl(ctx, id, sb), { beforeExit });
+
+/** What a terminal's socket says besides the terminal's own bytes, and what to make of it (pt app shell). */
+export type TerminalSays = {
+  beforeExit?: () => Promise<void>;
+  /** A text message: a line for the person now, or, with `code`, the last one, after which this exits with it. */
+  notice?: (text: string) => { line: string; code?: number } | null;
+};
+
+/** Attach this terminal to the PTY behind `wsUrl` until its shell exits; `id` is what it is called. */
+export async function attachTerminal(ctx: Ctx, id: string, wsUrl: string, { beforeExit, notice }: TerminalSays = {}): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
@@ -1502,13 +1511,20 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
     const onEnd = () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.from([0x04])); } catch {} armIdle(); };
 
     ws.on('open', () => {
-      process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
+      if (!notice) process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
       if (isTTY && stdin.setRawMode) stdin.setRawMode(true);
       stdin.resume();
       stdin.on('data', onStdin);
       stdin.on('end', onEnd);
     });
     ws.on('message', (data: Buffer, isBinary: boolean) => {
+      if (notice && !isBinary) {
+        const n = notice(data.toString('utf8'));
+        // The terminal is raw by now, where a line starts at the left only when it is told to.
+        if (n?.code !== undefined) cleanup(n.code, `${isTTY ? '\r\n' : ''}${n.line}\n`);
+        else if (n) process.stderr.write(`${n.line}\r\n`);
+        return;
+      }
       process.stdout.write(isBinary ? data : data.toString('utf8'));
       if (idle) armIdle();  // fresh output resets the quiet-timer
     });

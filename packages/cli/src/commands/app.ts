@@ -4,6 +4,7 @@ import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
+import { attachTerminal } from './sandbox';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
@@ -469,6 +470,45 @@ const exec = defineCommand({
   }, { resourceIds: false })(c),
 });
 
+const SHELL_ENDED: Record<string, (release: number | null, now?: number) => string> = {
+  replaced: (was, now) => `release ${now ?? 'another'} is live now, and this was a shell in release ${was ?? 'before it'}`,
+  vm_replaced: () => 'the app goes on in another VM than the one this shell was in',
+  sleeping: () => 'the app fell asleep: nobody visited it, and nothing was typed here',
+  stopped: () => 'the app was stopped', deleted: () => 'the app was deleted', vm_down: () => 'the VM this shell was in is down',
+};
+const shell = defineCommand({
+  meta: {
+    name: 'shell',
+    description: 'Open a shell in one of the app\'s VMs, with the variables and volumes of the release that is live. It ends when another release goes live. What it changes on the VM\'s own disk is gone with it.',
+  },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'App id' }, ...VM_ARG },
+  run: (c) => handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id), again = `pt app shell ${id}`;
+    const path = `${vmPath(id, args.vm)}/shell`;
+    let release: number | null = null;
+    // A WebSocket that is refused does not say why, so it is asked first without one: 426 is all right but for that.
+    await ctx.client.get(path).catch((e) => {
+      if (e?.status === 426) return;
+      if (e?.body?.state === 'sleeping') throw new CliError('the app is asleep, so there is nothing to open a shell in', `a request to its URL wakes it: pt app open ${id}`);
+      // An API from before this, and an organization without apps, give the same answer. An app that is not there has no code of its own.
+      if (e?.status === 404 && e.body?.code === 'not_found' && args.vm === undefined) throw new CliError('this API has no shells in apps yet, or this organization has no apps', `one command runs with \`pt app exec ${id}\``);
+      orWhichVms(args.vm)(e);
+    });
+    await attachTerminal(ctx, id, ctx.apiUrl.replace(/\/+$/, '').replace(/^http/, 'ws') + path, {
+      notice: (text) => {
+        const n = JSON.parse(text);
+        if (n.type === 'opened') {
+          release = n.release;
+          return { line: paint.green('✓') + termSafe(` in release ${n.release ?? '?'}, VM ${n.vm}${n.other_vms ? `, one of ${n.other_vms + 1}; --vm picks another` : ''}`) + paint.dim("   (Ctrl-D or 'exit' to leave)") };
+        }
+        if (n.type !== 'ended') return null;
+        const why = SHELL_ENDED[n.reason]?.(release, n.release) ?? 'the app no longer uses the VM this shell was in';
+        return { line: paint.yellow('•') + ` the shell has ended: ${why}` + (n.reason === 'deleted' || n.reason === 'stopped' ? '' : paint.dim(`   (${again})`)), code: 1 };
+      },
+    });
+  }, { resourceIds: false })(c),
+});
+
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -836,7 +876,7 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
+    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, shell, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     domain, traces, trace, alert, preview, rm, delete: rm,
   },
