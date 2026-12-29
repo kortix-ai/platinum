@@ -153,7 +153,7 @@ func (t *dlockTable) mayStart(ino uint64, c *Client) bool {
 			return false
 		}
 	}
-	for k := range c.locks.stray {
+	for k := range c.locks.owed {
 		if k.ino == ino {
 			return false
 		}
@@ -449,9 +449,12 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 		ln = e.end - e.start
 	}
 	k := lockKey{ino, e.owner, e.space}
-	c.claimStray(k)
+	if errno := c.pay(k); errno != 0 {
+		c.logf("lock ino=%d owner=%d: taking a served lock at metad: an earlier request is not settled: %v", ino, e.owner, errno)
+		return false
+	}
 	sent := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: spaceKind(e.space), LockType: typ,
+	r, errno := c.askLock(context.Background(), k, wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: spaceKind(e.space), LockType: typ,
 		LockStart: e.start, LockLen: ln, LockOwner: e.owner}, sent.Add(c.cfg.ReqTimeout))
 	if errno != 0 {
 		c.logf("lock ino=%d owner=%d: taking a served lock at metad: errno %d %s", ino, e.owner, errno, detail(respOf(r)))
