@@ -20,7 +20,7 @@ import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERRO
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
-import { guardedMountUpdate, type MountState } from './volumeMountState';
+import { DETACH_HALF_DONE, detachHalfDone, guardedMountUpdate, HALF_DETACHED, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
@@ -1307,7 +1307,8 @@ const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply
  * already unmounted, a disk already removed or a mount the daemon no longer
  * holds all go through), so one is the normal case; the cap only stops a host
  * whose agent dies on every detach from looping. Past it the mount goes back
- * to mounted with the detach's error (gc.ts settleStuckMountCommands).
+ * to mounted with the detach's error (gc.ts settleStuckMountCommands), and one
+ * that is half done is the reapers' (resendHalfDoneDetaches).
  */
 const DETACH_RESUMES_MAX = 3;
 /** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
@@ -1402,7 +1403,7 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
   const mountId = p.mountId as string;
   const resumes = Number(p.detachResumes ?? 0);
   if (!Number.isFinite(resumes) || resumes >= DETACH_RESUMES_MAX) {
-    console.warn(`[vol] detach of ${mountId} died with the agent on ${hostId} ${resumes} time(s); not sent again`);
+    console.warn(`[vol] detach of ${mountId} did not finish on ${hostId} ${resumes} time(s); left to the reapers`);
     return;
   }
   const sent = await db.transaction(async (tx: any) => {
@@ -1415,13 +1416,32 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
     if (!sbx) return null;
     const id = await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.unmount',
       payload: { ...p, detachResumes: resumes + 1 } } as any, tx);
-    await tx.update(volumeMounts).set({ commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, mountId));
+    // One that is half done keeps the time since when (health.ts says how long).
+    await tx.update(volumeMounts).set({ commandId: id, ...(p.unmounted ? {} : { updatedAt: new Date() }) }).where(eq(volumeMounts.id, mountId));
     return id;
   });
   if (!sent) return;
   wakeHost(hostId);
   notifyVol(mountKey(mountId));
-  console.warn(`[vol] detach of ${mountId} died with the agent on ${hostId} (${deadCmdId}); sent again as ${sent}`);
+  console.warn(`[vol] detach of ${mountId} did not finish on ${hostId} (${deadCmdId}); sent again as ${sent}`);
+}
+
+/**
+ * Detaches that are half done (volumeMountState.ts) past their quick resends:
+ * one more each, two minutes after the last ended. A done one too: this
+ * control plane ended before it took the mount off, and its host finds
+ * nothing to do. Run by the reapers every minute.
+ */
+export async function resendHalfDoneDetaches(): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT c.id, c.host_id, c.payload FROM volume_mounts m JOIN host_commands c ON c.id = m.command_id
+     WHERE m.unmounted_at IS NULL AND ${HALF_DETACHED} AND c.status IN ('done', 'failed')
+       AND COALESCE(c.finished_at, c.created_at) < now() - interval '2 minutes'
+  `) as any[];
+  for (const c of rows) {
+    await resumeDetach(c.host_id, c.id, { ...c.payload, unmounted: true, detachResumes: DETACH_RESUMES_MAX - 1 })
+      .catch((e: any) => console.warn(`[vol] resend of detach ${c.id}: ${e?.message ?? e}`));
+  }
 }
 
 type Cmd ={ id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
@@ -1637,14 +1657,19 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           // device this command did not take out.
           await guardedMountUpdate(db, mountId, DETACH_ENDS_FROM, { state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 },
             { hostId: cmd.hostId, commandId: cmd.id });
-        } else if (r.code === DETACH_DAEMON_UNAVAILABLE) {
+        } else if (r.code === DETACH_DAEMON_UNAVAILABLE || detachHalfDone({ payload: p, result: r })) {
           // The host could not reach its volume daemon before it touched the
           // guest or the device (one still coming back after a restart): the
           // mount is attached and unchanged, not unflushed. It stays
           // 'unmounting' on this command and the detach is sent again once the
           // daemon has had a moment, under the same cap as a resend after an
-          // agent restart.
+          // agent restart. So does one that is half done, whatever the host
+          // says to this try.
           const deadId = cmd.id, payload = { ...p };
+          if (detachHalfDone({ payload: p, result: r })) {
+            payload.unmounted = true;
+            await guardedMountUpdate(db, mountId, ['unmounting'], { error: DETACH_HALF_DONE }, { hostId: cmd.hostId, commandId: cmd.id });
+          }
           setTimeout(() => {
             resumeDetach(cmd.hostId, deadId, payload).catch((e: any) =>
               console.warn(`[vol] resend of detach ${deadId}: ${e?.message ?? e}`));

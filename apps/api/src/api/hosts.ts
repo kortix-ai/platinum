@@ -23,7 +23,7 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, isDetachGoingOn, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -5882,7 +5882,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isRequeuedMergeConflict(origCmd.op, body.errorMessage)
         || ((isBuildOp(origCmd.op) || origCmd.op === 'template.patch') && isTenantBuildFault(body.errorMessage, buildLogs))
         || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId))
-        || isOptionalMountAttach(origCmd.op, origCmd.payload);
+        || isOptionalMountAttach(origCmd.op, origCmd.payload)
+        || isDetachGoingOn(origCmd.op, origCmd.payload);
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,

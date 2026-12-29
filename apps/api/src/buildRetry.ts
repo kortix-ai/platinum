@@ -593,6 +593,15 @@ export function isOptionalMountAttach(op?: string | null, payload?: unknown): bo
   return false;
 }
 
+/**
+ * A detach sent again because it is half done (vol/volumeMountState.ts): its
+ * first answer said so, and the mount shows it. It fails every two minutes
+ * until the sandbox lets go of the disk, and pages for the first time only.
+ */
+export function isDetachGoingOn(op?: string | null, payload?: unknown): boolean {
+  return op === 'volume.unmount' && (payload as Record<string, unknown> | null)?.unmounted === true;
+}
+
 export const VOL_OPS_ON_A_LIVE_MOUNT = new Set(['volume.sync', 'volume.pull', 'volume.commit', 'volume.mount']);
 
 /**

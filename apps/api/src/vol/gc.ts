@@ -12,7 +12,7 @@
 
 import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog, drainDriveLog } from './driveLog';
-import { HOST_LOSABLE_STATES } from './volumeMountState';
+import { HALF_DETACHED, HOST_LOSABLE_STATES } from './volumeMountState';
 import { and, eq, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -2349,6 +2349,7 @@ async function reapAll(): Promise<void> {
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
+  await step('half-done-detaches', async () => (await import('./hostApi')).resendHalfDoneDetaches());
   await step('volume-move-recovery', async () => (await import('./driveToShared')).recoverVolumeMoves());
   await step('merge-fifo', reapMergeJobs);
   // Redactions whose command ended without the hook, and the bucket work of applied ones (vol/redact.ts).
@@ -2452,14 +2453,15 @@ async function parkArchivedSandboxMountsHourly(): Promise<void> {
  * It stayed in that state for good, counted toward the sandbox's mount cap,
  * and blocked the volume's delete. The device is still attached as far as
  * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
- * the host's late 'unmounted' report (or the next stop's) still ends it.
+ * the host's late 'unmounted' report (or the next stop's) still ends it. Not a
+ * detach that is half done: hostApi.ts resendHalfDoneDetaches goes on with it.
  */
 async function settleStuckMountCommands(): Promise<void> {
   const rows = await db.execute(sql`
     UPDATE volume_mounts m SET state = 'mounted', updated_at = now(),
            error = CASE m.state WHEN 'unmounting' THEN 'the detach did not finish; detach again' ELSE 'the pull did not finish; pull again' END
      WHERE m.unmounted_at IS NULL AND m.state IN ('unmounting', 'pulling')
-       AND m.updated_at < now() - interval '2 minutes'
+       AND m.updated_at < now() - interval '2 minutes' AND NOT ${HALF_DETACHED}
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
           WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')

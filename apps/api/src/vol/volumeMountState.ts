@@ -10,7 +10,7 @@
 // fenced host rolled a re-pointed row's generation back; a boot re-point undid
 // a detach in flight; a late pull completion revived a parked mount).
 
-import { and, eq, inArray, isNull, lte, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, sql, type SQL } from 'drizzle-orm';
 import { volumeMounts } from '../db/schema';
 
 type Tx = any;
@@ -67,6 +67,25 @@ export const isMountState = (s: unknown): s is MountState => typeof s === 'strin
 export function canMoveMount(from: MountState, to: MountState): boolean {
   return MOUNT_TRANSITIONS[from].includes(to);
 }
+
+/**
+ * A detach is half done when the guest has unmounted the volume and its disk
+ * is not out of the VM yet: a guest that stands still does not let go of one.
+ * The host says so in the result of its volume.unmount, and each resend
+ * carries it on in its payload: what the host answers next ("the guest did not
+ * answer, nothing changed") does not know of it. Such a mount serves nothing
+ * and its disk is open: neither mounted again nor ended, it stays 'unmounting'
+ * and is sent again until the disk is out or the sandbox stops. A final commit
+ * that failed is answered once the disk is out.
+ */
+export function detachHalfDone(cmd: { payload: unknown; result: unknown }): boolean {
+  const r = cmd.result as any;
+  return r?.code !== 'commit_failed' && (r?.unmounted === true || (cmd.payload as any)?.unmounted === true);
+}
+export const DETACH_HALF_DONE = 'the volume is unmounted in the sandbox, but the sandbox has not let go of its disk yet; the detach is retried by itself';
+/** The same in SQL: `m` waits on such a detach, and its sandbox still runs where it was sent. */
+export const HALF_DETACHED = sql.raw(`(m.state = 'unmounting' AND EXISTS (SELECT 1 FROM host_commands d JOIN sandboxes s ON s.id = m.sandbox_id
+  WHERE d.id = m.command_id AND s.state = 'running' AND s.host_id = d.host_id AND 'true' IN (d.payload->>'unmounted', d.result->>'unmounted')))`);
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
 type MountFence = {

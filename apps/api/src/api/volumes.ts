@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { storedBytesCache } from '../vol/limitsStoredCache';
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -30,7 +30,7 @@ import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
-import { guardedMountUpdate } from '../vol/volumeMountState';
+import { DETACH_HALF_DONE, detachHalfDone, guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
@@ -2279,10 +2279,10 @@ async function rowLeft(mountId: string, commandId: string, state: string, ms: nu
   }
 }
 
-/** The detach a mount that is 'unmounting' waits for; null once its command has failed. */
-async function detachRunning(cmdId: string | null): Promise<{ cmdId: string; since: Date } | null> {
-  const [cmd] = await db.select({ cmdId: hostCommands.id, since: hostCommands.createdAt }).from(hostCommands)
-    .where(and(eq(hostCommands.id, cmdId ?? ''), ne(hostCommands.status, 'failed'))).limit(1);
+/** The detach a mount that is 'unmounting' was last sent. */
+async function lastDetach(cmdId: string | null) {
+  const [cmd] = await db.select({ cmdId: hostCommands.id, since: hostCommands.createdAt, status: hostCommands.status, payload: hostCommands.payload, result: hostCommands.result })
+    .from(hostCommands).where(eq(hostCommands.id, cmdId ?? '')).limit(1);
   return cmd ?? null;
 }
 
@@ -2772,14 +2772,15 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // last writes: a new mount of the volume opened without them, and a detach
     // the host then refused had no mount to go back to. One that has failed is
     // sent again.
-    const running = m.state === 'unmounting' ? await detachRunning(m.commandId) : null;
+    const last = m.state === 'unmounting' ? await lastDetach(m.commandId) : null;
+    const running = last?.status !== 'failed' ? last : null;
     const { cmdId, since } = running ?? await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'
         ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
-        : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+        : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit, ...(last && detachHalfDone(last) ? { unmounted: true } : {}) }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
@@ -2803,7 +2804,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // detach answered 200 beside the same row. Answer once the row has settled, bounded: past
     // the bound the answer is the same, the row just has not caught up.
     await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
-    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    if (cmd.status === 'failed') throw detachHalfDone(cmd) ? new VolConflict(503, 'unavailable', DETACH_HALF_DONE, { retryable: true, retry_after: 10 }) : hostFailure(cmd, 'commit_failed');
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))
