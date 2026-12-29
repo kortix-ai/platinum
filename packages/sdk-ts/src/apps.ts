@@ -135,6 +135,10 @@ export interface AppInfo {
   release_cmd: string[] | null;
   /** What the app starts with in place of its image's command; null: the image's own. Absent: this API cannot set it yet. */
   start_cmd?: string[] | null;
+  /** Its port beside `port`, by name; empty: none. Absent: this API cannot set one yet. */
+  ports?: Record<string, number>;
+  /** The address of each of `ports`, by its name. A preview whose name is too long for one has none. Absent as `ports` is. */
+  port_urls?: Record<string, string>;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -226,6 +230,10 @@ export interface AppCreateOptions {
   /** The program the app starts with and its arguments, in place of its image's command, word for word: no shell reads
    *  them. null: the image's own. An API that cannot set it yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** A port beside the main one, by name: `{ admin: 9000 }`. The app answers on it at an address of its own
+   *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
+   *  An API that cannot set it yet refuses it (400, `not available yet`). */
+  ports?: Record<string, number> | null;
 }
 
 export interface AppUpdateOptions {
@@ -256,6 +264,10 @@ export interface AppUpdateOptions {
    *  them. Setting it deploys the image the app has, without a build. null: the image's own. An API that cannot set it
    *  yet refuses it (400, `not available yet`). */
   start_cmd?: string[] | null;
+  /** A port beside the main one, by name: `{ admin: 9000 }`. The app answers on it at an address of its own
+   *  (`port_urls`), to whom it lets in on the main one. At most one; setting it deploys the image the app has, without a
+   *  build. null or {}: none. An API that cannot set it yet refuses it (400, `not available yet`). */
+  ports?: Record<string, number> | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -496,7 +508,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'ports',
 ]);
 
 export class AppsClient {
