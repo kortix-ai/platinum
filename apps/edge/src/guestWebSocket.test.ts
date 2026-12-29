@@ -7,12 +7,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
-import { endsWaiting } from './endSocket';
+import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import {
   prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
   type GuestWsTarget, type FrameEvent,
 } from './guestWebSocket';
 import { ciReceiveBuffer } from './receiveBuffer.fixture';
+import { prepareTcpTunnel } from './tcpTunnel';
 import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
 
@@ -379,8 +380,27 @@ test('a guest that never closes its side and sends for ever: its memory is given
     const t0 = performance.now();
     await until(() => [...legs, stuck].every((l) => l.leg.gone), 14_000);
     for (const l of legs) expect([l.leg.gone, l.leg.read / (performance.now() - t0) < 100_000]).toEqual([true, true]);   // bytes per ms
-    expect(warn.mock.calls.flat().join('\n')).toMatch(/^\[end-socket\] sandbox s at 127\.0\.0\.1:\d+: closed with .+ bytes not delivered yet/m);
+    expect(stuck.leg.gone).toBe(true);
+    expect(warn.mock.calls.flat().join('\n')).toMatch(new RegExp(`^\\[end-socket\\] sandbox s, WebSocket to 127\\.0\\.0\\.1:${stuck.guest.port}: closed with .+ bytes not delivered yet`, 'm'));
   } finally { warn.mockRestore(); for (const l of [...legs, stuck]) l.guest.stop(true); }
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('previews and TCP tunnels of a sandbox share its places among those that wait for their end', async () => {
+  await until(() => endsWaiting() === 0, 14_000);
+  const quiet = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: {   // shakes hands, and never closes its side
+    data(s, b) {
+      const key = /sec-websocket-key: (\S+)/i.exec(b.toString('latin1'))?.[1];
+      if (key) s.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(key)}\r\n\r\n`);
+    },
+    end() {},
+  } });
+  try {
+    const at = { hostname: '127.0.0.1', port: quiet.port }, opts = { sandboxKey: 's', log: () => {} };
+    const legs = await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, (_, i) =>
+      i % 2 ? prepareTcpTunnel(at, opts) : prepareGuestWebSocket({ ...at, pathAndQs: '/', headers: {} }, LIMITS, opts)));
+    for (const l of legs) l.close(1000, '');
+    expect(endsWaiting()).toBe(ENDING_MAX_EACH);
+  } finally { quiet.stop(true); }
 }, 20_000);
 
 test('a guest gone without a close frame is a 1006 for relayClose to name', async () => {
