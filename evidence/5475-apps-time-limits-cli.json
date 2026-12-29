@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits-cli",
+  "pr": 5475,
+  "commit": "fe884fb90deb0c1805d2ffc9964013053d3a7b09",
+  "claim": "pt app set --start-timeout and --release-timeout give an app minutes, refuse more than the most there is, and 0 goes back to the usual time: 3 of 3 steps, where the pt before has neither flag.",
+  "metrics": [
+    {
+      "name": "steps: both limits set, too many minutes refused with nothing changed, both back to the usual time",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps.cli_set_time_limits on a control plane of the API branch (35508c8218) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_time_limits_cli.py::apps.cli_set_time_limits",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI from before: pt app set --start-timeout 10 --release-timeout 30 exited 1, want 0: unknown flag; the app has neither limit"
+    },
+    {
+      "id": "packages/cli/test/app-time-limits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-time-limits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 of 4 fail: the CLI from before exits with an error and sends no minutes"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fe884fb90deb0c1805d2ffc9964013053d3a7b09",
+      "result": "pass",
+      "detail": "Passed once, in 46.0 s, of which most is switching Apps on and off. The app had 10 and 30 minutes, kept them when 16 was refused, and had neither after 0.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_set_time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release on a real VM that these fields let run longer",
+      "why": "the build machine has no VM host; apps.time_limits (#5474) drives both limits on real VMs"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Limits that were set stay on their apps."
+}
