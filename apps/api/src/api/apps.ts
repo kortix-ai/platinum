@@ -65,6 +65,7 @@ import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
+import { scopedApps } from '../appScope';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { resolveAppsRootSecret } from '../bootSecrets';
@@ -940,7 +941,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf)))
+    // A key bound to an app learns of no other.
+    const only = scopedApps(auth.scopes);
+    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf), only ? inArray(apps.id, [...only.keys()]) : undefined))
       .orderBy(desc(apps.createdAt)).limit(200);
     return c.json(await viewsOf(rows));
   })
