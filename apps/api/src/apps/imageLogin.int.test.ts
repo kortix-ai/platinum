@@ -13,6 +13,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000 });
+  await pg`UPDATE hosts SET metadata = metadata || '{"ownStoreV":1,"registryLoginV":1}'::jsonb WHERE id = ${rig.host}`;
   ({ encrypt: seal, decrypt: open } = await import('../secrets'));
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });

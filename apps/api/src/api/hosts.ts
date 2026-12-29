@@ -2439,13 +2439,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
     // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
-    // build_railpack.go) and ownStoreV (host-agent build_store.go) are capabilities that have to be able to fall:
+    // build_railpack.go), ownStoreV (host-agent build_store.go) and registryLoginV (host-agent registry_login.go) are capabilities that have to be able to fall:
     // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
     // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
     // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -4385,6 +4385,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
+  // The login of an image this host pulls for an app, asked for as the pull starts (apps/imageLogin.ts).
+  .post('/:id/build-login', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { buildLogin } = await import('../apps/imageLogin');
+    const r = await buildLogin(id, await c.req.json().catch(() => null));
+    c.header('cache-control', 'no-store');
+    return c.json(r.body, r.status as any);
+  })
   // Shared volumes: a credential per volume this host serves an attachment
   // of, for its clients to present to metad (vol/sharedfsAccess.ts).
   .post('/:id/vol/sharedfs/credentials', async (c) => {
@@ -4707,7 +4716,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
     // Said in our words before anything judges, bills or keeps it (buildRetry.ts).
-    const refusal = isBuild && body.status === 'failed' ? hostRefusal(origCmd!.payload, body.errorMessage) : null;
+    const refusal = isBuild && body.status === 'failed' ? hostRefusal(origCmd!.payload, body.errorMessage, (body.result as { buildLogs?: string } | undefined)?.buildLogs) : null;
     if (refusal) {
       const said = body.errorMessage!, r = (body.result ?? {}) as { buildLogs?: unknown };
       if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, refusal);
