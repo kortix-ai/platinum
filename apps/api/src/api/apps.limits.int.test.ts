@@ -1,0 +1,87 @@
+// start_timeout_minutes and release_timeout_minutes in the API: what is accepted, when a change of them counts, and what
+// a release that ran out of time says (apps/limits.int.test.ts has how a release keeps to them).
+// Run: bun test src/api/apps.limits.int.test.ts
+import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { Rig } from '../apps/testRig';
+
+setDefaultTimeout(60_000);
+const pg = intPg(4);
+const rig = new Rig(pg);
+beforeAll(async () => {
+  if (!DB_READY) return;
+  await rig.up();
+  const { TUNING } = await import('../apps/worker');
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 600, leaseMs: 3000 });
+});
+afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
+
+const limits = (a: any) => [a.start_timeout_minutes, a.release_timeout_minutes];
+const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
+
+dbTest('are whole minutes, 1 to 15 for a start and 1 to 30 for the release command, on create and on edit; null is the usual time', async () => {
+  const a = (await rig.call('POST', '/', { slug: rig.slug(), port: 8080 })).body;
+  expect(limits(a)).toEqual([null, null]);
+  expect(Object.keys(a).filter((k) => /timeoutMinutes/i.test(k))).toEqual([]);
+  for (const [field, max] of [['start_timeout_minutes', 15], ['release_timeout_minutes', 30]] as const) {
+    for (const v of [0, -1, 1.5, max + 1, '5', true]) {
+      expect([field, v, (await rig.call('POST', '/', { slug: rig.slug(), port: 8080, [field]: v })).status]).toEqual([field, v, 400]);
+      expect([field, v, (await rig.call('PATCH', `/${a.id}`, { [field]: v })).status]).toEqual([field, v, 400]);
+    }
+    for (const v of [1, max, null]) {
+      expect((await rig.call('PATCH', `/${a.id}`, { [field]: v })).body[field]).toBe(v);
+      const made = await rig.call('POST', '/', { slug: rig.slug(), port: 8080, [field]: v });
+      expect([made.status, made.body[field], (await rig.call('GET', `/${made.body.id}`)).body[field]]).toEqual([201, v, v]);
+      await rig.call('DELETE', `/${made.body.id}`);
+    }
+  }
+  await remove(a.id);
+});
+
+dbTest('a change of them deploys nothing and counts from the next deploy, which takes none of its own', async () => {
+  const a = await rig.create('web:limits', 'limits', { start_timeout_minutes: 2 });
+  const first = await rig.ended(a.d);
+  expect([first.status, first.config.start_timeout_minutes]).toEqual(['live', 2]);
+  const edited = (await rig.call('PATCH', `/${a.id}`, { start_timeout_minutes: 10, release_timeout_minutes: 20 })).body;
+  expect([edited.redeploy_queued, ...limits(edited)]).toEqual([false, 10, 20]);
+  for (const field of ['start_timeout_minutes', 'release_timeout_minutes']) {
+    for (const v of [5, null]) {
+      const r = await rig.call('POST', `/${a.id}/deploy`, { [field]: v });
+      expect([field, r.status, JSON.stringify(r.body).includes('PATCH')]).toEqual([field, 400, true]);
+    }
+  }
+  const second = await rig.ended(await rig.deploy(a.id, 'web:limits'));
+  expect([second.seq, limits(second.config)]).toEqual([2, [10, 20]]);
+  await remove(a.id);
+});
+
+dbTest('a release that ran out of time names the field that gives it more, unless it had the most there is', async () => {
+  const { __setAppsPlatformForTests } = await import('../apps/worker');
+  const { LIMITS } = await import('../apps/limits');
+  const a = await rig.create('web:late', 'late');
+  await rig.ended(a.d);
+
+  for (const [minutes, says] of [[null, 'It had 5 minutes: if it needs more, set release_timeout_minutes on the app, to 30 at most'], [30, null]] as const) {
+    __setAppsPlatformForTests({ runReleaseCmd: async () => ({ exitCode: null, stdout: '', stderr: '', error: 'it was still running', tooLong: true }) });
+    const d = (await rig.call('PATCH', `/${a.id}`, { release_cmd: ['migrate', String(minutes)], release_timeout_minutes: minutes })).body.deployment.id;
+    const { error } = await rig.ended(d);
+    expect([error.code, error.hint.includes('It may have run.'), error.hint.includes('release_timeout_minutes')]).toEqual(['release_failed', true, !!says]);
+    if (says) expect(error.hint).toContain(says);
+  }
+  // One that is lost for another reason is not helped by more time.
+  __setAppsPlatformForTests({ runReleaseCmd: async () => ({ exitCode: null, stdout: '', stderr: '', error: 'its VM was lost while it ran' }) });
+  const lost = await rig.ended((await rig.call('PATCH', `/${a.id}`, { release_cmd: ['migrate'], release_timeout_minutes: null })).body.deployment.id);
+  expect([lost.error.code, lost.error.hint.includes('release_timeout_minutes')]).toEqual(['release_failed', false]);
+
+  // The most there is, made short enough for a test.
+  const most = LIMITS.start.max;
+  try {
+    for (const [plan, max, said] of [[{ status: 500 }, most, true], [{ down: true }, most, true], [{ status: 404 }, most, false], [{ status: 500 }, LIMITS.start.usual, false]] as const) {
+      LIMITS.start.max = max;
+      rig.answers.set('late', plan);
+      const d = await rig.ended((await rig.call('PATCH', `/${a.id}`, { release_cmd: null, runtime_env: { RELEASE: { value: 'late' }, TRY: { value: `${JSON.stringify(plan)}${max}` } } })).body.deployment.id);
+      expect([plan, max, d.error.code, d.error.hint.includes('set start_timeout_minutes on the app, to 15 at most')]).toEqual([plan, max, 'health_failed', said]);
+    }
+  } finally { LIMITS.start.max = most; }
+  await remove(a.id);
+});

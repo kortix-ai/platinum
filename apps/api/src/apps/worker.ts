@@ -47,7 +47,7 @@ import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
-import { LIMITS, releaseCmdMs, startMs } from './limits';
+import { LIMITS, moreTime, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
@@ -530,7 +530,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cfg) : concluded(c, cmd, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cfg) : concluded(c, cfg, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -555,7 +555,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:ready', c.d);
   const run = await c.claimReleaseRun();
   if (run === 'not wanted') return notWanted(c);
-  if (run === 'taken before') return concluded(c, cmd, LOST);
+  if (run === 'taken before') return concluded(c, cfg, LOST);
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
@@ -572,7 +572,7 @@ async function outcome(c: Claim, cfg: ReleaseConfig): Promise<Next> {
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
   if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
-  return concluded(c, cmd, answer);
+  return concluded(c, cfg, answer);
 }
 
 type Answer = ReleaseCmdEnd;
@@ -582,14 +582,15 @@ const howOf = (a: Answer): string =>
 const ranOf = (cmd: string[], a: Answer): Ran => ({ cmd, stdout: a.stdout, stderr: a.stderr, how: howOf(a) });
 
 /** The one run is over: go on to boot the release, or end it. */
-async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
+async function concluded(c: Claim, cfg: ReleaseConfig, a: Answer): Promise<Next> {
+  const cmd = cfg.release_cmd!;
   if (a.exitCode === 0) {
     await c.writeOutcome({ steps: withSteps(c.d.steps, { release: 'done', boot: 'running' }) }, ranOf(cmd, a));
     return 0;
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: 'It may have run. Check what it changes before you deploy again: that runs it again.',
+    hint: `It may have run. Check what it changes before you deploy again: that runs it again.${a.tooLong ? moreTime('release', cfg) : ''}`,
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
@@ -623,13 +624,13 @@ async function endReleaseVm(c: Claim): Promise<boolean> {
 }
 
 /** What to do about a health check that does not pass, from what it last saw. */
-export function healthHint(seen: { kind: string; status?: number }, cfg: { port: number; health_path: string }): string {
+export function healthHint(seen: { kind: string; status?: number }, cfg: ReleaseConfig): string {
   if (seen.kind === 'unreachable') return 'Platinum could not complete the health check. Deploy again in a few minutes.';
-  if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.`;
+  if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.${moreTime('start', cfg)}`;
   if (seen.status === 401 || seen.status === 403) return 'The health path asks for a login. Point it at a path that does not, or turn on "allow 401 and 403" if every path does.';
   if (seen.status === 400) return 'The app refused the request. If it only accepts known host names, allow the name in X-Forwarded-Host, or turn its host check off.';
   if (seen.status === 404) return `The app is up but has nothing at ${cfg.health_path}. Set the health path to one it serves.`;
-  return 'The app is up but answers with an error. Its own log is below the build log.';
+  return `The app is up but answers with an error. Its own log is below the build log.${moreTime('start', cfg)}`;
 }
 
 /** The platform's last word in the app's own log, when it is why the app does not run (hosts/invm-agent volwait.go). */

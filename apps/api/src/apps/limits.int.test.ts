@@ -1,5 +1,5 @@
 // How long a release may take to start, and its command to run, over the real routes and a real Postgres (apps/testRig.ts
-// says what stands in for a host and a guest). The API takes neither yet, so the tests write them.
+// says what stands in for a host and a guest). api/apps.limits.int.test.ts has what the API takes; the tests here write them.
 // Run: bun test src/apps/limits.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -93,19 +93,5 @@ dbTest('they are of a release: changed they deploy nothing, and a rollback bring
     expect((await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: to.seq })).body.deployment.id)).status).toBe('live');
     expect(await kept(a.id)).toEqual([...back]);
   }
-  await remove(a.id);
-});
-
-dbTest('the API refuses them until every control plane keeps to them, and does not show them', async () => {
-  const a = await rig.create('web:api', 'api');
-  await rig.ended(a.d);
-  for (const field of ['start_timeout_minutes', 'release_timeout_minutes']) {
-    for (const r of [await rig.call('POST', '/', { slug: rig.slug(), port: 8080, [field]: 10 }), await rig.call('PATCH', `/${a.id}`, { [field]: 10 }), await rig.call('POST', `/${a.id}/deploy`, { [field]: 10 })]) {
-      expect([field, r.status, JSON.stringify(r.body).includes('not available yet')]).toEqual([field, 400, true]);
-    }
-  }
-  await limit(a.id, 10, 20);
-  const shown = JSON.stringify((await rig.call('GET', `/${a.id}`)).body);
-  expect(/time_?out_?minutes/i.test(shown.replace(/"config":\{[^}]*\}/g, ''))).toBe(false);
   await remove(a.id);
 });

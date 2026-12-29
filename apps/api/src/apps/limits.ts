@@ -7,6 +7,12 @@ import type { ReleaseConfig } from './schema';
  */
 export const LIMITS = { start: { usual: 3, max: 15 }, release: { usual: 5, max: 30 } };
 
+/** For a release that ran out of time: what gives the next one more, or nothing where it had the most there is. */
+export const moreTime = (what: 'start' | 'release', cfg: ReleaseConfig): string => {
+  const field = `${what}_timeout_minutes` as const, had = cfg[field] ?? LIMITS[what].usual;
+  return had < LIMITS[what].max ? ` It had ${had} minute${had === 1 ? '' : 's'}: if it needs more, set ${field} on the app, to ${LIMITS[what].max} at most, and deploy again.` : '';
+};
+
 /** The start limit that this release sets, or `usualMs`. */
 export const startMs = (cfg: ReleaseConfig, usualMs: number): number => (cfg.start_timeout_minutes ? cfg.start_timeout_minutes * 60_000 : usualMs);
 /** The limit of its release command, or `usualMs`. */

@@ -242,7 +242,8 @@ export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, a
 
 /** The one run of a release command: since when, and its name in the VM once it has one, which `started` is told of. */
 export type ReleaseRun = { sentAt: Date; process: string | null; started(process: string): Promise<void> };
-export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null };
+/** `tooLong`: it did not end in the time it had. */
+export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null; tooLong?: true };
 /** How often a command is asked for once it has run for some seconds, and how long after its time a VM may take to say that it stopped it. */
 export const CMD = { everyMs: 1_000, graceMs: 60_000 };
 
@@ -455,9 +456,9 @@ export const platform = {
       }
       const tooLong = `it was still running after ${Math.round(timeoutMs / 1000)} s`;
       if (end && 'lost' in end) return unknown(`its VM started again while it ran: ${end.lost}`);
-      if (end?.timedOut) return unknown(tooLong, end.output);
+      if (end?.timedOut) return { ...unknown(tooLong, end.output), tooLong: true };
       if (end) return { exitCode: end.exitCode, stdout: end.output, stderr: '', error: null };
-      if (late) return unknown(tooLong);
+      if (late) return { ...unknown(tooLong), tooLong: true };
       await Bun.sleep(waitMs);
     }
   },
