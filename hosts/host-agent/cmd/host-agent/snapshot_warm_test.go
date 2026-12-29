@@ -32,7 +32,7 @@ type warmRig struct {
 
 func newWarmRig(t *testing.T) *warmRig {
 	t.Helper()
-	oldRoot, oldOps, oldFlag := dataRoot, warmOps, snapshotWarmCapture.Load()
+	oldRoot, oldOps, oldFlag, oldAny := dataRoot, warmOps, snapshotWarmCapture.Load(), snapshotWarmCaptureAny.Load()
 	oldWait, oldRestore := warmRestoreWait, warmRestoreFn
 	dataRoot = t.TempDir()
 	vmsMu.Lock()
@@ -52,6 +52,7 @@ func newWarmRig(t *testing.T) *warmRig {
 		dataDiskUsage, warmBeforeHold = oldDisk, oldHold
 		dataRoot, warmOps = oldRoot, oldOps
 		snapshotWarmCapture.Store(oldFlag)
+		snapshotWarmCaptureAny.Store(oldAny)
 		warmRestoreWait, warmRestoreFn, warmQuiesceWait = oldWait, oldRestore, oldQuiesce
 		vmsMu.Lock()
 		vms = oldVMs
@@ -63,6 +64,7 @@ func newWarmRig(t *testing.T) *warmRig {
 	})
 	// On, as a capture finds it once it has the slot; a test of the flag sets it.
 	snapshotWarmCapture.Store(true)
+	snapshotWarmCaptureAny.Store(false)
 	r := &warmRig{t: t, src: "sbx_WARMSRC", snap: "snap_WARM1"}
 	r.snapDir = filepath.Join(dataRoot, "snapshots", r.src, r.snap)
 	if err := os.MkdirAll(r.snapDir, 0o755); err != nil {
@@ -216,7 +218,7 @@ func copyFile(src, dst string) error {
 }
 
 func (r *warmRig) capture() (string, error) {
-	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux", 0)
+	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux", 0, nil)
 }
 
 func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *testing.T) {
@@ -421,7 +423,7 @@ func TestWarmCaptureRechecksTheFlagAndPerVMUIDsWithTheSlot(t *testing.T) {
 	}
 	r.publishWarm(warmMeta{V: warmMetaVersion, Cpu: 1, RamMb: 512, Kernel: "/k/vmlinux", FsFrozen: true,
 		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx())})
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "PT_CH_UID_PER_VM") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "PT_CH_UID_PER_VM") {
 		t.Fatalf("a warm restore on a per-VM uid host: used=%v why=%q", used, why)
 	}
 	if r.steps() != "" {
@@ -510,7 +512,7 @@ func TestWarmFlagClaimsTheBuilderAddress(t *testing.T) {
 	newWarmRig(t)
 	idx := warmBuilderIPIdx()
 	off := false
-	noteSnapshotWarmCapture(&off)
+	noteSnapshotWarmCapture(&off, nil)
 	refreshTemplateIPClaims()
 	ipMu.Lock()
 	claimed := templateIPClaims[idx]
@@ -519,7 +521,7 @@ func TestWarmFlagClaimsTheBuilderAddress(t *testing.T) {
 		t.Fatal("flag off: the builder address must stay in the pool")
 	}
 	on := true
-	noteSnapshotWarmCapture(&on)
+	noteSnapshotWarmCapture(&on, nil)
 	for _, step := range []string{"note", "refresh"} {
 		ipMu.Lock()
 		claimed = templateIPClaims[idx]
@@ -529,7 +531,7 @@ func TestWarmFlagClaimsTheBuilderAddress(t *testing.T) {
 		}
 		refreshTemplateIPClaims()
 	}
-	noteSnapshotWarmCapture(nil) // a CP without the field: kept as it was
+	noteSnapshotWarmCapture(nil, nil) // a CP without the fields: kept as it was
 	if !snapshotWarmCapture.Load() {
 		t.Fatal("an absent field turned the flag off")
 	}
@@ -584,7 +586,7 @@ func TestWarmImageIsUsedAfterAHostRebootOnlyOnceDurable(t *testing.T) {
 		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx()), HostBoot: "an-earlier-boot"}
 	warm := r.publishWarm(m)
 	_ = os.Remove(filepath.Join(warm, warmDurableName))
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "durable") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "durable") {
 		t.Fatalf("an unsynced image from an earlier host boot: used=%v why=%q", used, why)
 	}
 	if hostBootID() == "" {
@@ -593,14 +595,14 @@ func TestWarmImageIsUsedAfterAHostRebootOnlyOnceDurable(t *testing.T) {
 	m.HostBoot = hostBootID() // captured on this boot: its pages are in the page cache or on disk
 	b, _ := json.Marshal(m)
 	r.write(filepath.Join(warm, warmMetaName), string(b))
-	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); !used || err != nil {
 		t.Fatalf("an image of this host boot: used=%v why=%q err=%v", used, why, err)
 	}
 	m.HostBoot = "an-earlier-boot"
 	b, _ = json.Marshal(m)
 	r.write(filepath.Join(warm, warmMetaName), string(b))
 	r.write(filepath.Join(warm, warmDurableName), "")
-	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); !used || err != nil {
 		t.Fatalf("a durable image from an earlier host boot: used=%v why=%q err=%v", used, why, err)
 	}
 }
@@ -616,7 +618,7 @@ func TestWarmCloneRestoresAFittingImageLikeATemplateFork(t *testing.T) {
 		got, gotCPU, gotRAM = img, cpu, ramMb
 		return "10.42.7.7", nil
 	}
-	newIP, used, why, err := warmSnapshotClone("sbx_CHILD", r.src, r.snap, "/k/vmlinux", 0, nil)
+	newIP, used, why, err := warmSnapshotClone("sbx_CHILD", r.src, r.snap, "/k/vmlinux", 0, nil, nil)
 	if !used || err != nil || newIP != "10.42.7.7" {
 		t.Fatalf("used=%v err=%v why=%q ip=%s", used, err, why, newIP)
 	}
@@ -642,7 +644,7 @@ func TestWarmCloneRestoresAFittingImageLikeATemplateFork(t *testing.T) {
 	warmRestoreFn = func(string, cloneImage, int, int, map[string]string, *egresspolicy.Wire) (string, error) {
 		return "", errors.New("guest unreachable post-restore")
 	}
-	if _, used, _, err := warmSnapshotClone("sbx_CHILD2", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err == nil {
+	if _, used, _, err := warmSnapshotClone("sbx_CHILD2", r.src, r.snap, "/k/vmlinux", 0, nil, nil); !used || err == nil {
 		t.Fatalf("a failed warm restore: used=%v err=%v", used, err)
 	}
 }
@@ -659,19 +661,19 @@ func TestWarmCloneMissesColdBoot(t *testing.T) {
 	r.publishWarm(m)
 	// Flag off: nothing read, nothing said.
 	snapshotWarmCapture.Store(false)
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || why != "" {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || why != "" {
 		t.Fatalf("flag off: used=%v why=%q", used, why)
 	}
 	snapshotWarmCapture.Store(true)
 	// Another RAM than the capture's.
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 1024, nil); used || why == "" {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 1024, nil, nil); used || why == "" {
 		t.Fatalf("RAM mismatch: used=%v why=%q", used, why)
 	}
 	// Its baked address held by a sandbox.
 	vmsMu.Lock()
 	vms["sbx_HOLDER"] = &vmEntry{ip: ip}
 	vmsMu.Unlock()
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "held") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "held") {
 		t.Fatalf("baked address held: used=%v why=%q", used, why)
 	}
 	vmsMu.Lock()
@@ -682,13 +684,13 @@ func TestWarmCloneMissesColdBoot(t *testing.T) {
 	guestSRSOWanted["sbx_C"] = true
 	guestSRSOMu.Unlock()
 	t.Cleanup(func() { forgetSandboxGuestSRSO("sbx_C") })
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "SRSO") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "SRSO") {
 		t.Fatalf("srso: used=%v why=%q", used, why)
 	}
 	forgetSandboxGuestSRSO("sbx_C")
 	// An incomplete image.
 	_ = os.Remove(filepath.Join(r.snapDir, warmDirName, "memory-ranges"))
-	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "missing") {
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); used || !strings.Contains(why, "missing") {
 		t.Fatalf("incomplete image: used=%v why=%q", used, why)
 	}
 	if called {
@@ -713,14 +715,14 @@ func TestWarmCloneWaitsBrieflyForARunningCaptureThenColdBoots(t *testing.T) {
 	})
 	// Still booting its builder (~1-2 s to go): not waited for at all.
 	t0 := time.Now()
-	_, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil)
+	_, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil)
 	if took := time.Since(t0); used || !strings.Contains(why, "not waited for") || took > warmRestoreWait/2 {
 		t.Fatalf("a capture still booting: used=%v why=%q took=%s", used, why, took)
 	}
 	// Its image written: waited for, at most warmRestoreWait.
 	markWarmPhase(r.snapDir, warmPhaseImageOut)
 	t0 = time.Now()
-	_, used, why, _ = warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil)
+	_, used, why, _ = warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil)
 	took := time.Since(t0)
 	if used || !strings.Contains(why, "still running") {
 		t.Fatalf("used=%v why=%q", used, why)
@@ -739,7 +741,7 @@ func TestWarmCloneWaitsBrieflyForARunningCaptureThenColdBoots(t *testing.T) {
 			GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx()), FsFrozen: true})
 		close(run.done)
 	}()
-	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil, nil); !used || err != nil {
 		t.Fatalf("a capture done inside the wait: used=%v why=%q err=%v", used, why, err)
 	}
 }
@@ -748,7 +750,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	r := newWarmRig(t)
 	snapshotWarmCapture.Store(true)
 	r.ready = make(chan struct{})
-	startWarmCapture(r.src, r.snap, 0)
+	startWarmCapture(r.src, r.snap, 0, nil)
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(r.steps(), "ready") {
 		if time.Now().After(deadline) {
@@ -783,7 +785,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	}
 	// A capture or a warm restore asked for while it is being removed is refused.
 	done = quiesceWarm(r.snapDir)
-	startWarmCapture(r.src, r.snap, 0)
+	startWarmCapture(r.src, r.snap, 0, nil)
 	warmMu.Lock()
 	queued := warmRuns[r.snapDir] != nil
 	warmMu.Unlock()
@@ -925,7 +927,7 @@ func TestWarmWiringInTheCommandHandlers(t *testing.T) {
 	if !strings.Contains(startup, "sweepWarmLeftovers()") {
 		t.Fatal("startup must sweep a cut-short capture's leftovers after the orphan CH sweep")
 	}
-	if !strings.Contains(src, "noteSnapshotWarmCapture(resp.SnapshotWarmCapture)") {
+	if !strings.Contains(src, "noteSnapshotWarmCapture(resp.SnapshotWarmCapture, resp.SnapshotWarmCaptureAny)") {
 		t.Fatal("the heartbeat answer's snapshotWarmCapture is never applied")
 	}
 }

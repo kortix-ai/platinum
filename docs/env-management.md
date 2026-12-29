@@ -210,6 +210,21 @@ All three URLs name the same database and three different users. A step that fai
 reported and never stops the deploy. `GET /internal/admin/runtime` says under
 `telemetry` whether the process may read the store, and if not why.
 
+Where `PT_TELEMETRY_WRITE_URL` is set, a deploy also runs `platinum-telemetry.service` on the
+box. The deploy copies the few lines this service needs from `/etc/platinum.env` and
+`/etc/platinum/node.env` to `/etc/platinum/telemetry.env`, the only file it reads, so a change
+to one of them reaches it with the next deploy. It takes rows from the control planes over a root-only socket, keeps them under
+`/var/lib/platinum/telemetry` (2 GiB at most) until the store has them, and may use 512 MiB
+of memory and one core. A store that is down for hours, or a process that is gone, costs
+apps nothing: `telemetry.process` on the same page says what waits, since when, and up to
+when each signal is stored. An installation that runs no systemd unit runs
+`bun scripts/telemetry.ts` from `apps/api` itself. One process has the folder at a time; a second
+ends at once.
+
+That process also reads apps' logs from their VMs, through the hosts, so it needs
+`PT_VSOCK_PROXY_TOKEN`. Its unit is not given `ADMIN_TOKEN`: an installation that leaves the
+host token to that one has to set `PT_VSOCK_PROXY_TOKEN` too, or its apps' logs are not saved.
+
 Write it once, by hand, before the first deploy to that node:
 
 ```bash

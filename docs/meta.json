@@ -27,6 +27,7 @@
     "terminal",
     "---Templates & builds---",
     "templates",
+    "deploy-button",
     "---Volumes---",
     "volumes",
     "volumes-files",

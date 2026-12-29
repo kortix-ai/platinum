@@ -1468,6 +1468,8 @@ export const adminUsageHourly = pgTable('admin_usage_hourly', {
   micros:    doublePrecision('micros').notNull(),
   /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
   qtyPrice:  doublePrecision('qty_price').notNull(),
+  /** Σ gpu_secs, priced or not (usageSource.ts). NULL: built before the column (0291), so not known. */
+  gpuSeconds: doublePrecision('gpu_seconds'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
 }));
@@ -2977,8 +2979,8 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
-  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
-  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  // The GPU-seconds of a GPU sandbox's interval: on its cpu row while they have no price, else on
+  // their own gpu row (billingMeter.ts meterGpu). Null everywhere else.
   gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
@@ -4869,7 +4871,7 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
   // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
-  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
+  // GPU-seconds (billingMeter.ts meterGpu).
   gpus:           integer('gpus').notNull().default(0),
   // Their model, and the price of one of them for an hour, frozen as the prices above are. NULL price = not priced.
   gpuModel:       text('gpu_model'),
@@ -5432,7 +5434,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState, appPullRequests } from '../apps/schema';
 export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
@@ -5527,6 +5529,7 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   query:          text('query'),
   recordedAt:     timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
+  recordedIdx: index('sbx_del_recorded_idx').on(t.recordedAt.desc(), t.id.desc()),
   sandboxIdx: index('sbx_del_sandbox_idx').on(t.sandboxId),
   txidIdx:    index('sbx_del_txid_idx').on(t.txid, t.statementStart),
 }));

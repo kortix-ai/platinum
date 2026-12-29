@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { applyUpdate, canonicalJson, configHash, definitionZ, updateZ } from './config';
+import { applyUpdate, boundSecrets, canonicalJson, configHash, definitionZ, updateZ } from './config';
 import { pathToResource, requiredScope } from '../scopes';
 import { DEFAULT_AGENT_BASE_IMAGE, sessionImageSpec } from './workerImage';
 
@@ -62,6 +62,18 @@ describe('agent definitions', () => {
   });
 });
 
+describe('connectors', () => {
+  const server = (o: object) => ({ name: 'linear', url: 'https://mcp.linear.app/mcp', ...o });
+  test("a connector's secret is bound to the session beside the model's", () => {
+    const d = definitionZ.parse({ ...base(), model_secret: 'anthropic', mcp_servers: [server({ secret: 'linear', permission_policy: 'always_allow' }), server({ name: 'docs' })] });
+    expect(boundSecrets(d, {})).toEqual(['anthropic', 'linear']);
+    expect(boundSecrets(d, { model_secret: 'mine', secrets: ['linear', 'x'] })).toEqual(['mine', 'linear', 'x']);
+  });
+  test('two connectors whose tools would share a name are refused', () => {
+    expect(definitionZ.safeParse({ ...base(), mcp_servers: [server({ name: 'a-b' }), server({ name: 'a_b' })] }).success).toBe(false);
+  });
+});
+
 describe('agents scopes', () => {
   test('/v1/agents and /v1/sessions are both the agents resource', () => {
     expect(pathToResource('/v1/agents/agt_1')).toBe('agents');
@@ -78,7 +90,9 @@ describe('the session image', () => {
     expect(spec.base_image).toMatch(/^oven\/bun:\d+\.\d+\.\d+$/);
     expect(JSON.stringify(spec.steps)).toContain('ripgrep');
     expect(spec.entrypoint).toContain('PI_WORKER_RUN_AS=agent');
-    expect(spec.entrypoint).toContain('bun worker.js');
+    // One executable: a session's boot reads no packages from a cold disk.
+    expect(spec.entrypoint).toContain('exec ./pi-worker');
+    expect(JSON.stringify(spec.steps)).toContain('--compile --bytecode');
     const copy = spec.steps.find((s: any) => s.op === 'copy' && s.dst.endsWith('worker.js')) as any;
     expect(Buffer.from(copy.content_b64, 'base64').toString()).toContain('agent-worker/v1/boot');
   });
@@ -118,6 +132,13 @@ describe('the session image', () => {
     expect(buildPending({ status: 503, body: { code: 'image_build_unavailable', retryable: false } })).toBe(false);
     expect(buildPending({ status: 422, body: { code: 'image_build_failed' } })).toBe(false);
     expect(buildPending({ status: 201, body: { id: 'sbx_1' } })).toBe(false);
+  });
+
+  test("a worker that could not start is explained by its own last error", async () => {
+    const { workerError } = await import('./provisioner');
+    expect(workerError(['booting', '{"event":"error","where":"boot","message":"first"}', '12:00 {"event":"error","where":"boot","message":"boot: HTTP 401"}', 'exit 1'])).toBe('boot: HTTP 401');
+    expect(workerError(['{"event":"booted"}', 'plain'])).toBeNull();
+    expect(workerError(null)).toBeNull();
   });
 
   test('an agents key carries its secrets:use and its confinement to the platform calls, nothing wider', async () => {

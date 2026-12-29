@@ -13,7 +13,7 @@ import { GitHubError, appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as e
 import type { gitConnections } from './schema';
 
 type Conn = typeof gitConnections.$inferSelect;
-const UA = 'Platinum-Apps';
+export const UA = 'Platinum-Apps';
 
 /** All that an install takes: the slug opens it, the OAuth client says who finished it, the id and key read what it gave. */
 const INSTALL_KEYS = [K.GITHUB_APP_ID, K.GITHUB_APP_SLUG, K.GITHUB_APP_PRIVATE_KEY, K.GITHUB_APP_CLIENT_ID, K.GITHUB_APP_CLIENT_SECRET];
@@ -53,7 +53,7 @@ export async function mintInstallationToken(installationId: number): Promise<str
 /** A repository the App was given: its number at GitHub, which a rename does not change, and the installation it came with. */
 export type AppRepo = { repositoryId: number; installationId: number };
 /** What a token may do to its one repository, by what it is for. */
-const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, comment: { pull_requests: 'write' } } as const;
+const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, pull: { pull_requests: 'read' }, comment: { pull_requests: 'write' } } as const;
 export type RepoPurpose = keyof typeof PURPOSES;
 
 /** Nothing more can go to GitHub for an installation before `until`: it said so, or too many writes are in line already. */
@@ -99,7 +99,7 @@ function heldBack(p: Pace, purpose: RepoPurpose): void {
 const tooMuch = (e: unknown, h?: Headers): boolean => e instanceof GitHubError && (e.status === 429
   || (e.status === 403 && (!!h?.get('retry-after') || h?.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(e.message))));
 /** Whether it refused because the App was not given the permission. One repository the installation has not got is refused in other words. */
-const mayNot = (e: unknown): e is GitHubError => e instanceof GitHubError && (e.status === 403 || e.status === 422)
+export const mayNot = (e: unknown): e is GitHubError => e instanceof GitHubError && (e.status === 403 || e.status === 422)
   && /not accessible by integration|permissions requested are not granted/i.test(e.message);
 function waitMs(told: number, h?: Headers): number {
   const after = Number(h?.get('retry-after')), reset = Number(h?.get('x-ratelimit-reset'));
@@ -239,6 +239,9 @@ function toldApp(path: string, ...fields: string[]): Promise<any> {
   return answer;
 }
 
+/** owner/name of a github.com address, as GitHub compares them. */
+export const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
+
 /** 'unknown': GitHub did not say, just now. */
 export type Allowed = 'yes' | 'no' | 'unknown';
 export type RepoAccess = {
@@ -281,6 +284,13 @@ export async function repoAccess(conn: Pick<Conn, 'kind' | 'installationId'> | u
     pull_requests: allowed(here, hears('pull_request'), may('pull_requests')),
     approve_url: waits('statuses') || waits('pull_requests') ? install.html_url ?? null : null,
   };
+}
+
+/** The number that GitHub gave `repo` (owner/name), read with a connection's own access. */
+export async function repositoryNumber(conn: Conn, repo: string): Promise<number> {
+  const r = await callGitHub(`/repos/${repo}`, await connectionToken(conn));
+  if (!Number.isSafeInteger(r?.id)) throw new GitHubError(502, "GitHub's answer has no number for the repository");
+  return r.id;
 }
 
 // OAuth code → user access token (used to VERIFY the installer owns the install;
@@ -332,7 +342,9 @@ async function readRepoPage(conn: Conn, page: number): Promise<RepoPage> {
   const path = app ? '/installation/repositories?' : '/user/repos?sort=updated&visibility=all&';
   let link = '';
   const r = await callGitHub(`${path}per_page=${REPOS_PER_PAGE}&page=${page}`, token, { onResponse: (h) => { link = h.get('link') ?? ''; } });
-  const some: any[] = (app ? r?.repositories : Array.isArray(r) ? r : null) ?? [];
+  const some = app ? r?.repositories : r;
+  // An answer that breaks off reads as {} (github/client.ts), and is not an account without repositories.
+  if (!Array.isArray(some)) throw new GitHubError(502, "GitHub's answer has no list of repositories");
   const last = Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(link)?.[1]) || (/rel="next"/.test(link) ? page + 1 : page);
   return { repos: some.map(mapRepo), last };
 }

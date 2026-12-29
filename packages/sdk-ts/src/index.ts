@@ -1870,6 +1870,7 @@ import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, wit
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 import { AppsClient } from './apps.js';
+import { AgentSessions, HostedAgents } from './hosted-agents.js';
 import { httpTransport, type HttpTransport } from './transport.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1927,10 +1928,18 @@ export type {
   AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
   AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
   GitConnection, GitConnectionList, GitRepository,
-  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView,
+  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';
+export { HostedAgents, AgentSessions, AgentSession } from './hosted-agents.js';
+export type {
+  HostedAgent, HostedAgentBuiltinTool, HostedAgentCustomTool, HostedAgentDefinition, HostedAgentMcpServer, HostedAgentModel, HostedAgentPermission,
+  HostedAgentToolset, HostedAgentUpdate, HostedAgentVersion,
+  AgentSessionBlock, AgentSessionCall, AgentSessionContent, AgentSessionCreateOptions, AgentSessionDelta, AgentSessionEvent, AgentSessionFile,
+  AgentSessionForkOptions, AgentSessionInfo, AgentSessionInput, AgentSessionMount, AgentSessionOverrides, AgentSessionPage, AgentSessionRunOptions,
+  AgentSessionRunResult, AgentSessionStopReason, AgentSessionUpdate, AgentSessionUsage,
+} from './hosted-agents.js';
 export type {
   AgentName, AgentRunEvent, AgentRunEventsOptions, AgentRunInfo, AgentRunStartOptions, AgentRunStatus, AgentRunUsage,
 } from './agent-runs.js';
@@ -2495,6 +2504,11 @@ export class Platinum {
    *  queues a release the API builds, boots, health-checks and switches to;
    *  `waitForLive` answers once that release has ended. See `AppsClient`. */
   readonly apps: AppsClient = new AppsClient(this);
+
+  /** BETA, per organization. Hosted agents: a model, a prompt, tools and connectors, defined once. */
+  readonly agents: HostedAgents = new HostedAgents(this);
+  /** BETA, per organization. Conversations with a hosted agent, each with files of its own. See `AgentSession.run`. */
+  readonly sessions: AgentSessions = new AgentSessions(this);
 
   /** Runners: sandboxes sized, imaged and placed for CI work by the API
    *  (`POST /v1/sandboxes { runner }`). Run commands on one with the sandbox

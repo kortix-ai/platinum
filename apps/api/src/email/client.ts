@@ -34,7 +34,7 @@ function providers(): Provider[] {
     name: 'resend',
     send: (args, from) => fetch(RESEND_SEND_URL, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json', ...(args.idempotencyKey && { 'Idempotency-Key': args.idempotencyKey }) },
       body: JSON.stringify({
         from: from.name ? `${from.name} <${from.email}>` : from.email,
         to: [args.to],
@@ -95,31 +95,45 @@ export type SendArgs = {
   html: string;
   text?: string;
   category?: string;
+  /**
+   * Names this one mail to this one person: a provider that knows keys sends it once, however often it is asked within a day.
+   * So a mail with a key goes to another provider only when this one clearly refused it (`unclear` is anything else).
+   */
+  idempotencyKey?: string;
+  /** Ask this provider and no other: an earlier try of this mail was `unclear` with it, so it may have sent it, whatever it says now. */
+  provider?: string;
 };
 
-export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
+export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string; unclear?: boolean };
+
+/** The provider read the mail and will not send it. A timeout, an error of its own or a try still under way says nothing. */
+const refused = (status: number) => status >= 400 && status < 500 && ![408, 409, 425].includes(status);
 
 // Send one email. Never throws — returns { sent:false, ... } on any failure so
 // callers can degrade gracefully instead of failing the surrounding request.
 // On total failure the result describes the LAST provider tried.
 export async function sendEmail(args: SendArgs): Promise<SendResult> {
-  const chain = providers();
-  if (chain.length === 0) {
+  const all = providers(), chain = all.filter((p) => !args.provider || p.name === args.provider);
+  if (all.length === 0) {
     console.warn(`[email] no provider configured (RESEND_API_KEY / MAILTRAP_API_TOKEN) — skipping "${args.subject}" to ${args.to}`);
     return { sent: false, skipped: true };
   }
   const from = emailFrom();
-  let last: SendResult = { sent: false, error: 'send_failed' };
+  let last: SendResult = { sent: false, error: 'send_failed', provider: args.provider };
   for (const p of chain) {
     try {
       const res = await p.send(args, from);
       if (res.ok) return { sent: true, status: res.status, provider: p.name };
       const body = await res.text().catch(() => '');
+      // The key was used, by this mail as it read before (an app renamed since): it has gone out.
+      if (args.idempotencyKey && res.status === 409 && body.includes('invalid_idempotent_request')) return { sent: true, status: res.status, provider: p.name };
       console.warn(`[email] ${p.name} ${res.status}: ${body}`);
       last = { sent: false, status: res.status, error: body || res.statusText || 'send_failed', provider: p.name };
+      if (args.idempotencyKey && !refused(res.status)) return { ...last, unclear: true };
     } catch (e: any) {
       console.warn(`[email] ${p.name} send failed: ${e?.message ?? e}`);
       last = { sent: false, error: e?.message ?? 'send_failed', provider: p.name };
+      if (args.idempotencyKey) return { ...last, unclear: true };
     }
   }
   return last;

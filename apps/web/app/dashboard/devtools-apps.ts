@@ -7,7 +7,9 @@
 // a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
 // To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
-import { MockReply, savedLogs, type Observed } from './devtools-observe';
+import { down, logSummary, MockReply, requestCounts, STEP, savedLogs, type Observed } from './devtools-observe';
+import { mockTrace, mockTraces } from './devtools-traces';
+import { BUILDS, COMPUTE, HOURS_PER_MONTH, STORAGE } from '../../lib/pricing';
 
 export { MockReply };
 
@@ -23,7 +25,7 @@ type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 
 /** One release. The simulation runs from `start`; everything the API reports is computed from it and the clock. */
 type Dpl = {
-  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null;
+  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
   cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; reused?: number;
 };
@@ -32,9 +34,16 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null;
+  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null;
+  alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
+  /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
+  of?: { app: string; number: number };
+  /** Its previews. `moved`: it is built from another repository since. `denied`: the GitHub App does not reach that. */
+  pulls?: { on: boolean; moved?: boolean; denied?: boolean; env: Env; build: Env; all: Pull[] };
 };
+/** A pull request: it has a preview, or waits for one (for its turn, or for a limit), or its preview was deleted. */
+type Pull = { number: number; title: string | null; branch: string; author: string; at: number; waits?: boolean; limit?: keyof typeof WAITS };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const DOMAIN = 'apps.platinum.dev';
@@ -75,7 +84,7 @@ function seed(i: number, now: number, { build: buildVars, ...a }: Partial<Omit<M
     const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, release: (6 + (seq % 5)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
     const next = past.slice(0, k).reverse().find((x) => x.end === 'replaced' || x.end === 'live');
     return {
-      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd,
+      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd, startCmd: app.startCmd,
       trigger: seq === 1 ? 'create' : app.source.kind === 'git' ? 'push' : 'manual',
       source: app.source, commit: app.source.kind === 'git' ? commitFor(branch, i * 7 + seq) : null,
       ...(end === 'replaced' ? { replaced: next ? now - next.at + 60 * S : created + HOUR } : {}),
@@ -92,7 +101,7 @@ function build(now: number): MockApp[] {
   const add = (a: Parameters<typeof seed>[2], past: Past[]) => seed(i++, now, a, past);
   return [
     add({
-      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1,
+      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1, pulls: pulls({ env: { NEXT_PUBLIC_SITE_URL: plain('https://preview.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1') }, build: { NODE_ENV: plain('production') } }),
       build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
       volumes: { '/data': { volume: 'vol_01DEV000000000000000000001' }, '/models': { volume: 'vol_01DEV000000000000000000004', read_only: true, subdir: '/v2' } },   // by id, as the API stores them
@@ -104,7 +113,7 @@ function build(now: number): MockApp[] {
     ]),
     // Deploying: the simulation starts when the page first asks, over a release that keeps serving.
     add({
-      slug: 'web-preview', name: 'Web, billing branch', source: git('web', 'feat/billing-v2'), age: 2 * DAY, healthPath: '/api/health',
+      slug: 'web-preview', name: 'Web, billing branch', source: git('web', 'feat/billing-v2'), age: 2 * DAY, healthPath: '/api/health', pulls: pulls(),
       build: { NODE_ENV: 'production' }, env: { NEXT_PUBLIC_API_URL: plain('https://api-dev.acme.dev'), STRIPE_SECRET_KEY: sealed, SESSION_SECRET: sealed },
     }, [{ at: 0, start: now + 2 * S, took: FAST }, { at: 5 * HOUR, end: 'live' }, { at: 2 * DAY, end: 'replaced' }]),
     add({
@@ -116,7 +125,7 @@ function build(now: number): MockApp[] {
       { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
     ]),
     add({
-      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped',
+      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped', alerts: { cpu: { on: true } }, pulls: pulls({ denied: true }),
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
     // First deploy failed its health check: no live release at all.
@@ -130,24 +139,27 @@ function build(now: number): MockApp[] {
     }, [{ at: 21 * DAY, end: 'live' }, { at: 40 * DAY, end: 'replaced', source: image('louislam/uptime-kuma:1.23.11') }]),
     // Rolled back: the release is pinned, pushes do not deploy. Asleep after 15 idle minutes.
     add({
-      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true, access: 'password', accessSecret: 'mock-password',
+      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true, access: 'password', accessSecret: 'mock-password', pulls: pulls({ moved: true }),
     }, [
       { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, release: 0, boot: 3 * S, health: 2 * S, switch: S } },
       { at: 50 * MIN, end: 'replaced' }, { at: 4 * DAY, end: 'replaced' }, { at: 12 * DAY, end: 'replaced' },
     ]),
     // Created by the API with no source to deploy yet.
     add({ slug: 'scratch', source: image(''), port: 8080, age: 12 * MIN, health: 'unknown' }, []),
-    add({ slug: 'trial', source: git('trial', 'main'), age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
+    // Too large for previews. The one before the last has some that wait for a limit.
+    add({ slug: 'trial', source: git('trial', 'main'), cpu: 16, ramMb: 32768, age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
     // A release command: it failed on the newest deploy, so the one before it still serves.
-    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'] },
+    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'] },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
     add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
-    add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown' }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
+    add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown', pulls: pulls() }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
   ];
 }
 
 let STORE: MockApp[] | null = null;
-const store = () => (STORE ??= build(Date.now()));
+const store = () => (STORE ??= withPulls(build(Date.now()), Date.now()));
+/** For the next one: the number after the highest, as those of deleted apps are gaps. */
+const nextIndex = () => Math.max(0, ...store().map((a) => Number(a.id.slice(7))));
 
 /* ── the simulation ───────────────────────────────────────────────────────── */
 
@@ -185,7 +197,7 @@ function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
   const text = JSON.stringify([over.source ?? a.source, a.releaseCmd]);
   const outcome: Outcome = /fail-build/.test(text) ? 'build' : a.releaseCmd && /fail-release|exit 1/.test(text) ? 'release' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
   const d: Dpl = {
-    seq, source: a.source, env: a.env, cmd: a.releaseCmd, created: now, start: null, outcome, took: { ...FAST },
+    seq, source: a.source, env: a.env, cmd: a.releaseCmd, startCmd: a.startCmd, created: now, start: null, outcome, took: { ...FAST },
     commit: a.source.kind === 'git' ? commitFor(a.source.ref || 'main', seq + a.slug.length) : null, ...over,
   };
   a.dpls.push(d);
@@ -199,9 +211,10 @@ const vmIds = (a: MockApp, seq: number) => (a.source.kind === 'static' ? [] : Ar
   `sbx_01KDEV${Array.from({ length: 20 }, (_, i) => 'ABCDEFGHJKMNPQRSTVWXYZ0123456789'[Math.imul(Number(a.id.slice(7)) * 97 + seq * 31 + k * 7 + i, 2654435761) >>> 27]).join('')}`));
 /** What there is to observe of an app: each VM it had, for how long, and of which release. */
 const observed = (a: MockApp, now: number): Observed => ({
-  slug: a.slug, saved: a.saved, unhealthy: a.health === 'unhealthy', port: a.port,
+  slug: a.slug, saved: a.saved, unhealthy: a.health === 'unhealthy', port: a.port, secrets: Object.values(a.env).some((v) => v.secret),
   asleepSince: a.stopped || (a.asleep && a.sleepAfter) ? now - 20 * MIN : null,
   vms: a.dpls.filter((d) => succeeded(d, now)).flatMap((d) => vmIds(a, d.seq).map((id) => ({ id, release: d.seq, from: plan(d).at.boot.from, to: d.replaced ?? null }))),
+  releases: a.dpls.filter((d) => succeeded(d, now)).map((d) => ({ number: d.seq, id: dplId(a, d.seq), at: plan(d).end })),
 });
 
 const dplId = (a: MockApp, seq: number) => `dpl_${a.id.slice(4)}_${String(seq).padStart(3, '0')}`;
@@ -257,7 +270,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, start_cmd: a.startCmd ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -331,15 +344,19 @@ function runtimeLog(a: MockApp, now: number): string {
   return lines.join('\n');
 }
 
-function metrics(a: MockApp, range: string, now: number) {
-  const span = range === '24h' ? DAY : HOUR, step = span / 60, end = Math.floor(now / step) * step, points = [];
-  for (let k = 60; k >= 0; k--) {
-    const t = end - k * step;
-    if (t < a.booted || a.stopped) continue;
+function metrics(a: MockApp, q: URLSearchParams, now: number) {
+  const range = q.get('range') || '1h', o = observed(a, now), [span, step] = STEP[range], vms = o.vms.filter((v) => !q.get('vm') || v.id === q.get('vm')), points = [];
+  if (a.saved === 'down' && range !== '1h' && range !== '24h') return down();
+  const limit = a.ramMb * (q.get('vm') ? 1 : a.vms ?? 1), disk = (a.diskGb ?? 10) * 1024;
+  for (let t = Math.ceil((now - span) / step) * step; t <= now; t += step) {
+    if (t > (o.asleepSince ?? now) || !vms.some((v) => t >= v.from && t < (v.to ?? Infinity))) continue;
     const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
-    points.push({ t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(a.ramMb * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)) });
+    points.push({
+      t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(limit * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)), mem_limit_mb: limit,
+      disk_used_mb: Math.round(disk * (0.34 + 0.0004 * ((t - (now - span)) / HOUR))), disk_limit_mb: disk,
+    });
   }
-  return { points, mem_limit_mb: a.ramMb };
+  return { points, mem_limit_mb: limit, step_s: step / S };
 }
 
 /* ── git connections ──────────────────────────────────────────────────────── */
@@ -403,6 +420,125 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
   return refuse(404, 'not_found', 'The dev tools mock has no such action.');
 }
 
+/* ── alerts ───────────────────────────────────────────────────────────────── */
+
+type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
+const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
+const ALERTS: Record<string, Alert & { unit?: string }> = {
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
+};
+const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
+function alertEvents(a: MockApp, now: number) {
+  const event = (kind: string, fired: number, resolved: number | null, more = {}) => ({
+    id: `ale_dev${a.id.slice(-4)}${kind}${Math.round((now - fired) / MIN)}`, kind, ref: null, fired_at: iso(fired), resolved_at: iso(resolved), resolution: resolved == null ? null : 'recovered', value: null, limit: null, detail: null, notices: told(fired, 2, 1), ...more,
+  });
+  const failed = a.dpls.filter((d) => ended(d, now) && d.start != null && d.cancelled == null && d.outcome !== 'live').map((d) => {
+    const end = plan(d).end, next = a.dpls.find((x) => x.seq > d.seq && succeeded(x, now));
+    return event('deploy_failed', end, next ? plan(next).end : null, { ref: dplId(a, d.seq), detail: errorFor(a, d).message });
+  });
+  const past = a.health !== 'unhealthy' ? [] : [
+    event('app_down', now - 12 * MIN, null, { detail: `${a.healthPath} on port ${a.port} answered 503` }),
+    event('cpu', now - 5 * DAY, now - 5 * DAY + 21 * MIN, { value: 96.4, limit: 90, notices: told(now - 5 * DAY, 2, 0) }),
+    event('disk', now - 8 * DAY, now - 8 * DAY + 3 * HOUR, { value: 83, limit: 80, resolution: 'off' }),
+    event('app_down', now - 9 * DAY, now - 9 * DAY + 6 * MIN, { detail: 'connection refused', resolution: 'stopped', notices: told(now - 9 * DAY, 0, 0) }),
+    event('cpu', now - 11 * DAY, now - 11 * DAY + 14 * MIN, { value: 91, limit: 90, resolution: 'asleep' }),
+  ];
+  return [...failed, ...past].sort((x, y) => Date.parse(y.fired_at!) - Date.parse(x.fired_at!)).slice(0, 50);
+}
+// A static site runs in no VM: nothing of it can be down, or full.
+const alertKinds = (a: MockApp) => Object.keys(ALERTS).filter((k) => k === 'deploy_failed' || a.source.kind !== 'static');
+function alertView(a: MockApp, kind: string, now: number) {
+  const set = a.alerts?.[kind], x = { ...ALERTS[kind], ...set }, open = x.on ? alertEvents(a, now).find((e) => e.kind === kind && !e.resolved_at) : undefined;
+  // An app that is down measures nothing.
+  const known = !!liveOf(a, now) && (kind === 'deploy_failed' || a.health === 'healthy');
+  return { kind, unit: null, ...x, is_default: !set, state: !x.on ? 'off' : open ? 'firing' : known ? 'ok' : 'no_data', since: open?.fired_at ?? null, value: open?.value ?? null };
+}
+
+/* ── pull request previews ────────────────────────────────────────────────── */
+
+const pulls = (over: Partial<NonNullable<MockApp['pulls']>> = {}): NonNullable<MockApp['pulls']> => ({ on: true, env: {}, build: {}, all: [], ...over });
+const WAITS = {
+  turn: 'It is in line: what came before it starts first.', at_work: 'An organization has one preview deployed at a time, and one is being deployed now.',
+  day_deploys: 'Previews of the organization were deployed 100 times in the last 24 hours, which is the most they can be.',
+};
+/** By app: number, title, branch, minutes ago, and what became of it. */
+type Became = 'live' | 'asleep' | 'building' | 'build' | 'health' | 'cancelled' | 'waits' | 'day_deploys' | 'deleted';
+const PULLS: Record<string, Array<[number, string | null, string, number, Became]>> = {
+  'docs-site': [
+    [231, 'Show the version in the footer', 'footer-version', 1, 'building'], [228, 'Search: rank exact matches first', 'search-exact', 6, 'live'], [226, 'Explain how to move a domain without downtime, with a table of what each provider calls the records', 'guide/domains', 34, 'live'],
+    [224, 'Bump the framework to 16.4', 'deps/framework', 52, 'build'], [221, null, 'fix-anchor-links', 95, 'health'], [219, 'New start page', 'start-page', 3 * 60, 'asleep'], [212, 'Dark code blocks', 'code-dark', 26 * 60, 'asleep'], [208, 'Drop the old guides', 'old-guides', 30 * 60, 'cancelled'],
+    [229, 'Add a changelog feed', 'changelog-feed', 5, 'waits'], [230, 'Fix two typos', 'typos', 3, 'waits'], [227, 'Table of contents on phones', 'toc-phone', 2, 'waits'], [187, 'Try another editor', 'editor-trial', 15 * 24 * 60, 'deleted'],
+  ],
+  admin: [[64, 'Export users as CSV', 'users-csv', 4 * 60, 'live']],
+  'worker-ui': [[18, 'Retry button for failed jobs', 'retry', 40, 'live'], [21, 'Group jobs by queue', 'by-queue', 25, 'day_deploys'], [22, 'Shorter job names', 'names', 12, 'waits']],
+};
+/** The app that is the preview of a pull request. */
+const previewApp = (i: number, now: number, a: MockApp, p: Pull, past: Past[], asleep = false) => seed(i, now, {
+  slug: `${a.slug}-pr-${p.number}-${shaOf(p.number).slice(0, 8)}`, of: { app: a.id, number: p.number }, source: { ...a.source, ref: p.branch } as Source, age: now - p.at, autoDeploy: false,
+  port: a.port, healthPath: a.healthPath, cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, env: a.pulls!.env, access: a.access, accessSecret: a.accessSecret, sleepAfter: 15, asleep,
+}, past);
+function withPulls(list: MockApp[], now: number): MockApp[] {
+  const all = [...list];
+  for (const a of list) for (const [k, [number, title, branch, ago, became]] of (PULLS[a.slug] ?? []).entries()) {
+    const at = ago * MIN, p: Pull = { number, title, branch, author: pick(AUTHORS, k), at: now - at, waits: became === 'waits' || became === 'day_deploys', ...(became === 'day_deploys' ? { limit: became } : {}) };
+    a.pulls!.all.push(p);
+    if (p.waits || became === 'deleted') continue;
+    const before: Past = { at: at + 5 * HOUR, end: 'live' };
+    all.push(previewApp(all.length, now, a, p, became === 'building' ? [{ at, start: now - 20 * S, took: { ...FAST, build: 3 * MIN } }]
+      : became === 'build' ? [{ at, end: 'failed', outcome: 'build' }, before] : became === 'health' ? [{ at, end: 'failed', outcome: 'health' }] : became === 'cancelled' ? [{ at, end: 'cancelled' }] : [{ at, end: 'live' }], became === 'asleep'));
+  }
+  return all;
+}
+
+const previewOf = (a: MockApp, p: Pull) => store().find((x) => x.of?.app === a.id && x.of.number === p.number);
+const line = (a: MockApp) => a.pulls!.all.filter((p) => p.waits).sort((x, y) => x.at - y.at);
+function pullView(a: MockApp, p: Pull, now: number) {
+  const x = previewOf(a, p), v = x && appView(x, now), d = x?.dpls.at(-1), first = line(a)[0], code = p.limit ?? (p === first && !first.limit ? 'at_work' : 'turn');
+  return {
+    number: p.number, url: `${(a.source as { repo: string }).repo.replace(/\.git$/, '')}/pull/${p.number}`, title: p.title, author: p.author, branch: p.branch, sha: d?.commit?.sha ?? shaOf(p.number), updated_at: iso(p.at),
+    preview: x && v ? { id: x.id, slug: x.slug, url: v.url, state: v.state, health: v.health, live_sha: liveOf(x, now)?.commit?.sha ?? null, deployment: d ? view(x, d, now) : null } : null,
+    waits: p.waits ? { code, message: WAITS[code], until: x ? null : iso(p.at + DAY) } : null, held: !x && !p.waits,
+  };
+}
+function previewsView(a: MockApp, now: number) {
+  const { on, moved, env, build, all } = a.pulls ??= pulls({ on: false }), next = line(a)[0];
+  // One is deployed at a time. Once it has ended the first in line follows, unless that waits for a limit.
+  if (next && !next.limit && !all.some((p) => { const x = previewOf(a, p); return x && active(x, now); })) {
+    next.waits = false;
+    let x = previewOf(a, next);
+    if (!x) store().push(x = previewApp(nextIndex(), now, a, next, []));
+    enqueue(x, { trigger: 'push' });
+  }
+  const place = (p: Pull) => (previewOf(a, p) ? 0 : p.waits ? 1 : 2), lacks = (own: Env, its: Env) => Object.keys(own).filter((k) => !(k in its)).sort();
+  const day = (24 * a.diskGb * STORAGE[0].usd) / HOURS_PER_MONTH, round = (v: number) => Math.round(v * 1e6) / 1e6;
+  return {
+    enabled: on && !moved, paused_by: on && moved ? 'moved' : null, runtime_env: env, build_env: build, missing: { runtime_env: lacks(a.env, env), build_env: lacks(a.buildEnv, build) },
+    estimate: {
+      cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, running_usd_per_hour: round(a.cpu * COMPUTE[0].usd + (a.ramMb / 1024) * COMPUTE[1].usd + day / 24), asleep_usd_per_day: round(day), build_usd_per_minute: BUILDS[0].usd,
+      note: "An estimate at today's prices, for a VM of this size. A draft pull request has a preview too, every push builds, and a build that is cancelled is charged for the time it ran. Traffic to the internet is charged besides. There is no monthly maximum.",
+    },
+    limits: { at_once: Math.min(10, Math.floor(16 / (2 * a.cpu))), organization_at_once: 20, deploys_per_day: 100, build_minutes_per_day: 240, minutes_per_build: 30, sleep_after_minutes: Math.min(a.sleepAfter || 15, 15), keep_days: 14 },
+    total: all.length, pull_requests: [...all].sort((x, y) => place(x) - place(y) || (place(x) === 1 ? x.at - y.at : y.at - x.at)).map((p) => pullView(a, p, now)),
+  };
+}
+/** Any number up to 300 is an open pull request. */
+function deployByHand(a: MockApp, number: number, now: number) {
+  if (!a.pulls?.on || a.pulls.moved) return refuse(409, 'no_preview', 'previews are not turned on for this app');
+  if (!number || number > 300) return refuse(404, 'pull_request_not_found', 'the GitHub App has no access to the repository, or there is no pull request of that number');
+  let p = a.pulls.all.find((x) => x.number === number);
+  if (!p) a.pulls.all.push(p = { number, title: pick(MESSAGES, number).split('\n')[0], branch: `branch-${number}`, author: pick(AUTHORS, number), at: now });
+  Object.assign(p, { waits: true, at: now });
+  for (const d of previewOf(a, p)?.dpls ?? []) if (!ended(d, now)) d.cancelled = now;
+  return new MockReply(202, pullView(a, p, now));
+}
+function setPreviews(a: MockApp, { enabled, runtime_env, build_env }: any) {
+  const was = a.pulls ?? pulls({ on: false });
+  a.pulls = { ...was, env: runtime_env ? toEnv(runtime_env, was.env) : was.env, build: build_env ? toEnv(build_env, was.build) : was.build, ...(enabled === undefined ? {} : { on: enabled, moved: false }) };
+  if (enabled !== false) return;
+  STORE = store().filter((x) => x.of?.app !== a.id);
+  a.pulls.all = [];
+}
+
 const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
 const PROD = process.env.NODE_ENV === 'production';
 
@@ -410,7 +546,7 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   void live;
   if (PROD) return undefined;
   const now = Date.now(), p = path.replace(/\/+$/, '');
-  const list = store().slice(0, Math.max(1, count));
+  const list = store().filter((a) => !a.of).slice(0, Math.max(1, count));
   if (p === '/v1/apps') return list.map((a) => appView(a, now));
   if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
   if (p === '/v1/apps/deployments') return list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
@@ -424,8 +560,17 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
-  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/search$/);
-  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? savedLogs(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
+  const alerts = p.match(/^\/v1\/apps\/([^/]+)\/alerts$/);
+  if (alerts) {
+    const a = store().find((x) => x.id === alerts[1]);
+    return a ? { alerts: alertKinds(a).map((k) => alertView(a, k, now)), events: alertEvents(a, now), channels: { email: true, webhook: true } } : refuse(404, 'not_found', 'app not found');
+  }
+  const saved = p.match(/^\/v1\/apps\/([^/]+)\/(logs\/search|logs\/summary|requests)$/);
+  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? (saved[2] === 'requests' ? requestCounts : saved[2] === 'logs/search' ? savedLogs : logSummary)(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
+  const traced = p.match(/^\/v1\/apps\/([^/]+)\/traces(?:\/([^/]+))?$/);
+  if (traced) { const a = store().find((x) => x.id === traced[1]); return a ? (traced[2] ? mockTrace(observed(a, now), traced[2], now) : mockTraces(observed(a, now), url.searchParams, now)) : refuse(404, 'not_found', 'app not found'); }
+  const previews = p.match(/^\/v1\/apps\/([^/]+)\/previews$/);
+  if (previews) { const a = store().find((x) => x.id === previews[1]); return a ? previewsView(a, now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
   const a = store().find((x) => x.id === m[1]);
@@ -434,10 +579,11 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   const rows = [...a.dpls].reverse().map((d) => view(a, d, now));
   if (!m[2]) {
     const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'], via_github_app: a.source.connection_id === 'gc_dev1' } : undefined;
-    const live = liveOf(a, now);
-    return { ...base, deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
+    const live = liveOf(a, now), of = store().find((x) => x.id === a.of?.app);
+    return { ...base, ...(a.of ? { preview_of: { app_id: a.of.app, app_slug: of?.slug ?? null, pull_request: a.of.number } } : {}),
+      ...(a.source.kind === 'git' ? { github_access: { pushes: 'yes', commit_statuses: 'yes', pull_requests: a.pulls?.denied ? 'no' : 'yes', approve_url: null } } : {}), deployments: rows, git_webhook: hook, vms: live && !a.stopped ? vmIds(a, live.seq).map((id) => ({ id, state: a.asleep && a.sleepAfter ? 'stopped' : 'running', health: a.health })) : [] };
   }
-  if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
+  if (m[2] === 'metrics') return metrics(a, url.searchParams, now);
   if (m[2] === 'logs') {
     if (base.state === 'sleeping') return new MockReply(409, { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' });
     return base.currentSandboxId ? { logs: runtimeLog(a, now), exit_code: 0 } : refuse(409, 'no_live_vm', 'app has no live VM');
@@ -469,9 +615,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   const now = Date.now(), p = path.replace(/\/+$/, '');
   if (method === 'POST' && p === '/v1/apps') {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
-    const a = seed(store().length, now, {
+    const a = seed(nextIndex(), now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {},
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
@@ -480,6 +626,16 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains(?:\/(.+))?$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? domainsWrite(a, method, dom[2] ?? '', body, now) : refuse(404, 'not_found', 'app not found'); }
+  const alert = p.match(/^\/v1\/apps\/([^/]+)\/alerts\/([^/]+)$/);
+  if (alert) {
+    const a = store().find((x) => x.id === alert[1]), kind = alert[2];
+    if (!a || !alertKinds(a).includes(kind)) return refuse(404, 'not_found', a ? 'no such alert' : 'app not found');
+    const { [kind]: was, ...rest } = a.alerts ?? {};
+    a.alerts = method === 'DELETE' ? rest : { ...rest, [kind]: { ...was, ...body } };
+    return alertView(a, kind, now);
+  }
+  const hand = p.match(/^\/v1\/apps\/([^/]+)\/previews\/(\d+)\/deploy$/);
+  if (hand) { const a = store().find((x) => x.id === hand[1]); return a ? deployByHand(a, Number(hand[2]), now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
   if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
   const a = store().find((x) => x.id === m[1]);
@@ -498,7 +654,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   const endPending = () => { const on = a.dpls.filter((d) => !ended(d, now)); for (const d of on) d.cancelled = now; return mayHaveRun(on); };
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted', ...endPending() }; }
   if (method === 'PATCH' && !m[2]) {
-    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null]), before = shape();
+    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null, a.startCmd ?? null]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
       const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
       if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
@@ -515,6 +671,8 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
     if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
+    if (body.start_cmd !== undefined) a.startCmd = body.start_cmd;
+    if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
   }
@@ -523,7 +681,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     const to = a.dpls.find((d) => dplId(a, d.seq) === body?.to_deployment_id || d.seq === body?.to_release);
     if (!to) return refuse(409, 'no_rollback_target', 'no rollback target with a built template');
     const ran = endPending();
-    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd;
+    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd; a.startCmd = to.startCmd;
     return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq, ...ran });
   }
   const ran = m[2] === 'stop' ? endPending() : {};

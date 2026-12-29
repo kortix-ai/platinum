@@ -1132,6 +1132,9 @@ function allocationStatement(
   // durable commit (the create's own) flushes the WAL up to and past it anyway.
   // Never inside a caller's transaction: its COMMIT is the create's.
   asyncCommit = false,
+  // flags.create_reserve_setwise (reservationSetwise): this reservation may apply set-wise in a batch of its host.
+  // Only a reservation that asks no GPU and remembers no host for a caller's transaction; the statements are unchanged.
+  setwise = false,
 ): Reservation {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -1358,7 +1361,26 @@ function allocationStatement(
     )
     SELECT * FROM upd
   `;
-  return { pick, apply, statements: [pick, apply] };
+  // The set-wise statement carries the counters as int[] and the factor as float8[]: anything else applies alone.
+  const plain = [req.cpu, req.ramMb, req.diskGb].every((x) => Number.isInteger(x) && x >= 0 && x <= 2_147_483_647) && Number.isFinite(ramOvercommit);
+  if (!setwise || gpus > 0 || rememberHost || !plain) return { pick, apply, statements: [pick, apply] };
+  // What a set-wise apply needs to judge this reservation as `apply` would (reservationSetwiseStatement): its three
+  // counters, its RAM factor, and the rest of apply's WHERE, which reads nothing an earlier apply of the batch changes.
+  const cpuRatio = cpuAllocRatio();
+  const ramRatio = ramAllocRatioSql();
+  const gate = sql`${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${volGate(vol)}
+       AND ${guestKernelGate(guestKernel)}
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+       AND ${hosts.pool} = ${pool}`;
+  const facts = req.returnHostFacts === true;
+  return {
+    pick, apply, statements: [pick, apply],
+    setwise: {
+      cpu: req.cpu, ramMb: req.ramMb, diskGb: req.diskGb, factor: ramOvercommit, cpuRatio, ramRatio, gate, facts,
+      key: `${cpuRatio}\u0000${statementKey(ramRatio)}\u0000${statementKey(gate)}\u0000${facts}`,
+    },
+  };
 }
 
 /**
@@ -1387,7 +1409,17 @@ function allocationStatement(
  * own statement with its own snapshot, so it updates the version `pick` locked, and
  * never waits for anything: nobody else can update that row while it is locked.
  */
-export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL] };
+export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL]; setwise?: SetwiseReservation };
+
+/**
+ * A reservation as a set-wise apply judges it (flags.create_reserve_setwise): the counters `apply` adds and the
+ * terms of its WHERE. `key` is everything but the counters and the RAM factor; reservations apply set-wise together
+ * only when their keys are equal.
+ */
+export type SetwiseReservation = {
+  cpu: number; ramMb: number; diskGb: number; factor: number;
+  cpuRatio: number; ramRatio: SQL; gate: SQL; facts: boolean; key: string;
+};
 
 /**
  * The placed host's facts a create reads in its spawn transaction (api/sandboxes.ts
@@ -1400,6 +1432,12 @@ const HOST_FACTS_RETURNING = sql`, region AS facts_region,
        jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates',
                           'cpuBurstV', metadata->'cpuBurstV') AS facts_metadata,
        secret_policy_v AS facts_secret_policy_v, pool AS facts_pool`;
+
+/** HOST_FACTS_RETURNING for an UPDATE with a FROM (reservationSetwiseStatement): the same columns, qualified. */
+const HOST_FACTS_RETURNING_QUALIFIED = sql`, ${hosts}.region AS facts_region,
+       jsonb_build_object('netPolicyV', ${hosts}.metadata->'netPolicyV', 'snapshotTemplates', ${hosts}.metadata->'snapshotTemplates',
+                          'cpuBurstV', ${hosts}.metadata->'cpuBurstV') AS facts_metadata,
+       ${hosts}.secret_policy_v AS facts_secret_policy_v, ${hosts}.pool AS facts_pool`;
 
 /** A placed host's facts, in placedReads' shape (api/sandboxes.ts). */
 export type ReservedHostFacts = { region: string | null; metadata: any; secretPolicyV: number | null; pool: string | null };
@@ -1584,6 +1622,10 @@ type ScheduleRequest = GpuAsk & {
     // out with the others queued meanwhile as one transaction (reservationBatcher).
     // Which host is picked, the reservation's statements and its answer are unchanged.
     gateBatch?: boolean;
+    // flags.create_reserve_setwise (createReserveSetwiseEnabled): in such a batch this reservation may apply
+    // set-wise with the others of its host (reservationSetwise). Which host is picked and what each reservation
+    // is answered are unchanged.
+    reserveSetwise?: boolean;
     // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
     // create need not read the row again in its transaction. Only reserveHost's
     // answer changes; which host is picked and what is reserved do not.
@@ -1748,7 +1790,7 @@ function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, adm
     req, a.gpus, a.datacenters, a.preferTpl, a.preferTplId, a.exclude, a.family, a.preferSnap,
     a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, a.preferHosts,
     a.pollingHostIds, pool, a.guestKernel, a.preferRamLine, a.memoryImageCpuFeatures, admitted, rememberHost, onlyHostId,
-    a.ramOvercommit, asyncCommit,
+    a.ramOvercommit, asyncCommit, req.reserveSetwise === true,
   );
 }
 
@@ -1808,7 +1850,9 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  */
 const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async (_host, items) => {
   if (items.length === 1) return Promise.allSettled([runReservation(items[0]!)]);
-  const { statements, applyAt } = reservationBatchStatements(items, cfgBool(K.RESERVE_PICK_ONCE));
+  const pickOnce = cfgBool(K.RESERVE_PICK_ONCE);
+  const setwise = reservationSetwise(items, pickOnce);
+  const { statements, applyAt } = setwise ?? reservationBatchStatements(items, pickOnce);
   let rows: any[][];
   try {
     rows = await pipelinedTransaction(db, (t) => t.send(statements, { commit: true })) as any[][];
@@ -1818,7 +1862,12 @@ const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async 
     logBatchFailure('reservation', items.length, e, rerun);
     return rerun ? Promise.allSettled(items.map((r) => runReservation(r))) : rejected(items.length, e);
   }
-  // Each reservation answers its apply.
+  // Each reservation answers its apply; set-wise, the row of its place in the batch.
+  if (setwise) {
+    setwiseCounts.batches += 1;
+    setwiseCounts.items += items.length;
+    return fulfilled(setwise.answers(rows[1] ?? []));
+  }
   return fulfilled(applyAt.map((at) => rows[at]?.[0]));
 }, RESERVE_BATCH_MAX);
 
@@ -1883,6 +1932,105 @@ export function reservationBatchStatements(items: readonly Reservation[], pickOn
 }
 
 /**
+ * ONE APPLY FOR A BATCH OF ONE HOST (flags.create_reserve_setwise, off by default).
+ *
+ * WHY. A host's batch is its one pick and then one UPDATE of the host row per reservation, each with every capacity
+ * re-check, each a new version of a row a burst's batches all wait on (they run one after another on its lock): prod
+ * us-east 2026-12-28, 100 creates at once on 2 hosts, with the admissions set-wise: the reservation leg (resv~) p50
+ * 170-220 ms against admit~ 83-90.
+ *
+ * WHAT. When every reservation of a batch opted in (ScheduleRequest.reserveSetwise: its org has createGateBatch and
+ * this), asks no GPU, and the batch is one pick (placement.reserve_pick_once) and one set of host gates (equal
+ * SetwiseReservation.key), the applies go out as ONE statement (reservationSetwiseStatement). Any other batch is
+ * reservationBatchStatements', unchanged.
+ *
+ * WHY IT ANSWERS WHAT THE APPLIES WOULD. Each apply re-checks three counters (cpu, RAM, disk) against the row as the
+ * applies ahead of it left it, and terms that read nothing an apply changes (the host gates in `key`, the same for every
+ * reservation of the batch). The statement reads the row the pick locked once, walks the reservations in batch order
+ * with the room left by the ones admitted ahead of each, by the same expressions (cpu_total x ratio - allocated,
+ * ram_total_mb x RAM ratio x the reservation's own factor, 1 on a GPU host, - allocated, disk_total_gb - allocated),
+ * so a reservation that does not fit adds nothing and a later smaller one may still fit, exactly as a refused apply
+ * matches no row and changes nothing. It then updates the row once by the admitted sums, inserts one
+ * host_recent_reservations row per admitted reservation, and answers each admitted one the row the UPDATE returned (its
+ * id and, when asked, the host facts, which read no counter). A pick that named no host, or a row whose gates fail,
+ * admits none, as every apply would match no row.
+ */
+export function reservationSetwise(items: readonly Reservation[], pickOnce: boolean): { statements: SQL[]; applyAt: number[]; answers: (rows: any[]) => Array<any | undefined> } | null {
+  if (!pickOnce || items.length < 2) return null;
+  const first = items[0]!.setwise;
+  if (!first) return null;
+  const pickKey = statementKey(items[0]!.pick);
+  for (const r of items) {
+    if (!r.setwise || r.setwise.key !== first.key || statementKey(r.pick) !== pickKey) return null;
+  }
+  return {
+    statements: [items[0]!.pick, reservationSetwiseStatement(items.map((r) => r.setwise!))],
+    applyAt: [],
+    answers: (rows) => {
+      const byOrd = new Map<number, any>();
+      for (const row of rows) {
+        const { ord, ...rest } = row as Record<string, unknown>;
+        byOrd.set(Number(ord), rest);
+      }
+      return items.map((_, i) => byOrd.get(i + 1));
+    },
+  };
+}
+
+/** The one statement of a set-wise batch (reservationSetwise), behind its pick. Exported for its tests. */
+export function reservationSetwiseStatement(items: readonly SetwiseReservation[]): SQL {
+  const s0 = items[0]!;
+  const ints = (xs: number[]) => `{${xs.map((x) => Math.trunc(x)).join(',')}}`;
+  const floats = (xs: number[]) => `{${xs.map((x) => String(x)).join(',')}}`;
+  // Whether reservation i fits the room the ones admitted ahead of it left: apply's three re-checks, the same
+  // expressions (a recursive reference may not sit in a subquery, so it is spelled where it is used).
+  const fits = sql`((h.cpu_cap - w.ca) >= i.cpu
+                    AND (h.ram_cap * (CASE WHEN h.gpu_host THEN 1::float8 ELSE i.f END) - w.ra) >= i.ram
+                    AND (h.disk_cap - w.da) >= i.disk)`;
+  return reservationSql`
+    WITH RECURSIVE h AS MATERIALIZED (
+      SELECT id,
+             cpu_total * ${s0.cpuRatio}::float8 AS cpu_cap,
+             ram_total_mb * ${s0.ramRatio} AS ram_cap,
+             (gpu_total > 0) AS gpu_host,
+             disk_total_gb::float8 AS disk_cap,
+             cpu_allocated::float8 AS ca0, ram_allocated_mb::float8 AS ra0, disk_allocated_gb::float8 AS da0
+        FROM ${hosts}
+       WHERE id = NULLIF(current_setting('pt.reserve_pick', true), '')
+         AND ${s0.gate}
+    ), i AS (
+      SELECT * FROM unnest(${ints(items.map((r) => r.cpu))}::int[], ${ints(items.map((r) => r.ramMb))}::int[],
+                           ${ints(items.map((r) => r.diskGb))}::int[], ${floats(items.map((r) => r.factor))}::float8[])
+               WITH ORDINALITY AS t(cpu, ram, disk, f, ord)
+    ), w AS (
+      SELECT 0::bigint AS ord, h.ca0 AS ca, h.ra0 AS ra, h.da0 AS da, false AS ok FROM h
+      UNION ALL
+      SELECT i.ord,
+             w.ca + CASE WHEN ${fits} THEN i.cpu ELSE 0 END,
+             w.ra + CASE WHEN ${fits} THEN i.ram ELSE 0 END,
+             w.da + CASE WHEN ${fits} THEN i.disk ELSE 0 END,
+             ${fits}
+        FROM w JOIN i ON i.ord = w.ord + 1 CROSS JOIN h
+    ), tot AS (
+      SELECT sum(i.cpu) AS cpu, sum(i.ram) AS ram, sum(i.disk) AS disk FROM w JOIN i ON i.ord = w.ord WHERE w.ok
+    ), upd AS (
+      UPDATE ${hosts}
+         SET cpu_allocated     = cpu_allocated     + tot.cpu,
+             ram_allocated_mb  = ram_allocated_mb  + tot.ram,
+             disk_allocated_gb = disk_allocated_gb + tot.disk
+        FROM tot
+       WHERE ${hosts.id} = (SELECT id FROM h) AND tot.cpu IS NOT NULL
+      RETURNING ${hosts.id} AS id${s0.facts ? HOST_FACTS_RETURNING_QUALIFIED : sql``}
+    ), rec AS (
+      INSERT INTO ${hostRecentReservations} (host_id, cpu, ram_mb, disk_gb, gpus)
+      SELECT h.id, i.cpu, i.ram, i.disk, 0 FROM w JOIN i ON i.ord = w.ord CROSS JOIN h
+       WHERE w.ok AND EXISTS (SELECT 1 FROM upd) ORDER BY i.ord
+    )
+    SELECT w.ord, upd.* FROM w CROSS JOIN upd WHERE w.ok ORDER BY w.ord
+  `;
+}
+
+/**
  * A pick pinned to one host (onlyHostId: id = that host, the primary key) has one
  * candidate at most, so its ORDER BY compares nothing: built for it, a request's inputs
  * that only rank (template, snapshot and volume locality, the polling hosts, the
@@ -1897,6 +2045,11 @@ const pinnedPickArgs = (a: PlacementArgs): PlacementArgs => ({
 
 /** For /metrics and tests: the reservation batches sent so far. */
 export const reservationBatchCounters = () => reservationBatcher.counters();
+
+/** Reservation batches that went set-wise (flags.create_reserve_setwise) and the reservations they carried. */
+const setwiseCounts = { batches: 0, items: 0 };
+/** For /metrics and tests: the set-wise reservation batches answered so far. */
+export const reservationSetwiseCounters = () => ({ ...setwiseCounts });
 
 /** Shared placement normalization and SQL, including every ranking and recheck. */
 export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false, asyncCommit = false): Array<{ pool: string; reservation: Reservation }> {
@@ -2107,6 +2260,12 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
  * allocationStatement's path does: Postgres keeps the row lock of a host whose
  * re-check failed, so walking on would hold two hosts' locks to COMMIT.
  */
+/** The reservation a batched burst create sends for `hostId` (reserveSpread's, outside a transaction). For tests. */
+export function burstReservationFor(req: ScheduleRequest, hostId: string, pool: string): Reservation {
+  const a = placementArgs(req);
+  return allocationFor(req, cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a, pool, undefined, false, hostId, true);
+}
+
 async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> {
   const a = placementArgs(req);
   // The reservation of the chosen host ranks nothing (pinnedPickArgs): with

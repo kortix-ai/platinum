@@ -234,6 +234,25 @@ describe('the commit is of the source that is deployed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a variable sent along with the source and the token the app has ships the commit that is live, and leaves a rollback\'s pause', async () => {
+    const source = { kind: 'git', repo: `${repo}/private`, ref: 'trunk', token: TOKEN }, a = await rig.create('unused', 'same-token', { source });
+    const first = await rig.ended(a.d), was = first.commit.sha;
+    commit('nobody deployed this');
+    const edit = async (body: object) => rig.ended((await rig.call('PATCH', `/${a.id}`, body)).body.deployment.id);
+    const d = await edit({ source, env_mode: 'merge', runtime_env: { ONE: { value: '1' } } });
+    expect([d.status, d.trigger, d.commit.sha, d.template_id]).toEqual(['live', 'env', was, first.template_id]);
+    // By itself it is no edit at all.
+    expect((await rig.call('PATCH', `/${a.id}`, { source })).body.redeploy_queued).toBe(false);
+    await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+    const paused = async () => (await rig.app(a.id)).auto_deploy_hold;
+    const after = await edit({ source, env_mode: 'merge', runtime_env: { TWO: { value: '2' } } });
+    expect([after.trigger, after.commit.sha, await paused()]).toEqual(['env', was, 'rollback']);
+    // Another branch is another source: it goes to that commit, and ends the pause.
+    const moved = await edit({ source: { ...source, ref: 'feature/x' } });
+    expect([moved.trigger, moved.commit.sha, await paused()]).toEqual(['manual', git('rev-parse', 'feature/x'), null]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('a push still on its way when the app was given another source deploys nothing', async () => {
     const { handleGitPush } = await import('../api/apps');
     const a = await rig.create('unused', 'push', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });

@@ -17,9 +17,11 @@ export type LogRow = Of & {
   ts: string; sandbox_id?: string; boot?: string; pos?: number; event_key?: string; release?: number;
   source?: 'app' | 'platform'; level?: 'unknown' | 'debug' | 'info' | 'warn' | 'error'; trace_id?: string; line: string; cut_bytes?: number;
 };
+/** app_log_progress, which only the log reader writes: every byte of that boot's log before `done_to` is in the store, or was left out for a reason that was counted. `emptied_from`: logReader.ts Cursor.was. */
+export type ProgressRow = Of & { sandbox_id: string; boot: string; done_to: number; emptied_from: number; ts: string };
 export type RequestRow = Of & {
   minute: string; release: number; sandbox_id: string; kind: 'http' | 'static' | 'websocket' | 'wake'; answered_by: 'app' | 'platform'; status: number;
-  requests: number; bytes_in: number; bytes_out: number; messages?: number; sockets_open?: number; latency_ms_sum?: number; bucket?: number[]; bucket_count?: number[];
+  requests: number; bytes_in: number; bytes_out: number; messages?: number; sockets_open?: number; open_at?: string; latency_ms_sum?: number; bucket?: number[]; bucket_count?: number[];
 };
 export type SampleRow = Of & {
   minute: string; sandbox_id: string; release: number;
@@ -27,6 +29,8 @@ export type SampleRow = Of & {
   disk_used_mb?: number | null; disk_total_mb?: number | null; net_in_bytes?: number | null; net_out_bytes?: number | null;
   egress_hour?: string | null; egress_hour_bytes?: number | null;
 };
+/** Reasons in the usage table for which nothing is missing: what was stored, and the lines of our own health check, which no log shows and which are only counted. */
+export const NOT_MISSING: readonly string[] = ['stored', 'health_check'];
 export type UsageRow = Of & { minute: string; signal: 'logs' | 'requests' | 'samples' | 'spans'; reason: string; rows: number; bytes: number };
 export type SpanRow = Of & {
   /** By our clock, and by the app's (with microseconds). */

@@ -378,10 +378,7 @@ func TestWarmRecipesSkipsCachedBlocks(t *testing.T) {
 	d, _, _ := prewarmFixture(t)
 	w := &warmRecorder{memStore: memStore{m: map[string][]byte{}}}
 	d.cfg.Store = w
-	l1, err := NewL1(t.TempDir(), 1<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openL1(t, t.TempDir(), 1<<30)
 	d.l1 = l1
 	raw := make([]byte, BlockSize)
 	raw[0] = 1

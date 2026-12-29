@@ -30,15 +30,17 @@
 #                          (default: the address of the default route)
 #   --no-s3                no bundled object store (bring your own, see the docs)
 #   --region NAME          the region enrolled hosts join (default eu-west)
-#   --dir PATH             where the repository goes (default /opt/platinum)
+#   --dir PATH             where the repository goes (default /opt/platinum-control-plane,
+#                          or /opt/platinum when the control plane is already there)
 #   --yes                  install Docker and packages without asking
 set -euo pipefail
 
 REPO_URL="${PT_INSTALL_REPO_URL:-https://github.com/kortix-ai/platinum.git}"
+OPT="${PT_INSTALL_OPT:-/opt}"
 
 usage() {
   local self="${BASH_SOURCE[0]:-}"
-  if [ -f "$self" ]; then sed -n '2,31p' "$self" | sed 's/^# \{0,1\}//'
+  if [ -f "$self" ]; then sed -n '2,35p' "$self" | sed 's/^# \{0,1\}//'
   else echo "usage: install.sh --domain api.example.com --email you@example.com [--version X.Y.Z] [options] (see infra/compose/install.sh)"; fi
   exit "${1:-0}"
 }
@@ -52,7 +54,7 @@ die() { echo "${R}error:${N} $*" >&2; exit 1; }
 # script arrives on stdin, so bash must read all of it before any command (apt,
 # sudo, docker exec) can consume the rest as its own input.
 main() {
-HAVE_SRC_VERSION=0 DIR=/opt/platinum VERSION="" REGION=eu-west YES=0 EMAIL="" BUILD=0
+HAVE_SRC_VERSION=0 DIR="" VERSION="" REGION=eu-west YES=0 EMAIL="" BUILD=0
 SETUP_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,6 +72,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$REGION" in *[!a-z0-9-]*|'') die "--region: lowercase letters, digits and dashes only: $REGION" ;; esac
+
+# /opt/platinum is a sandbox host's directory: its installer replaces what is in it.
+# So a control plane gets one of its own, and both fit on one machine. A control plane
+# (or a source tree) that is already in /opt/platinum is used where it is.
+if [ -z "$DIR" ]; then
+  DIR="$OPT/platinum-control-plane"
+  [ -f "$DIR/infra/compose/.env" ] || [ ! -f "$OPT/platinum/infra/compose/setup.sh" ] || DIR="$OPT/platinum"
+fi
 
 # --dir may hold a Platinum source tree without .git (an extracted tarball):
 # it is used as it is. Any other non-empty directory is refused here, before
