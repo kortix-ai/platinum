@@ -547,7 +547,10 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   if (PROD) return undefined;
   const now = Date.now(), p = path.replace(/\/+$/, '');
   const list = store().filter((a) => !a.of).slice(0, Math.max(1, count));
-  if (p === '/v1/apps') return list.map((a) => appView(a, now));
+  if (p === '/v1/apps') {
+    const views = list.map((a) => appView(a, now)), limit = Number(url.searchParams.get('limit')), from = Number(url.searchParams.get('cursor'));
+    return limit ? { apps: views.slice(from, from + limit), next_cursor: from + limit < views.length ? String(from + limit) : null } : views;
+  }
   if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
   if (p === '/v1/apps/deployments') {
     const all = list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))

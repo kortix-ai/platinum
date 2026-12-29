@@ -636,11 +636,20 @@ test('older deployments of all apps are shown when they are asked for, and stay 
   assert.equal(asked[0], '/v1/apps/deployments?limit=100');
 });
 
+test('the list of apps has those of every page', async () => {
+  const many = Array.from({ length: 201 }, (_, i) => ({ ...APP, id: `app_${i}`, slug: `shop-${i}`, name: null }));
+  const get = async (p: string) => (p === '/v1/apps?limit=200' ? { apps: many.slice(0, 200), next_cursor: 'at~200' } : p === '/v1/apps?limit=200&cursor=at~200' ? { apps: many.slice(200), next_cursor: null } : []);
+  await mount({ get }, <AppsTab api={{ get }} ui={{ confirm: null, toast: {}, fmtDate: String, SearchInput: () => null } as any} login="" />, async ({ node, settle }) => {
+    window.location.hash = '#apps'; await settle();
+    assert.equal(node.querySelectorAll('.ap-row-app').length, 201);
+  });
+});
+
 test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {
   const late = held(), asked: string[] = []; let org = 'org_a';
   const api = { get: async (p: string) => {
     asked.push(`${org} ${p}`);
-    if (p === '/v1/apps') return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
+    if (p.startsWith('/v1/apps?')) return org === 'org_a' ? [APP] : [{ ...APP, id: 'app_2', slug: 'blog', url: 'https://blog.apps.test/' }];
     return p === '/v1/apps/app_1' ? (asked.length > 1 ? late.promise : APP) : p.includes('/metrics') ? { points: [] } : [];
   } };
   const ui: any = { confirm: null, toast: {}, fmtDate: String, SearchInput: () => null };
@@ -655,6 +664,6 @@ test('after a switch of organization nothing of the last one stays, nor does a r
     assert.match(text(), /blog/); assert.doesNotMatch(text(), /shop/);
     await late.answer(APP); await settle();
     assert.doesNotMatch(text(), /shop/);
-    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps'], 'the old app is not asked for again');
+    assert.deepEqual(asked.filter((a) => a.startsWith('org_b')), ['org_b /v1/apps?limit=200'], 'the old app is not asked for again');
   });
 });
