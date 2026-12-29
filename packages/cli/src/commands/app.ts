@@ -24,10 +24,22 @@ const COLS: Column[] = [
   { key: 'id' },
 ];
 
+/** Every app of the organization, newest first. An API from before the list had pages gives the newest 200 at most. */
+async function allApps(ctx: Ctx): Promise<any[]> {
+  const all: any[] = [];
+  for (let cursor = ''; ;) {
+    const page = await ctx.client.get(`/v1/apps?limit=200${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
+    if (Array.isArray(page)) return page;
+    all.push(...page.apps);
+    if (!page.next_cursor) return all;
+    cursor = page.next_cursor;
+  }
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List apps.' },
   args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/apps'), ctx.output, COLS)),
+  run: handler(async (ctx) => render(await allApps(ctx), ctx.output, COLS)),
 });
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one app.' },
@@ -198,7 +210,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   // What it deploys from: all that will be sent of it but the upload's key.
   const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   let settings = settingsOf(args, file.env);
-  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
+  const app = (await allApps(ctx)).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
     settings = settingsOfExisting(args, file.env);
     // Left empty by a first deploy that was interrupted.
