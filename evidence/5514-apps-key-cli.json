@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-key-cli",
+  "pr": 5514,
+  "commit": "51529663d76c5ab8445d856d86f8dd55ab023c24",
+  "claim": "pt key create --scope app:my-app makes a key for one app and says on stderr what it can do besides, and pt whoami names a key that has no person.",
+  "metrics": [
+    {
+      "name": "lines on stderr that say what a key for one app can read and raise",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "source": "apps.cli_key_for_one_app with the CLI of this head and with the one before it, against the same control plane",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_key_cli.py::apps.cli_key_for_one_app",
+      "without_change": "with the CLI before it: pt key create does not say what the key can do",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_key_for_one_app",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "packages/cli/test/app-key.test.ts",
+      "kind": "integration",
+      "command": "cd packages/cli && bun test test/app-key.test.ts",
+      "without_change": "with the CLI before it all three tests fail: the line is not there, whoami says no name, and init shows how to make a sandbox",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "51529663d76c5ab8445d856d86f8dd55ab023c24",
+      "result": "pass",
+      "detail": "apps.cli_key_for_one_app passed once, in 46.1 s: a key made by the app's name, and pt app list with it shows that app alone.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_key_for_one_app"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Keys that were made go on working."
+}

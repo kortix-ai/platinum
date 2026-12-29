@@ -22,7 +22,7 @@ def app_key(ctx, scope):
 
 @check("apps.key_for_one_app", "lifecycle", kind="correctness", cost="light", serial=True)
 def key_for_one_app(ctx):
-    """A key made for one app edits and deploys that app, and is refused the org's other app, its sandboxes, its secrets and a key of its own. One that only reads sees no value of a variable. Both are over once the app is deleted."""
+    """A key made for one app edits that app, deploys it until it is live and runs a command in it, and is refused the org's other app, its sandboxes, its secrets and a key of its own. One that only reads sees no value of a variable. Both are over once the app is deleted."""
     with apps_on(ctx) as apps:
         mine, other = (apps.call("POST", "", {"slug": _name(ctx), "port": 80, "runtime_env": {"MODE": {"value": "giga-value"}}}) for _ in range(2))
         apps.made += [mine["id"], other["id"]]
@@ -43,6 +43,11 @@ def key_for_one_app(ctx):
             code, b = ask("POST", f"/v1/apps/{mine['id']}/deploy", image)
             if code not in (200, 201, 202) or not any(d["id"] == b["deployment"]["id"] for d in apps.call("GET", f"/{mine['id']}/deployments")):
                 raise Fail(f"the key's deploy of its app -> HTTP {code}: {str(b)[:200]}")
+            apps.live(mine["id"], b["deployment"]["id"])
+            _until("the app that the key deployed to answer", lambda: apps.visit(mine)[0] == 200, 30)
+            code, b = ask("POST", f"/v1/apps/{mine['id']}/exec", {"cmd": ["sh", "-c", "echo $MODE"]})
+            if code != 200 or "giga-value" not in str(b):
+                raise Fail(f"a command that the key runs in its app -> HTTP {code}: {str(b)[:200]}")
 
             refused = 0
             for by, method, path, body in (

@@ -22,7 +22,7 @@ export PLATINUM_API_KEY=pt_live_...
 - `pt whoami` — show the identity/org for the current credentials.
 - `pt logout` — remove stored credentials.
 
-Keys are **scoped** — mint least-privilege ones with `pt key create --name ci --scope sandboxes:read --expires-in 30`.
+Keys are **scoped** — mint least-privilege ones with `pt key create --name ci --scope sandboxes:read --expires-in 30`. One for a CI job that deploys one app and does nothing else: `pt key create --name ci --scope app:my-app`.
 
 ## Profiles & config
 

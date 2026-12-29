@@ -7,6 +7,7 @@ import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError } from '../context';
 import { paint } from '../output';
+import { signedInAs } from '../login-org';
 
 export const configureCommand = defineCommand({
   meta: { name: 'configure', description: 'Set credentials + defaults for a profile.' },
@@ -35,6 +36,6 @@ export const configureCommand = defineCommand({
     const credPath = setToken(profile, token);
     setProfileSettings(profile, { api_url: args['api-url'] as string | undefined, region: args.region as string | undefined });
     note(ctx, paint.green('✓') + ` saved profile "${profile}" (key in ${credPath})`);
-    note(ctx, paint.dim(`  ${me?.user?.email ?? me?.userId ?? ''} @ ${me?.activeOrg?.name ?? me?.orgId ?? ''}`));
+    note(ctx, paint.dim(`  ${signedInAs(me)} @ ${me?.activeOrg?.name ?? me?.orgId ?? ''}`));
   }, { auth: false }),
 });
