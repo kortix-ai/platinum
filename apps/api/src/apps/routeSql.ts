@@ -46,7 +46,7 @@ const claimants = (from: string, named: string, also = ''): string => `
 const BY_SLUG = claimants('apps c', 'lower(c.slug) = lower($name)');
 // With where the domain sends its visitors: a domain of the same app that serves, and sends them no further.
 const BY_HOSTNAME = claimants(`app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id
-      LEFT JOIN app_custom_domains t ON t.id = cd.redirect_to AND t.id <> cd.id AND t.app_id = cd.app_id AND t.status IN ('verified', 'active') AND t.redirect_to IS NULL`,
+      LEFT JOIN app_custom_domains t ON t.id = cd.redirect_to AND t.app_id = cd.app_id AND t.status IN ('verified', 'active') AND t.redirect_to IS NULL`,
   "cd.hostname = $name AND cd.status IN ('verified', 'active')", ', t.hostname AS redirect_to');
 
 /** One row for each VM of them that serves, or for the static site; without either, sbx_id and site_id are null. */
