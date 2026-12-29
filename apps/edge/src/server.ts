@@ -628,7 +628,7 @@ const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.se
       const ok = srv.upgrade(req, {
         data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared, release },
       });
-      if (!ok) { prepared.close(); release(); return new Response('upgrade failed', { status: 500 }); }
+      if (!ok) { prepared.close(1011, 'client upgrade failed'); release(); return new Response('upgrade failed', { status: 500 }); }
       console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
