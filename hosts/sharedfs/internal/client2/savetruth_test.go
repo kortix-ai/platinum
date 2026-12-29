@@ -396,6 +396,11 @@ func (tr *truth) step(i int, s step) (int, error) {
 	var err error
 	var got []byte
 	more := false
+	if s.do == "truncate" { // else a save just heard of decides whether it cuts anything
+		if in, errno := w.c.getattr(w.fd.ino, true); errno == 0 {
+			w.fd.observe(in)
+		}
+	}
 	w.l.begin(s.failAt, s.refused)
 	t0 := time.Now()
 	switch s.do {
