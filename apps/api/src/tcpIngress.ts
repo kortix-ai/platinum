@@ -79,12 +79,14 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     return n;
   };
 
-  // `lost`: the player may miss bytes, so it gets a reset. A normal close would pass for a complete stream.
+  // `lost`: cut short, so both sides get a reset (the edge gives the guest one for any code but 1000).
+  // A normal close would pass for a complete stream.
   const close = (c: Conn, why: string, lost = false) => {
     if (c.socket.data.closed) return;
     c.socket.data.closed = true;
     conns.delete(c);
-    try { c.leg ? c.leg.close(1000, why.slice(0, 120)) : c.ws?.close(1000, why.slice(0, 120)); } catch {}
+    const code = lost ? 1011 : 1000;
+    try { c.leg ? c.leg.close(code, why.slice(0, 120)) : c.ws?.close(code, why.slice(0, 120)); } catch {}
     try { if (lost) c.socket.terminate(); else c.socket.end(); } catch {}
   };
   // The guest finished: deliver what is still queued for the client, then end.
@@ -187,7 +189,8 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       }
       return close(c, `edge unavailable: ${e?.message ?? e}`);
     }
-    if (c.socket.data.closed) { meter?.release(); try { leg.close(1000, 'client closed'); } catch {} return; }
+    // A paused socket does not notice a normal end: this one was reset, or its exposure removed.
+    if (c.socket.data.closed) { meter?.release(); try { leg.close(1011, 'client gone'); } catch {} return; }
     meter?.served();
     // The edge leg delivers into the player's socket. -1 tells it the player is
     // backed up: it stops reading the edge until flushToClient drains it.
@@ -248,8 +251,9 @@ export function createTcpIngress(deps: TcpIngressDeps) {
           if (c.ws.bufferedAmount > HIGH_WATER) watchBackpressure(c);
         },
         drain(socket) { const c = socket.data.conn; if (c) flushToClient(c); },
-        close(socket) { const c = socket.data.conn; if (c) close(c, 'client closed'); },
-        error(socket) { const c = socket.data.conn; if (c) close(c, 'client error'); },
+        // No error: the player closed, and all it sent was read.
+        close(socket, err) { const c = socket.data.conn; if (c) close(c, err ? 'client reset' : 'client closed', !!err); },
+        error(socket) { const c = socket.data.conn; if (c) close(c, 'client error', true); },
       },
     } as Bun.TCPSocketListenOptions<ConnState>);
     listeners.set(binding.publicPort, { listener, binding });
@@ -271,7 +275,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       const next = want.get(publicPort);
       if (next && same(next, cur.binding)) continue;
       // Unexposed, deleted, or handed to another sandbox: its connections go too.
-      for (const c of conns) if (c.binding.publicPort === publicPort) close(c, 'exposure removed');
+      for (const c of conns) if (c.binding.publicPort === publicPort) close(c, 'exposure removed', true);
       if (next) { cur.binding = next; continue; }
       cur.listener.stop(true);
       listeners.delete(publicPort);
