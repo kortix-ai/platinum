@@ -2038,6 +2038,13 @@
       "when": 1798471345403,
       "tag": "0302_app_deployments_org_index",
       "breakpoints": true
+    },
+    {
+      "idx": 303,
+      "version": "7",
+      "when": 1798471405403,
+      "tag": "0303_app_domain_redirect",
+      "breakpoints": true
     }
   ]
 }
