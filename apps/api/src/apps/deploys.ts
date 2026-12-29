@@ -336,7 +336,7 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
-  await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
+  await admitAppVolumes(app, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);

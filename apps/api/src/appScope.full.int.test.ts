@@ -171,7 +171,7 @@ dbTest('what it may change of its app, and what not', async () => {
     const r = await call(token, method, `/v1/apps/${id}${path}`, body);
     expect({ body, status: r.status, code: ((await r.json()) as any).code }).toEqual({ body, status: 403, code: 'insufficient_scope' });
   };
-  for (const edit of [{ access_mode: 'public' }, { access_secret: 'another-secret' }, { previews: { enabled: true } }, { volumes: {} }, { name: 'x', volumes: null }]) await refused('PATCH', '', edit);
+  for (const edit of [{ access_mode: 'public' }, { access_secret: 'another-secret' }, { previews: { enabled: true } }, { volumes: { '/data': 'a-volume' } }, { name: 'x', volumes: { '/data': 'a-volume' } }]) await refused('PATCH', '', edit);
   // A stored connection opens more than the one repository, and another app's is not its own.
   const other = `gc_${ulid()}`;
   await pg`INSERT INTO git_connections (id, org_id, kind, token_enc) VALUES (${other}, ${ORG}, 'pat', ${pg.json(encrypt('t') as any)})`;
