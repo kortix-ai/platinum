@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-all-deployments-index",
+  "pr": 5532,
+  "commit": "50e46b1de16e36a2c7875b11c32893a0e5aea69c",
+  "claim": "A page of the releases of all apps of an organization reads 355 blocks in place of 48,222, in an organization with 60,000 releases.",
+  "metrics": [
+    {
+      "name": "blocks read for the first page",
+      "unit": "blocks",
+      "before": 48222,
+      "after": 355,
+      "n": 1,
+      "where": "local",
+      "source": "300 apps with 200 releases each in one organization, 240,000 rows; Postgres 16 on a build machine; EXPLAIN (ANALYZE, BUFFERS) of the query of deploymentsPage with limit 101, second of two runs"
+    },
+    {
+      "name": "time of the query for the first page",
+      "unit": "ms",
+      "before": 110.6,
+      "after": 0.92,
+      "n": 1,
+      "where": "local",
+      "source": "300 apps with 200 releases each in one organization, 240,000 rows; Postgres 16 on a build machine; EXPLAIN (ANALYZE, BUFFERS) of the query of deploymentsPage with limit 101, second of two runs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.all_deployments",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.all_deployments",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes: the index changes how a page is read and not what is on it. On a control plane without the pages of #5529 it ends with an error, a list where a page was asked for"
+    },
+    {
+      "id": "apps/api/src/apps/list.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/list.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the index dropped: 4 pass, 1 fail, the plan of the page holds no app_deployments_org_idx"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "50e46b1de16e36a2c7875b11c32893a0e5aea69c",
+      "result": "pass",
+      "detail": "apps.all_deployments passed once in 70.7 s on a control plane with one VM host: the list, and the same releases in pages of one",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.all_deployments"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "the build of the index at production's size",
+      "why": "this change was measured on a copy with made-up rows"
+    }
+  ],
+  "rollback": "Revert the commit. The page then reads every release of the organization again; the index can stay."
+}
