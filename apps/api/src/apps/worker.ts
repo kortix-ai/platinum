@@ -22,9 +22,10 @@
 // The release command runs at most once per release: in a VM of its own, made
 // under the release's name, and only after the run is taken
 // (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
-// Once the run is taken, an answer that never came (a control plane that died, a
-// VM that is gone, a reply that did not fit) leaves the outcome unknown; the
-// release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
+// It goes on in its VM by itself, and its name there is written down: a control
+// plane that dies leaves the next one to wait for the same run. Only where that
+// was not written yet, or the VM is gone, the outcome is unknown; the release
+// then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
 //
@@ -46,7 +47,7 @@ import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
-import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
+import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
@@ -60,7 +61,7 @@ import { GUEST_AWAIT_CAP, recordGuestCaps } from '../vol/mounts';
 
 export const TUNING = {
   leaseMs: 60_000,
-  /** Steps in flight in one process. */
+  /** Steps in flight in one process. One that waits for a release command is not counted (Claim.onlyWaits). */
   perProcess: 4,
   /** And of those that unpack or remove a static site, which have slots of their own (`sites`): one an organization. */
   sitesPerProcess: 2,
@@ -109,6 +110,8 @@ type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseEx
 class Claim {
   /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
   constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
+  /** From here this step only waits, for minutes: its place goes to another deploy. */
+  onlyWaits: () => void = () => {};
 
   /**
    * Write to the release, as it still is ours and still in the status last read,
@@ -197,6 +200,12 @@ class Claim {
       .where(and(this.wantedRow(), isNull(appDeployments.releaseSentAt))).returning();
     if (row) { this.d = row; return 'taken'; }
     return await this.wanted() ? 'taken before' : 'not wanted';
+  }
+  /** Write down the name the command has in its VM. If that fails, only this process can still tell how it ends. */
+  async runsAs(process: string): Promise<void> {
+    await insist(() => db.update(appDeployments).set({ releaseProcess: process })
+      .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token))))
+      .catch((e: any) => console.warn(`[apps] release ${this.d.id}: the name of its command was not kept: ${e?.message ?? e}`));
   }
   /**
    * Write how the release command ended and its part of the log, both or
@@ -519,8 +528,8 @@ async function releaseFirst(c: Claim, app: AppRow): Promise<{ next: Next } | nul
 async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
-  // Before anything is said of its VM: the command was sent, and whoever sent it is not here to say how it ended.
-  if (c.d.releaseSentAt) return concluded(c, cmd, LOST);
+  // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
+  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cmd) : concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -549,14 +558,22 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
-  const answer = await runWhileWanted(c, on.runReleaseCmd(id, cmd, TUNING.releaseCmdMaxMs));
+  return outcome(c, cmd);
+}
+
+/** Send the command, or wait for the one that was sent, and go on from how it ended. */
+async function outcome(c: Claim, cmd: string[]): Promise<Next> {
+  c.onlyWaits();
+  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, TUNING.releaseCmdMaxMs, {
+    sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
+  }));
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
   if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
   return concluded(c, cmd, answer);
 }
 
-type Answer = Awaited<ReturnType<Platform['runReleaseCmd']>>;
+type Answer = ReleaseCmdEnd;
 const LOST: Answer = { exitCode: null, stdout: '', stderr: '', error: 'the deploy stopped while it ran' };
 const howOf = (a: Answer): string =>
   a.exitCode === null ? `outcome unknown: ${a.error}` : a.error ? `could not be started: ${a.error}` : `exited ${a.exitCode}`;
@@ -570,7 +587,7 @@ async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: `${a.hint ? `${a.hint} ` : ''}It may have run. Check what it changes before you deploy again: that runs it again.`,
+    hint: 'It may have run. Check what it changes before you deploy again: that runs it again.',
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
@@ -1286,21 +1303,26 @@ export function kickApps(): void {
 
 function run(lane: Lane): void {
   running[lane]++;
+  let counted = true;
+  const leave = () => { if (counted) { counted = false; running[lane]--; } };
   void (async () => {
     try {
-      for (;;) {
+      while (counted) {
         const c = await (lane === 'sites' ? claimSite() : claim('deploys'));
         if (!c) break;
+        c.onlyWaits = () => { leave(); kickApps(); };
         try { await drive(c); } finally { if (lane === 'sites') busy.delete(c.d.orgId); }
         // Its next step may be the other lane's, which could be asleep.
         if (c.d.source.kind === 'static') setTimeout(kickApps, 0);
       }
+      // Another has its place: what comes next is for whoever is free.
+      if (!counted) kickApps();
       await sleepUntilDue(lane);
     } catch (e: any) {
       console.warn(`[apps] deploy worker: ${e?.message ?? e}`);
       wakeIn(5000);
     } finally {
-      running[lane]--;
+      leave();
     }
   })();
 }

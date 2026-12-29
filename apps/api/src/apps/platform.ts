@@ -19,7 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
+import { agentInfo, isUnknownOpError, pingInvm, procLogs, procStart } from '../invmAgent';
 import { AppLogUnreadable, readAppLog } from './appLog';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
@@ -31,6 +31,7 @@ import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
+import { procEnd } from './procEnd';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
@@ -238,6 +239,12 @@ export type VmState = { state: string; error: string | null; autoStopMinutes?: n
 /** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
 export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
 
+/** The one run of a release command: since when, and its name in the VM once it has one, which `started` is told of. */
+export type ReleaseRun = { sentAt: Date; process: string | null; started(process: string): Promise<void> };
+export type ReleaseCmdEnd = { exitCode: number | null; stdout: string; stderr: string; error: string | null };
+/** How often a command is asked for once it has run for some seconds, and how long after its time a VM may take to say that it stopped it. */
+export const CMD = { everyMs: 1_000, graceMs: 60_000 };
+
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
   async startBuild(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
@@ -402,23 +409,56 @@ export const platform = {
   },
 
   /**
-   * Run the release command as the app would be run; what it printed and how it
-   * ended. exitCode null: nobody can say, for the reason in `error`, and it may
-   * have run. With both, it could not be started.
+   * Start a command as the app would be run, and do not wait for it: the VM goes on with it whatever becomes of this
+   * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in
+   * order. It is given nothing to read: one that asks a question fails, as it always did, and does not wait for an answer.
    */
-  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null; hint?: string }> {
-    let r: Awaited<ReturnType<typeof execInvm>>;
-    try { r = await execInvm(sandboxId, releaseArgv(cmd), timeoutMs); }
-    catch (e) {
-      if (!(e instanceof RpcReplyTooLarge)) throw e;
-      // It ended, but its exit status came with the output, and all of that was refused.
-      return { exitCode: null, stdout: '', stderr: '', error: `it printed more than ${Math.floor(e.maxBytes / 1024 ** 2)} MiB, and how it ended was lost with that`, hint: 'Have it print less, or write to a file.' };
+  async startCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<string> {
+    const r = await procStart(sandboxId, { cmd: ['/bin/sh', '-c', 'exec "$@" 2>&1 < /dev/null', 'pt-cmd', ...releaseArgv(cmd)], timeoutMs });
+    if (r.ok && r.handle) return r.handle;
+    if (isUnknownOpError(r)) throw new Refused('boot_failed', "the app's image is from before it could run a command in the background: deploy the app again");
+    throw new Refused('boot_failed', r.error ?? 'the VM did not say why');
+  },
+  /** How a command started so is doing: null while it runs. `lost`: the VM knows nothing of it. */
+  async cmdEnd(sandboxId: string, process: string): Promise<null | { lost: string } | { exitCode: number; timedOut: boolean; output: string }> {
+    return procEnd((limit) => procLogs(sandboxId, process, { limit }));
+  },
+
+  /**
+   * Run the release command as the app would be run, or go on waiting for one
+   * that was `started` before; what it printed and how it ended. exitCode null:
+   * nobody can say, for the reason in `error`, and it may have run. With both,
+   * it could not be started.
+   *
+   * It is asked for again and again rather than waited for in one call: the host
+   * ends a call after five minutes (vsockrpc.go execVsockDeadline), and with it
+   * the only word of how the command went.
+   */
+  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number, run: ReleaseRun): Promise<ReleaseCmdEnd> {
+    const unknown = (error: string, stdout = ''): ReleaseCmdEnd => ({ exitCode: null, stdout, stderr: '', error });
+    let process = run.process;
+    if (!process) {
+      try { process = await this.startCmd(sandboxId, cmd, timeoutMs); }
+      catch (e) { if (e instanceof Refused) return { exitCode: 127, stdout: '', stderr: '', error: e.message }; throw e; }
+      await run.started(process);
     }
-    const out = { stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-    if (r.ok && typeof r.exit_code === 'number') return { ...out, exitCode: r.exit_code, error: null };
-    // The guest agent's answer for a program it could not start (invm-agent runExec).
-    if (r.exit_code === 127 && r.error) return { ...out, exitCode: 127, error: r.error };
-    return { ...out, exitCode: null, error: r.error === 'timeout' ? `it was still running after ${Math.round(timeoutMs / 1000)} s` : r.error || 'it reported no exit code' };
+    for (let waitMs = 100; ; waitMs = Math.min(waitMs * 1.5, CMD.everyMs)) {
+      const late = Date.now() > run.sentAt.getTime() + timeoutMs + CMD.graceMs;
+      let end: Awaited<ReturnType<typeof procEnd>> = null;
+      try { end = await this.cmdEnd(sandboxId, process); }
+      catch (e: any) {
+        // Its host's agent can be away for a moment: the command goes on meanwhile.
+        const vm = await this.vmState(sandboxId).catch(() => null);
+        if (vm && (vm.state !== 'running' || vm.hostLost)) return unknown('its VM was lost while it ran');
+        if (late) return unknown(`its VM stopped answering: ${e?.message ?? e}`);
+      }
+      const tooLong = `it was still running after ${Math.round(timeoutMs / 1000)} s`;
+      if (end && 'lost' in end) return unknown(`its VM started again while it ran: ${end.lost}`);
+      if (end?.timedOut) return unknown(tooLong, end.output);
+      if (end) return { exitCode: end.exitCode, stdout: end.output, stderr: '', error: null };
+      if (late) return unknown(tooLong);
+      await Bun.sleep(waitMs);
+    }
   },
 
   async vmState(sandboxId: string): Promise<VmState> {
