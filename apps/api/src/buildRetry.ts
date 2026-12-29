@@ -144,7 +144,7 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // say "no space left on device", which alone would be one host's full disk.
   { name: 'own_store_full', re: /the build ran out of disk space, of which it can use \d+ gib: /, sample: 'the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125' },
   // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
-  { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
+  { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
 
 /**
@@ -382,7 +382,7 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null, buil
 
 // An image that its registry does not give (host-agent registry_login.go; apps/imageLogin.ts loginGone): the
 // host's own words, at the start.
-const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the login for \S+ was removed from the app)/;
+const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app)/;
 
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');

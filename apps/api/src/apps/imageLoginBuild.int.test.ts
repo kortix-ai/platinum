@@ -185,11 +185,14 @@ dbTest('only a host that can pull with a login gets it, and one that lost the ab
   const b = await building(), missing = `the registry has no image ${NAME}:1 for linux/amd64`;
   await fails(await taken(b.template), missing);
   expect((await rig.ended(b.d)).error).toMatchObject({ message: missing, hint: 'Check the repository, the tag or digest, and that there is an image for linux/amd64.' });
+  const p = await building(), inside = `the registry is at a private address, which no build can reach: ${NAME}:1`;
+  expect((await fails(await taken(p.template), inside)).body.retry).toBeFalsy();
+  expect((await rig.ended(p.d)).error).toMatchObject({ message: inside, hint: 'Use a registry that can be reached from the internet.' });
   // Any other pull that failed: nothing more is in the log.
   const e = await building(), vague = `the image could not be pulled: ${NAME}:1`;
   while ((await fails(await taken(e.template), vague)).body.retry);
   expect((await rig.ended(e.d)).error).toMatchObject({ message: vague, hint: 'Check the image and its login, and that its registry can be reached from the internet. The build log says no more than this message.' });
-  await remove(a.id); await remove(b.id); await remove(e.id);
+  await remove(a.id); await remove(b.id); await remove(p.id); await remove(e.id);
 });
 
 dbTest('nothing keeps the password: a deploy that ran, one that failed, and all that was said and written', async () => {
