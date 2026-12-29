@@ -251,3 +251,45 @@ func TestChangeAfterAnUnansweredAppendIsNotDropped(t *testing.T) {
 		}
 	}
 }
+
+// Once an append whose answer was lost is known to be in the file, its bytes
+// are the file's, not this mount's: the next save must not write them again
+// over what another mount put there since.
+func TestSaveAfterAnUnansweredAppendBringsOnlyItsOwn(t *testing.T) {
+	for _, size := range []int{5000, int(cs) + 5000} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			a, _, mk := realPair(t, nil)
+			b, _ := mkAway(t, mk, "appender")
+			ino := create(t, a, "f")
+			base := rnd(size)
+			writeAll(t, a, ino, 0, base)
+			waitFor(t, func() bool { return bytes.Equal(readAll(t, b, "f"), base) })
+			fb, _ := b.file(ino)
+			want := append(append([]byte(nil), base...), rnd(100)...)
+			if _, err := fb.appendWrite(want[size:]); err != nil {
+				t.Fatal(err)
+			}
+			b.testDropPublish.Store(true)
+			if errno := fb.publish(); errno == 0 {
+				t.Fatal("the append's answer was not lost")
+			}
+			if errno := fb.publish(); errno != 0 { // asked again: it is in the file
+				t.Fatal(errno)
+			}
+			ours, theirs := rnd(10), rnd(20)
+			if _, err := fb.write(ours, int64(size)-30); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return len(readAll(t, a, "f")) == len(want) })
+			writeAll(t, a, ino, int64(size)+40, theirs)
+			copy(want[size-30:], ours)
+			copy(want[size+40:], theirs)
+			if errno := fb.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
+			if got := readAll(t, mk("c"), "f"); !bytes.Equal(got, want) {
+				t.Fatalf("the other mount's bytes are in the file: %v", bytes.Contains(got, theirs))
+			}
+		})
+	}
+}
