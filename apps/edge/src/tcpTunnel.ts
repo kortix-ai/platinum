@@ -279,7 +279,6 @@ export function prepareTcpTunnel(
                 guest.data.queue = []; guest.data.queued = 0; uncharge(charged);
                 try { guest.terminate(); } catch {}
               }, opts.closeLingerMs ?? TCP_TUNNEL_CLOSE_LINGER_MS);
-              guest.resume();   // a guest that cannot say what it has to say may not read either
             }
             if (guest.data.queue.length === 0) finish(guest); else guest.data.ending = true;
           };
