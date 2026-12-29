@@ -92,10 +92,10 @@ test('a terminal has its settings back when the shell is over, after an error to
     const flags = (t: Bun.Terminal) => [t.inputFlags, t.outputFlags, t.localFlags, t.controlFlags];
     const p = Bun.spawn([process.execPath, MAIN, 'app', 'shell', app], {
       env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test_key', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' },
-      terminal: { data(t) { raw ||= String(flags(t)) !== String(before); if (raw && !sent) { sent = true; t.write('exit\r'); } } },
+      terminal: { data(t) { raw ||= String(flags(t)) !== String(before); if (raw && !sent && app === 'app_a') { sent = true; t.write('exit\r'); } } },
     });
     const before = flags(p.terminal!);
-    expect([app, await p.exited, raw || app !== 'app_a', flags(p.terminal!)]).toEqual([app, code, true, before]);
+    expect([app, await p.exited, raw || (app !== 'app_a' && app !== 'app_lost'), flags(p.terminal!)]).toEqual([app, code, true, before]);
     p.terminal!.close();
   }
 }, 40_000);
