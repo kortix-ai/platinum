@@ -23,6 +23,8 @@
 - `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
 - `watch_paths` on `apps.create` and `apps.update`: the folders and files that a push has to change to be deployed. `apps.get`
   shows them, and in `skipped_push` the last push that was left out.
+- `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
+  (`remove`). `apps.get` says when it was made.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.

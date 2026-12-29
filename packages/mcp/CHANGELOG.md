@@ -23,6 +23,8 @@
 - `app_get` shows the size that an app gets where none was set, marked `(default)`, and `size` in its data.
 - `app_deploy` takes `watch_paths`, the folders and files that a push has to change to be deployed; alone it deploys nothing.
   `app_get` shows them, and the last push that was left out: its commit, how many files and when.
+- `app_deploy_hook` (manage) makes, replaces or removes an app's deploy hook, a secret address that deploys it. It answers the
+  key once and says that it is a secret; `app_get` says only when the hook was made.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

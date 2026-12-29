@@ -89,7 +89,7 @@ describe('app tools: registration', () => {
     expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_status']);
     expect(await names(['write'])).toEqual(['app_env', 'app_lifecycle', 'app_rollback']);
     expect(await names(['exec'])).toEqual(['app_exec']);
-    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
+    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_deploy_hook', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
     expect(await names([...ALL_PERMISSIONS], { confinedSandboxId: 'sbx_c' })).toEqual([]);
     const all = await list([...ALL_PERMISSIONS]);
     const ann = (n: string) => all.find((t) => t.name === n)!.annotations!;
@@ -422,6 +422,26 @@ describe('app tools: deploy', () => {
     expect((await callTool(client, 'app_deploy', { app_id: AID, slug: 'web' })).text).toContain('set when an app is created');
     await refused(client, 'app_deploy', { app_id: AID, sleep_after_minutes: 1441 });
     expect(m.calls).toHaveLength(0);
+    await close();
+  });
+
+  it('app_deploy_hook answers the key once and says that it is a secret; it ends the hook an app has only when asked to', async () => {
+    let deploy_hook: { created_at: string } | null = null;
+    const created_at = '2026-12-28T10:00:00Z', at = `/v1/apps/${AID}/deploy-hook`;
+    const { m, client, close } = await connect([
+      { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ deploy_hook }) }) },
+      { method: 'POST', path: at, respond: () => ({ status: 201, json: { path: `${at}/run?key=the-key`, created_at } }) },
+      { method: 'DELETE', path: at, respond: () => ({ json: { deploy_hook: null } }) },
+    ]);
+    const call = (action: string) => callTool(client, 'app_deploy_hook', { app_id: AID, action });
+    const made = await call('create');
+    expect(made.structuredContent).toMatchObject({ url: `http://mock${at}/run`, key: 'the-key', created_at });
+    expect(made.text).toMatch(/Authorization: Bearer the-key[^]*is a secret, shown this once/);
+    deploy_hook = { created_at };
+    expect((await call('create')).text).toContain('Nothing was changed');
+    expect((await callTool(client, 'app_get', { app_id: AID })).structuredContent).toMatchObject({ deploy_hook });
+    expect([(await call('replace')).isError ?? false, (await call('remove')).isError ?? false]).toEqual([false, false]);
+    expect(m.calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.path}`)).toEqual([`POST ${at}`, `POST ${at}`, `DELETE ${at}`]);
     await close();
   });
 
