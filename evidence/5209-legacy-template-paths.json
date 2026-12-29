@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "legacy-template-paths",
+  "pr": 5209,
+  "commit": "0a31fb4dc5bf494ef8b56d2edf690c702355b3ba",
+  "claim": "Enabling legacy template path compatibility maps both persisted boot paths for 6 host command operations without changing custom paths.",
+  "metrics": [
+    {
+      "name": "passing regression tests",
+      "unit": "tests",
+      "before": 1,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Bun 1.4.2 test src/hostCommandPolicy.templatePaths.test.ts; mapping absent versus present"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/hostCommandPolicy.templatePaths.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/hostCommandPolicy.templatePaths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "1 pass, 1 fail; expected /var/platinum paths, received /var/dnah paths; after: 2 pass, 45 assertions"
+    },
+    {
+      "id": "verify/giga/checks_legacy_template_paths.py::template.legacy_paths_boot",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=/workspace/giga-targets.json python3 verify/giga/giga.py run --target dev --check template.legacy_paths_boot",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0a31fb4dc5bf494ef8b56d2edf690c702355b3ba",
+      "result": "pass",
+      "detail": "Targeted regression and restore fallback suite: 6 pass, 0 fail, 72 assertions under Bun 1.4.2. Dev smoke was existing git:03233913b020, not this commit.",
+      "source": "cd apps/api && bun test src/hostCommandPolicy.templatePaths.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Live compatibility with enabled flag and legacy database row",
+      "why": "This commit is not deployed; Dev smoke tested existing boot behavior on git:03233913b020. No operator credential or database write used."
+    },
+    {
+      "what": "Pre-production gate and 24-hour error recurrence",
+      "why": "No lane deployment available in this session; Better Stack MCP read returned HTTP 403 Forbidden."
+    }
+  ],
+  "rollback": "Disable flags.legacy_template_paths or revert this change; no persisted template rows are modified."
+}

@@ -7,6 +7,9 @@
 //
 // And two orgs creating one new slug at once: both pass that check, and
 // apps_live_slug_uniq (migrations/2026-12-21) lets only one insert land.
+//
+// And the names pull request previews will have (apps/previewName.ts): nobody
+// can take one, and an app that has one from before keeps it.
 // Run: DATABASE_URL=... bun test src/api/apps.slughold.int.test.ts
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
@@ -15,6 +18,8 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 
 const { appsRoute, SLUG_HOLD_DAYS } = await import('./apps');
+const { apiOnError } = await import('../apiOnError');
+const { previewSlug } = await import('../apps/previewName');
 const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const ACTOR = 'test:apps-slughold';
 const SLUG = `held-${process.pid}`;
@@ -23,13 +28,15 @@ const RACED = `raced-${process.pid}`;
 let pg: ReturnType<typeof postgres> | null = null;
 let orgA = '', orgB = '';
 
-const createAs = async (org: string, slug: string) => {
+const callAs = async (org: string, method: string, path: string, body: unknown) => {
   const app = new Hono<any>();
   app.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: 'k_test', scopes: ['*'] }); await next(); });
   app.route('/v1/apps', appsRoute);
-  const res = await app.request('/v1/apps', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ slug, port: 8080 }) });
+  app.onError(apiOnError);
+  const res = await app.request(`/v1/apps${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   return { status: res.status, body: await res.json() as any };
 };
+const createAs = (org: string, slug: string) => callAs(org, 'POST', '', { slug, port: 8080 });
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -105,4 +112,18 @@ dbTest('a slug kept in capitals from before the create route checked is still he
   await pg!`INSERT INTO apps (id, org_id, slug, source, port, deleted_at)
       VALUES (${`app_case_${process.pid}`}, ${orgA}, ${slug.toUpperCase()}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 8080, now())`;
   expect((await createAs(orgB, slug)).body.code).toBe('slug_taken');
+});
+
+dbTest('a name a pull request preview would have is refused, one like it is not, and an app that has one keeps it', async () => {
+  const slug = previewSlug({ id: 'app_x', slug: RACED }, 12);
+  const no = await createAs(orgA, slug);
+  expect([no.status, no.body.code]).toEqual([400, 'bad_request']);
+  expect(JSON.stringify(no.body)).toContain('kept for the preview of a pull request');
+  expect(await pg!`SELECT 1 FROM apps WHERE slug = ${slug}`).toHaveLength(0);
+  expect((await createAs(orgA, `${RACED}-pr-12`)).status).toBe(201);
+
+  const id = `app_before_${process.pid}`;
+  await pg!`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${id}, ${orgA}, ${slug}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 8080)`;
+  const edited = await callAs(orgA, 'PATCH', `/${id}`, { name: 'still here' });
+  expect([edited.status, edited.body.slug, edited.body.name]).toEqual([200, slug, 'still here']);
 });

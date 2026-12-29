@@ -1,6 +1,6 @@
 'use client';
 
-// One app: its header, and its tabs (Overview, Deployments, Logs, Variables, Settings), each at its own address.
+// One app: its header, and its tabs, each at its own address.
 // A deployment of this app (deployment-page.tsx) renders from here too, so moving between them keeps what is loaded
 // and any unsaved edits.
 
@@ -9,29 +9,34 @@ import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rock
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
+import { GithubMark } from '@/components/github-mark';
+import { pullUrl } from '@/lib/appPreviews';
 import {
-  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  appsHref, appTabs, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
-  Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
+  Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, NewTab, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
 } from './parts';
+import { Alerts } from './alerts-page';
 import { DeploymentPage } from './deployment-page';
 import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
+import { ObservePage } from './observe-page';
+import { PreviewsPage, usePreviews } from './previews-page';
 import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
 import { Variables, type EnvDraft } from './variables';
 
-const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
+const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', observability: 'Observability', deployments: 'Deployments', previews: 'Previews', logs: 'Logs', alerts: 'Alerts', variables: 'Variables', settings: 'Settings' };
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
-  const { api } = useApps();
+  const { api, telemetry = false, previews: hasPreviews = false } = useApps();
   const { data: app, error, reload, change } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
     (a) => (a && (a.state === 'deploying' || a.deployments?.some((d) => isActive(d.status))) ? 2500 : 10_000));
   const actions = useAppActions(app, change);
   // Unsaved edits live here, so looking at the logs half way through does not lose them.
   const env = useDraft<EnvDraft>(change), settings = useDraft<SettingsDraft>(change);
-  const domains = useDomains(route.id);
+  const domains = useDomains(route.id), previews = usePreviews(route.id, hasPreviews && route.page === 'app' && route.tab === 'previews');
 
   if (!app) {
     if (!error) return <PageSkeleton />;
@@ -42,9 +47,9 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
   const stale = error && <StaleNote error={error} retry={reload} />;
   if (route.page === 'deployment') return <>{stale}<DeploymentPage key={route.deployment} app={app} id={route.deployment} actions={actions} /></>;
 
-  // Files served as they are write no log and read no variables.
-  const tabs = runsInVm(app) ? APP_TABS : APP_TABS.filter((t) => t !== 'logs' && t !== 'variables');
-  const tab = tabs.find((t) => t === route.tab) ?? 'overview';
+  const tabs = appTabs(app, telemetry, hasPreviews);
+  // Logs and Observability are one address for whoever kept the link: an app has one of the two.
+  const tab = tabs.find((t) => t === route.tab) ?? (route.tab === 'logs' || route.tab === 'observability' ? tabs.find((t) => t === 'logs' || t === 'observability') : null) ?? 'overview';
   return (
     <div className="ap-page">
       {stale}
@@ -52,20 +57,31 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
       <nav className="ap-tabs" aria-label="App pages">
         {tabs.map((t) => (
           <a key={t} href={appsHref({ page: 'app', id: app.id, tab: t })} aria-current={t === tab ? 'page' : undefined}>
-            {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
+            {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft) || (t === 'previews' && previews.form.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
           </a>
         ))}
       </nav>
       {tab === 'overview' ? <Overview app={app} actions={actions} change={change} domains={domains} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
+          : tab === 'previews' ? <PreviewsPage app={app} previews={previews} setup={!!route.setup} domains={domains.data?.length ?? 0} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
+          : tab === 'observability' ? <ObservePage app={app} only={route.tab === 'logs'} vmLog={<RuntimeLogs app={app} actions={actions} />} />
+          : tab === 'alerts' ? <Alerts key={app.id} app={app} />
             : tab === 'variables' ? <Variables app={app} form={env} />
               : <Settings app={app} form={settings} change={change} />}
     </div>
   );
 }
 
-export function Crumbs({ items }: { items: Array<{ label: string; href?: string }> }) {
+type Crumb = { label: string; href?: string };
+/** The way to an app: that of a preview leads through the app it is of. `here`: it ends there. */
+export function appCrumbs(app: App, here = false): Crumb[] {
+  const of = app.preview_of, href = here ? undefined : appsHref({ page: 'app', id: app.id, tab: 'overview' });
+  if (!of) return [{ label: 'Apps', href: '#apps' }, { label: app.slug, href }];
+  return [{ label: 'Apps', href: '#apps' }, { label: of.app_slug ?? 'Deleted app', href: appsHref({ page: 'app', id: of.app_id, tab: 'overview' }) },
+    { label: 'Previews', href: appsHref({ page: 'app', id: of.app_id, tab: 'previews' }) }, { label: `#${of.pull_request}`, href }];
+}
+export function Crumbs({ items }: { items: Crumb[] }) {
   return (
     <nav aria-label="Breadcrumb" className="ap-crumbs">
       {items.map((it, i) => <span key={i}>{i > 0 && <span aria-hidden className="ap-crumb-sep">/</span>}{it.href ? <a href={it.href} className="hit-area-y-3">{it.label}</a> : <span aria-current="page">{it.label}</span>}</span>)}
@@ -77,20 +93,21 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
   const { busy } = actions;
   const inFlight = app.deployments?.find((d) => isActive(d.status));
   const up = !!app.currentDeploymentId && app.state !== 'stopped';
-  const canDeploy = !!sourceLabel(app.source);
+  const canDeploy = !!sourceLabel(app.source), own = !app.preview_of, pull = pullUrl(app);
   return (
     <header className="ap-head">
       <div className="min-w-0">
-        <Crumbs items={[{ label: 'Apps', href: '#apps' }, { label: app.slug }]} />
+        <Crumbs items={appCrumbs(app, true)} />
         <div className="ap-title"><h1>{app.name || app.slug}</h1><StateBadge app={app} /></div>
         <AppUrl app={app} className="ap-url" />
       </div>
       <div className="ap-actions">
-        {app.state === 'stopped' && <Button variant="accent" loading={busy === 'start'} disabled={!!busy} onClick={actions.start}><Play aria-hidden />Start</Button>}
+        {pull && <LinkButton href={pull} target="_blank" rel="noopener noreferrer"><GithubMark size={16} />Pull request<NewTab /></LinkButton>}
+        {app.state === 'stopped' && own && <Button variant="accent" loading={busy === 'start'} disabled={!!busy} onClick={actions.start}><Play aria-hidden />Start</Button>}
         {inFlight
           ? <LinkButton href={appsHref({ page: 'deployment', id: app.id, deployment: inFlight.id })}><Rocket aria-hidden />View deployment</LinkButton>
           : canDeploy && <Button variant={up || app.state === 'stopped' ? 'secondary' : 'accent'} loading={busy === 'deploy'} disabled={!!busy} onClick={actions.deploy}><Rocket aria-hidden />{app.deployments?.length ? 'Redeploy' : 'Deploy'}</Button>}
-        {up && (
+        {up && own && (
           <Menu>
             <MenuTrigger asChild><Button icon aria-label="More actions" disabled={!!busy}><DotsThree weight="bold" aria-hidden /></Button></MenuTrigger>
             <MenuContent align="end">
@@ -107,6 +124,7 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
 /* ── overview ─────────────────────────────────────────────────────────────── */
 
 function Overview({ app, actions, change, domains }: { app: App; actions: AppActions; change: Change<App>; domains: ReturnType<typeof useDomains> }) {
+  const { telemetry = false } = useApps();   // then Observability has them
   const all = app.deployments ?? [];
   const live = all.find((d) => d.id === app.currentDeploymentId);
   const last = all[0];
@@ -128,8 +146,8 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
         </Blank>
       )}
       {(live || last) && <Facts app={app} />}
-      <Domains app={app} domains={domains} />
-      {running && runsInVm(app) && <UsageCharts key={app.id} app={app} />}
+      {!app.preview_of && <Domains app={app} domains={domains} />}
+      {running && runsInVm(app) && !telemetry && <UsageCharts key={app.id} app={app} />}
       {last && (
         <section>
           <div className="ap-hrow"><h2 className="ap-h">Recent deployments</h2>{all.length > 5 && <a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'deployments' })}>View all</a>}</div>
@@ -170,7 +188,7 @@ function Notice({ app, change }: { app: App; change: Change<App> }) {
       actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: last.id })}>View deployment</LinkButton>}>
       {app.currentDeploymentId ? 'The previous release is still live.' : e?.message || 'Nothing is live yet.'}</Alert>;
   }
-  if (app.source?.kind === 'git' && app.auto_deploy === false) {
+  if (app.source?.kind === 'git' && app.auto_deploy === false && !app.preview_of) {
     const rolled = app.auto_deploy_paused_by === 'rollback' || all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';
     const on = async () => {
       setBusy(true);

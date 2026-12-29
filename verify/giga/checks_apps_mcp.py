@@ -2,7 +2,7 @@
 checks_apps.py, whose rules hold here too: Apps is turned on for this org alone, and put back after."""
 import time
 
-from checks_apps import DEPLOY_S, IMAGE, _named, apps_on
+from checks_apps import DEPLOY_S, IMAGE, _name, _named, apps_on
 from checks_deep_volumes import _VOL, Vols
 from core import Fail, check
 
@@ -96,3 +96,27 @@ def mcp_release_cmd(ctx):
         serves = apps.call("GET", f"/{me}")["currentDeploymentId"]
         if not err or "Its release command may have run" not in text or serves != first or apps.visit(a)[0] != 200:
             raise Fail(f"a release command that exits 7 answered {text[:300]}; the app serves {serves}, want {first}")
+
+
+@check("apps.mcp_start_cmd", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_start_cmd(ctx):
+    """Over MCP an app is made with the command it starts with, word for word, and shows it; one made without it shows none, and one that names no program makes no app. The apps have no source: nothing is deployed, so this needs no VM."""
+    words = ["node", "", " a  b ", "it's", "$HOME `id`", "two\nlines", "-x"]
+    with apps_on(ctx) as apps:
+        done = 0
+        for given, want in (({"start_cmd": words}, words), ({}, None)):
+            slug = _name(ctx)
+            err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, **given)
+            _named(apps, slug)
+            if err:
+                raise Fail(f"app_deploy of a new app with {given} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            kept = apps.call("GET", f"/{a['app_id']}")["start_cmd"]
+            if (shown.get("start_cmd", "not shown"), kept) != (want, want):
+                raise Fail(f"app_get shows {shown.get('start_cmd', 'no start_cmd')} and the API has {kept}, want {want}")
+            done += 1
+        slug = _name(ctx)
+        err, text, _ = _mcp(ctx, "app_deploy", slug=slug, port=80, start_cmd=["-x"])
+        if not err or "the program to run" not in text or _named(apps, slug):
+            raise Fail(f"app_deploy with a start command that names no program answered {text[:300]}")
+        ctx.metric("apps_mcp_start_cmd_steps", done + 1)

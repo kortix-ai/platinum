@@ -20,7 +20,7 @@ import * as wake from '../commandWake';
 import { __resetBucketsForTest } from '../rateLimit';
 import { flushAudit } from '../audit';
 import { admitBatchCounters } from '../spawnInflightGate';
-import { reservationBatchCounters } from '../scheduler';
+import { reservationBatchCounters, reservationSetwiseCounters } from '../scheduler';
 import * as pipeline from '../db/pipeline';
 import { db } from '../db/client';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -31,7 +31,7 @@ const POOL = `gatebatch-${process.pid}`;
 let org = '', tpl = '', seq = 0;
 const fleet: string[] = [];
 const templateName = `gate-batch-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH, K.CREATE_ADMIT_SETWISE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH, K.CREATE_ADMIT_SETWISE, K.CREATE_RESERVE_SETWISE, K.RESERVE_PICK_ONCE];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined, apiKeyId: 'key-gate-batch' }); await next(); });
@@ -84,10 +84,17 @@ beforeAll(async () => {
   }
   await setConfig(K.CREATE_GATE_BATCH, false, 'gate-batch-test');
   await setConfig(K.CREATE_ADMIT_SETWISE, false, 'gate-batch-test');
+  await setConfig(K.CREATE_RESERVE_SETWISE, false, 'gate-batch-test');
+  await setConfig(K.RESERVE_PICK_ONCE, false, 'gate-batch-test');
 });
 afterEach(async () => {
   __resetBucketsForTest();
-  if (DB_READY) { await reset(); await setConfig(K.CREATE_ADMIT_SETWISE, false, 'gate-batch-test'); }
+  if (DB_READY) {
+    await reset();
+    await setConfig(K.CREATE_ADMIT_SETWISE, false, 'gate-batch-test');
+    await setConfig(K.CREATE_RESERVE_SETWISE, false, 'gate-batch-test');
+    await setConfig(K.RESERVE_PICK_ONCE, false, 'gate-batch-test');
+  }
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -446,3 +453,70 @@ for (const how of ['refused', 'lost', 'dropped'] as const) {
     } finally { fail.mockRestore(); signal.mockRestore(); }
   }, T);
 }
+
+// RESERVATION SET-WISE (flags.create_reserve_setwise, scheduler.ts reservationSetwise): a host's batch of
+// reservations is one statement after its one pick (placement.reserve_pick_once), only for an org that batches
+// its gates and opted in. scheduler.reserveSetwise.int.test.ts proves the statement answers what the applies do.
+const swDelta = (a: { batches: number; items: number }) => delta(a, reservationSetwiseCounters());
+
+dbTest('reservation set-wise on: 24 creates at once, each host\'s queued reservations apply set-wise, all placed, nothing left over', async () => {
+  await setting(true);
+  await setConfig(K.RESERVE_PICK_ONCE, true, 'gate-batch-test');
+  await setConfig(K.CREATE_RESERVE_SETWISE, true, 'gate-batch-test');
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const [r0, s0] = [reservationBatchCounters(), reservationSetwiseCounters()];
+    const rs = await burstBehindLocks(24);
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    const resv = delta(r0, reservationBatchCounters()), sw = swDelta(s0);
+    expect(resv.items).toBe(24);
+    expect(sw.batches, JSON.stringify({ resv, sw })).toBeGreaterThan(0);
+    expect(reservationBatchCounters().failures).toBe(r0.failures);
+    expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
+    const recent = await pg`SELECT count(*)::int AS n, COALESCE(sum(cpu), 0)::int AS cpu FROM host_recent_reservations WHERE host_id = ANY(${fleet})`;
+    expect(recent[0]).toEqual({ n: 24, cpu: 24 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('reservation set-wise flag on: an org that opted out, or does not batch its gates, never applies set-wise', async () => {
+  await setConfig(K.RESERVE_PICK_ONCE, true, 'gate-batch-test');
+  await setConfig(K.CREATE_RESERVE_SETWISE, true, 'gate-batch-test');
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    // Batching its gates, opted out by its own override: its reservations batch, none set-wise.
+    await setting(true, 1000, { createReserveSetwise: false });
+    let [r0, s0] = [reservationBatchCounters(), reservationSetwiseCounters()];
+    for (const r of await burstBehindLocks(16)) expect(r.status, await r.clone().text()).toBe(201);
+    const resv = delta(r0, reservationBatchCounters());
+    expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
+    expect(swDelta(s0)).toEqual({ batches: 0, items: 0 });
+    expect(await ledger()).toEqual({ sandboxes: 16, sandboxCpu: 16, allocatedCpu: 16, admissions: 0 });
+    await reset();
+    // Not batching its gates (the flag's only reach): nothing batched, nothing set-wise.
+    await setting(false);
+    [r0, s0] = [reservationBatchCounters(), reservationSetwiseCounters()];
+    for (const r of await burstBehindLocks(16)) expect(r.status, await r.clone().text()).toBe(201);
+    expect(delta(r0, reservationBatchCounters())).toEqual({ batches: 0, items: 0 });
+    expect(swDelta(s0)).toEqual({ batches: 0, items: 0 });
+    expect(await ledger()).toEqual({ sandboxes: 16, sandboxCpu: 16, allocatedCpu: 16, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+// Last: a fleet of 10 vCPU leaves the create supply the org pool is read from smaller for a while.
+dbTest('reservation set-wise on: hosts with room for 10 take exactly 10 of 16 creates sent at once', async () => {
+  await setting(true);
+  await setConfig(K.RESERVE_PICK_ONCE, true, 'gate-batch-test');
+  await setConfig(K.CREATE_RESERVE_SETWISE, true, 'gate-batch-test');
+  await pg`UPDATE hosts SET cpu_total = 5 WHERE id = ANY(${fleet})`;
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const s0 = reservationSetwiseCounters();
+    const rs = await burstBehindLocks(16);
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(10);
+    expect(swDelta(s0).batches).toBeGreaterThan(0);
+    expect(await ledger()).toEqual({ sandboxes: 10, sandboxCpu: 10, allocatedCpu: 10, admissions: 0 });
+    const [h] = await pg`SELECT max(cpu_allocated)::int AS most FROM hosts WHERE id = ANY(${fleet})`;
+    expect(h.most).toBe(5);
+  } finally { signal.mockRestore(); }
+}, T);

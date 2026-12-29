@@ -33,7 +33,7 @@ import (
 //
 // The NIC's and guest disks' rate limiters are set to lim: the caller passes
 // vmRateLimitsFor(sandboxID), the host flags with the sandbox's own disk
-// numbers when its org has them (vm_disklimits.go).
+// numbers and NIC cap when its org has them (vm_disklimits.go).
 //
 // Atomic via tmp + rename. Idempotent.
 func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {

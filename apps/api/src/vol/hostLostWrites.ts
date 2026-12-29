@@ -8,8 +8,8 @@
 // oldest unsaved write on the mount row (hostApi.ts hostVolSave).
 //
 // When the control plane marks a host's mounts lost (mounts.ts
-// markHostMountsLost), each writable mount whose last report held unsaved
-// writes is recorded here as a host_events row (kind vol_mount_host_lost),
+// markHostMountsLost, endSoleMountsOnLostHosts), each writable mount whose last
+// report held unsaved writes is recorded here as a host_events row (kind vol_mount_host_lost),
 // once per mount and generation, with those figures. The row's own figures
 // and error are the next generation's from its takeover on, so this is what
 // is left to tell the user: GET /v1/volumes/:v/health names it as a notice and
@@ -26,7 +26,7 @@ import { db } from '../db/client';
 
 export const HOST_LOST_WRITES_KIND = 'vol_mount_host_lost';
 
-/** A mount the host held, as markHostMountsLost found it. */
+/** A mount the host held, as it was found when the host was lost. */
 export type LostMountRow = {
   id: string; volumeId: string; sandboxId: string | null; mountPath: string; generation: number;
   readOnly: boolean; prevState: string; openedDurability: string | null;
@@ -47,7 +47,7 @@ const iso = (d: Date | null) => (d ? d.toISOString() : null);
 /** Whether the row held writes no commit had when its host went: a writable, non-peer mount with unsaved figures. */
 export function heldUnsavedWrites(r: Pick<LostMountRow, 'readOnly' | 'prevState' | 'openedDurability' | 'dirtyBytes' | 'unsavedSince'>): boolean {
   if (r.readOnly || r.openedDurability === 'peer') return false;
-  if (!['mounted', 'pulling', 'unmounting'].includes(r.prevState)) return false;
+  if (!['mounted', 'pulling', 'unmounting', 'unflushed'].includes(r.prevState)) return false;
   return Number(r.dirtyBytes) > 0 || r.unsavedSince !== null;
 }
 

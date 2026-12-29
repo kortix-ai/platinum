@@ -19,16 +19,26 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { LocalComputer, type Computer } from './computer.ts';
 import type { WorkerBoot } from './protocol.ts';
-import { Journal } from './journal.ts';
+import { Journal, tokenHeaders } from './journal.ts';
 import { WorkerLog } from './log.ts';
 import { WorkerRuntime } from './runtime.ts';
 import { createHandler } from './server.ts';
 
 const env = process.env;
 
+/** What this session is now, as the control plane has it. */
+async function readBoot(): Promise<WorkerBoot> {
+  if (env.PI_WORKER_BOOT_FILE) return JSON.parse(readFileSync(env.PI_WORKER_BOOT_FILE, 'utf8'));
+  const res = await fetch(`${required('PT_AGENT_API').replace(/\/$/, '')}/agent-worker/v1/boot`, {
+    headers: tokenHeaders(required('PT_AGENT_TOKEN')), signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`boot: HTTP ${res.status} ${await res.text()}`);
+  return await res.json() as WorkerBoot;
+}
+
 async function boot(): Promise<{ boot: WorkerBoot; computer: Computer | null; token: string; heartbeat?: () => Promise<void>; api?: string }> {
   if (env.PI_WORKER_BOOT_FILE) {
-    const b: WorkerBoot = JSON.parse(readFileSync(env.PI_WORKER_BOOT_FILE, 'utf8'));
+    const b = await readBoot();
     const computer = b.computer && env.PI_WORKER_COMPUTER_DIR ? new LocalComputer(env.PI_WORKER_COMPUTER_DIR) : null;
     return { boot: b, computer, token: required('PT_AGENT_TOKEN') };
   }
@@ -37,10 +47,8 @@ async function boot(): Promise<{ boot: WorkerBoot; computer: Computer | null; to
   // The control plane may still be committing the session row: retry briefly.
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await fetch(`${api}/agent-worker/v1/boot`, { headers: { authorization: `Bearer ${token}` } });
-      if (!res.ok) throw new Error(`boot: HTTP ${res.status} ${await res.text()}`);
-      const b: WorkerBoot = await res.json();
-      const heartbeat = async () => { await fetch(`${api}/agent-worker/v1/heartbeat`, { method: 'POST', headers: { authorization: `Bearer ${token}` } }); };
+      const b = await readBoot();
+      const heartbeat = async () => { await fetch(`${api}/agent-worker/v1/heartbeat`, { method: 'POST', headers: tokenHeaders(token) }); };
       const user = env.PI_WORKER_RUN_AS;
       // The control plane's local provisioner gives it a directory instead.
       const computer = new LocalComputer(env.PI_WORKER_COMPUTER_DIR ?? '/', user ? { runAs: { user, home: `/home/${user}` } } : {});
@@ -109,7 +117,7 @@ const server = Bun.serve({
   port: Number(env.PI_WORKER_PORT ?? 7700),
   hostname: '0.0.0.0',
   idleTimeout: 0, // event streams stay open; keepalives come every 15 s
-  fetch: createHandler(runtime, token, { refuseLocal: !!env.PI_WORKER_RUN_AS }),
+  fetch: createHandler(runtime, token, { refuseLocal: !!env.PI_WORKER_RUN_AS, reboot: readBoot }),
 });
 logger.write('listening', { port: server.port });
 

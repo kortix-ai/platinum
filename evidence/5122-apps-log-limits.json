@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-log-limits",
+  "pr": 5122,
+  "commit": "0f26c48871e0903fa83d227017e2e811be2d8f6c",
+  "claim": "Where lines are missing from an app's saved log, the log says how much and why: after 60 MB printed at once it said that 56.2 MiB are left out; before, it said nothing.",
+  "metrics": [
+    {
+      "name": "lines in an app's saved log that say its lines are missing, after it printed 60 MB in one go",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.log_limits, runs before 20261227T001648-37a619 and after 20261227T024741-365251: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine. The line: platinum: 56.2 MiB of lines are left out here: they came faster than they are read"
+    },
+    {
+      "name": "time until the line of another app of the same org, printed during that, was found",
+      "unit": "s",
+      "after": 3.3,
+      "n": 1,
+      "where": "local",
+      "source": "apps.log_limits, run 20261227T024741-365251: bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine"
+    },
+    {
+      "name": "taken over the 300 MiB an app had left of its day by two boxes that changed places every 30 s for 15 min",
+      "unit": "MiB",
+      "after": 55,
+      "n": 30,
+      "where": "local",
+      "source": "logReader.test.ts, two real accounts (books.ts) with one usage table, 0.5 MiB/s printed; at most 222 MiB were taken in the five minutes between two answers of the table; after that nothing more is taken by either"
+    },
+    {
+      "name": "most taken by one box while the store is away and each of two boxes knows of 60 MiB left",
+      "unit": "MiB",
+      "after": 44,
+      "n": 30,
+      "where": "local",
+      "source": "logReader.test.ts, the same two accounts for 15 min: 43 and 44 MiB; 32,244 of 40,919 lines were read by both boxes, and no box was charged twice for one"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_telemetry.py::apps.log_limits",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --match apps.log_limits on the stack that eval names: PASS in 80.5 s (run 20261227T024741-365251)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same stack with this PR's code taken out and the check kept: FAIL, its log did not say within 90 s that lines are left out (run 20261227T001648-37a619)"
+    },
+    {
+      "id": "apps/api/src/telemetry/logReader.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/logReader.test.ts: 41 pass. The text for each of the four reasons, its place, once a day for a used-up allowance, two boxes that share a day, and a reason that waits while the day has no room for it",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 671571883, the code before it, the test of a reason that waits fails: the call succeeds with none of its rows taken, and the next day nothing says why lines are missing"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0f26c48871e0903fa83d227017e2e811be2d8f6c",
+      "result": "pass",
+      "detail": "The app that printed 60 MB has its newest line and the line about the gap; the other app's line was found after 3.3 s.",
+      "source": "python3 verify/giga/giga.py run --match apps.log_limits against bun src/server.ts, bun scripts/telemetry.ts, postgres:16 and a store container from this commit with the PRs above it and #5052 merged in for its search route; the host and its VMs played by src/apps/standInHost.fixture.ts; on a 16-CPU Linux build machine, run 20261227T024741-365251"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real VM with its guest agent, and a host over the network",
+      "why": "a stand-in plays the host: its log files are real files, its guest agent is not the shipped one"
+    },
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container"
+    },
+    {
+      "what": "dynamic test on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs the checks against staging's head"
+    },
+    {
+      "what": "a used-up day of 2 GiB on a live control plane",
+      "why": "only a unit test with a small allowance uses a day up"
+    },
+    {
+      "what": "two telemetry processes that spend one day at once on live machines",
+      "why": "the test uses the real accounts and a clock of its own; with the store up a box hears of the others within about 10 min"
+    },
+    {
+      "what": "a day in which two processes run and the store never says what was used",
+      "why": "by the code each may then store the whole allowance: together 4 GiB for one app and 12 GiB for one org; the test runs 15 min of it"
+    }
+  ],
+  "rollback": "Revert the PR. No setting and no migration."
+}

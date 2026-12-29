@@ -9,7 +9,7 @@ Find the stage that fails: setup, start, host install, host ready, preview or si
 ## Collect logs
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose ps
 docker compose logs migrate
 docker compose logs -f server

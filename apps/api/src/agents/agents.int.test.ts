@@ -20,7 +20,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 import { __setConfigValueForTest } from '../config';
 import { decrypt } from '../secrets';
 import { agentsRoute, agentWorkerRoute, sessionsRoute } from '../api/agents';
-import { LocalProvisioner } from './provisioner';
+import { LocalProvisioner, ProvisionError } from './provisioner';
 import { setProvisionerForTests } from './service';
 
 const pg = intPg(2);
@@ -30,6 +30,8 @@ const local = new LocalProvisioner(localDir);
 let orgId = '';
 let server: ReturnType<typeof Bun.serve> | null = null;
 let base = '';
+/** Refuses the workers' journal while set: a control plane that is behind. */
+let journalHeld = false;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -39,6 +41,14 @@ beforeAll(async () => {
   app.use('/v1/*', async (c, next) => { c.set('auth', auth); await next(); });
   app.route('/v1/agents', agentsRoute);
   app.route('/v1/sessions', sessionsRoute);
+  // As the egress proxy does when a session's secret is bound to this host: a
+  // worker's `authorization` never arrives as it was sent. The tests' own calls,
+  // which name themselves by it alone as an older worker does, are left as they are.
+  app.use('/agent-worker/*', async (c, next) => {
+    if (c.req.header('x-agent-token')) c.req.raw.headers.set('authorization', 'Bearer a-bound-secret');
+    await next();
+  });
+  app.use('/agent-worker/v1/journal', async (c, next) => (journalHeld ? c.json({ error: 'held' }, 503) : next()));
   app.route('/agent-worker/v1', agentWorkerRoute);
   server = Bun.serve({ port: 0, idleTimeout: 0, fetch: app.fetch });
   base = `http://127.0.0.1:${server.port}`;
@@ -296,11 +306,13 @@ describe('Platinum Agents, end to end', () => {
     await call('POST', `/v1/sessions/${sessionId}/events`, { events: [{ type: 'user.custom_tool_result', custom_tool_use_id: use.custom_tool_use_id, content: [{ type: 'text', text: 'snow' }] }] });
     await streamUntil(sessionId, after, idleWith('end_turn'));
 
-    // Read before the move: any read of a stopped session wakes it.
     after = await lastSeq(sessionId);
+    const box = (await call('GET', `/v1/sessions/${sessionId}`)).body.resources.sandbox_id;
     const moved = await call('POST', `/v1/sessions/${sessionId}`, { agent: { version: 'latest' }, title: 'moved', metadata: { ticket: 'T-1' } });
     expect(moved.status).toBe(200);
-    expect(moved.body).toMatchObject({ agent: { id: agentId, version: 3 }, worker_status: 'stopped', title: 'moved', metadata: { ticket: 'T-1' } });
+    expect(moved.body).toMatchObject({ agent: { id: agentId, version: 3 }, worker_status: 'ready', title: 'moved', metadata: { ticket: 'T-1' } });
+    // Same image and size: the worker took it where it is.
+    expect(moved.body.resources.sandbox_id).toBe(box);
 
     await say(sessionId, '/bash cat keep.txt');
     const ev = await streamUntil(sessionId, after, idleWith('end_turn'));
@@ -628,5 +640,318 @@ describe('Platinum Agents, end to end', () => {
       __setConfigValueForTest('limits.org_overrides', undefined);
       __setConfigValueForTest('flags.agents_enabled', true);
     }
+  });
+});
+
+describe('a session of its own: overrides, start, client ids, fork', () => {
+  let agentId = '';
+  const bashOut = async (id: string, command: string) => {
+    const from = await lastSeq(id);
+    expect((await say(id, `/bash ${command}`)).status).toBe(200);
+    const seen = await streamUntil(id, from, idleWith('end_turn'));
+    return seen.find((e) => e.type === 'agent.message').content[0].text as string;
+  };
+
+  dbTest('one agent serves many sessions: each has its own variables, model and instructions', async () => {
+    const a = await call('POST', '/v1/agents', { name: 'shared', model: { provider: 'anthropic', id: 'claude-x' }, system: 'Base.' });
+    agentId = a.body.id;
+    const made = await call('POST', '/v1/sessions', {
+      agent: agentId, model: { provider: 'platinum-test', id: 'scripted' }, instructions: 'Project rules.', env: { PROJECT: 'alpha-secret', REGION: 'eu' },
+    });
+    expect(made.status).toBe(201);
+    expect(made.body).toMatchObject({ env_names: ['PROJECT', 'REGION'], overrides: { instructions: 'Project rules.', model: { provider: 'platinum-test' } }, forked_from: null });
+    expect(JSON.stringify(made.body)).not.toContain('alpha-secret');
+    const id = made.body.id;
+    expect(await bashOut(id, 'echo $PROJECT-$REGION')).toBe('done: alpha-secret-eu');
+    // At rest the values are ciphertext, and the worker gets agent + session text.
+    const [row] = await pg`SELECT env_enc::text AS env, worker_token_enc FROM agent_sessions WHERE id = ${id}`;
+    expect(row.env).not.toContain('alpha-secret');
+    const boot = await fetch(`${base}/agent-worker/v1/boot`, { headers: { authorization: `Bearer ${decrypt(row.worker_token_enc)}` } }).then((r) => r.json()) as any;
+    expect(boot.agent.system).toBe('Base.\n\nProject rules.');
+    // Changed on a live worker, without a restart.
+    const before = (await call('GET', `/v1/sessions/${id}`)).body.resources.sandbox_id;
+    const upd = await call('POST', `/v1/sessions/${id}`, { env: { PROJECT: 'beta', REGION: null } });
+    expect(upd.body.env_names).toEqual(['PROJECT']);
+    expect(await bashOut(id, 'echo $PROJECT-$REGION')).toBe('done: beta-');
+    expect((await call('GET', `/v1/sessions/${id}`)).body.resources.sandbox_id).toBe(before);
+    // Back to the agent's own model, which this session then boots with.
+    const back = await call('POST', `/v1/sessions/${id}`, { model: null });
+    // ... which PI does not have: said at once, and no message runs on the model before it.
+    expect(back).toMatchObject({ status: 409, body: { code: 'config_refused' } });
+    expect((await call('GET', `/v1/sessions/${id}`)).body.overrides).toEqual({ instructions: 'Project rules.' });
+    expect(await say(id, '/bash echo no')).toMatchObject({ status: 409, body: { code: 'config_refused' } });
+    expect((await call('POST', `/v1/sessions/${id}`, { model: { provider: 'platinum-test', id: 'scripted' } })).status).toBe(200);
+    expect(await bashOut(id, 'echo yes')).toBe('done: yes');
+    expect((await call('DELETE', `/v1/sessions/${id}`)).status).toBe(204);
+  }, 60_000);
+
+  dbTest("variables that would reach past the agent's user are refused", async () => {
+    for (const name of ['PT_AGENT_TOKEN', 'PI_WORKER_PORT', 'LD_PRELOAD', 'HOME', '1BAD']) {
+      const r = await call('POST', '/v1/sessions', { agent: agentId, env: { [name]: 'x' } });
+      expect([name, r.status]).toEqual([name, 400]);
+    }
+  });
+
+  dbTest('a message sent again under its client_id runs once, and start brings a stopped session up without cutting anything', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    const send = () => call('POST', `/v1/sessions/${s.id}/events`, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'hi' }], client_id: 'c-1' }] });
+    const first = await send();
+    await streamUntil(s.id, 0, idleWith('end_turn'));
+    await call('POST', `/v1/sessions/${s.id}/stop`);
+    const up = await call('POST', `/v1/sessions/${s.id}/start`);
+    expect(up.body).toMatchObject({ worker_status: 'ready', status: 'idle' });
+    expect((await send()).body.data).toEqual(first.body.data);
+    const box = up.body.resources.sandbox_id;
+    expect((await call('POST', `/v1/sessions/${s.id}/start`)).body.resources.sandbox_id).toBe(box);
+    const events = (await call('GET', `/v1/sessions/${s.id}/events?limit=1000`)).body.data;
+    expect(events.filter((e: any) => e.type === 'user.message')).toHaveLength(1);
+    expect(events.filter((e: any) => e.type === 'agent.message')).toHaveLength(1);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a fork has the transcript, the files, the history and the blobs, then goes its own way and outlives its source', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, title: 'main', model: { provider: 'platinum-test', id: 'scripted' }, env: { WHO: 'source' }, metadata: { k: 'v' } });
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    await call('POST', `/v1/sessions/${s.id}/events`, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'look' }, { type: 'image', data: png.toString('base64'), mime_type: 'image/png' }] }] });
+    await streamUntil(s.id, 0, idleWith('end_turn'));
+    await bashOut(s.id, 'echo shared > note.txt');
+    const at = await lastSeq(s.id);
+
+    const forked = await call('POST', `/v1/sessions/${s.id}/fork`, { title: 'try B', env: { WHO: 'fork' }, metadata: { b: '1' } });
+    expect(forked.status).toBe(201);
+    const f = forked.body;
+    expect(f).toMatchObject({ title: 'try B', metadata: { k: 'v', b: '1' }, forked_from: { session_id: s.id, at_seq: at }, last_event_seq: at });
+    expect(f.resources.state_volume_id).not.toBe(s.resources.state_volume_id);
+
+    expect(await bashOut(f.id, 'cat note.txt; echo $WHO')).toBe('done: shared');
+    await bashOut(f.id, 'echo changed > note.txt');
+    expect(await bashOut(s.id, 'cat note.txt')).toBe('done: shared');
+
+    const src = (await call('GET', `/v1/sessions/${s.id}/events?limit=1000`)).body.data;
+    const own = (await call('GET', `/v1/sessions/${f.id}/events?limit=1000`)).body.data;
+    expect(own.slice(0, at)).toEqual(src.slice(0, at));
+    expect(own[at]).toMatchObject({ type: 'session.forked', session_id: f.id, from: { session_id: s.id, at_seq: at } });
+    expect(JSON.stringify(src)).not.toContain('session.forked');
+
+    // The blob's bytes are shared: the fork still reads them once its source is deleted.
+    const blob = src.find((e: any) => e.type === 'user.message').content.find((c: any) => c.type === 'image').blob;
+    expect((await call('DELETE', `/v1/sessions/${s.id}`)).status).toBe(204);
+    await call('POST', `/v1/sessions/${f.id}/stop`);
+    const img = await fetch(`${base}/v1/sessions/${f.id}/blobs/${blob}`);
+    expect(Buffer.from(await img.arrayBuffer()).equals(png)).toBe(true);
+    // A stopped session forks too, with nothing started.
+    const g = await call('POST', `/v1/sessions/${f.id}/fork`);
+    expect(g.status).toBe(201);
+    expect(await bashOut(g.body.id, 'cat note.txt')).toBe('done: changed');
+    await call('DELETE', `/v1/sessions/${g.body.id}`);
+    await call('DELETE', `/v1/sessions/${f.id}`);
+    expect((await pg`SELECT count(*)::int AS n FROM agent_session_blobs WHERE session_id IN (${s.id}, ${f.id}, ${g.body.id})`)[0].n).toBe(0);
+  }, 90_000);
+
+  dbTest('a stopped sandbox goes on in the same process: what changed meanwhile reaches it before the next message', async () => {
+    const asleep = new Map<string, any>();
+    const procs = (local as any).procs as Map<string, any>;
+    const mem = local as any, was = { stop: local.stopWorker, ensure: local.ensureWorker };
+    const discards: boolean[] = [];
+    // As on Platinum: a stop keeps the memory unless told to discard it.
+    mem.stopWorker = async function (a: any, s: any, o: { fresh?: boolean } = {}) {
+      discards.push(!!o.fresh);
+      if (o.fresh || !procs.has(s.id)) return was.stop.call(local, a, s);
+      asleep.set(s.id, procs.get(s.id)); procs.delete(s.id); return true;
+    };
+    mem.ensureWorker = async function (a: any, s: any, i: any) {
+      const p = asleep.get(s.id);
+      if (!p) return was.ensure.call(local, a, s, i);
+      asleep.delete(s.id); procs.set(s.id, p);
+      return { sandboxId: s.sandboxId, imageKey: s.imageKey, endpoint: { url: `http://127.0.0.1:${p.port}` }, how: 'started' };
+    };
+    try {
+      const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' }, env: { X: 'old' } });
+      expect(await bashOut(s.id, 'echo $X')).toBe('done: old');
+      // The sleeping process cannot journal, and bashOut reads on from the journal.
+      const seq = await lastSeq(s.id);
+      while ((await pg`SELECT journal_seq::int AS n FROM agent_sessions WHERE id = ${s.id}`)[0]!.n < seq) await Bun.sleep(20);
+      await call('POST', `/v1/sessions/${s.id}/stop`);
+      expect((await call('POST', `/v1/sessions/${s.id}`, { env: { X: 'new' }, instructions: 'Be brief.' })).status).toBe(200);
+      expect(await bashOut(s.id, 'echo $X')).toBe('done: new');
+      const pid = procs.get(s.id).child.pid;
+      // A restart is a new process, also for a session that was stopped with its memory.
+      for (const stop of [false, true]) {
+        if (stop) await call('POST', `/v1/sessions/${s.id}/stop`);
+        discards.length = 0;
+        expect((await call('POST', `/v1/sessions/${s.id}/restart`)).status).toBe(200);
+        expect(discards).toContain(true);
+        expect(procs.get(s.id).child.pid).not.toBe(pid);
+      }
+      await call('DELETE', `/v1/sessions/${s.id}`);
+    } finally { mem.stopWorker = was.stop; mem.ensureWorker = was.ensure; for (const p of asleep.values()) p.child.kill('SIGKILL'); }
+  }, 60_000);
+
+  dbTest('variables changed after the worker read them, and before it was up, still apply', async () => {
+    const mem = local as any, was = local.ensureWorker;
+    let changed: any;
+    mem.ensureWorker = async function (a: any, s: any, i: any) {
+      const up = await was.call(local, a, s, i);
+      changed ??= await call('POST', `/v1/sessions/${s.id}`, { env: { X: 'new' } });
+      return up;
+    };
+    try {
+      const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' }, env: { X: 'old' } });
+      expect(await bashOut(s.id, 'echo $X')).toBe('done: new');
+      expect(changed.status).toBe(200);
+      await call('DELETE', `/v1/sessions/${s.id}`);
+    } finally { mem.ensureWorker = was; }
+  }, 60_000);
+
+  dbTest('a message that reaches the source while it is forked is not in the fork, whose own history is whole', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await bashOut(s.id, 'echo first');
+    const [hold] = await pg`SELECT journal_seq::int AS n FROM agent_sessions WHERE id = ${s.id}`;
+    const at = await lastSeq(s.id);
+    journalHeld = true;
+    await bashOut(s.id, 'echo second');
+    const before = await lastSeq(s.id);
+    const forking = call('POST', `/v1/sessions/${s.id}/fork`);
+    await Bun.sleep(400);
+    await bashOut(s.id, 'echo later');
+    journalHeld = false;
+    const f = await forking;
+    expect(at).toBeGreaterThanOrEqual(hold!.n);
+    expect(f.body.forked_from.at_seq).toBe(before);
+    expect(await bashOut(f.body.id, 'echo own')).toBe('done: own');
+    await call('POST', `/v1/sessions/${f.body.id}/stop`);
+    const own = (await call('GET', `/v1/sessions/${f.body.id}/events?limit=1000`)).body.data;
+    expect(JSON.stringify(own)).not.toContain('later');
+    expect(own[before]).toMatchObject({ type: 'session.forked' });
+    expect(JSON.stringify(own)).toContain('done: own');
+    for (const id of [s.id, f.body.id]) await call('DELETE', `/v1/sessions/${id}`);
+  }, 60_000);
+
+  dbTest('a session whose sandbox state is not known is not forked; an archived agent starts no fork', async () => {
+    const { body: a } = await call('POST', '/v1/agents', { name: 'short-lived', model: { provider: 'platinum-test', id: 'scripted' } });
+    const { body: s } = await call('POST', '/v1/sessions', { agent: a.id });
+    await bashOut(s.id, 'echo hi');
+    const mem = local as any, was = local.isRunning;
+    mem.isRunning = async () => 'unknown';
+    try { expect(await call('POST', `/v1/sessions/${s.id}/fork`)).toMatchObject({ status: 503, body: { code: 'sandbox_state_unknown' } }); }
+    finally { mem.isRunning = was; }
+    await call('POST', `/v1/agents/${a.id}/archive`);
+    expect(await call('POST', `/v1/sessions/${s.id}/fork`)).toMatchObject({ status: 409, body: { code: 'agent_archived' } });
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a message sent while a new sandbox is on its way is answered there, not cut with the old one', async () => {
+    const { body: a } = await call('POST', '/v1/agents', { name: 'imaged', model: { provider: 'platinum-test', id: 'scripted' } });
+    const { body: s } = await call('POST', '/v1/sessions', { agent: a.id });
+    await bashOut(s.id, 'echo one');
+    const from = await lastSeq(s.id);
+    await call('POST', `/v1/agents/${a.id}`, { sandbox: { setup: ['true'] } });
+    const mem = local as any, was = local.stopWorker;
+    let stopping = () => {};
+    const started = new Promise<void>((r) => { stopping = r; });
+    mem.stopWorker = async function (...x: any[]) { stopping(); await Bun.sleep(600); return was.apply(local, x as any); };
+    try {
+      const moving = call('POST', `/v1/sessions/${s.id}`, { agent: { version: 'latest' } });
+      await started;
+      expect((await say(s.id, '/bash echo two')).status).toBe(200);
+      expect((await moving).status).toBe(200);
+      const seen = await streamUntil(s.id, from, idleWith('end_turn'));
+      expect(seen.find((e) => e.type === 'agent.message').content[0].text).toBe('done: two');
+      expect(seen.some((e) => e.type === 'session.status_rescheduled')).toBe(false);
+    } finally { mem.stopWorker = was; }
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a session that does not say whether it is idle is not changed', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await bashOut(s.id, 'echo one');
+    const mem = local as any, was = local.isRunning;
+    mem.isRunning = async () => 'unknown';
+    try { expect(await call('POST', `/v1/sessions/${s.id}`, { instructions: 'x' })).toMatchObject({ status: 503, body: { code: 'worker_not_ready' } }); }
+    finally { mem.isRunning = was; }
+    expect((await call('GET', `/v1/sessions/${s.id}`)).body.overrides.instructions).toBeUndefined();
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a session that is running a turn is not forked', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await say(s.id, '/sleep 20000');
+    await streamUntil(s.id, 0, (e) => e.type === 'session.status_running');
+    const r = await call('POST', `/v1/sessions/${s.id}/fork`);
+    expect([r.status, r.body.code]).toEqual([409, 'session_busy']);
+    expect((await pg`SELECT count(*)::int AS n FROM agent_sessions WHERE forked_from->>'session_id' = ${s.id}`)[0].n).toBe(0);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('a fork whose volumes cannot be made leaves nothing behind, and its source works on', async () => {
+    const { body: s } = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+    await bashOut(s.id, 'echo one');
+    const real = local.forkVolumes;
+    local.forkVolumes = async () => { throw new ProvisionError('volume limit', 403, 'quota_exceeded'); };
+    try {
+      const r = await call('POST', `/v1/sessions/${s.id}/fork`);
+      expect([r.status, r.body.code]).toEqual([403, 'quota_exceeded']);
+    } finally { local.forkVolumes = real; }
+    const rows = await pg`SELECT id, status, deleted_at FROM agent_sessions WHERE forked_from->>'session_id' = ${s.id}`;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe('deleted');
+    expect((await pg`SELECT count(*)::int AS n FROM agent_session_events WHERE session_id = ${rows[0].id}`)[0].n).toBe(0);
+    expect(await bashOut(s.id, 'echo two')).toBe('done: two');
+    expect((await call('POST', `/v1/sessions/${s.id}/fork`)).status).toBe(201);
+    for (const f of await pg`SELECT id FROM agent_sessions WHERE deleted_at IS NULL AND forked_from->>'session_id' = ${s.id}`) await call('DELETE', `/v1/sessions/${f.id}`);
+    await call('DELETE', `/v1/sessions/${s.id}`);
+  }, 60_000);
+
+  dbTest('stopped sessions do not count toward the limit', async () => {
+    const mk = (status: string) => pg`INSERT INTO agent_sessions (id, org_id, agent_id, agent_version, status, worker_token_hash, worker_token_enc)
+      SELECT 'ses_cap_' || ${status} || i, ${orgId}, ${agentId}, 1, ${status}, 'cap-' || ${status} || i, '{"n":"","c":""}'::jsonb FROM generate_series(1, 200) i`;
+    try {
+      await mk('stopped');
+      const ok = await call('POST', '/v1/sessions', { agent: agentId, model: { provider: 'platinum-test', id: 'scripted' } });
+      expect(ok.status).toBe(201);
+      await streamUntil(ok.body.id, 0, () => true, 3000).catch(() => {});
+      await call('DELETE', `/v1/sessions/${ok.body.id}`);
+      await mk('provisioning');
+      const full = await call('POST', '/v1/sessions', { agent: agentId });
+      expect([full.status, full.body.code]).toEqual([409, 'session_limit']);
+    } finally { await pg`DELETE FROM agent_sessions WHERE id LIKE 'ses_cap_%'`; }
+  }, 60_000);
+});
+
+describe('through the TypeScript SDK', () => {
+  dbTest('run() answers approvals and custom tools on a real worker, and a second run goes on with the same files', async () => {
+    // By a name tsc does not follow: the SDK is typed by its own tsconfig, not this one.
+    const sdk: string = '../../../../packages/sdk-ts/src/index';
+    const { Platinum } = await import(sdk);
+    const pt = new Platinum({ token: 'unused', apiUrl: base });
+    const agent = await pt.agents.create({
+      name: 'sdk', model: { provider: 'platinum-test', id: 'scripted' },
+      tools: [
+        { type: 'agent_toolset', configs: [{ name: 'bash', permission_policy: 'always_ask' }] },
+        { type: 'custom', name: 'price', description: 'A price', input_schema: { type: 'object' }, permission_policy: 'always_ask' },
+      ],
+    });
+    const session = await pt.sessions.create({ agent: agent.id });
+    const asked: string[] = [];
+    let ran = 0;
+    let streamed = '';
+    const first = await session.run('/tool price {"sku":"a"}', {
+      approve: (c: any) => { asked.push(c.name); return true; },
+      tools: { price: ({ sku }: any) => { ran++; return `3 EUR for ${sku}`; } },
+      onText: (t: string) => { streamed += t; },
+    });
+    expect(first).toMatchObject({ text: 'done: 3 EUR for a', stop_reason: { type: 'end_turn' }, pending: [] });
+    expect({ asked, ran, streamed }).toEqual({ asked: ['price'], ran: 1, streamed: 'done: 3 EUR for a' });
+
+    const waiting = await session.run('/bash echo hi > note.txt');
+    expect(waiting.pending.map((c: any) => c.name)).toEqual(['bash']);
+    await session.confirm(waiting.pending[0]!, true);
+    for await (const e of session.events({ after: waiting.last_event_seq })) if (e.type === 'session.status_idle') break;
+    expect(new TextDecoder().decode(await session.files.read('note.txt'))).toBe('hi\n');
+
+    const denied = await session.run('/bash rm note.txt', { approve: () => 'keep it' });
+    expect(denied.text).toBe('done: keep it');
+    expect((await session.files.list()).map((f: any) => f.name)).toContain('note.txt');
+    await session.delete();
   });
 });

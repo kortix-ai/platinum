@@ -164,6 +164,7 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
   'apps.ts:POST:/:id/exec': 'appExec() → audit(app.exec), before the command is sent',
   'apps.ts:POST:/:id/vms/:vm/exec': 'appExec() → audit(app.exec), before the command is sent',
+  'apps.ts:POST:/:id/previews/:number/deploy': 'deployPreview() audits app.preview_deploy (sync), naming the pull request',
   'apps.ts:POST:/:id/domains': 'domainAudit() audits app.domain.create (sync), naming the domain',
   'apps.ts:POST:/:id/domains/:did/verify': 'domainAudit() audits app.domain.verify (sync), once the domain is verified',
   'apps.ts:DELETE:/:id/domains/:did': 'domainAudit() audits app.domain.delete (sync), naming the domain',

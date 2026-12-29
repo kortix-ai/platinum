@@ -144,6 +144,12 @@ type req struct {
 	Ops  []volApplyOp `json:"ops,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []stagedCopy `json:"files,omitempty"`
+	// swap_files: the files to put in place or remove under Root, and the
+	// label of a conflict copy.
+	Swaps []fileSwap `json:"swaps,omitempty"`
+	Label string     `json:"label,omitempty"`
+	// swap_sqlite (swapsqlite.go): the databases to change under Root.
+	Sets []sqliteSet `json:"sets,omitempty"`
 	// run_env (runenv.go): Env is the whole run env when RunEnvSet; the CA
 	// is installed from CACert or withdrawn by ClearCA.
 	RunEnvSet bool   `json:"run_env_set,omitempty"`
@@ -257,6 +263,8 @@ type resp struct {
 	// vol_mount in view mode: the private writable path behind the mount.
 	ViewPath string `json:"view_path,omitempty"`
 	// vol_apply: one entry per op, "" for done, else why it failed.
+	// swap_files: one entry per file (swapfiles.go). swap_sqlite: one per
+	// act (swapsqlite.go).
 	Results []string `json:"results,omitempty"`
 	// clock_set (clock.go): the guest's wall clock before and after, in ns.
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
@@ -720,6 +728,10 @@ func handle(c net.Conn) {
 			out = doVolThaw(r)
 		case "vol_apply":
 			out = doVolApply(r)
+		case "swap_files":
+			out = doSwapFiles(r)
+		case "swap_sqlite":
+			out = doSwapSQLite(r)
 		// Node shares: a volume's host replica over nodefs, no disk. See volshare.go.
 		case "vol_share_mount":
 			out = doVolShareMount(r)

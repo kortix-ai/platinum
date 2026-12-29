@@ -1336,7 +1336,14 @@ class Agent {
       // Page events on this session only (a client's sessions do not see them), and this target's
       // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
       // responses too (Network on this session only, no body kept: buffers of 0).
-      Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
+      // Right behind Page.enable, a page's document now: a navigation that committed before the enable took effect sends
+      // no event (one seen meanwhile is newer and wins).
+      Promise.all([q('Page.enable'),
+        t.type === 'page' ? q('Page.getFrameTree').then((r) => {
+          const f = r && r.frameTree && r.frameTree.frame;
+          if (f && f.url && s.nav === 0) { s.url = f.url; s.loaderId = f.loaderId || null; }
+        }) : null,
+        q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
         this.recover && t.type === 'page' ? q('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }) : null])
         .then(async () => {
           // The slide rung reads a frame's URL from its own navigations; one that committed before Page.enable took
