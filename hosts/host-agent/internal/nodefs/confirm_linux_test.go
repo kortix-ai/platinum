@@ -247,3 +247,90 @@ func TestAnAnswerCoversOnlyWhatWasSentBefore(t *testing.T) {
 		}
 	}
 }
+
+// otherFile is a file of its own beside l's, open in the guest, with none of its
+// pages cached.
+func (l *sharedFile) otherFile(t *testing.T) int {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(l.p), "g"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd := mustOpen(t, l.g.path("g"), unix.O_RDWR)
+	t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
+
+// firstPage reads page 0 of fd and closes the channel when it is here.
+func firstPage(t *testing.T, fd int) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := unix.Pread(fd, make([]byte, 1), 0); err != nil {
+			t.Error(err)
+		}
+	}()
+	return done
+}
+
+const opSetlk = 32
+
+// Granted locks whose answer waits for the guest's kernel leave the places for
+// requests to others: what the kernel waits for may be one of those.
+func TestLockGrantsThatWaitTakeNoPlace(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	l := newSharedFile(t, Config{MaxInFlight: 3})
+	release := l.holdRead(t, l.fd2) // one place
+	defer release()
+	other := l.otherFile(t)
+	s := l.g.sess
+	before := s.Requests(opSetlk)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer release()
+	for i := range 2 {
+		wg.Go(func() {
+			if err := unix.FcntlFlock(uintptr(l.fd), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Start: int64(i), Len: 1}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	waitFor(t, "the locks", 5*time.Second, func() bool { return s.Requests(opSetlk) == before+2 })
+	select {
+	case <-firstPage(t, other):
+	case <-time.After(5 * time.Second):
+		t.Error("another file is not read while they wait")
+	}
+}
+
+// The answer to a refused lock waits for the guest's kernel too, but on the
+// host: in the relay it would hold up every answer behind it.
+func TestARefusedLockHoldsUpNoOtherAnswer(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	l := newSharedFile(t, Config{})
+	lockPart0(t, l.host, unix.F_WRLCK)
+	release := l.holdRead(t, l.fd2)
+	defer release()
+	other := l.otherFile(t)
+	s := l.g.sess
+	s.dropNote(s.known("f"))
+	before := s.Requests(opSetlk)
+	refused := make(chan error, 1)
+	go func() {
+		refused <- unix.FcntlFlock(uintptr(l.fd), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Len: 1})
+	}()
+	waitFor(t, "the lock request", 5*time.Second, func() bool { return s.Requests(opSetlk) > before })
+	time.Sleep(20 * time.Millisecond) // it is refused
+	select {
+	case <-firstPage(t, other):
+	case err := <-refused:
+		t.Errorf("another file's page came after the refusal (%v)", err)
+		return
+	}
+	if err := <-refused; err != unix.EAGAIN {
+		t.Errorf("lock: %v, want EAGAIN", err)
+	}
+}
