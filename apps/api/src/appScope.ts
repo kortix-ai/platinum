@@ -15,6 +15,8 @@ export type AppGrant = 'read' | 'write';
 
 /** The routes that are open to a key bound to an app, written as the router has them. `:id` is the app. */
 export const OPEN: readonly (readonly [method: 'GET' | 'POST' | 'PATCH', path: string, needs: AppGrant])[] = [
+  // Which organization and app it is of, and nothing about who made it (api/auth.ts).
+  ['GET', '/v1/auth/me', 'read'],
   // The app that the key names, and no other (api/apps.ts).
   ['GET', '/v1/apps', 'read'],
   ['GET', '/v1/apps/:id', 'read'],
