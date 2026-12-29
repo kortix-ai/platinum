@@ -12,7 +12,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,6 +24,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // untrackedVM is a sandbox whose hypervisor runs here and is not in vms[],
@@ -64,7 +68,7 @@ func newUntrackedVM(t *testing.T, id string, held bool) untrackedVM {
 func (v untrackedVM) track(t *testing.T) {
 	t.Helper()
 	dropPending(v.id)
-	track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP})
+	track(t, v.id, &vmEntry{jailDir: v.jail, apiSock: filepath.Join(v.jail, "api.sock"), ip: untrackedIP, cpu: 1, ramMb: 512})
 }
 
 // ended: the process is gone, or a zombie of this test.
@@ -110,24 +114,104 @@ func quickDeafKill(t *testing.T) {
 	t.Cleanup(func() { chKillVerifyTimeout = prev })
 }
 
-func deleteAnswer(t *testing.T, id string) (done bool, errorMessage string) {
+// answer runs one command for the sandbox: whether it is done, the state it
+// reports, and its result or why it failed.
+func answer(t *testing.T, id, op, more string) (done bool, state any, result map[string]any, errorMessage string) {
 	t.Helper()
 	completions := handlerTestCP(t)
-	runHandlerWithin(t, 30*time.Second, hostCommand{ID: "cmd_" + id, SandboxID: &id, Op: "sandbox.delete",
-		Payload: json.RawMessage(`{"sandboxId":"` + id + `"}`)})
-	got := completions()
-	if len(got) != 1 {
-		t.Fatalf("completions %v", got)
+	runHandlerWithin(t, 30*time.Second, hostCommand{ID: "cmd_" + id, SandboxID: &id, Op: op,
+		Payload: json.RawMessage(`{"sandboxId":"` + id + `"` + more + `}`)})
+	answers := 0
+	for _, c := range completions() {
+		if c["commandId"] == nil {
+			continue // a report of its own, sent on the way
+		}
+		answers++
+		update, _ := c["sandboxStateUpdate"].(map[string]any)
+		done, state = c["status"] == "done", update["state"]
+		result, _ = c["result"].(map[string]any)
+		errorMessage, _ = c["errorMessage"].(string)
 	}
-	errorMessage, _ = got[0]["errorMessage"].(string)
-	update, _ := got[0]["sandboxStateUpdate"].(map[string]any)
-	if (got[0]["status"] == "done") != (update["state"] == "deleted") {
-		t.Fatalf("completion %v", got[0])
+	if answers != 1 {
+		t.Fatalf("%d answers", answers)
 	}
-	if got[0]["status"] != "done" && !isDeferredNotFailed("sandbox.delete", errorMessage) {
+	return done, state, result, errorMessage
+}
+
+func deleteAnswer(t *testing.T, id string) (done bool, errorMessage string) {
+	t.Helper()
+	done, state, _, errorMessage := answer(t, id, "sandbox.delete", "")
+	if done != (state == "deleted") {
+		t.Fatalf("done=%v, state %v, %q", done, state, errorMessage)
+	}
+	if !done && !isDeferredNotFailed("sandbox.delete", errorMessage) {
 		t.Fatalf("%q counts as a failure and raises an alert", errorMessage)
 	}
-	return got[0]["status"] == "done", errorMessage
+	return done, errorMessage
+}
+
+// failedStop is why a stop did not work: the sandbox still runs, and how this
+// one went is not told of the next.
+func failedStop(t *testing.T, v untrackedVM, how string) string {
+	t.Helper()
+	v.track(t)
+	done, state, _, why := answer(t, v.id, "sandbox.stop", how)
+	if done || state != "running" {
+		t.Fatalf("done=%v, state %v, %q", done, state, why)
+	}
+	if o := takeStopOutcome(v.id); o.path != stopPathNormal {
+		t.Fatalf("the next stop is reported as %q", o.path)
+	}
+	return why
+}
+
+// refusingCH makes the VM's hypervisor refuse these calls.
+func refusingCH(t *testing.T, v untrackedVM, calls string) {
+	t.Helper()
+	releaseCellS3Identity(v.id) // a cell is stopped without asking its hypervisor
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ch-remote"), []byte("#!/bin/sh\ncase \"$3\" in "+calls+") exit 1;; esac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+
+// failedRestoreFromABackup is why one did not work. The volume it names does not
+// open here, so that it never comes to a boot.
+func failedRestoreFromABackup(t *testing.T, v untrackedVM) string {
+	t.Helper()
+	if !haveTool(t, "zstd") || !haveTool(t, "tar") {
+		t.Skip("needs tar + zstd")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, v.id+".rootfs.ext4"), []byte("a disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := exec.Command("tar", "-I", "zstd", "-cf", "-", "-C", dir, v.id+".rootfs.ext4").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.Header().Set("ETag", `"backup"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(backup)))
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(backup)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client, err := s3.New(s3.Config{Endpoint: strings.TrimPrefix(srv.URL, "http://"), Region: "fr-par", Bucket: "platinum-test", AccessKey: "AK", SecretKey: "SK"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, check := s3Client, guestFSRunHook
+	s3Client, guestFSRunHook = client, func(guestFSTool) ([]byte, error) { return nil, nil }
+	t.Cleanup(func() { s3Client, guestFSRunHook = store, check })
+	done, state, _, why := answer(t, v.id, "sandbox.restore_from_backup", `,"s3Key":"backup","kernelPath":"/dev/null","volMounts":[{"mountId":"vm_next","mountPath":"/data"}]`)
+	if done || state != "failed-start" {
+		t.Fatalf("done=%v, state %v, %q", done, state, why)
+	}
+	return why
 }
 
 // loseSocket removes the name of its API socket. The hypervisor goes on.
@@ -411,6 +495,25 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 			}
 			return err.Error()
 		},
+		"restore from a backup": failedRestoreFromABackup,
+		"stop without a memory image": func(t *testing.T, v untrackedVM) string {
+			return failedStop(t, v, `,"discardMemory":true`)
+		},
+		"stop of a guest that does not answer": func(t *testing.T, v untrackedVM) string {
+			return failedStop(t, v, `,"guestHung":true`)
+		},
+		"stop of a VM that does not pause": func(t *testing.T, v untrackedVM) string {
+			refusingCH(t, v, "pause")
+			return failedStop(t, v, "")
+		},
+		"stop of a VM that gives no memory image and does not resume": func(t *testing.T, v untrackedVM) string {
+			refusingCH(t, v, "snapshot|resume")
+			return failedStop(t, v, "")
+		},
+		"stop of a VM whose memory image cannot be used and that does not resume": func(t *testing.T, v untrackedVM) string {
+			refusingCH(t, v, "resume")
+			return failedStop(t, v, "")
+		},
 		"stale reap of a tracked one": func(t *testing.T, v untrackedVM) string {
 			v.track(t)
 			err := reapStaleVM(v.id, beat()[v.id])
@@ -437,6 +540,9 @@ func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
 			killPid = kill
 			v.retryPass(t)
 			v.wantGone(t)
+			if got := v.calls(); got[len(got)-1] != "close" {
+				t.Fatalf("volume calls %v; want them closed once the VM has ended", got)
+			}
 			if isCellSandbox(v.id) {
 				t.Fatal("its storage identity outlived the address it was bound to")
 			}
@@ -517,6 +623,24 @@ func TestRestoreInPlaceEndsAVMThatIsNotTracked(t *testing.T) {
 	}
 	if !v.ended() || isPendingRecovery(v.id) {
 		t.Fatalf("ended=%v held=%v: a second VM would start beside it", v.ended(), isPendingRecovery(v.id))
+	}
+}
+
+func TestRestoreFromABackupClosesTheVolumesOfTheVMItEnded(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedbackup", true)
+	failedRestoreFromABackup(t, v)
+	v.wantEnded(t)
+	if got := strings.Join(v.calls(), ","); got != "commit,hold,close" {
+		t.Fatalf("volume calls %q", got)
+	}
+}
+
+func TestAStopOfAGuestThatDoesNotAnswerSaysSo(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedhung", false)
+	v.track(t)
+	done, state, result, why := answer(t, v.id, "sandbox.stop", `,"guestHung":true`)
+	if !done || state != "stopped" || result["stopPath"] != stopPathHung || !v.ended() {
+		t.Fatalf("done=%v, state %v, result %v, %q, ended=%v", done, state, result, why, v.ended())
 	}
 }
 
