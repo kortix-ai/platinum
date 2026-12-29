@@ -2,13 +2,13 @@
 // what waits for it bounded? Real sockets; the reader has the small receive buffer of the CI machines, so most of the
 // 4 MiB are still with the kernel of the sender when that one ends.
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, promises as files, readFileSync, rmSync } from 'node:fs';
+import { fstatSync, mkdtempSync, promises as files, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Socket } from 'bun';
 import { loadOrMakeIdentity } from './cpTls';
-import { ALL_AT_ONCE, EACH_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, READ_MAX, STEP_MS, type Ending } from './endSocket';
-import { ciReceiveBuffer } from './receiveBuffer.fixture';
+import { ALL_AT_ONCE, EACH_AT_ONCE, endAfterDelivery, ENDING_MAX, ENDING_MAX_EACH, END_STALL_MS, endsWaiting, PAUSED_MAX, QUEUED_MAX, QUEUED_MAX_EACH, READ_MAX, STEP_MS, type Ending } from './endSocket';
+import { ciReceiveBuffer, smallSendBuffer } from './receiveBuffer.fixture';
 
 const SIZE = 4 * 1024 * 1024, WAIT = 300;
 const cleanups: Array<() => void> = [];
@@ -17,11 +17,16 @@ async function until(cond: () => boolean) { for (const end = Date.now() + 20_000
 /** Elsewhere the kernel has no such table, and macOS closes a paused socket whose own side has ended. */
 const onLinux = (name: string, run: () => Promise<void>) => test.skipIf(process.platform !== 'linux')(name, run, 30_000);
 
-/** Writes `size` bytes to a port, then ends as told. `gone` is when its own socket closed. */
-async function sender(port: number, size: number, end: (s: Socket<any>) => Ending | void, hostname = '127.0.0.1', tls = false) {
+/** Writes `size` bytes to a port, then ends as told: `early` with most of them still queued here. `gone` is when its own socket closed. */
+async function sender(port: number, size: number, end: (s: Socket<any>, queued: () => number) => Ending | void, { hostname = '127.0.0.1', tls = false, early = false } = {}) {
   const me = { gone: 0, dropped: 0, socket: undefined as unknown as Socket<any> };
   let left = size, ending: Ending | void;
-  const push = (s: Socket<any>) => { while (left) { const n = s.write(new Uint8Array(Math.min(left, 1 << 20))); if (n <= 0) return; left -= n; } ending ??= end(s); };
+  const push = (s: Socket<any>) => {
+    if (early && !ending) smallSendBuffer(s);
+    while (left) { const n = s.write(new Uint8Array(Math.min(left, 1 << 20))); if (n <= 0) break; left -= n; }
+    if (early || !left) ending ??= end(s, () => left);
+    if (!left) ending?.written();
+  };
   me.socket = await Bun.connect({ hostname, port, ...(tls && { tls: { rejectUnauthorized: false } }), socket: {
     ...(tls ? { open() {}, handshake: push } : { open: push }), drain: push, data(_s, b) { me.dropped += b.byteLength; ending?.drop(b); }, close() { ending?.closed(); me.gone = performance.now(); },
   } });
@@ -30,20 +35,29 @@ async function sender(port: number, size: number, end: (s: Socket<any>) => Endin
 }
 
 /** `n` sockets of a sandbox that have ended, each to a program that says nothing and never closes. `e` is what its handlers
- *  would call, `log` how it was paused and resumed since. `before`: what is done to it before its end. */
-async function ended(n: number, { sandbox = 'a', before, by = endAfterDelivery, stallMs = 60_000, maxMs }: { sandbox?: string; before?: (s: Socket<any>) => void; by?: typeof endAfterDelivery; stallMs?: number; maxMs?: number } = {}) {
+ *  would call, `log` how it was paused, resumed and shut down since. `before`: what is done to it before its end. `queued`: so many bytes
+ *  are still queued for it at its end, `q` is how many it says now. */
+async function ended(n: number, { sandbox = 'a', before, by = endAfterDelivery, stallMs = 60_000, maxMs, queued = 0 }: { sandbox?: string; before?: (s: Socket<any>) => void; by?: typeof endAfterDelivery; stallMs?: number; maxMs?: number; queued?: number } = {}) {
   const programs: Socket<any>[] = [];
   const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { programs.push(s); }, data() {}, end() {} } });
   cleanups.push(() => l.stop(true));
   return Promise.all(Array.from({ length: n }, async () => {
     let e!: Ending;
-    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); return (e = by(s, sandbox, 'reader', { stallMs, maxMs })); }), { e, log: '', programs });
-    for (const what of ['pause', 'resume'] as const) { const plain = me.socket[what]; me.socket[what] = () => { me.log += what[0]; return plain.call(me.socket); }; }
+    const q = { bytes: queued };
+    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); e = by(s, sandbox, 'reader', { stallMs, maxMs, queued: () => q.bytes }); return { ...e, written() {} }; }), { e, q, log: '', programs });
+    for (const what of ['pause', 'resume', 'shutdown'] as const) { const plain = me.socket[what]; me.socket[what] = () => { me.log += what[0]; return plain.call(me.socket); }; }
     return me;
   }));
 }
 /** drop() only counts them. */
 const mib = (n: number) => ({ byteLength: n * (1 << 20) }) as Uint8Array;
+/** From now on the kernel's table is what the test says: `left` bytes of each of these are still to be delivered. */
+function table<T extends { socket: Socket<any> }>(all: T[], left: (x: T) => number) {
+  const inodes = all.map((x) => [x, fstatSync((x.socket as Socket<any> & { fd: number }).fd).ino] as const);
+  const row = ([x, inode]: (typeof inodes)[number]) => `   0: 0100007F:1F90 0100007F:B3C2 01 ${left(x).toString(16).toUpperCase().padStart(8, '0')}:00000000 00:00000000 00000000  1000        0 ${inode} 1 0000000000000000 20 4 30 10 -1\n`;
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => `head\n${path.endsWith('6') ? '' : inodes.map(row).join('')}`) as unknown as typeof files.readFile);
+  cleanups.push(() => read.mockRestore());
+}
 
 let copies = 0;
 /** endSocket.ts with a clock that stands still until it is moved, so that nothing depends on how busy the machine is. It is
@@ -72,15 +86,19 @@ async function byHand() {
 
 const block = new Uint8Array(1 << 20);
 
-/** Reads one piece, then does something else for `pause` ms. It sends `pours` MiB meanwhile, as fast as they are taken. */
-function reader(opts: { answers?: boolean; pours?: number; hostname?: string; pause(got: number): number }) {
+/** Reads one piece, then does something else for `pause` ms, or until that is over. It sends `pours` MiB meanwhile, as fast as they are taken. */
+function reader(opts: { answers?: boolean; pours?: number; hostname?: string; pause(got: number): number | Promise<void> }) {
   const saw = { got: 0, end: '' };
   let left = (opts.pours ?? 0) * (1 << 20);
   const send = (s: Socket<any>) => { while (left) { const n = s.write(block.subarray(0, left)); if (n <= 0) return; left -= n; } };
   const l = Bun.listen({ hostname: opts.hostname ?? '127.0.0.1', port: 0, socket: {
     open(s) { ciReceiveBuffer(s); s.pause(); setTimeout(() => s.resume(), 50); send(s); },
     drain: send,
-    data(s, b) { saw.got += b.byteLength; if (opts.answers) s.write('ok'); s.pause(); setTimeout(() => s.resume(), opts.pause(saw.got)); },
+    data(s, b) {
+      saw.got += b.byteLength; if (opts.answers) s.write('ok'); s.pause();
+      const pause = opts.pause(saw.got);
+      void (typeof pause === 'number' ? Bun.sleep(pause) : pause).then(() => s.resume());
+    },
     close(_s, e) { saw.end = e ? String((e as Error & { code?: string }).code ?? e) : 'normal'; },
   } });
   cleanups.push(() => l.stop(true));
@@ -94,22 +112,118 @@ onLinux('a plain end() loses what a reader that answers has not got yet: why thi
   expect(r.saw.got).toBeLessThan(SIZE);
 });
 
-let slept = false;
 for (const [who, opts] of Object.entries<Parameters<typeof reader>[0]>({
   'a reader that answers': { answers: true, pause: () => 5 },
   'a reader that answers and takes longer than the wait': { answers: true, hostname: '::1', pause: () => 120 },   // IPv6 is a table of its own
   'a reader that sends for ever and takes longer than the wait': { pours: Infinity, pause: () => 120 },
   'a silent reader that takes longer than the wait': { pause: () => 120 },
-  'a silent reader that stops for longer than the wait': { pause: (got: number) => (got > SIZE / 4 && !slept ? (slept = true, WAIT * 3) : 5) },
 })) {
-  onLinux(`${who} gets every byte and a normal end`, async () => {
-    const r = reader(opts), t0 = performance.now();
-    await sender(r.port, SIZE, (s) => endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT }), opts.hostname);
-    await until(() => r.saw.end !== '');
-    expect(r.saw).toEqual({ got: SIZE, end: 'normal' });
-    if (who.includes('longer')) expect(performance.now() - t0).toBeGreaterThan(WAIT * 2);
+  onLinux(`${who} gets every byte and a normal end, also if most of them were still queued here`, async () => {
+    await Promise.all([false, true].map(async (early) => {
+      const r = reader(opts), t0 = performance.now();
+      let here = 0;
+      await sender(r.port, SIZE, (s, queued) => { here = queued(); return endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT, queued }); }, { hostname: opts.hostname, early });
+      await until(() => r.saw.end !== '');
+      expect({ most: here > SIZE / 2, ...r.saw }).toEqual({ most: early, got: SIZE, end: 'normal' });
+      if (who.includes('longer')) expect(performance.now() - t0).toBeGreaterThan(WAIT * 2);
+    }));
   });
 }
+
+onLinux('a silent reader that stops for longer than the wait gets every byte and a normal end, or a reset if some of them were still queued here', async () => {
+  const [all, some] = await Promise.all([false, true].map(async (early) => {
+    const r = reader({ pause: (got) => (got > SIZE / 4 ? until(() => s?.gone > 0) : 5) });   // until it is given up
+    let s!: Awaited<ReturnType<typeof sender>>;
+    s = await sender(r.port, SIZE, (s, queued) => endAfterDelivery(s, 'a', 'reader', { stallMs: WAIT, queued }), { early });
+    await until(() => r.saw.end !== '');
+    expect(s.gone).toBeGreaterThan(0);
+    return r.saw;
+  }));
+  expect(all).toEqual({ got: SIZE, end: 'normal' });
+  expect(some!.end).toBe('ECONNRESET');
+  expect(some!.got).toBeLessThan(SIZE);
+});
+
+onLinux('a socket that is not read for now is written all the same', async () => {
+  const { by } = await byHand(), r = reader({ pours: 1, pause: () => 5 });   // the clock stands still, so it stays paused
+  let here = 0;
+  const s = await sender(r.port, SIZE, (s, queued) => { here = queued(); const e = by(s, 'a', 'reader', { queued }); e.drop(mib(11)); return e; }, { early: true });
+  await until(() => r.saw.end !== '');
+  expect({ most: here > SIZE / 2, read: s.dropped, ...r.saw }).toEqual({ most: true, read: 0, got: SIZE, end: 'normal' });
+});
+
+onLinux('bytes that only went from the queue to the kernel are no progress, those that were delivered are. The longest wait holds for a queue too', async () => {
+  const { by, warn, forward } = await byHand(), KiB = 1 << 10;
+  const [[moves, taken], [crumbs]] = await Promise.all([ended(2, { by, stallMs: END_STALL_MS, queued: 10_000 * KiB }), ended(1, { by, sandbox: 'b', stallMs: END_STALL_MS, maxMs: 8000, queued: 10_000 * KiB })]) as [Awaited<ReturnType<typeof ended>>, Awaited<ReturnType<typeof ended>>];
+  const kernel = new Map([moves!, taken!, crumbs!].map((x) => [x, 4000 * KiB]));
+  table([moves!, taken!, crumbs!], (x) => {
+    const left = kernel.get(x)!;
+    x.q.bytes -= x === crumbs ? 1 : 100 * KiB;   // while the table is read
+    if (x === moves) kernel.set(x, left + 100 * KiB);
+    return left;
+  });
+  const gone = async () => { await Bun.sleep(20); return [moves!, taken!, crumbs!].map((x) => x.gone > 0); };
+  await forward(5000);
+  expect(await gone()).toEqual([false, false, false]);
+  await forward(500);
+  expect(await gone()).toEqual([true, false, false]);
+  await forward(2400);
+  expect(await gone()).toEqual([true, false, false]);
+  await forward(100);
+  expect(await gone()).toEqual([true, false, true]);
+  expect(warn.mock.calls.map(String)).toEqual([
+    `[end-socket] sandbox a, reader: closed with ${14_000 * KiB} bytes not delivered yet, 5 s after the last progress, 6 s after its end`,
+    `[end-socket] sandbox b, reader: closed with ${14_000 * KiB - 14} bytes not delivered yet, 1 s after the last progress, 8 s after its end`,
+  ]);
+});
+
+onLinux('one sandbox has filled its part of the room for queues: its next one is reset after the first seconds, those of others are not, and later there is room again', async () => {
+  const { by, warn, forward, endsWaiting } = await byHand(), queue = 16 << 20, most = QUEUED_MAX_EACH / queue;
+  const slow = (n: number, sandbox: string) => ended(n, { by, sandbox, stallMs: END_STALL_MS, queued: queue });
+  const rest = async (all: Array<{ gone: number }>) => { await Bun.sleep(20); return all.filter((x) => !x.gone).length; };
+  const a = [...await slow(most, 'a'), ...await slow(1, 'a')], b = await slow(2, 'b');
+  let left = 1 << 22;
+  const taking = (...all: typeof a) => table(all, () => --left);   // each of them takes something all the time
+  taking(...a, ...b);
+  await forward(4900);
+  expect([await rest(a), await rest(b)]).toEqual([most + 1, 2]);
+  await forward(200);
+  expect([await rest(a), await rest(b)]).toEqual([most, 2]);
+  expect(a.at(-1)!.gone).toBeGreaterThan(0);   // those that wait longer keep their place
+  expect(warn.mock.calls.map(String)).toEqual([
+    `[end-socket] ${most} sockets of sandbox a with 128 MiB in this process wait for their end: more are closed at once and can lose their last bytes`,
+    expect.stringMatching(/^\[end-socket\] sandbox a, reader: closed with \d+ bytes not delivered yet, \d s after the last progress, 5 s after its end$/),
+  ]);
+  // One of them has shrunk, another one is gone: room for one more. An end without a queue needs none.
+  a[0]!.q.bytes = queue / 2; a[1]!.q.bytes = queue / 2;
+  const more = [...await slow(1, 'a'), ...await slow(1, 'a'), ...await ended(1, { by, sandbox: 'a' })];
+  taking(...a.slice(0, most), ...b, ...more);
+  await forward(5500);
+  expect([await rest(a), await rest(b), more.map((x) => x.gone > 0)]).toEqual([most, 2, [false, true, false]]);
+  // All sandboxes together have an end too, and it is not that of the sockets.
+  const others = [...await slow(most - 2, 'b'), ...await slow(most, 'c'), ...await slow(most, 'd'), ...await slow(1, 'e')], quiet = await ended(1, { by, sandbox: 'e' });
+  taking(...a.slice(0, most), ...b, ...more.filter((x) => !x.gone), ...others, ...quiet);
+  await forward(5500);
+  expect([await rest(others), others.at(-1)!.gone > 0, await rest(quiet), await rest(b)]).toEqual([others.length - 1, true, 1, 2]);
+  expect(QUEUED_MAX).toBe(4 * QUEUED_MAX_EACH);
+  for (const x of [...a, ...b, ...more, ...others, ...quiet]) x.e.closed();
+  expect(endsWaiting()).toBe(0);
+});
+
+onLinux('a sandbox without a free place: its socket with a queue has the first seconds all the same, and is closed at once when the queue is written', async () => {
+  const { by, forward } = await byHand();
+  await ended(ENDING_MAX_EACH, { by });
+  const [slow, quick] = await ended(2, { by, stallMs: END_STALL_MS, queued: 1000 }), [other] = await ended(1, { by, sandbox: 'b', stallMs: END_STALL_MS, queued: 1000 });
+  let left = 1000;
+  table([slow!, quick!, other!], () => --left);
+  const gone = async () => { await Bun.sleep(20); return [slow!, quick!, other!].map((x) => x.gone > 0); };
+  await forward(4900);
+  expect(await gone()).toEqual([false, false, false]);
+  quick!.q.bytes = 0; quick!.e.written();
+  expect(await gone()).toEqual([false, true, false]);
+  await forward(500);
+  expect(await gone()).toEqual([true, true, false]);
+});
 
 // Its kernel has the last 256 KiB long before it has read them. A socket closed by then answers its next write with a reset.
 const strict = `
@@ -171,7 +285,7 @@ onLinux('a socket that sends more than it may is paused for a while, and once it
   expect(a!.log).toBe('p');
   await until(() => a!.log === 'pr');
   a!.e.drop(mib(9));
-  b!.e.drop(mib(11)); b!.e.closed(); b!.e.drop(mib(11));
+  b!.e.drop(mib(11)); b!.e.closed(); b!.e.drop(mib(11)); b!.e.written();
   await Bun.sleep(700);
   expect([a!.log, b!.log]).toEqual(['pr', 'p']);
 });
@@ -335,7 +449,7 @@ onLinux('only so many sockets wait, a quarter of them for one sandbox, whatever 
   rmSync(dir, { recursive: true });
   const secure = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, tls: { cert: id.certPem, key: id.keyPem }, socket: { data() {}, end() {} } });
   cleanups.push(() => secure.stop(true));
-  const overTls = await sender(secure.port, 10, (s) => endAfterDelivery(s, 'e', 'reader'), undefined, true);
+  const overTls = await sender(secure.port, 10, (s) => endAfterDelivery(s, 'e', 'reader'), { tls: true });
   await until(() => overTls.gone > 0);
   expect(overTls.gone).toBeGreaterThan(0);
   for (const s of held.splice(0)) s.end();
@@ -437,6 +551,25 @@ onLinux('a program that has closed while its socket is paused is done with once 
   table = none;
   await look();
   expect(await look()).toEqual(['gone', 'gone', 'here']);
+});
+
+onLinux('a socket that ends while the table is read is judged from the next one on: its row there can be from before its last bytes', async () => {
+  const { by, forward } = await byHand();
+  await ended(1, { by });
+  let go!: () => void, left = 1;   // all that it had then was delivered
+  const late = new Promise<void>((r) => { go = r; });
+  const read = spyOn(files, 'readFile').mockImplementationOnce((async (path: string) => { await late; return files.readFile(path, 'latin1'); }) as unknown as typeof files.readFile);
+  cleanups.push(() => read.mockRestore());
+  await forward(500);
+  const [x] = await ended(1, { by, stallMs: END_STALL_MS });
+  table([x!], () => left);
+  go();
+  await Bun.sleep(20);
+  const gone = async () => { await Bun.sleep(20); return x!.gone > 0; };
+  for (let i = 1; i <= 12; i++) { left = SIZE - i; await forward(500); }
+  expect(await gone()).toBe(false);
+  await forward(END_STALL_MS);   // nothing more is taken
+  expect(await gone()).toBe(true);
 });
 
 onLinux('a table that never comes: the limits hold without it', async () => {

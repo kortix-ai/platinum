@@ -6,7 +6,7 @@ import type { ServerWebSocket, Socket } from 'bun';
 import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { PREVIEW_WS_BACKPRESSURE_BYTES, PREVIEW_WS_SERVE_LIMITS, prepareGuestWebSocket } from './guestWebSocket';
-import { ciReceiveBuffer, slowLinkSendBuffer } from './receiveBuffer.fixture';
+import { callsTo, ciReceiveBuffer, slowLinkSendBuffer, smallSendBuffer } from './receiveBuffer.fixture';
 import { makeWsProxyHandlers, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
@@ -261,7 +261,7 @@ describe('tunnel claim (x-pt-tcp-claim)', () => {
 // the kernel buffers and the bytes charged to the edge budget for good, while
 // wsProxy had already released the client's admission slot. Repeated, that
 // exhausts the process budget and every sandbox on the host gets 1013.
-test('a client that leaves a guest that never reads: the guest leg is cut after the linger and its charged bytes are released', async () => {
+test('a client that leaves a guest that never reads: the guest leg is cut after the wait and its charged bytes are released', async () => {
   const { createWsBudget } = await import('./wsBudget');
   const budget = createWsBudget({ maxBytes: 256 << 20, maxPerSandboxBytes: 64 << 20 });
   // A guest that accepts and never reads, and never closes.
@@ -272,7 +272,7 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     ...o, socket: { ...o.socket, close(s: any, e: any) { edgeGuestClosedAt ||= Date.now(); return (o.socket.close as any)?.(s, e); } },
   } as any)) as typeof Bun.connect;
   try {
-    const lingerMs = 300;
+    const lingerMs = 300;   // 5 s in production (endSocket.ts), counted from the last byte that the guest took
     const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port },
       { budget, sandboxKey: 'sbx_tcp_linger', log: () => {}, connect, closeLingerMs: lingerMs } as Parameters<typeof prepareTcpTunnel>[1]);
     const ws: any = { data: {}, send() { return 1; }, close() {} };
@@ -282,17 +282,53 @@ test('a client that leaves a guest that never reads: the guest leg is cut after 
     expect(budget.diagnostics().heldBytes).toBeGreaterThanOrEqual(12 << 20);   // the kernels are full, and this is more than they can still take
     const leftAt = Date.now();
     prepared.close(1000, 'client closed');   // the client left (wsProxy close)
-    // The tail a reading guest still takes is the slow-guest test above. What
-    // this pins: the leg is gone by the linger, and its charge with it.
-    for (let i = 0; i < 100 && !(edgeGuestClosedAt && budget.diagnostics().heldBytes === 0); i++) await Bun.sleep(20);
+    // The tail a reading guest still takes is the next test. What this pins:
+    // the leg is gone after the wait, and its charge with it.
+    while (!edgeGuestClosedAt && Date.now() - leftAt < 15_000) await Bun.sleep(20);
+    expect(edgeGuestClosedAt - leftAt).toBeGreaterThanOrEqual(lingerMs);
     expect(budget.diagnostics().heldBytes).toBe(0);
-    expect(edgeGuestClosedAt).toBeGreaterThan(0);
-    expect(edgeGuestClosedAt - leftAt).toBeLessThan(lingerMs + 1_000);
-    // In production the window is guestWebSocket.ts's GUEST_WS_CLOSE_LINGER_MS.
-    const { TCP_TUNNEL_CLOSE_LINGER_MS } = await import('./tcpTunnel');
-    expect(TCP_TUNNEL_CLOSE_LINGER_MS).toBe(5_000);
   } finally { guest.stop(true); }
-});
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('a client that leaves a guest that reads slowly: what is still queued here arrives too, however long that takes, and so does a normal end', async () => {
+  const { createWsBudget } = await import('./wsBudget');
+  const budget = createWsBudget({ maxBytes: 256 << 20, maxPerSandboxBytes: 64 << 20 }), got = new Bun.CryptoHasher('sha256');
+  let bytes = 0, end = '', calls: string[] = [];
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
+    open(s) { ciReceiveBuffer(s); },
+    data(s, b) { got.update(b); bytes += b.byteLength; s.pause(); setTimeout(() => s.resume(), 200); },
+    close(_s, e: any) { end = e ? e.code : 'normal end'; },
+  } });
+  cleanups.push(() => guest.stop(true));
+  const connect = ((o: any) => Bun.connect({ ...o, socket: { ...o.socket, open(s: Socket<any>) { smallSendBuffer(s); calls = callsTo(s, 'shutdown', 'end', 'terminate'); o.socket.open(s); } } })) as typeof Bun.connect;
+  const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { budget, sandboxKey: 's', log: () => {}, connect, closeLingerMs: 1000 });
+  const ws: any = { data: {}, send() { return 1; }, close() {} }, body = crypto.getRandomValues(new Uint8Array(64 << 10)), all = new Bun.CryptoHasher('sha256');
+  prepared.attach(ws);
+  for (let i = 0; i < 64; i++) { ws.data.upstream.send(body); all.update(body); }
+  prepared.close(1000, 'client closed');
+  const leftAt = performance.now();
+  expect(budget.diagnostics().heldBytes).toBeGreaterThan(2 << 20);
+  while (!end && performance.now() - leftAt < 15_000) await Bun.sleep(10);
+  expect({ bytes, whole: got.digest('hex') === all.digest('hex'), end, calls, held: budget.diagnostics().heldBytes }).toEqual({ bytes: 4 << 20, whole: true, end: 'normal end', calls: ['shutdown'], held: 0 });
+  expect(performance.now() - leftAt).toBeGreaterThan(1500);
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('a client that leaves a guest that sends on and on: that is not read at full speed, and the guest is let go after the wait', async () => {
+  const block = new Uint8Array(1 << 20), pour = (s: Socket<any>) => { while (s.write(block) === block.byteLength); };
+  const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open: pour, drain: pour, data() {}, end() {} } });
+  cleanups.push(() => guest.stop(true));
+  let read = 0, gone = 0, calls: string[] = [];
+  const connect = ((o: any) => Bun.connect({ ...o, socket: { ...o.socket,
+    open(s: Socket<any>) { calls = callsTo(s, 'shutdown', 'end', 'terminate'); o.socket.open(s); },
+    data(s: Socket<any>, b: Buffer) { read += b.byteLength; o.socket.data(s, b); }, close(s: Socket<any>, e: any) { gone = performance.now(); o.socket.close(s, e); } } })) as typeof Bun.connect;
+  const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { sandboxKey: 's', log: () => {}, connect, closeLingerMs: 1000 });
+  prepared.attach({ data: {}, send: () => 1, close() {} } as unknown as ClientSocket);
+  for (let i = 0; i < 2; i++) prepared.close(1000, 'client closed');   // the second one changes nothing
+  expect(calls).toEqual(['shutdown']);
+  const leftAt = performance.now();
+  while (!gone && performance.now() - leftAt < 15_000) await Bun.sleep(10);
+  expect([gone - leftAt > 1000, read / (gone - leftAt) < 100_000]).toEqual([true, true]);   // bytes per ms
+}, 20_000);
 
 test('bytes queued for a guest that is not reading are charged to the sandbox budget: past it the tunnel closes 1013, and the charge is released', async () => {
   const { createWsBudget } = await import('./wsBudget');

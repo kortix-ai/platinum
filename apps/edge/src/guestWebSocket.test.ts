@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CP_TLS_NAME, loadOrMakeIdentity } from './cpTls';
-import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
+import { ALL_AT_ONCE, endAfterDelivery, ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import {
   prepareGuestWebSocket, handshakeRequest, acceptFor, ServerFrameReader, encodeClientFrame, closePayload,
   type GuestWsTarget, type FrameEvent,
 } from './guestWebSocket';
-import { ciReceiveBuffer } from './receiveBuffer.fixture';
+import { callsTo, ciReceiveBuffer, smallSendBuffer } from './receiveBuffer.fixture';
 import { prepareTcpTunnel } from './tcpTunnel';
 import { createWsBudget, type WsBudget } from './wsBudget';
 import type { ClientSocket, WsProxyData } from './wsProxy';
@@ -87,6 +87,7 @@ const T = (path: string, headers: Record<string, string> = {}): GuestWsTarget =>
 type Script = (write: (b: Uint8Array | string) => void, end: () => void) => void;
 const scripts = new Map<string, { script: Script; handshake?: (key: string) => string | Uint8Array }>();
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const over = new Set<string | undefined>();   // the paths whose connection has ended
 type RawState = { buf: string; done: boolean; out: Uint8Array[]; ending: boolean };
 // Socket writes can be partial: queue the rest and finish it on drain.
 function rawWrite(s: import('bun').Socket<RawState>, b: Uint8Array | string) {
@@ -103,6 +104,7 @@ const rawGuest = Bun.listen<RawState>({
   data: { buf: '', done: false, out: [], ending: false },
   socket: {
     open(s) { s.data = { buf: '', done: false, out: [], ending: false }; },
+    close(s) { over.add(/^GET (\S+)/.exec(s.data.buf)?.[1]); },
     drain(s) {
       while (s.data.out.length) {
         const head = s.data.out[0]!;
@@ -230,6 +232,7 @@ test('protocol violations close both legs: masked frame and RSV bits 1002, bad U
     await until(() => c.closed !== null);
     expect({ path, code: c.closed![0] }).toEqual({ path, code });
     expect(budget.diagnostics().heldBytes).toBe(0);
+    await until(() => over.has(path));   // without a word from the client
   }
 });
 
@@ -298,13 +301,14 @@ test('a client close reaches the guest with its code; a guest close reaches the 
 });
 
 // A guest on a raw socket that shakes hands, says `first`, and then looks at nothing for 100 ms: by then the client has left.
-// `pour`: what it does whenever it can write from then on.
+// `pour`: what it does whenever it can write from then on. `queues`: most of what it is sent stays in this process until it reads.
+// Its client is told of a close as by Bun: the close handler runs at once. `calls`: what was done to our socket.
 type Raw = import('bun').Socket<unknown>;
-async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean }) {
+async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw): void; data?(s: Raw, b: Buffer): void; close?(e?: Error & { code?: string }): void; allowHalfOpen?: boolean; queues?: boolean; sandbox?: string; nextSend?: number[] }) {
   const dir = mkdtempSync(join(tmpdir(), 'pt-leg-')), id = tls ? loadOrMakeIdentity(dir) : undefined;
   rmSync(dir, { recursive: true });
   let head = '', up = false, awake = false;
-  const leg = { gone: false, read: 0 };
+  const leg = { gone: false, read: 0, calls: [] as string[] };
   const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: then.allowHalfOpen, ...(id && { tls: { cert: id.certPem, key: id.keyPem } }), socket: {
     open(s) { ciReceiveBuffer(s); },
     data(s, b) {
@@ -320,10 +324,13 @@ async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw)
     close(_s, e) { then.close?.(e); },
   } });
   const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({ ...o, socket: { ...o.socket,
+    open(s) { if (then.queues) smallSendBuffer(s); leg.calls = callsTo(s, 'pause', 'resume', 'shutdown', 'end', 'terminate'); o.socket.open!(s); },
     data(s, b) { leg.read += b.byteLength; o.socket.data!(s, b); }, close(s, e) { leg.gone = true; o.socket.close!(s, e); } } })) as typeof Bun.connect;
-  const budget = watchedBudget(), client = fakeClient();
+  const budget = watchedBudget(), client = fakeClient(), closed = client.close;
+  client.nextSend = then.nextSend ?? [];
+  client.close = (code, reason) => { closed(code, reason); p.close(code, reason); };
   const p = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guest.port, pathAndQs: '/', headers: {}, ...(id && { tls: { ca: id.certPem, serverName: CP_TLS_NAME } }) },
-    LIMITS, { log: () => {}, budget, sandboxKey: 's', connect });
+    LIMITS, { log: () => {}, budget, sandboxKey: then.sandbox ?? 's', connect });
   p.attach(client);
   return { leg, guest, budget, client, p };
 }
@@ -360,6 +367,53 @@ for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a cl
     expect(frames.map((f) => said(f.opcode, f.payload))).toEqual([...messages.map((m) => said(2, m)), said(8, closePayload(1000, 'client closed'))]);
     expect({ end, held: budget.diagnostics().heldBytes }).toEqual({ end: 'normal', held: 0 });
     expect(endsWaiting()).toBeLessThanOrEqual(others);   // the guest has closed, so nothing waits for it any more
+  } finally { guest.stop(true); }
+});
+
+// With an ordinary close the guest has its time, as long as it takes some of it. If something is wrong, as with access that was taken away, it has 5 s in all.
+test.skipIf(process.platform !== 'linux')('a client that sends and leaves a guest that reads slowly: what is still queued here arrives too, however long that takes, over TLS too. An error ends that after 5 s', async () => {
+  const messages = Array.from({ length: 128 }, () => crypto.getRandomValues(new Uint8Array(64 * 1024))), said = (o: number, p: Uint8Array) => `${o} ${Bun.hash(p)}`;
+  const run = async (code: number | undefined, { tls = false, slowMs = 6500 } = {}) => {
+    const got: Uint8Array[] = [], t0 = performance.now();
+    let end = '';
+    const { leg, guest, budget, client, p } = await lateGuest(tls, { queues: true,
+      data(s, b) { got.push(b.slice()); s.pause(); setTimeout(() => s.resume(), performance.now() - t0 < slowMs ? 700 : 5); },
+      close(e) { end = e ? e.code ?? e.message : 'normal'; },
+    });
+    try {
+      for (const m of messages) (client.data.upstream as WebSocket).send(m);
+      p.close(code, 'bye');
+      const left = performance.now();
+      expect(budget.diagnostics().heldBytes).toBeGreaterThan(7 * MiB);
+      await until(() => leg.gone, 15_000);
+      const took = performance.now() - left;
+      expect(budget.diagnostics().heldBytes).toBe(0);
+      await until(() => end !== '');
+      return { code, end, took, told: client.closed, calls: leg.calls.filter((c) => c !== 'pause' && c !== 'resume'), wire: Buffer.concat(got) };
+    } finally { guest.stop(true); }
+  };
+  const [whole, cut] = await Promise.all([
+    Promise.all([run(1000), run(1000, { tls: true }), run(undefined), run(1001), run(1012), run(4000)]),
+    Promise.all([run(1008, { slowMs: Infinity }), run(1011, { slowMs: Infinity })]),
+  ]);
+  for (const { code, end, took, told, calls, wire } of whole) {
+    expect({ code, end, told, calls, frames: clientFrames(wire).map((f) => said(f.opcode, f.payload)) })
+      .toEqual({ code, end: 'normal', told: null, calls: ['shutdown'], frames: [...messages.map((m) => said(2, m)), said(8, closePayload(code, 'bye'))] });
+    expect(took).toBeGreaterThan(6000);
+  }
+  for (const { end, took, calls, wire } of cut) expect([end, calls, took > 4900, took < 9000, wire.byteLength < 7 * MiB]).toEqual(['ECONNRESET', ['terminate'], true, true, true]);
+}, 25_000);
+
+test('a guest closes while its client is backed up: its socket is ended once, and not read any more if its sandbox has had its part of that', async () => {
+  const nothing = () => {}, other = { fd: 1, pause: nothing, resume: nothing, shutdown: nothing, end: nothing, terminate: nothing } as unknown as Raw;
+  const { leg, guest, client, p } = await lateGuest(false, { sandbox: 'busy', allowHalfOpen: true, nextSend: [-1], first: Buffer.concat([frame(1, 'a'), frame(1, 'b'), frame(8, closePayload(4001, 'bye'))]) });
+  try {
+    await until(() => client.sent.length > 0 && leg.calls.at(-1) === 'pause');
+    const flood = endAfterDelivery(other, 'busy', 'one that sent on and on');
+    flood.drop({ byteLength: 2 * ALL_AT_ONCE } as Uint8Array); flood.closed();
+    leg.calls.length = 0;
+    p.drain();
+    expect({ sent: client.sent, told: client.closed, calls: leg.calls }).toEqual({ sent: ['a', 'b'], told: [4001, 'bye'], calls: ['shutdown', 'pause'] });
   } finally { guest.stop(true); }
 });
 
@@ -434,7 +488,21 @@ test('a client that is backed up pauses the guest: nothing is sent past the mess
   expect(budget.diagnostics().heldBytes).toBe(0);
 });
 
-test('EOF while paused preserves buffered messages and the close frame across drains', async () => {
+test('a client that leaves while a message still waits for it: its charge is given back once, not a second time at a late drain', async () => {
+  const budget = watchedBudget(), other = 1000;
+  budget.take('s6', other);   // of another connection of this sandbox
+  const p = await prepareGuestWebSocket(T('/many'), LIMITS, { budget, sandboxKey: 's6', log: () => {} }), c = fakeClient();
+  c.nextSend = [-1];
+  p.attach(c);
+  await until(() => budget.diagnostics().heldBytes > other);
+  p.close(1000, '');
+  expect(budget.diagnostics().heldBytes).toBe(other);
+  p.drain();
+  await settle();
+  expect(budget.diagnostics().heldBytes).toBe(other);
+});
+
+for (const leaves of [false, true]) test(`EOF while paused ${leaves ? 'gives back what was kept, if the client leaves too' : 'preserves buffered messages and the close frame across drains'}`, async () => {
   // Use a real handshake, then force the data → pause → EOF order seen on
   // macOS, independent of how the kernel splits or schedules the last read.
   scripts.set('/paused-eof', { script: () => {} });
@@ -463,6 +531,7 @@ test('EOF while paused preserves buffered messages and the close frame across dr
   await until(() => closed);
   expect(c.sent).toEqual(['one']);
   expect(c.closed).toBeNull();
+  if (leaves) { p.close(1000, ''); expect(budget.diagnostics().heldBytes).toBe(0); return; }
   p.drain();
   expect(c.sent).toEqual(['one', 'two']);
   expect(c.closed).toBeNull();
@@ -500,7 +569,7 @@ test('what the guest says before the client is attached arrives, and its close o
   }
 });
 
-test('a client that never comes: the guest gets the close, and its leg is gone with it, not after the linger', async () => {
+test('a client that never comes: the guest gets the close, and its leg is gone with it, not after a wait', async () => {
   let gone = false;
   const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({
     ...o, socket: { ...o.socket, close(s, e) { gone = true; o.socket.close!(s, e); } },
@@ -508,7 +577,7 @@ test('a client that never comes: the guest gets the close, and its leg is gone w
   const budget = watchedBudget(), before = seen.closeCodes.length;
   const p = await prepareGuestWebSocket(T('/many'), LIMITS, { connect, budget, log: () => {} });
   p.close(1011, 'client upgrade failed');
-  await until(() => gone && seen.closeCodes.length > before, 2000);   // GUEST_WS_CLOSE_LINGER_MS is 5 s
+  await until(() => gone && seen.closeCodes.length > before, 2000);   // the wait is 5 s
   expect(seen.closeCodes.at(-1)).toBe(1011);
   expect(budget.diagnostics().heldBytes).toBe(0);
 });

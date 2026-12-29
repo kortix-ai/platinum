@@ -35,16 +35,13 @@
 // the edge answers its own client 101, so a guest that refuses is a 502.
 import type { Socket } from 'bun';
 import { createHash, randomBytes } from 'node:crypto';
-import { endAfterDelivery, type Ending } from './endSocket';
+import { endAfterDelivery, END_STALL_MS, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 import type { WsBudget } from './wsBudget';
 
 export const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 /** The guest's 101 response head, at most. Bun's client allowed about this much. */
 export const GUEST_WS_MAX_HANDSHAKE_BYTES = 64 * 1024;
-/** After the edge sends its close frame, how long the guest gets to close the TCP connection.
- *  Once our own end is on its way behind that frame, endSocket.ts waits instead. */
-export const GUEST_WS_CLOSE_LINGER_MS = 5_000;
 
 /**
  * The largest single message a preview WebSocket carries, per direction. The
@@ -474,7 +471,11 @@ function concat(parts: Uint8Array[], total: number): Uint8Array {
   return out;
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
+/** Does this code say that something is wrong: a broken frame, a message or a backlog that is too large, no budget left, access
+ *  taken away? A client that just goes has none of them, and 1012 is a restart of ours. */
+const isFault = (code = 1000) => code > 1001 && code < 3000 && code !== 1012;
+
+type GuestState = { queue: Uint8Array[]; queued: number };
 
 /**
  * Dial the guest, complete its handshake, and resolve a PreparedWsProxy once it
@@ -519,7 +520,7 @@ export function prepareGuestWebSocket(
     let eof = false;
     let guestPaused = false;
     let clientQueued = 0;          // charge for messages Bun.serve is still holding for the client
-    let linger: ReturnType<typeof setTimeout> | undefined;
+    let maxMs: number | undefined;   // what the guest gets at most to take its queue, if something is wrong
     let guestEnd: Ending | undefined;
     let reader: ServerFrameReader;
 
@@ -535,31 +536,28 @@ export function prepareGuestWebSocket(
     if (signal?.aborted) { abort(); return; }
     signal?.addEventListener('abort', abort, { once: true });
 
-    // The client hears one close: the first reason the connection ended.
+    // The client hears one close: the first reason the connection ended. Then the guest's socket is ended too.
     const endClient = (code: number, reason: string) => {
       if (clientEnded) return;
       clientEnded = true;
       if (client) { try { client.close(code, reason); } catch {} }
       else terminal = { code, reason };
+      endGuest();
     };
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
-    // Half-close once what is queued for the guest is written.
+    // End the guest's socket behind what is queued for it, the close frame last. What it says from here on is for nobody, so
+    // that queue is all that is still held.
     const endGuest = () => {
-      if (eof) return;
       const g = guest;
-      if (!g) return;
-      if (g.data.queue.length === 0) finishGuest(g);
-      else g.data.ending = true;
-    };
-    // The kernel has everything for the guest: end behind it. This leg holds nothing from here on.
-    const finishGuest = (g: Socket<GuestState>) => {
-      guestEnd ??= endAfterDelivery(g, sandboxKey, `WebSocket to ${target.hostname}:${target.port}`);
-      finish();
+      if (!g || eof || guestEnd) return;
+      reader?.discard();
+      clientQueued = 0;
+      hold(g.data.queued - charged);
+      guestEnd = endAfterDelivery(g, sandboxKey, `WebSocket to ${target.hostname}:${target.port}`, { queued: () => g.data.queued, maxMs });
     };
     const finish = () => {
       if (finished) return;
       finished = true;
-      if (linger) clearTimeout(linger);
       reader?.discard();
       // What was queued for a guest that is gone goes with it.
       if (guest) { guest.data.queue = []; guest.data.queued = 0; }
@@ -590,9 +588,7 @@ export function prepareGuestWebSocket(
       sentClose = true;
       const c = code !== undefined && sendableCode(code) ? code : code === undefined ? undefined : 1000;
       writeRaw(encodeClientFrame(8, closePayload(c, reason)));
-      // The guest closes the TCP connection after its own close frame; one that
-      // never does is cut off.
-      linger = setTimeout(() => { try { guest?.terminate(); } catch {} }, GUEST_WS_CLOSE_LINGER_MS);
+      if (isFault(code)) maxMs = END_STALL_MS;
     };
     // False when the client is backed up: the reader and the guest socket stop
     // until the client drains.
@@ -627,7 +623,6 @@ export function prepareGuestWebSocket(
           // Only codes a frame may carry are relayed as such; relayedClose (in
           // wsProxy) turns 1005/1001 into codes that survive the next hop.
           relayToClient(e.code === undefined ? 1005 : e.code, e.reason);
-          endGuest();
           return;
         }
         case 'error': {
@@ -645,10 +640,19 @@ export function prepareGuestWebSocket(
       }
     };
 
+    /** The client is gone, or has been closed. */
+    const leave = (code?: number, reason?: string) => {
+      clientEnded = true;
+      if (eof) return finish();
+      // 1005/1006 (and none) are report-only: close without a code.
+      sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
+      endGuest();
+    };
+
     /** The client can take more: first what was kept, then the guest's socket again. */
     const readOn = () => {
       reader.resume();
-      if (reader.isPaused) return;
+      if (reader.isPaused || guestEnd) return;   // the end was in what was kept: endSocket.ts reads on, or does not
       if (eof) return completeEof();
       if (guestPaused) { guestPaused = false; try { guest?.resume(); } catch {} }
     };
@@ -718,21 +722,13 @@ export function prepareGuestWebSocket(
                       endClient(1013, 'edge memory budget');
                     }
                   },
-                  close: (code?: number, reason?: string) => {
-                    if (eof) return finish();
-                    // 1005/1006 (and none) are report-only: close without a code.
-                    sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
-                  },
+                  close: leave,
                   terminate: () => { if (eof) return finish(); try { g.terminate(); } catch {} },
                 } as unknown as WebSocket;
                 if (terminal) try { ws.close(terminal.code, terminal.reason); } catch {}
                 else readOn();
               },
-              close(code, reason) {
-                if (eof) return finish();
-                sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
-                endGuest();
-              },
+              close: leave,
               drain() {
                 if (finished) return;
                 // Bun fires drain on every flush. Until the client's buffer is
@@ -761,7 +757,7 @@ export function prepareGuestWebSocket(
             }
             st.queue.shift(); st.queued -= head.byteLength; hold(-head.byteLength);
           }
-          if (st.ending) finishGuest(g);
+          guestEnd?.written();
         },
         close() {
           clearTimeout(tlsTimer);

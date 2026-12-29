@@ -15,6 +15,16 @@ export function ciReceiveBuffer(socket: Socket<any>): void {
 }
 
 const SEND = new Int32Array([64 * 1024]);
+/** The kernel takes no more than 128 KiB at a time from this socket: the rest of what it is given stays queued in this process. */
+export function smallSendBuffer(socket: Socket<any>): void {
+  setsockopt?.((socket as Socket<any> & { fd: number }).fd, 1 /* SOL_SOCKET */, 7 /* SO_SNDBUF */, SEND, 4);
+}
+/** Writes down which of these is done to a socket from now on. */
+export function callsTo(socket: Socket<any>, ...names: Array<'pause' | 'resume' | 'shutdown' | 'end' | 'terminate'>): string[] {
+  const calls: string[] = [], methods = socket as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of names) { const plain = methods[name]!; methods[name] = (...args) => { calls.push(name); return plain.apply(socket, args); }; }
+  return calls;
+}
 /**
  * A server's connections as over a slow link: the kernel takes 43 to 128 KiB of theirs at a time, not up to 2.5 MB as
  * on a local one. For the port it listens on, before it accepts: a connection has the send buffer of its listener.
