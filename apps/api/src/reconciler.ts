@@ -55,7 +55,7 @@ import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { lockOrgGpus, orgGpuViolation } from './orgPool';
@@ -67,6 +67,7 @@ import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
@@ -6462,10 +6463,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // scoped h.region to this CP's datacenters).
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
+    const needs = hostNeeds(row.payload);
     const host = budgetLeft && !carriedSecret
       ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
-          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
-          railpack: (row.payload as Record<string, unknown> | null)?.builder === 'railpack' ? 'require' : undefined,
+          ...needs, avoidHostIds: [...needs.avoidHostIds, ...await lineageAvoidHosts(row.org_id, row.template_name)],
         })
       : null;
 
@@ -6886,7 +6887,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
              error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id

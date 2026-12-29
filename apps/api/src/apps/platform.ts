@@ -8,6 +8,8 @@
 // (the template's name, the create's Idempotency-Key) and found again by it.
 import { createHmac } from 'node:crypto';
 import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { namedImage } from '../imageRef';
+import { tokenOf } from '../buildToken';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
@@ -28,6 +30,7 @@ import { chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
+import { LOGIN_HINT, loginGone, loginOf } from './imageLogin';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { lastLines } from './logFeed';
@@ -252,7 +255,8 @@ export const platform = {
     const src = d.source;
     const env = decryptEnv(d.buildEnv);
     const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env), secrets: secretNames(d.buildEnv),
-      railpack: (src.kind === 'git' || src.kind === 'source') && !src.dockerfile };
+      railpack: (src.kind === 'git' || src.kind === 'source') && !src.dockerfile,
+      ...(src.kind === 'image' && src.username !== undefined ? { ownStore: true, login: true } : {}) };
     // A template's default size is also the least a VM of it may have. Its own is 512 MB, which
     // a smaller app was refused for; the app's size is the VM's to say (vmCreateBody).
     const min = smallest();
@@ -262,7 +266,11 @@ export const platform = {
     let r: LoopbackResult;
     if (src.kind === 'image') {
       if (!src.image) throw new Refused('build_failed', 'the app has nothing to deploy', 'Choose an image or a repository under Settings.');
-      r = await send('/from-image', { image: src.image });
+      // With a login the one name the host compares it by. Told now when there is none: the host would only ask in vain.
+      const named = appBuild.login ? namedImage(src.image) : null;
+      if (appBuild.login && !named) throw new Refused('build_failed', `${src.image} does not say for certain which repository it is in, so no login is sent for it`, 'Write the image out as registry/name:tag.');
+      if (named && !loginOf(app.source, named.image)) throw new Refused('build_failed', loginGone(named.repository), LOGIN_HINT);
+      r = await send('/from-image', { image: named?.image ?? src.image });
     } else if (src.kind === 'source') {
       r = await send('/from-build', { context_s3_key: src.context_s3_key, dockerfile: src.dockerfile ?? 'Dockerfile' });
     } else if (src.kind === 'static') {
@@ -291,9 +299,10 @@ export const platform = {
    */
   async buildTokens(templateId: string): Promise<string[] | null> {
     const rows = await db.execute(sql`
-      SELECT payload->>'token' AS token, payload ? 'token' AS known FROM host_commands
+      SELECT jsonb_build_object('token', payload->'token', 'tokenSealed', payload->'tokenSealed', 'tokenGiven', payload->'tokenGiven') AS given, payload ? 'token' AS known FROM host_commands
        WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
-    return rows.length && rows.every((r) => r.known) ? rows.flatMap((r) => r.token ? [r.token as string] : []) : null;
+    const tokens = rows.map((r) => (r.known ? tokenOf(r.given) : null));
+    return tokens.length && !tokens.includes(null) ? tokens.filter((t): t is string => !!t) : null;
   },
 
   /** Stop a build that still runs. After this its output no longer grows. */

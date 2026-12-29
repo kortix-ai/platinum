@@ -19,7 +19,8 @@ import type { AppRepo } from './github';
 // git (clone). Either is built from its Dockerfile, or without one by Railpack.
 // Stored as jsonb so adding a kind never migrates.
 export type AppSource =
-  | { kind: 'image'; image: string }
+  // username, token_enc: the login of its registry, encrypted; only an app has the second (apps/imageLogin.ts).
+  | { kind: 'image'; image: string; username?: string; token_enc?: { n: string; c: string } }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
   // token_enc: an ENCRYPTED git access token (PAT / fine-grained / installation
   // token) for PRIVATE repos. Stored encrypted (secrets vault), decrypted only

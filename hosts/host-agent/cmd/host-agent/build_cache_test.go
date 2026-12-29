@@ -89,7 +89,7 @@ func TestPodmanBuildArgvScopesTheCache(t *testing.T) {
 		withBuildSlice(t, false)
 		for _, c := range cases {
 			before := time.Now().Add(-time.Second)
-			got, done, err := podmanBuildArgv("tpl_scope", c.payload, t.TempDir(), cf)
+			got, done, err := podmanBuildArgv("tpl_scope", c.payload, t.TempDir(), cf, nil)
 			done()
 			if err != nil {
 				t.Fatalf("scope %q: %v", c.payload, err)
@@ -112,7 +112,7 @@ func TestPodmanBuildArgvScopesTheCache(t *testing.T) {
 		launcherDir(t)
 		withBuildSlice(t, false)
 		for _, c := range cases {
-			got, done, err := podmanBuildArgv("tpl_scope", c.payload, t.TempDir(), cf)
+			got, done, err := podmanBuildArgv("tpl_scope", c.payload, t.TempDir(), cf, nil)
 			done()
 			if err != nil {
 				t.Fatalf("scope %q: %v", c.payload, err)

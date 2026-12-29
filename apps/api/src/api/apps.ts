@@ -22,7 +22,8 @@ import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, gitConnections, i
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sameSource, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { keepLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -42,6 +43,7 @@ import { Refused, platform } from '../apps/platform';
 import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
+import { APPS_PAGE_MAX, appsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -62,6 +64,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, gitHubName, repoAccess, type RepoAccess, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
+import { finiteInt } from './queryInt';
 import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
@@ -120,9 +123,11 @@ type SourceIn = z.infer<typeof SourceZ>;
  * A source as it is stored: its inline token encrypted, never in plaintext. The
  * token is write-only, so a client editing the branch cannot send it back; for
  * the same repository the stored one is kept (`token: null` removes it). For
- * another repository it is dropped: it was given for that one.
+ * another repository it is dropped: it was given for that one. An image's login is kept the
+ * same way.
  */
 export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
+  if (input.kind === 'image') return keepLogin(input, stored);
   if (input.kind !== 'git') return input;
   const { token, ...rest } = input;
   if (token) return { ...rest, token_enc: encrypt(token) };
@@ -941,10 +946,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
-    const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt), isNull(apps.previewOf)))
-      .orderBy(desc(apps.createdAt)).limit(200);
-    return c.json(await viewsOf(rows));
+    const auth = c.get('auth'), limit = c.req.query('limit'), cursor = c.req.query('cursor');
+    // Asked for a page, it says where the next one begins. A client from before asks for none and gets a list, the newest.
+    const paged = limit !== undefined || cursor !== undefined, after = cursor ? parseCursor(cursor) : null;
+    if (cursor && !after) return c.json({ error: 'cursor: pass next_cursor from an earlier page unchanged', code: 'bad_request' }, 400);
+    const { rows, next } = await appsPage(orgScope(auth, apps), finiteInt(limit, { min: 1, max: APPS_PAGE_MAX, fallback: APPS_PAGE_MAX })!, after);
+    const views = await viewsOf(rows);
+    return c.json(paged ? { apps: views, next_cursor: next } : views);
   })
 
   // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
@@ -1111,7 +1119,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const source = body.source && sealSource(body.source, app.source);
       const bad = repoRefusal(source ?? app.source);
       if (bad) return c.json(bad, 400);
-      const moved = !!source && !sameAs(source, app.source);
+      const moved = !!source && !sameSource(source, app.source);
       if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
@@ -1280,7 +1288,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
       const cfg = releaseConfig(target, app);
       await x.save({
-        source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, ports: cfg.ports ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });

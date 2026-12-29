@@ -576,7 +576,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       return answer((shown) => [
         ...(shown.apps.length ? shown.apps.map((a) => `${a.app_id}  ${a.slug}  ${a.state}/${a.health}  ${a.url}`) : ['(no apps)']),
         ...(shown.truncated ? [`[… only the first ${shown.apps.length} apps shown]`] : []),
-      ], { apps: (await client.apps.list()).slice(0, 200).map(appSummary) }, ['apps']);
+      ], { apps: (await client.apps.list()).map(appSummary) }, ['apps']);
     } catch (e) { return errResult(e); }
   });
 
