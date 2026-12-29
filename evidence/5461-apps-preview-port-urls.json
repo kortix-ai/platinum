@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-port-urls",
+  "pr": 5461,
+  "commit": "641bed660fb501af6f8a10937c9e2d098c8aa82d",
+  "claim": "The list of an app's previews says where the second port of each answers: right at 6 of 6 steps in the life of a preview, where the branch below is right at the 2 steps without a preview.",
+  "metrics": [
+    {
+      "name": "steps in the life of a preview at which the list is complete, the address of the second port included",
+      "unit": "steps",
+      "before": 2,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "steps_listed of apps.github_previews. The steps: opened, pushed, closed, reopened, deleted, deployed by hand; at closed and deleted there is no preview. A control plane with Postgres, GitHub stood in for, no VM host; before: the same with api/appPreviews.ts of #5433 at a432f39ddb"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github_previews.py::apps.github_previews",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/appPreviews.ts of #5433: 'opened': [[7, 'a', True, 'a', False]], where the last word says whether the address of the second port is given; the same at pushed, reopened and by hand"
+    },
+    {
+      "id": "apps/api/src/api/apps.previews.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/apps.previews.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/appPreviews.ts of #5433: 5 pass, 1 fail; port_urls is not in the answer"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "641bed660fb501af6f8a10937c9e2d098c8aa82d",
+      "result": "pass",
+      "detail": "apps.github_previews passed in 56.4 s on a control plane of this commit.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_previews"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a preview with a second port on a VM",
+      "why": "the check has no VM host; that a second port answers on a real VM is in apps.second_port of #5433"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. One field leaves the answer; nothing is stored."
+}
