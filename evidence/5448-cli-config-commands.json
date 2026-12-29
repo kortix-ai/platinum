@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-config-commands",
+  "pr": 5448,
+  "commit": "b3699719a397565fdfb5e894628e61843d66a16a",
+  "claim": "start_cmd and release_cmd in a platinum.toml are what the app starts with and what runs before its release: 2 of 2 deploys on a real VM, where the CLI of main refuses the file, 0.",
+  "metrics": [
+    {
+      "name": "deploys of a folder whose platinum.toml has both commands that ended as the file says",
+      "unit": "deploys",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "apps_cli_config_cmds_deploys of apps.cli_config_cmds on a whole installation in a virtual machine with nested KVM, the app in a VM of its own: the first deploy and the same file again, which changes nothing. Before: the same check with main's packages/cli, which refuses the file: unknown key"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_start_cmd_cli.py::apps.cli_config_cmds",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_config_cmds",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's packages/cli: the first deploy is refused, platinum.toml line 3: unknown key start_cmd"
+    },
+    {
+      "id": "packages/cli/test/app-config.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's CLI refuses both keys as unknown, so the tests that deploy with them fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b3699719a397565fdfb5e894628e61843d66a16a",
+      "result": "pass",
+      "detail": "apps.cli_config_cmds passed once, in 89.9 s, of which 45 s is switching Apps on and off: 2 of 2 deploys.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_config_cmds, in the installation named above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the commands they have; a file with the keys is refused by name."
+}
