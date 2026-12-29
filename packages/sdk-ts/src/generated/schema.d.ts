@@ -5428,6 +5428,10 @@ export interface components {
                 id: string;
                 slug: string;
                 url: string;
+                /** @description The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed. */
+                port_urls: {
+                    [key: string]: string;
+                };
                 /** @description As an app's. */
                 state: string;
                 /** @description As an app's. */

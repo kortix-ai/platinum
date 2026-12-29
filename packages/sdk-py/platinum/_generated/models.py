@@ -2503,6 +2503,7 @@ class Preview(BaseModel):
     id: str
     slug: str
     url: str
+    port_urls: dict[str, str] = Field(..., description='The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed.')
     state: str = Field(..., description="As an app's.")
     health: str = Field(..., description="As an app's.")
     live_sha: str | None = Field(..., description='The commit that its address serves; null before the first.')

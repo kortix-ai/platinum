@@ -2271,10 +2271,12 @@ export const COMPONENTS: Record<string, JSON> = {
       author: { type: ['string', 'null'] }, branch: { type: ['string', 'null'] }, sha: { type: ['string', 'null'] },
       updated_at: { type: ['string', 'null'], format: 'date-time', description: 'When GitHub last told of a change to it, or somebody last had it deployed.' },
       preview: { type: ['object', 'null'], description: 'The app that is its preview; its routes take the `id` as those of any app.', properties: {
-        id: { type: 'string' }, slug: { type: 'string' }, url: { type: 'string' }, state: { type: 'string', description: 'As an app\'s.' }, health: { type: 'string', description: 'As an app\'s.' },
+        id: { type: 'string' }, slug: { type: 'string' }, url: { type: 'string' },
+        port_urls: { type: 'object', additionalProperties: { type: 'string' }, description: 'The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed.' },
+        state: { type: 'string', description: 'As an app\'s.' }, health: { type: 'string', description: 'As an app\'s.' },
         live_sha: { type: ['string', 'null'], description: 'The commit that its address serves; null before the first.' },
         deployment: { type: ['object', 'null'], additionalProperties: true, description: 'Its newest release, as `GET /v1/apps/{id}/deployments` lists it.' },
-      }, required: ['id', 'slug', 'url', 'state', 'health', 'live_sha', 'deployment'] },
+      }, required: ['id', 'slug', 'url', 'port_urls', 'state', 'health', 'live_sha', 'deployment'] },
       waits: { type: ['object', 'null'], description: 'Its newest commit is to be deployed, and waits.', properties: {
         code: { type: 'string', description: 'For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.' },
         message: { type: 'string', description: 'The same in words, to be shown as it is.' },
