@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
@@ -30,6 +31,44 @@ func TestOnlyAHostThatBuildsInVMsKeepsRoomForThem(t *testing.T) {
 		if !strings.Contains(reg, want) {
 			t.Errorf("the host does not register %s", want)
 		}
+	}
+}
+
+// On a host that builds in VMs no build runs beside one, and one that waits for its turn
+// ends with its context.
+func TestAHostThatBuildsInVMsBuildsNoOtherWay(t *testing.T) {
+	t.Setenv("PT_BUILD_VM", "1")
+	ctx := context.Background()
+	for name, build := range map[string]func() (string, error){
+		"image": func() (string, error) {
+			return buildTemplateFromImage(ctx, "", "x", "x", "", "", nil, 0, 0, "/nowhere")
+		},
+		"spec": func() (string, error) { return buildTemplateFromSpec("", "", "x", "x", nil, "", 0, 0, "/nowhere") },
+		"context": func() (string, error) {
+			return buildTemplateFromContext(ctx, "", "", "x", "k", "", "", nil, nil, buildEnv{}, 0, 0, "/nowhere")
+		},
+		"git": func() (string, error) {
+			return buildTemplateFromGit(ctx, "", "", "x", "file:///nowhere", "", "", "", "", repoToken{}, nil, nil, buildEnv{}, 0, 0, "/nowhere")
+		},
+	} {
+		if _, err := build(); err == nil || !strings.HasPrefix(err.Error(), "this host builds in VMs") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+
+	for range cap(buildGate) {
+		buildGate <- struct{}{}
+	}
+	waits, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := acquireBuildSlotFor(waits, "tpl_wait"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a build that waits: %v", err)
+	}
+	for range cap(buildGate) {
+		releaseBuildSlot()
+	}
+	if err := acquireBuildSlotFor(waits, "tpl_wait"); err == nil || len(buildGate) != 0 {
+		t.Errorf("one that is over took a slot: %v, %d taken", err, len(buildGate))
 	}
 }
 

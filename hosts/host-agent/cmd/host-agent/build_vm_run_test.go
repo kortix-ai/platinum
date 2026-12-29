@@ -197,6 +197,15 @@ func TestBuildVMsNeverShareACid(t *testing.T) {
 		}
 		ids[id], cids[cid] = true, true
 	}
+	// An earlier agent's is another one, at the same count too: its jail may be on its way
+	// out while this agent's build has its own.
+	id, _ := newBuildVMID()
+	defer func(agent uint32) { buildVMAgent = agent }(buildVMAgent)
+	buildVMAgent++
+	buildVMSeq.Add(^uint32(0))
+	if again, _ := newBuildVMID(); again == id {
+		t.Errorf("two agents have the id %s", id)
+	}
 }
 
 func TestABuildVMThatDoesNotEndKeepsItsDisks(t *testing.T) {
