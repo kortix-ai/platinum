@@ -10,6 +10,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 
 setDefaultTimeout(60_000);
+process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 let home = true;
 const region = { ...await import('../cpRegion') };
 mock.module('../cpRegion', () => ({ ...region, isHomeRegion: () => home }));
@@ -20,6 +21,7 @@ const { onEnqueued } = await import('./deploys');
 const { PASS, cleanUp, pass, startPreviews } = await import('./previewPass');
 const { PREVIEWS, deletePreview, erasePreviews, previewMessage } = await import('./previews');
 const { previewSlug } = await import('./previewName');
+const { encrypt } = await import('../secrets');
 const { K, __setConfigValueForTest: set } = await import('../config');
 const { appsRoute } = await import('../api/apps');
 const { apiOnError } = await import('../apiOnError');
@@ -776,6 +778,13 @@ dbTest('who may open an app may open its previews, and nobody else, from the nex
     await cleanUp();
     expect([await its(), told.length]).toEqual([now, 1]);
   }
+  // The same password sealed again is the same: nothing is written, and nobody who has the preview open is cut off.
+  const sealed = () => pg.json(encrypt('the password') as any);
+  await change(web, { access_mode: 'password', access_secret_enc: sealed() }); await cleanUp();
+  const now = await its();
+  told.length = 0;
+  await change(web, { access_secret_enc: sealed() }); await cleanUp();
+  expect([await its(), told]).toEqual([now, []]);
   expect(await previews(web)).toEqual(['a live']);
 });
 

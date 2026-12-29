@@ -113,9 +113,25 @@ export const HOST_BUILD_SLOTS_SQL = sql`(CASE WHEN hosts.metadata->>'buildSlots'
 // replacement host on recovery, or (b) left sitting in a terminalized command's
 // payload as durable "terminal command history". Scrubbed by the reconciler when
 // it claims/terminalizes a build command, and stripped from any re-enqueued copy.
-// `token` is the private-repo access token (templates.ts /from-git); `buildEnv`
+// `token` is the private-repo access token (templates.ts /from-git), `tokenSealed`
+// the same for a host that asks for it (buildToken.ts); `buildEnv`
 // is an app's build variables, which can be secrets.
-export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'buildEnv'] as const;
+export const BUILD_SECRET_PAYLOAD_FIELDS = ['token', 'tokenSealed', 'buildEnv'] as const;
+
+/**
+ * A command's payload once it has ended, for the UPDATE that ends it: a build's without those fields. An app's keeps
+ * them a moment longer, until its log is masked by them (apps/platform.ts forgetBuildSecrets).
+ */
+export const ENDED_PAYLOAD_SQL = sql`CASE WHEN op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND NOT payload ? 'appId'
+  THEN payload${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql.raw(` - '${f}'`)), sql``)} ELSE payload END`;
+
+/**
+ * When a command's run began, for what a build is billed that its host did not report on: null when it did not.
+ * A host that asks for the build's token (buildToken.ts) does nothing for the build before it has it. The two fields
+ * read here stay in the payload when it ends, so the UPDATE that ends it can return this.
+ */
+export const RUN_BEGAN_SQL = sql`CASE WHEN NOT payload ? 'tokenGiven' THEN picked_at
+  WHEN payload->>'tokenGiven' = extract(epoch FROM picked_at)::text THEN to_timestamp((payload->>'givenAt')::float8) END`;
 
 // Parse an integer env var SAFELY: reject NaN / non-finite / out-of-range and
 // fall back to the default with a warning, instead of silently propagating a NaN

@@ -73,3 +73,45 @@ def _assert_defers(ctx, origin: str):
     if eager:
         raise Fail(f"three.js ({THREE_MARK}) is in the scripts the home page loads up front: {eager[:3]}; "
                    f"a phone fetches it before the page is up")
+
+
+# The product pictures (apps/web/app/_landing_classic/product-art.tsx), one per product. The canvases are drawn in the
+# browser; what the server sends is each picture's place and the sentence that stands for it.
+PICTURES = ("sandboxes", "volumes", "browsers", "runners", "ai-gateway")
+_PICTURE = re.compile(r'<div\b[^>]*\bclass="art"[^>]*>')
+
+
+def picture_problems(body: str) -> list[str]:
+    """What is wrong with the home page's product pictures; [] = every one is there, once, with a text for a reader
+    who cannot see it."""
+    got = {}
+    for tag in _PICTURE.findall(body):
+        attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
+        got.setdefault(attrs.get("data-art", ""), []).append(attrs)
+    probs = [f"{len(got.get(p, []))} pictures for {p}, wanted 1" for p in PICTURES if len(got.get(p, [])) != 1]
+    probs += [f"the {p} picture has no text (role=img with an aria-label)" for p in PICTURES for a in got.get(p, [])
+              if a.get("role") != "img" or not a.get("aria-label")]
+    return probs
+
+
+@check("web.home_pictures", "web", kind="correctness", cost="light")
+def web_home_pictures(ctx):
+    """The home page serves one moving picture for each of the five products, each with a text that stands for it."""
+    origin = web.web_origin(ctx.t.api)
+    if not origin:
+        with web._local_origin() as local:
+            ctx.note("home page served by this checkout: local next start (no public web on this target)")
+            return _assert_pictures(ctx, local)
+    return _assert_pictures(ctx, origin)
+
+
+def _assert_pictures(ctx, origin: str):
+    _, code, hdrs, body, _ = brand._follow(f"{origin}/")
+    if web._behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    if code != 200:
+        raise Fail(f"GET {origin}/ -> {code}, wanted 200")
+    probs = picture_problems(body)
+    ctx.metric("home_pictures", len(_PICTURE.findall(body)))
+    if probs:
+        raise Fail("; ".join(probs))

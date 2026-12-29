@@ -27,7 +27,7 @@ type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 type Dpl = {
   seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
-  cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; reused?: number;
+  cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; listens?: number; reused?: number;
 };
 type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
@@ -128,11 +128,11 @@ function build(now: number): MockApp[] {
       slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy', saved: 'capped', alerts: { cpu: { on: true } }, pulls: pulls({ denied: true }),
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
-    // First deploy failed its health check: no live release at all.
+    // Its health check failed, as it listens on another port than it is set to: no live release at all.
     add({
       slug: 'webhook-relay', source: git('relay', 'main'), port: 8000, healthPath: '/ready', cpu: 1, ramMb: 512, region: 'us-east', age: 3 * HOUR, health: 'unknown',
       build: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
-    }, [{ at: 160 * MIN, end: 'failed', outcome: 'health' }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
+    }, [{ at: 160 * MIN, end: 'failed', outcome: 'health', listens: 80 }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
     add({
       slug: 'status-page', name: 'Status', source: image('louislam/uptime-kuma:1.23.16'), port: 3001, cpu: 1, ramMb: 512, age: 40 * DAY, stopped: true, health: 'unknown',
       env: { TZ: plain('UTC') },
@@ -226,6 +226,7 @@ function errorFor(a: MockApp, d: Dpl) {
     : { code: 'build_failed', step: 'build', message: 'next build exited with code 1: type error in app/guides/page.tsx.', hint: 'Run the same build locally, fix the error and push again.' };
   if (d.outcome === 'release') return { code: 'release_failed', step: 'release', message: 'the release command exited 1', hint: 'Its output is at the end of the log. The live release was not touched.' };
   if (d.outcome === 'boot') return { code: 'boot_failed', step: 'boot', message: 'The app exited with code 127 right after it started.', hint: 'Check the start command in the Dockerfile. Code 127 means the command was not found.' };
+  if (d.listens) return { code: 'health_failed', step: 'health', message: `the app listens on port ${d.listens}, but it is set to 8000`, hint: `Set the app's port to ${d.listens}, or have the app listen on the port that PORT names.`, listens_on: d.listens };
   return { code: 'health_failed', step: 'health', message: `GET ${a.healthPath} on port ${a.port} answered 401 for 120 seconds.`, hint: 'The health path must answer 2xx or 3xx without signing in. Point it at a public path in Settings.' };
 }
 
@@ -323,7 +324,8 @@ function dplLog(a: MockApp, d: Dpl, now: number): string {
   say(p.at.boot?.from, '==> Starting the app');
   if (d.outcome === 'boot') say(p.end, d.quota ? '==> Start failed: vCPU limit reached' : '/bin/sh: pnpm: not found', ...(d.quota ? [] : ['==> The app exited with code 127']));
   say(p.at.health?.from, `==> Checking GET ${a.healthPath} on port ${a.port}`);
-  if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
+  if (d.outcome === 'health' && d.listens) say(p.end, '==> Health check failed: nothing answers', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${d.listens}`);
+  else if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
   say(p.at.switch?.from, 'Answered 200', '==> Switching traffic');
   if (d.outcome === 'live') say(p.end, `==> Live at https://${a.slug}.${DOMAIN}/`);
   if (d.cancelled != null) out.push('==> Cancelled');
@@ -547,7 +549,10 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   if (PROD) return undefined;
   const now = Date.now(), p = path.replace(/\/+$/, '');
   const list = store().filter((a) => !a.of).slice(0, Math.max(1, count));
-  if (p === '/v1/apps') return list.map((a) => appView(a, now));
+  if (p === '/v1/apps') {
+    const views = list.map((a) => appView(a, now)), limit = Number(url.searchParams.get('limit')), from = Number(url.searchParams.get('cursor'));
+    return limit ? { apps: views.slice(from, from + limit), next_cursor: from + limit < views.length ? String(from + limit) : null } : views;
+  }
   if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
   if (p === '/v1/apps/deployments') return list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
     .sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt)).slice(0, 100);
