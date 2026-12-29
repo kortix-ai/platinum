@@ -1,0 +1,57 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-shell",
+  "pr": 5526,
+  "commit": "55f8f611a8f2b29032bd2448a0501b2dd090ec78",
+  "claim": "GET /v1/apps/{id}/shell opens a shell in the VM of a running app, says which VM and release it is in, and ends when another release goes live, naming that one.",
+  "metrics": [
+    {
+      "name": "GET /v1/apps/{id}/shell with a WebSocket upgrade, of a running app",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 101,
+      "n": 1,
+      "source": "apps.shell; after: on this head against a control plane with one VM host; before: against a control plane of the head before it (404 Not Found)",
+      "where": "local"
+    },
+    {
+      "name": "shells open while another release goes live that end and name it, of 1",
+      "unit": "shells",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "source": "apps.shell on this head, metric apps_shell_ended_by_release; before: no shell can be opened",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_shell.py::apps.shell",
+      "without_change": "on a control plane of the head before it: GET /v1/apps/{id}/shell answered HTTP/1.1 404 Not Found, want an upgrade",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "55f8f611a8f2b29032bd2448a0501b2dd090ec78",
+      "result": "pass",
+      "detail": "apps.shell passed once on a control plane with one VM host, in 94.4 s. The shell read the app's variable 0.04 s after it opened.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "behind the public load balancer",
+      "why": "the control plane of the check has one host and no load balancer before it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The API then answers 404 and pt app exec still runs one command. No migration."
+}
