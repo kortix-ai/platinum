@@ -1,0 +1,516 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-and-domains",
+  "pr": 5583,
+  "commit": "be97c6b4171a19725679c097ca989f76bfd8d951",
+  "claim": "Owners decide how an app is deployed and reached: a deploy hook, watch paths, no port needed, domains that redirect, and clients that know an app without an address.",
+  "metrics": [
+    {
+      "name": "steps of the live check of projects that pass",
+      "unit": "steps",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "Measured in #5251 on the head it had then: apps_project_steps of cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects: make a project, refuse its name in capitals, rename it, keep it out of the list of apps, refuse an app in it, delete it. Before: the same check against a control plane of main 9b7b341c0"
+    },
+    {
+      "name": "ways a release can be asked whether it is well",
+      "unit": "ways",
+      "before": 1,
+      "after": 3,
+      "n": 6,
+      "where": "local",
+      "source": "Measured in #5283 on the head it had then: the 6 tests of apps/api/src/apps/health.int.test.ts, on real Postgres: over HTTP, by a command, and by whether the program runs. Before: the code of #5255, where all 6 fail"
+    },
+    {
+      "name": "first deploys that are live, for a repository whose program listens on port 80 only and whose owner gives no port",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5256 on the head it had then: the live check apps.port_from_dockerfile on a running control plane with a stand-in for the VM host. Before: a control plane of main 9b7b341c0, which answers HTTP 400, port: Required"
+    },
+    {
+      "name": "releases that one push of files outside an app's folder makes",
+      "unit": "releases",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5290 on the head it had then: the live check apps.watch_paths: an app that watches apps/web, and a push of docs/a.md and apps/website/b.ts. Before: a control plane of main 9b7b341c0"
+    },
+    {
+      "name": "deploys started by one POST without an API key",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5297 on the head it had then: the live check apps.deploy_hook. Before: a control plane of main 9b7b341c0, which has no such route"
+    },
+    {
+      "name": "numbers that the API says about the size of an app without one",
+      "unit": "numbers",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5321 on the head it had then: apps.size_said on a control plane of this commit: 1 vCPU, 512 MB, 2 GB. Before: main 699567c22, where cpu, ramMb and diskGb are null"
+    },
+    {
+      "name": "unhealthy VMs whose reason the API gives",
+      "unit": "VMs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5328 on the head it had then: apps.vm_health_detail on a control plane of this commit: the VM of an app whose page is gone. Before: main 699567c22, where vms has id, state and health"
+    },
+    {
+      "name": "memory shown for an app of 1 GB that wrote and read a file of 900 MB",
+      "unit": "MB",
+      "before": 2237,
+      "after": 187,
+      "n": 1,
+      "source": "Measured in #5490 on the head it had then: apps.metrics_own_memory on a single-machine install with real VMs whose guest agent reports its memory: mem_mb and mem_own_mb of one point",
+      "where": "local"
+    },
+    {
+      "name": "blocks read for the first page",
+      "unit": "blocks",
+      "before": 48222,
+      "after": 355,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5532 on the head it had then: 300 apps with 200 releases each in one organization, 240,000 rows; Postgres 16 on a build machine; EXPLAIN (ANALYZE, BUFFERS) of the query of deploymentsPage with limit 101, second of two runs"
+    },
+    {
+      "name": "time of the query for the first page",
+      "unit": "ms",
+      "before": 110.6,
+      "after": 0.92,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5532 on the head it had then: 300 apps with 200 releases each in one organization, 240,000 rows; Postgres 16 on a build machine; EXPLAIN (ANALYZE, BUFFERS) of the query of deploymentsPage with limit 101, second of two runs"
+    },
+    {
+      "name": "redirect: same address, before the password, target suspended, removed, in a loop, of another app",
+      "unit": "cases",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "source": "Measured in #5479 on the head it had then: customDomainProxy.int.test.ts on a build machine, with a real Postgres, the real API routes and proxy, and DNS answered by the test; before: the same tests with main's sandboxProxy.ts and routeSql.ts",
+      "where": "local"
+    },
+    {
+      "name": "steps: a redirect to a domain that is not verified is refused with the reason, --off is accepted",
+      "unit": "steps",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "source": "Measured in #5481 on the head it had then: apps.cli_domain_redirect on a control plane of the API branch (17f1501b6c) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before",
+      "where": "local"
+    },
+    {
+      "name": "steps: a redirect to a domain that is not verified is refused with its code, null is accepted, the list shows both",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "source": "Measured in #5482 on the head it had then: apps.sdk_ts_domain_redirect on a control plane of the API branch (17f1501b6c) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before",
+      "where": "local"
+    },
+    {
+      "name": "clients that can set an app's watch paths",
+      "unit": "clients",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5310 on the head it had then: the new tests in packages/cli, packages/sdk-ts and packages/mcp. Before: the clients of #5290, 92f91960e"
+    },
+    {
+      "name": "clients that can make an app's deploy hook",
+      "unit": "clients",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5311 on the head it had then: the new tests in packages/cli, packages/sdk-ts and packages/mcp. Before: the clients of #5297, 6bc705d0a"
+    },
+    {
+      "name": "clients that make an app from a repository without a port",
+      "unit": "clients",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Measured in #5312 on the head it had then: the new tests in packages/cli and packages/mcp. Before: the clients of #5256, f86990d00"
+    },
+    {
+      "name": "steps of taking an app's address away and giving it back that pt app does",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "Measured in #5287 on the head it had then: apps_cli_no_address_steps of the live check apps.cli_no_address: set none, open, set public. Before: the command line of #5255, which refuses the first"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: POST /v1/apps/projects -> HTTP 404, no such route"
+    },
+    {
+      "id": "apps/api/src/apps/projects.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 9b7b341c0, before the last test was added: 0 pass, 5 fail. There is no such route, and an app that names a project is made as if it had not. The last test, on this branch without its fix (ff1de5c56): 5 pass, 1 fail, the delete answers 200 and the app points at a project that is gone"
+    },
+    {
+      "id": "verify/giga/checks_apps_health.py::apps.health_cmd_refused",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.health_cmd_refused",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of #5255: a create with a health command got HTTP 201 and made an app that would be asked over HTTP"
+    },
+    {
+      "id": "apps/api/src/apps/health.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/health.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of #5255: 0 pass, 6 fail"
+    },
+    {
+      "id": "apps/api/src/apps/health.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/health.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the script it runs is new"
+    },
+    {
+      "id": "verify/giga/checks_apps_expose.py::apps.port_from_dockerfile",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.port_from_dockerfile",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: the app is refused with HTTP 400, port: Required"
+    },
+    {
+      "id": "apps/api/src/apps/expose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/expose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code, run with the first 4 of its 5 tests: 1 pass, 3 fail. An app without a port cannot be made, and a release keeps port 3000"
+    },
+    {
+      "id": "apps/api/src/apps/expose.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/expose.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new"
+    },
+    {
+      "id": "verify/giga/checks_apps_watch_paths.py::apps.watch_paths",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.watch_paths",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: the app has no watch_paths, and the push outside of them deployed: 2 releases, want 1"
+    },
+    {
+      "id": "apps/api/src/apps/watchPaths.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/watchPaths.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a database that has the columns, with the code of main 9b7b341c0: 0 pass, 3 fail"
+    },
+    {
+      "id": "apps/api/src/apps/watchPaths.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/watchPaths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new"
+    },
+    {
+      "id": "verify/giga/checks_apps_deploy_hook.py::apps.deploy_hook",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.deploy_hook",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: POST /v1/apps/:id/deploy-hook answers 404, no such route"
+    },
+    {
+      "id": "apps/api/src/api/appDeployHook.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/appDeployHook.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the module it tests is new; main has no such route"
+    },
+    {
+      "id": "verify/giga/checks_apps_size.py::apps.size_said",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.size_said",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main 699567c22: 'the size of an app without one: None'"
+    },
+    {
+      "id": "apps/api/src/apps/size.int.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/size.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code the new test fails: there is no size"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's tools: 46 pass, 1 fail. app_get has no line size"
+    },
+    {
+      "id": "verify/giga/checks_apps_vm_detail.py::apps.vm_health_detail",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.vm_health_detail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main 699567c22: the VMs of an app with one have id, state and health only"
+    },
+    {
+      "id": "apps/api/src/apps/vmDetail.int.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/vmDetail.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's serving.ts: 0 pass, 3 fail. A VM has no detail"
+    },
+    {
+      "id": "apps/api/src/apps/vmChoice.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/apps/vmChoice.int.test.ts",
+      "without_change": "1 of 6 fails: the point has no mem_own_mb and no mem_own_limit_mb",
+      "result": "pass",
+      "fails_without_change": true
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/apps-pages.test.tsx test/app-observe.test.tsx",
+      "without_change": "8 of 133 fail: the chart is called Memory and draws the VM's number, file cache included",
+      "result": "pass",
+      "fails_without_change": true
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.all_deployments",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.all_deployments",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes: the index changes how a page is read and not what is on it. On a control plane without the pages of #5529 it ends with an error, a list where a page was asked for"
+    },
+    {
+      "id": "apps/api/src/apps/list.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/list.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the index dropped: 4 pass, 1 fail, the plan of the page holds no app_deployments_org_idx"
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.domain_redirect",
+      "without_change": "on a control plane without this change: a new domain has no redirect_to of null",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.domain_redirect",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/apps/customDomainProxy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/customDomainProxy.int.test.ts",
+      "without_change": "with main's proxy and route query 2 of the 3 new tests fail: status 200, want 308",
+      "result": "pass",
+      "fails_without_change": true
+    },
+    {
+      "id": "verify/giga/checks_apps_domain_redirect_cli.py::apps.cli_domain_redirect",
+      "without_change": "with the CLI from before: pt app domain redirect exited 1 without the words 'is pending: verify it first'",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_domain_redirect",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "verify/giga/checks_apps_domain_redirect_sdk.py::apps.sdk_ts_domain_redirect",
+      "without_change": "with the SDK from before: TypeError, pt.domains.update is not a function",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_domain_redirect",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "verify/giga/checks_apps_watch_paths_clients.py::apps.clients_watch_paths",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_watch_paths",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 92f91960e: 'pt app set --watch-path apps/web/ --watch-path go.mod exited 1', and the app has none"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 92f91960e: the new test fails, the flag is unknown"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-watch-paths.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-watch-paths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of 92f91960e: 0 pass, 1 fail"
+    },
+    {
+      "id": "packages/mcp/test/appWatchPaths.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appWatchPaths.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the tools of 92f91960e: 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_apps_deploy_hook.py::apps.clients_deploy_hook",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_deploy_hook",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of 6bc705d0a: 'pt app hook create exited 1', unknown command hook"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-deploy-hook.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-deploy-hook.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of 6bc705d0a: 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_apps_expose.py::apps.clients_no_port",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.clients_no_port",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the clients of f86990d00: 'pt app create without a port exited 1', --port is missing"
+    },
+    {
+      "id": "verify/giga/checks_apps_no_address_cli.py::apps.cli_no_address",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_no_address",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the command line of #5255: pt app set --access none exited 1 and the app kept its URL"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "be97c6b4171a19725679c097ca989f76bfd8d951",
+      "result": "pass",
+      "detail": "15 of 15 live checks named in source passed on a control plane of this commit with Postgres and a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.health_cmd_refused,apps.port_from_dockerfile,apps.watch_paths,apps.deploy_hook,apps.size_said,apps.vm_health_detail,apps.all_deployments,apps.domain_redirect,apps.cli_domain_redirect,apps.sdk_ts_domain_redirect,apps.clients_watch_paths,apps.clients_deploy_hook,apps.clients_no_port,apps.cli_no_address"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "anything on a VM",
+      "why": "a project deploys nothing, and no app can be put in one yet"
+    },
+    {
+      "what": "a whole deploy of such an app on a real VM",
+      "why": "the API does not take one until the release after this one"
+    },
+    {
+      "what": "this control plane beside an older one on one database",
+      "why": "read from the code: the older one would ask such an app over HTTP and start it again, which is why the API refuses the field for one release"
+    },
+    {
+      "what": "a build on a real VM host",
+      "why": "the build machine has none. The lines that are read were compared with the output of the same builder, podman 4.9.3, with a first and with a cached build"
+    },
+    {
+      "what": "this control plane beside one of main on one database",
+      "why": "an older one that takes such a build leaves the release on port 3000, as main does today"
+    },
+    {
+      "what": "a push that a real code host sends",
+      "why": "the build machine has no account with an App installed. The deliveries of the tests have the fields and the signature of the documented ones"
+    },
+    {
+      "what": "a deploy by the hook up to a running VM",
+      "why": "the machine has no VM host. The hook queues a release with the same call as a push and a deploy by hand"
+    },
+    {
+      "what": "a VM of that size on a real VM host",
+      "why": "the build machine has none. The size is the return value of vmSize(), which the deploy worker calls to make the VM"
+    },
+    {
+      "what": "a real VM on a real VM host",
+      "why": "the build machine has none. What an app answers is made up by the stand-in; the monitor, the routes and Postgres are the real ones"
+    },
+    {
+      "what": "the live check on an install whose VMs do not report their memory yet",
+      "why": "the report is a change of its own that goes first; until then the check skips, and the chart keeps the VM's number under its own name"
+    },
+    {
+      "what": "the build of the index at production's size",
+      "why": "this change was measured on a copy with made-up rows"
+    },
+    {
+      "what": "dynamic test of a redirect between two real domains",
+      "why": "no target of the checks can prove a public hostname, so a domain there stays unverified; the int test drives the API and the proxy with DNS of its own"
+    },
+    {
+      "what": "a redirect between two real domains",
+      "why": "no machine here can prove a public hostname; the int tests of #5479 drive the redirect with DNS of their own"
+    },
+    {
+      "what": "a push that is left out by paths a client set",
+      "why": "the client only saves the list. What a push does with it is tested in #5290"
+    },
+    {
+      "what": "the dashboard against a real API",
+      "why": "the unit tests cover what it sends, the live checks apps.no_address and apps.cli_no_address cover what the API does with it"
+    },
+    {
+      "what": "the live check apps.metrics_own_memory on this commit",
+      "why": "the build machine has neither real VMs nor a metrics store. There it fails with the same words, no numbers after 300 s, on the head that #5490 had. The numbers above are of #5490 on real VMs"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the one commit that is wrong. The columns, the table and the index can stay."
+}
