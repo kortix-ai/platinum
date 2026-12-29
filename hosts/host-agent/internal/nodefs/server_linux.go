@@ -904,10 +904,10 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// kernel send a GETATTR before every read(2) (measured: a 1 MiB
 		// read went from 8 ms to under 1 ms without it). It is not needed
 		// for close-to-open: every open drops the page cache, a read past
-		// the cached size refreshes it, and a short READ shrinks it (if the
-		// guest's kernel gets that before the empty answers of the READs
-		// after it: its relay sees to it, readorder_linux.go; one without
-		// that can show zeros after the end, once). Pages
+		// the cached size refreshes it, and a short READ shrinks it (the
+		// guest's relay keeps the empty answers of the READs after it from
+		// setting another, readorder_linux.go; one without that can show
+		// zeros after the end, once). Pages
 		// of a file another guest keeps open are dropped by our explicit
 		// FUSE_NOTIFY_INVAL_INODE too.
 		//

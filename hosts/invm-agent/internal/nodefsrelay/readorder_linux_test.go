@@ -13,27 +13,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A file that another guest made shorter: the kernel holds the size it had,
-// the server the one it has, which lies inside a READ.
-const (
-	fileWas = 1 << 20
-	fileIs  = 200_000
-)
-
 type readReq struct {
 	unique    uint64
 	off, size int
 }
 
-// shorter serves the file "f". It answers a READ that ends before the file
-// does; the others go to the test.
+// shorter serves the file "f", which another guest made shorter: the kernel
+// holds the size it was, the server the one it is. It answers a READ that ends
+// before the file does; the others go to the test.
 type shorter struct {
 	*stub
-	reads chan readReq
+	was, is int
+	open    uint32 // open_flags
+	reads   chan readReq
 }
 
-func newShorter() *shorter {
-	f := &shorter{stub: newStub(), reads: make(chan readReq, 64)}
+// pageAlone are sizes where the last READ is of one page and is out together
+// with the one the file ends in.
+const pageAloneWas, pageAloneIs = 1<<20 + 100, 1<<20 - 50_000
+
+func newShorter(was, is int) *shorter {
+	f := &shorter{stub: newStub(), was: was, is: is, reads: make(chan readReq, 64)}
 	f.stub.file = func(op uint32, unique uint64, p []byte) bool {
 		attr := func(b []byte, size uint64) {
 			binary.LittleEndian.PutUint64(b[0:], 2)                      // ino
@@ -47,19 +47,21 @@ func newShorter() *shorter {
 			binary.LittleEndian.PutUint64(out[0:], 2)
 			binary.LittleEndian.PutUint64(out[16:], 3600)
 			binary.LittleEndian.PutUint64(out[24:], 3600)
-			attr(out[40:], fileWas)
+			attr(out[40:], uint64(f.was))
 			f.reply(unique, 0, out)
 		case op == opOpen:
-			f.reply(unique, 0, make([]byte, 16))
+			out := make([]byte, 16)
+			binary.LittleEndian.PutUint32(out[8:], f.open)
+			f.reply(unique, 0, out)
 		case op == opRelease || op == opFlush:
 			f.reply(unique, 0, nil)
 		case op == opGetattr && binary.LittleEndian.Uint64(p[16:]) == 2:
 			out := make([]byte, 16+88)
-			attr(out[16:], fileIs)
+			attr(out[16:], uint64(f.is))
 			f.reply(unique, 0, out)
 		case op == opRead:
 			q := readReq{unique, int(binary.LittleEndian.Uint64(p[inHdrLen+8:])), int(binary.LittleEndian.Uint32(p[inHdrLen+16:]))}
-			if q.off+q.size <= fileIs {
+			if q.off+q.size <= f.is {
 				f.answerRead(q)
 			} else {
 				f.reads <- q
@@ -73,7 +75,7 @@ func newShorter() *shorter {
 }
 
 func (f *shorter) answerRead(q readReq) {
-	n := min(q.size, max(0, fileIs-q.off))
+	n := min(q.size, max(0, f.is-q.off))
 	f.reply(q.unique, 0, bytes.Repeat([]byte{'x'}, n))
 }
 
@@ -86,20 +88,26 @@ func (f *shorter) answerAll() {
 	}()
 }
 
+// next is the next READ that the test has to answer.
+func (f *shorter) next(t *testing.T) (q readReq) {
+	t.Helper()
+	select {
+	case q = <-f.reads:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no READ")
+	}
+	return q
+}
+
 // readAhead waits until the READ the file ends in and one past the end are
 // both out.
 func (f *shorter) readAhead(t *testing.T) (tail, past readReq) {
 	t.Helper()
 	for tail.unique == 0 || past.unique == 0 {
-		select {
-		case q := <-f.reads:
-			if q.off < fileIs {
-				tail = q
-			} else {
-				past = q
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("no READ past the end next to the last one: %+v, %+v", tail, past)
+		if q := f.next(t); q.off < f.is {
+			tail = q
+		} else {
+			past = q
 		}
 	}
 	return tail, past
@@ -120,6 +128,14 @@ func readToEnd(path string) chan readResult {
 			return
 		}
 		defer unix.Close(fd)
+		done <- <-readFrom(fd)
+	}()
+	return done
+}
+
+func readFrom(fd int) chan readResult {
+	done := make(chan readResult, 1)
+	go func() {
 		var got []byte
 		buf := make([]byte, 64<<10)
 		for {
@@ -134,27 +150,32 @@ func readToEnd(path string) chan readResult {
 	return done
 }
 
-func wantWhole(t *testing.T, done chan readResult) {
+func (f *shorter) wantWhole(t *testing.T, done chan readResult) {
 	t.Helper()
 	select {
 	case r := <-done:
-		if r.err != nil || !bytes.Equal(r.got, bytes.Repeat([]byte{'x'}, fileIs)) {
-			t.Fatalf("read %d bytes, %d of them zeros after the end, want %d (%v)", len(r.got), bytes.Count(r.got, []byte{0}), fileIs, r.err)
+		if r.err != nil || !bytes.Equal(r.got, bytes.Repeat([]byte{'x'}, f.is)) {
+			t.Fatalf("read %d bytes, %d of them zeros after the end, want %d (%v)", len(r.got), bytes.Count(r.got, []byte{0}), f.is, r.err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the read never ended")
 	}
 }
 
-func (o *readOrder) counts() (out, held int) {
+func (o *readEnds) counts() (out, held int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return len(o.out), o.held
+	for _, r := range o.out {
+		if r.answer != nil {
+			held++
+		}
+	}
+	return len(o.out), held
 }
 
 // wantCounts waits until out READs have no answer in the kernel and held of
 // them wait here.
-func wantCounts(t *testing.T, o *readOrder, out, held int) {
+func wantCounts(t *testing.T, o *readEnds, out, held int) {
 	t.Helper()
 	end := time.Now().Add(10 * time.Second)
 	for {
@@ -171,22 +192,104 @@ func wantCounts(t *testing.T, o *readOrder, out, held int) {
 
 func TestShorterFileHasNoZerosAfterItsEnd(t *testing.T) {
 	needFuse(t)
-	f := newShorter()
+	for _, c := range []struct {
+		name    string
+		was, is int
+	}{
+		{"read ahead", 1 << 20, 200_000},
+		{"one page past the end", pageAloneWas, pageAloneIs},
+		{"the end where a READ begins", 1 << 20, 256 << 10},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newShorter(c.was, c.is)
+			r, _, mnt := mountOn(t, f.stub, time.Minute)
+			done := readToEnd(filepath.Join(mnt, "f"))
+			if c.is%(128<<10) != 0 {
+				tail, past := f.readAhead(t)
+				f.answerRead(past) // the later one first
+				time.Sleep(50 * time.Millisecond)
+				f.answerRead(tail)
+			}
+			f.answerAll()
+			f.wantWhole(t, done)
+			wantCounts(t, &r.reads, 0, 0)
+		})
+	}
+}
+
+// A program that waits for the page the file ends in takes the answer only
+// when it runs again. The answer to read-ahead past the end, for a program
+// that reads the file through another open, does not wait for that.
+func TestShorterFileReadByPageAndAhead(t *testing.T) {
+	needFuse(t)
+	const page = 4096
+	for range 20 {
+		f := newShorter(1<<20, 200_000)
+		_, _, mnt := mountOn(t, f.stub, time.Minute)
+		var fds [2]int
+		for i := range fds {
+			fd, err := unix.Open(filepath.Join(mnt, "f"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fd)
+			fds[i] = fd
+		}
+		m, err := unix.Mmap(fds[0], 0, f.was, unix.PROT_READ, unix.MAP_SHARED)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Munmap(m)
+		if err := unix.Madvise(m, unix.MADV_RANDOM); err != nil {
+			t.Fatal(err)
+		}
+		sink, err := unix.MemfdCreate("page", unix.MFD_CLOEXEC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(sink)
+		faulted := make(chan error, 1)
+		go func() {
+			// The page fault is inside a system call, so it holds up nothing
+			// else of this process.
+			_, err := unix.Write(sink, m[f.is&^(page-1):][:1])
+			faulted <- err
+		}()
+		tail := f.next(t)
+		if tail.off != f.is&^(page-1) || tail.size != page {
+			t.Fatalf("the page fault asked for %+v", tail)
+		}
+		done := readFrom(fds[1])
+		past := f.next(t)
+		if past.off < f.is || past.size <= page {
+			t.Fatalf("the program that reads on asked for %+v", past)
+		}
+		f.answerRead(tail)
+		f.answerRead(past)
+		f.answerAll()
+		if err := <-faulted; err != nil {
+			t.Fatal(err)
+		}
+		f.wantWhole(t, done)
+		f.wantWhole(t, readFrom(fds[0]))
+	}
+}
+
+// Direct I/O gives the answer to the program: no error at the end of the file.
+func TestDirectReadPastTheEndIsEmpty(t *testing.T) {
+	needFuse(t)
+	f := newShorter(1<<20, 200_000)
+	f.open = 1 // FOPEN_DIRECT_IO, which the server sets for O_APPEND
 	r, _, mnt := mountOn(t, f.stub, time.Minute)
-	done := readToEnd(filepath.Join(mnt, "f"))
-	tail, past := f.readAhead(t)
-	f.answerRead(past) // the later one first
-	time.Sleep(50 * time.Millisecond)
-	f.answerRead(tail)
 	f.answerAll()
-	wantWhole(t, done)
+	f.wantWhole(t, readToEnd(filepath.Join(mnt, "f")))
 	wantCounts(t, &r.reads, 0, 0)
 }
 
 // An answer that waits is the relay's: the server does not send it again.
 func TestHeldAnswerOutlivesTheConnection(t *testing.T) {
 	needFuse(t)
-	f := newShorter()
+	f := newShorter(pageAloneWas, pageAloneIs)
 	r, s, mnt := mountOn(t, f.stub, time.Minute)
 	done := readToEnd(filepath.Join(mnt, "f"))
 	tail, past := f.readAhead(t)
@@ -196,7 +299,7 @@ func TestHeldAnswerOutlivesTheConnection(t *testing.T) {
 	s.cut()
 	f.answerRead(tail)
 	f.answerAll()
-	wantWhole(t, done)
+	f.wantWhole(t, done)
 	wantCounts(t, &r.reads, 0, 0)
 	if r.reconnects.Load() == 0 {
 		t.Error("the connection was never cut")
@@ -205,7 +308,7 @@ func TestHeldAnswerOutlivesTheConnection(t *testing.T) {
 
 func TestHeldAnswerEndsWithTheMount(t *testing.T) {
 	needFuse(t)
-	f := newShorter()
+	f := newShorter(pageAloneWas, pageAloneIs)
 	r, s, mnt := mountOn(t, f.stub, time.Minute)
 	done := readToEnd(filepath.Join(mnt, "f"))
 	_, past := f.readAhead(t)
@@ -229,9 +332,9 @@ func TestHeldAnswerEndsWithTheMount(t *testing.T) {
 
 func TestHeldAnswerEndsWithAKilledProgram(t *testing.T) {
 	needFuse(t)
-	f := newShorter()
+	f := newShorter(pageAloneWas, pageAloneIs)
 	r, _, mnt := mountOn(t, f.stub, time.Minute)
-	cmd := exec.Command("head", "-c", "1048576", filepath.Join(mnt, "f"))
+	cmd := exec.Command("dd", "if="+filepath.Join(mnt, "f"), "of=/dev/null", "bs=64k")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -249,70 +352,119 @@ func TestHeldAnswerEndsWithAKilledProgram(t *testing.T) {
 	f.reply(tail.unique, syscall.EINTR, nil) // as the server answers what was interrupted
 	wantCounts(t, &r.reads, 0, 0)
 	f.answerAll()
-	wantWhole(t, readToEnd(filepath.Join(mnt, "f")))
+	f.wantWhole(t, readToEnd(filepath.Join(mnt, "f")))
 }
 
-func TestEmptyAnswerWaitsForEarlierReadsOfItsFileOnly(t *testing.T) {
-	var o readOrder
-	ask := func(unique, node, off uint64, flags uint32) {
+func TestEmptyAnswers(t *testing.T) {
+	const page, direct = 4096, readLockOwner
+	const f, other = 2, 3
+	type answer struct {
+		unique uint64
+		errno  syscall.Errno
+	}
+	gave := make(chan answer, 256) // what the kernel got
+	o := readEnds{}
+	o.send = func(p []byte) {
+		gave <- answer{binary.LittleEndian.Uint64(p[8:]), syscall.Errno(-int32(binary.LittleEndian.Uint32(p[4:])))}
+	}
+	ask := func(unique, node, off uint64, size, flags uint32) {
 		p := make([]byte, readInLen)
 		binary.LittleEndian.PutUint32(p[4:], opRead)
 		binary.LittleEndian.PutUint64(p[8:], unique)
 		binary.LittleEndian.PutUint64(p[16:], node)
 		binary.LittleEndian.PutUint64(p[inHdrLen+8:], off)
-		binary.LittleEndian.PutUint32(p[inHdrLen+32:], flags)
+		binary.LittleEndian.PutUint32(p[inHdrLen+16:], size)
+		binary.LittleEndian.PutUint32(p[inHdrLen+20:], flags)
 		o.note(p)
 	}
-	answer := func(unique uint64, n int, errno syscall.Errno, want ...uint64) {
-		t.Helper()
+	reply := func(unique uint64, n int, errno syscall.Errno) {
 		p := make([]byte, nodefswire.FuseOutHeaderLen+n)
 		binary.LittleEndian.PutUint32(p[4:], uint32(-int32(errno)))
 		binary.LittleEndian.PutUint64(p[8:], unique)
-		var got []uint64
-		for _, m := range o.next(p) {
-			got = append(got, binary.LittleEndian.Uint64(m[8:]))
+		if a := o.take(p); a != nil {
+			o.send(a)
+			o.answered(a)
 		}
-		if len(got) != len(want) {
-			t.Fatalf("after the answer to %d the kernel got %v, want %v", unique, got, want)
-		}
-		for i := range got {
-			if got[i] != want[i] {
-				t.Fatalf("after the answer to %d the kernel got %v, want %v", unique, got, want)
+	}
+	want := func(name string, answers ...answer) {
+		t.Helper()
+		for _, w := range answers {
+			select {
+			case got := <-gave:
+				if got != w {
+					t.Fatalf("%s: the kernel got %+v, want %+v", name, got, w)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the kernel never got %+v", name, w)
 			}
 		}
 	}
-	const f, other = 2, 3
-	ask(10, other, 0, 0)
-	ask(12, f, 0, 0)
-	ask(14, f, 100, 0)
-	ask(16, f, 200, 0)
-	ask(18, f, 300, 0)
-	answer(18, 0, 0)               // waits for 12, 14 and 16
-	answer(16, 7, 0, 16)           // bytes never wait
-	answer(14, 0, 0)               // waits for 12, and 18 for it
-	ask(20, f, 50, 0)              // asked for later: nothing waits for it
-	answer(12, 100, 0, 12, 14, 18) // in the file's order
-	answer(20, 0, syscall.EINTR, 20)
-	ask(22, f, 0, unix.O_DIRECT)
-	ask(24, f, 100, 0)
-	answer(24, 0, 0, 24) // direct I/O does not touch the size
-	answer(22, 5, 0, 22)
-	ask(26, f, 0, 0)
-	ask(28, f, 100, 0)
-	answer(28, 0, 0)
-	answer(26, 0, syscall.EIO, 26, 28) // an error is an answer
-	ask(32, f, 100, 0)
-	go func() {
-		time.Sleep(time.Millisecond)
-		ask(30, f, 0, 0) // a worker had it in hand
-	}()
-	answer(32, 0, 0)
-	answer(30, 5, 0, 30, 32)
-	ask(36, f, 100, 0) // 34 never comes
-	answer(36, 0, 0, 36)
-	answer(10, 0, 0, 10)
-	answer(99, 0, 0, 99) // not a READ
-	if out, held := o.counts(); out != 0 || held != 0 {
-		t.Errorf("%d READs and %d held answers left", out, held)
+	quiet := func(name string) {
+		t.Helper()
+		select {
+		case got := <-gave:
+			t.Fatalf("%s: the kernel got %+v, want nothing yet", name, got)
+		case <-time.After(3 * endWait):
+		}
 	}
+
+	for i := range uint64(3) {
+		ask(10+2*i, f, i*page, page, 0)
+	}
+	ask(16, other, 0, page, 0)
+	reply(14, 0, 0) // waits for 10 and 12
+	reply(12, 0, 0) // waits for 10, and 14 for it
+	quiet("one page past the end")
+	ask(18, f, 0, page, 0) // asked for later: nothing waits for it
+	reply(10, 100, 0)
+	want("one page past the end", answer{10, 0}, answer{12, 0}, answer{14, 0})
+	reply(18, 0, syscall.EINTR)
+	want("a killed program", answer{18, syscall.EINTR})
+
+	ask(20, f, 0, page, 0)
+	ask(22, f, page, page, 0)
+	reply(22, 0, 0)
+	reply(20, 0, syscall.EIO) // an error is an answer
+	want("after an error", answer{20, syscall.EIO}, answer{22, 0})
+
+	ask(26, f, page, page, 0)
+	reply(26, 0, 0)
+	ask(24, f, 0, page, 0) // a worker had it in hand
+	quiet("a READ noted late")
+	reply(24, 5, 0)
+	want("a READ noted late", answer{24, 0}, answer{26, 0})
+
+	ask(30, f, 32*page, 32*page, 0)
+	reply(30, 0, 0)
+	want("read-ahead past the end", answer{30, syscall.EIO}) // at once
+	ask(28, f, 0, 32*page, 0)                                // however late this one is noted
+	reply(28, 5, 0)
+	want("the READ with the end", answer{28, 0})
+
+	ask(32, f, 0, page, 0)
+	ask(34, f, page, 32*page, direct)
+	reply(34, 0, 0)
+	want("direct I/O", answer{34, 0})
+	reply(32, 5, 0)
+	reply(16, 7, 0)
+	reply(99, 0, 0)
+	want("not held", answer{32, 0}, answer{16, 0}, answer{99, 0})
+	wantCounts(t, &o, 0, 0)
+
+	// The answers come one after the other for all files: none holds up the
+	// next, also when the kernel took back requests (of killed programs) that
+	// no worker had read.
+	start := time.Now()
+	for i := range uint64(200) {
+		ask(1000+100*i, f, i*page, page, 0)
+		reply(1000+100*i, 0, 0)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("200 answers took %v", took)
+	}
+	o.drop()
+	for len(gave) > 0 {
+		<-gave
+	}
+	quiet("after the mount is gone")
 }

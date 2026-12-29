@@ -32,8 +32,8 @@
 // joined to the ones that follow it (writebehind_linux.go,
 // nodefswire.FeatureWriteBehind).
 //
-// It gives the kernel an empty answer to a READ only after the answers to the
-// READs before it in the file (readorder_linux.go).
+// It sees to it that no empty answer to a READ gives the kernel a wrong size of
+// the file (readorder_linux.go).
 //
 // Notifications are written to the kernel from a goroutine of their own,
 // except one that only invalidates an inode's attributes and a store of a
@@ -153,7 +153,7 @@ type Relay struct {
 
 	wb writeBehind // small WRITEs answered here (writebehind_linux.go)
 
-	reads readOrder // which answer to a READ goes first (readorder_linux.go)
+	reads readEnds // no empty answer sets a wrong size (readorder_linux.go)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -237,6 +237,7 @@ func Mount(opts Options) (*Relay, error) {
 		return nil, fmt.Errorf("nodefsrelay: mount %s: %w", r.target, err)
 	}
 	r.dev = dev
+	r.reads.send = func(p []byte) { r.toKernel(p) }
 	// The fusectl id is needed to abort. stat(target) would give it, but
 	// the kernel answers that only after INIT, which nobody relays yet;
 	// mountinfo names the device without asking.
@@ -668,21 +669,11 @@ func (r *Relay) readLoop(conn net.Conn) error {
 			r.lockReply()
 		}
 		r.leaseReply(p)
-		for _, m := range r.reads.next(p) {
-			switch writeDev(r.dev, m) {
-			case nil, unix.ENOENT:
-				// ENOENT: a reply to a request the kernel already gave up on
-				// (interrupted). Nothing to do.
-			case unix.ENODEV:
+		if a := r.reads.take(p); a != nil {
+			if r.toKernel(a) == unix.ENODEV {
 				return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
-			default:
-				// The kernel refused the reply. If it refused it before
-				// matching it to its request (a length or errno it does not
-				// take), that request would wait for an answer forever: answer
-				// it EIO. If the kernel had matched it (and failed it EIO
-				// itself), this write finds no request (ENOENT) and does nothing.
-				_ = writeDev(r.dev, eioReply(m))
 			}
+			r.reads.answered(a)
 		}
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
@@ -779,6 +770,24 @@ func eioReply(p []byte) []byte {
 	binary.LittleEndian.PutUint32(b[4:], uint32(errno))
 	copy(b[8:16], p[8:16])
 	return b
+}
+
+// toKernel gives the kernel answer p of the server.
+func (r *Relay) toKernel(p []byte) error {
+	err := writeDev(r.dev, p)
+	switch err {
+	case nil, unix.ENODEV, unix.ENOENT:
+		// ENOENT: a reply to a request the kernel already gave up on
+		// (interrupted). Nothing to do.
+	default:
+		// The kernel refused the reply. If it refused it before
+		// matching it to its request (a length or errno it does not
+		// take), that request would wait for an answer forever: answer
+		// it EIO. If the kernel had matched it (and failed it EIO
+		// itself), this write finds no request (ENOENT) and does nothing.
+		_ = writeDev(r.dev, eioReply(p))
+	}
+	return err
 }
 
 func writeDev(dev int, msg []byte) error {
@@ -882,11 +891,11 @@ func (r *Relay) Close() error {
 		r.fail(ErrClosed)
 		unix.Unmount(r.target, unix.MNT_DETACH)
 		r.wg.Wait()
+		r.reads.drop() // before the device goes
 		unix.Close(r.dev)
 		r.rmu.Lock()
 		r.retained = nil
 		r.rmu.Unlock()
-		r.reads.drop()
 	})
 	return nil
 }

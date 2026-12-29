@@ -2,151 +2,172 @@ package nodefsrelay
 
 import (
 	"encoding/binary"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/invm-agent/internal/nodefswire"
 	"golang.org/x/sys/unix"
 )
 
-// readOrder hands the kernel the answers to a file's READs in an order that
-// leaves it with the right size.
+// readEnds keeps an empty answer to a READ from giving the kernel a wrong
+// size of the file.
 //
 // The kernel opens a file that another guest made shorter with the size it
 // had before, and a program that reads without asking for the size goes by
 // that. The kernel reads ahead, with several READs out at once: one that
 // ends at the file's end, whose short answer sets the size, and some that
-// begin past it, whose answers are empty. If an empty one comes first, the
-// kernel puts the size where that READ began and ignores the short answer,
-// because it asked for it before the size changed. The program then reads
-// zeros from the file's end up to there. The server answers in any order, so
-// an empty answer waits here for the READs of the same file that begin
-// before it.
+// begin past it, whose answers are empty. If the kernel takes an empty one
+// first, it puts the size where that READ began and ignores the short
+// answer, because it asked for it before the size changed. The program then
+// reads zeros from the file's end up to there.
 //
-// It waits only for those the kernel had asked for when it came, so later
-// READs never keep it. There is no time limit, because after one the zeros
-// would be back: each READ is answered, across a reconnect too, if only with
-// an error (its program was killed), or the mount ends. What waits is a
-// request of the kernel's read-ahead, whose number the kernel bounds.
-type readOrder struct {
-	// seen has the last requests noted, each in the slot of its number. The
-	// kernel numbers them in the order it hands them out, two apart.
-	seen [1024]atomic.Uint64
-
-	mu    sync.Mutex
-	asked uint64               // READs noted
-	out   map[uint64]*readSent // those whose answer the kernel does not have, by unique
-	held  int                  // how many of them have an empty answer waiting
-
-	due [][]byte // next's result; only readLoop calls it
+// Which it takes first is not in the relay's hands: the server answers in
+// any order, a worker may hold a READ that it has not noted yet, and the
+// answer to a READ that a program waits for counts when that program runs
+// again. So an empty answer to a READ of several pages, which is always
+// read-ahead, goes to the kernel as an error. No program sees that. The
+// kernel sets no size, and reads such a page again, alone, once a program
+// gets to it, which is only if the file ends right there.
+//
+// An empty answer to a READ of one page may be what a program waits for, so
+// it stays as it is, and only waits, here: until the READs of the file that
+// begin before it and are out are answered, and endWait more. Each of those
+// is answered, across a reconnect too, if only with an error (its program
+// was killed), or the mount ends. A worker or a program that does not run
+// for longer than endWait can still lose this one.
+type readEnds struct {
+	mu   sync.Mutex
+	out  map[uint64]*readSent // READs whose answer the kernel does not have, by unique
+	held []*readSent          // those of them whose answer waits for others
+	send func([]byte)         // gives the kernel an answer that waited
 }
 
 type readSent struct {
-	node, off, n uint64
-	empty        []byte // its answer, waiting
-	upTo         uint64 // for READs noted up to this one
+	unique, node, off, size uint64
+	answer                  []byte
+	before                  []*readSent // what the answer waits for
 }
 
 const (
-	readInLen = nodefswire.FuseInHeaderLen + 40 // fuse_in_header, fuse_read_in
-
-	// noteWait bounds how long settle waits.
-	noteWait = 100 * time.Millisecond
+	readInLen     = nodefswire.FuseInHeaderLen + 40 // fuse_in_header, fuse_read_in
+	readLockOwner = 1 << 1                          // FUSE_READ_LOCKOWNER
+	endWait       = 10 * time.Millisecond
 )
 
-// note records request msg, before anything else is done with it. An answer
-// to direct I/O does not touch the size, so such a READ is left alone.
-func (o *readOrder) note(msg []byte) {
-	if len(msg) < nodefswire.FuseInHeaderLen {
+// aheadSize is the smallest READ that is certainly read-ahead: a page that a
+// program waits for is read alone. From Linux 7 on it can be several.
+var aheadSize = func() uint64 {
+	var u unix.Utsname
+	if unix.Uname(&u) == nil {
+		major, _, _ := strings.Cut(unix.ByteSliceToString(u.Release[:]), ".")
+		if n, err := strconv.Atoi(major); err == nil && n < 7 {
+			return uint64(os.Getpagesize()) + 1
+		}
+	}
+	return ^uint64(0)
+}()
+
+// note records request msg if it is a READ for the page cache, before it is
+// sent. Direct I/O names its lock owner; its answers set no size.
+func (o *readEnds) note(msg []byte) {
+	if len(msg) < readInLen || binary.LittleEndian.Uint32(msg[4:]) != opRead {
 		return
 	}
-	unique := binary.LittleEndian.Uint64(msg[8:])
 	in := msg[nodefswire.FuseInHeaderLen:]
-	if binary.LittleEndian.Uint32(msg[4:]) == opRead && len(msg) >= readInLen && binary.LittleEndian.Uint32(in[32:])&unix.O_DIRECT == 0 {
-		o.mu.Lock()
-		if o.out == nil {
-			o.out = map[uint64]*readSent{}
-		}
-		o.asked++
-		o.out[unique] = &readSent{node: binary.LittleEndian.Uint64(msg[16:]), off: binary.LittleEndian.Uint64(in[8:]), n: o.asked}
-		o.mu.Unlock()
+	if binary.LittleEndian.Uint32(in[20:])&readLockOwner != 0 {
+		return
 	}
-	if unique%2 == 0 { // odd: an INTERRUPT, with the number of its request
-		o.slot(unique).Store(unique)
+	r := &readSent{
+		unique: binary.LittleEndian.Uint64(msg[8:]), node: binary.LittleEndian.Uint64(msg[16:]),
+		off: binary.LittleEndian.Uint64(in[8:]), size: uint64(binary.LittleEndian.Uint32(in[16:])),
 	}
-}
-
-func (o *readOrder) slot(unique uint64) *atomic.Uint64 { return &o.seen[unique/2%uint64(len(o.seen))] }
-
-// settle waits until the requests before unique are noted: several workers
-// read them, and one may have an earlier READ in hand. A request the kernel
-// took back before a worker read it (its program was killed) never comes, so
-// the wait is bounded, and over that one it happens once.
-func (o *readOrder) settle(unique uint64) {
-	var end time.Time
-	for u := unique - 2; u > 0 && u < unique && unique-u < 2*uint64(len(o.seen)); u -= 2 {
-		for o.slot(u).Load() < u {
-			if end.IsZero() {
-				end = time.Now().Add(noteWait)
-			} else if time.Now().After(end) {
-				o.slot(u).Store(u)
-				break
-			}
-			time.Sleep(20 * time.Microsecond)
-		}
-	}
-}
-
-// next takes answer p and returns what the kernel gets now, in order: p, or
-// nothing if it has to wait, and then the answers that waited for p.
-func (o *readOrder) next(p []byte) [][]byte {
-	unique := binary.LittleEndian.Uint64(p[8:])
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.due = append(o.due[:0], p)
-	r := o.out[unique]
-	if r == nil {
-		return o.due
+	if o.out == nil {
+		o.out = map[uint64]*readSent{}
 	}
-	if len(p) == nodefswire.FuseOutHeaderLen && binary.LittleEndian.Uint32(p[4:]) == 0 {
-		o.mu.Unlock()
-		o.settle(unique)
-		o.mu.Lock()
-		if r.upTo = o.asked; o.waits(r) {
-			r.empty = append([]byte(nil), p...)
-			o.held++
-			return nil
-		}
-	}
-	delete(o.out, unique)
-	for more := o.held > 0; more; {
-		more = false
-		for u, q := range o.out {
-			if q.empty != nil && !o.waits(q) {
-				o.due = append(o.due, q.empty)
-				delete(o.out, u)
-				o.held--
-				more = true
-			}
-		}
-	}
-	return o.due
+	o.out[r.unique] = r
 }
 
-// waits says whether a READ that r's answer waits for has none yet. mu is held.
-func (o *readOrder) waits(r *readSent) bool {
+// take returns what the kernel gets now for answer p: p, an error, or
+// nothing yet.
+func (o *readEnds) take(p []byte) []byte {
+	if len(p) != nodefswire.FuseOutHeaderLen || binary.LittleEndian.Uint32(p[4:]) != 0 {
+		return p
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	h := o.out[binary.LittleEndian.Uint64(p[8:])]
+	if h == nil {
+		return p
+	}
+	if h.size >= aheadSize {
+		return eioReply(p)
+	}
+	h.answer = slices.Clone(p)
+	if !o.waits(h, ^uint64(0)) {
+		o.release(h)
+	}
+	return nil
+}
+
+// waits lets h wait for the READs of its file that are out, begin before it
+// and were asked for before number unique, if there are any.
+func (o *readEnds) waits(h *readSent, unique uint64) bool {
 	for _, q := range o.out {
-		if q.node == r.node && q.off < r.off && q.n <= r.upTo {
-			return true
+		if q.node == h.node && q.off < h.off && q.unique < unique {
+			h.before = append(h.before, q)
 		}
 	}
-	return false
+	if len(h.before) == 0 {
+		return false
+	}
+	o.held = append(o.held, h)
+	return true
+}
+
+// release gives the kernel h's answer after endWait, unless a worker had an
+// earlier READ in hand until now.
+func (o *readEnds) release(h *readSent) {
+	time.AfterFunc(endWait, func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.out[h.unique] != h || o.waits(h, h.unique) {
+			return
+		}
+		o.send(h.answer) // under mu: after drop the device may be closed
+		o.done(h)
+	})
+}
+
+// answered says that the kernel has answer p.
+func (o *readEnds) answered(p []byte) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if r := o.out[binary.LittleEndian.Uint64(p[8:])]; r != nil {
+		o.done(r)
+	}
+}
+
+func (o *readEnds) done(r *readSent) {
+	delete(o.out, r.unique)
+	o.held = slices.DeleteFunc(o.held, func(h *readSent) bool {
+		h.before = slices.DeleteFunc(h.before, func(q *readSent) bool { return q == r })
+		if len(h.before) > 0 {
+			return false
+		}
+		o.release(h)
+		return true
+	})
 }
 
 // drop forgets everything: the mount is gone.
-func (o *readOrder) drop() {
+func (o *readEnds) drop() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.out, o.held, o.due = nil, 0, nil
+	o.out, o.held = nil, nil
 }
