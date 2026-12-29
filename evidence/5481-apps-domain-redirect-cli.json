@@ -1,0 +1,48 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-domain-redirect-cli",
+  "pr": 5481,
+  "commit": "c3a93bc1620d90eb93d8abfc0cdeac73d0b91471",
+  "claim": "pt app domain redirect asks for a redirect and prints the server's reason when it is refused, and --off serves the app again: 2 of 2 steps, where the pt before has no such command.",
+  "metrics": [
+    {
+      "name": "steps: a redirect to a domain that is not verified is refused with the reason, --off is accepted",
+      "unit": "steps",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "source": "apps.cli_domain_redirect on a control plane of the API branch (17f1501b6c) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_domain_redirect_cli.py::apps.cli_domain_redirect",
+      "without_change": "with the CLI from before: pt app domain redirect exited 1 without the words 'is pending: verify it first'",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_domain_redirect",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c3a93bc1620d90eb93d8abfc0cdeac73d0b91471",
+      "result": "pass",
+      "detail": "Passed once, in 46.1 s, of which most is switching Apps on and off.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_domain_redirect"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a redirect between two real domains",
+      "why": "no machine here can prove a public hostname; the int tests of #5479 drive the redirect with DNS of their own"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Redirects that were set stay."
+}
