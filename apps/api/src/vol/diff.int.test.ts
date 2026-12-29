@@ -202,11 +202,13 @@ dbTest("a gateway's failure is told in our words, and its own answers as they ar
   expect(await ask(envelope(404, 'path_not_found', 'no such path: /docs'))).toEqual({ status: 404, body: { code: 'path_not_found', error: 'no such path: /docs' } });
 });
 
-dbTest('a gateway that does not answer: its address is not told', async () => {
+// The last one here: it takes the stand-in down.
+dbTest('a gateway that hangs up: the caller reads that it did not answer', async () => {
   const a = await app();
-  await pg`UPDATE hosts SET internal_ip = '127.0.0.2' WHERE id = ${hostId}`; // nobody listens there
+  gateway.stop(true);
+  const deaf = Bun.listen({ hostname: '127.0.0.1', port, socket: { open(s) { s.end(); }, data() {} } });
   try {
     const r = await a.request(`/v1/volumes/${volId}/diff?from=v1&to=${c2}`);
     expect({ status: r.status, body: await r.json() as any }).toEqual({ status: 503, body: { code: 'unavailable', error: 'the storage of the volume did not answer; retry shortly' } });
-  } finally { await pg`UPDATE hosts SET internal_ip = '127.0.0.1' WHERE id = ${hostId}`; }
-}, 30_000);
+  } finally { deaf.stop(true); }
+});
