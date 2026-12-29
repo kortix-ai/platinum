@@ -10,7 +10,7 @@ beforeAll(async () => {
   await p.exited;
   tail = err.slice(-1500);
   said = new Map(out.split('\n').filter((l) => l.startsWith('PROBE ')).map((l) => { const { label, v } = JSON.parse(l.slice(6)); return [label, v]; }));
-}, 120_000);
+}, 180_000);
 const of = (label: string) => { if (!said.has(label)) throw new Error(`no ${label}; the end of the child's stderr:\n${tail}`); return said.get(label); };
 
 dbTest('it says which VM and release it is in before anything else, carries bytes both ways, and ends with the shell', () => {
@@ -47,4 +47,13 @@ dbTest('and when its app sleeps, is stopped or deleted, or goes on in another VM
     sleeps: { type: 'ended', reason: 'sleeping' }, stops: { type: 'ended', reason: 'stopped' }, goes: { type: 'ended', reason: 'deleted' }, moves: { type: 'ended', reason: 'vm_replaced' },
   });
   expect([of('stays').code, of('stays').notices.length]).toEqual([-2, 1]);
+});
+
+dbTest('and when whoever opened it may not any more', () => {
+  const ended = ['opened', { type: 'ended', reason: 'access' }, true];
+  expect(of('access')).toEqual(Object.fromEntries(['revoked', 'expired', 'left', 'keyOfWhoLeft', 'signedOut', 'sessionOver', 'keyOfBanned'].map((k) => [k, ended])));
+  // While all holds, in another organization, with the client switched off, signed out.
+  expect(of('oauth')).toEqual([true, false, false, false]);
+  expect(of('suspended')).toEqual([ended, { status: 403, code: 'organization_suspended', state: null }]);
+  expect(of('noAnswer')).toEqual(['opened']);
 });

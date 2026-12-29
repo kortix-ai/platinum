@@ -15,12 +15,12 @@ from core import Fail, check
 class _Shell:
     """A shell over its WebSocket: `out` is what the terminal showed, `notices` what the API said beside it."""
 
-    def __init__(self, ctx, app):
+    def __init__(self, ctx, app, key=None):
         u = urlsplit(ctx.t.api)
         self.sock = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=30)
         if u.scheme == "https":
             self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=u.hostname)
-        self.sock.sendall((f"GET /v1/apps/{app}/shell HTTP/1.1\r\nHost: {u.netloc}\r\nAuthorization: Bearer {ctx.t.key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        self.sock.sendall((f"GET /v1/apps/{app}/shell HTTP/1.1\r\nHost: {u.netloc}\r\nAuthorization: Bearer {key or ctx.t.key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                            f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n").encode())
         self.file, self.out, self.notices, self.over = self.sock.makefile("rb"), "", [], False
         status = self.file.readline().decode("latin-1").strip()
@@ -65,7 +65,7 @@ class _Shell:
 @check("apps.shell", "lifecycle", kind="correctness", cost="light", serial=True)
 def shell(ctx):
     """A shell in an app says which VM and release it is in, has the app's variables, and ends by itself on `exit`. One that
-    is open when another release goes live ends then, and says which release that is."""
+    is open when another release goes live ends then, and says which release that is; one whose key is revoked ends too."""
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE}, runtime_env={"GIGA_SAYS": {"value": "giga"}})
         first = apps.live(a["id"], a["deployment"]["id"])
@@ -84,6 +84,21 @@ def shell(ctx):
             sh.until("the end after exit", lambda: sh.over, 30)
             if len(sh.notices) != 1:
                 raise Fail(f"a shell that ended by itself said {sh.notices[1:]}")
+        code, key, _ = ctx.req("POST", "/v1/auth/api-keys", {"name": f"giga-tmp-shell-{ctx.run_id}"[:120], "scopes": ["apps:write"]}, retry_503=False)
+        if code not in (200, 201):
+            raise Fail(f"a key with apps:write -> HTTP {code}: {str(key)[:200]}")
+        revoke = lambda: ctx.req("DELETE", f"/v1/auth/api-keys/{key['id']}", retry_503=False)
+        try:
+            with contextlib.closing(_Shell(ctx, a["id"], key["token"])) as sh:
+                sh.until("the first word of a shell by a key of its own", lambda: sh.notices, 20)
+                t0 = time.monotonic()
+                revoke()
+                sh.until("the end after its key was revoked", lambda: sh.over, 30)
+                if sh.notices[-1] != {"type": "ended", "reason": "access"}:
+                    raise Fail(f"the key of an open shell was revoked, and it said {sh.notices[1:]}")
+                ctx.metric("apps_shell_ended_by_revoked_key_s", round(time.monotonic() - t0, 2))
+        finally:
+            revoke()
         with contextlib.closing(_Shell(ctx, a["id"])) as sh:
             sh.until("the first word of the second shell", lambda: sh.notices, 20)
             second = apps.call("PATCH", f"/{a['id']}", {"runtime_env": {"GIGA_SAYS": {"value": "again"}}})["deployment"]["id"]

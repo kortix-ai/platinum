@@ -43,9 +43,9 @@ const ORG = await makeOrg(pg), OTHER = await makeOrg(pg), TPL = await makeTempla
 await pg`UPDATE hosts SET public_ip = '127.0.0.1', internal_ip = NULL WHERE id = ${HOST}`;
 await setConfig(K.APPS_ENABLED, true, 'app-shell-test');
 for (const org of [ORG, OTHER]) await patchOrgOverride(org, { set: { apps: true } }, 'app-shell-test');
-const keyOf = async (org: string, scopes: string[]) => {
+const keyOf = async (org: string, scopes: string[], user: string | null = null) => {
   const pub = `sh${randomBytes(5).toString('hex')}`, token = `pt_live_${pub}_${randomBytes(16).toString('hex')}`;
-  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${`key_${pub}`}, ${org}, ${`pt_live_${pub}`}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 'app shell test')`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, user_id) VALUES (${`key_${pub}`}, ${org}, ${`pt_live_${pub}`}, ${createHash('sha256').update(token).digest('hex')}, ${pg.json(scopes)}, 'app shell test', ${user})`;
   return token;
 };
 const vmOf = async () => {
@@ -71,16 +71,21 @@ await Bun.sleep(1500);
 const full = await keyOf(ORG, ['*']), runs = await keyOf(ORG, ['apps:write']), reads = await keyOf(ORG, ['apps:read', 'sandboxes:write']), theirs = await keyOf(OTHER, ['*']);
 
 // A person who is signed in in a browser, as their cookie.
-const USER = `usr_shell_${process.pid}`, SESSION = `sess_shell_${randomBytes(12).toString('hex')}`;
-await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at) VALUES (${USER}, 'A person', ${`${USER}@example.test`}, true, now(), now())`;
-await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${`mem_${USER}`}, ${ORG}, ${USER}, 'owner', now())`;
-await pg`INSERT INTO bauth_session (id, user_id, token, expires_at, created_at, updated_at, active_organization_id) VALUES (${SESSION}, ${USER}, ${SESSION}, now() + interval '1 day', now(), now(), ${ORG})`;
-const cookie = `pt.session_token=${encodeURIComponent(`${SESSION}.${createHmac('sha256', process.env.PT_BAUTH_SECRET!).update(SESSION).digest('base64')}`)}`;
+const people: string[] = [];
+async function person() {
+  const user = `usr_shell${people.length}_${process.pid}`, session = `sess_shell_${randomBytes(12).toString('hex')}`;
+  people.push(user);
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at) VALUES (${user}, 'A person', ${`${user}@example.test`}, true, now(), now())`;
+  await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${`mem_${user}`}, ${ORG}, ${user}, 'owner', now())`;
+  await pg`INSERT INTO bauth_session (id, user_id, token, expires_at, created_at, updated_at, active_organization_id) VALUES (${session}, ${user}, ${session}, now() + interval '1 day', now(), now(), ${ORG})`;
+  return { user, session, cookie: `pt.session_token=${encodeURIComponent(`${session}.${createHmac('sha256', process.env.PT_BAUTH_SECRET!).update(session).digest('base64')}`)}` };
+}
+const { cookie } = await person();
 
 type Seen = { notices: any[]; bytes: string; code: number; ms: number; first: string };
 /** Open the shell, do `then` once its prompt is there, and tell what came until it ended or `max` was over. */
-const shell = (path: string, token: string, then: () => unknown = () => {}, max = 12_000, typed = 'ls\n') => new Promise<Seen>((resolve) => {
-  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${path}`, { headers: { authorization: `Bearer ${token}` } } as any), at = Date.now();
+const shell = (path: string, as: string | { cookie: string }, then: () => unknown = () => {}, max = 12_000, typed = 'ls\n') => new Promise<Seen>((resolve) => {
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${path}`, { headers: typeof as === 'string' ? { authorization: `Bearer ${as}` } : as } as any), at = Date.now();
   const seen: Seen = { notices: [], bytes: '', code: 0, ms: 0, first: '' };
   let did = false;
   const over = (code: number) => { clearTimeout(stop); resolve({ ...seen, code, ms: Date.now() - at }); };
@@ -97,7 +102,9 @@ const shell = (path: string, token: string, then: () => unknown = () => {}, max 
 });
 /** The answer to the request for one, when it is refused before there is a socket. */
 const refused = async (path: string, token: string | null, headers: Record<string, string> = {}) => {
-  const r = await fetch(`http://127.0.0.1:${srv.port}${path}`, { headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', ...headers } });
+  // One that is not refused is a socket, and answers nothing.
+  const r = await fetch(`http://127.0.0.1:${srv.port}${path}`, { signal: AbortSignal.timeout(5_000), headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', ...headers } }).catch(() => null);
+  if (!r) return { status: 101, code: null, state: null };
   const body = await r.json().catch(() => null) as any;
   return { status: r.status, code: body?.code ?? null, state: body?.state ?? null };
 };
@@ -140,8 +147,41 @@ say('cutOff', await shell(`/v1/apps/${f.id}/shell`, full, async () => { await f.
 const g = await liveApp();
 say('stays', await shell(`/v1/apps/${g.id}/shell`, full, () => {}, 11_500));
 
-await pg`DELETE FROM bauth_user WHERE id = ${USER}`;
+// Whoever opened it may not any more. Written past the API, which would tell the sign-in's cache.
+const access = async (as: string | { cookie: string }, then: () => unknown) => { const r = await shell(`/v1/apps/${g.id}/shell`, as, then); return [r.notices[0]?.type, r.notices.at(-1), r.ms < 8_000]; };
+const idOf = (token: string) => `key_${token.split('_')[2]}`;
+const gone = await keyOf(ORG, ['apps:write']), late = await keyOf(ORG, ['apps:write']), left = await person(), hers = await keyOf(ORG, ['apps:write'], left.user), out = await person(), banned = await person(), theirKey = await keyOf(ORG, ['apps:write'], banned.user), old = await person();
+say('access', Object.fromEntries(await Promise.all(Object.entries({
+  revoked: access(gone, () => pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${idOf(gone)}`.execute()),
+  expired: access(late, () => pg`UPDATE api_keys SET expires_at = now() WHERE id = ${idOf(late)}`.execute()),
+  left: access({ cookie: left.cookie }, () => pg`DELETE FROM bauth_member WHERE user_id = ${left.user}`.execute()),
+  keyOfWhoLeft: access(hers, () => {}),
+  signedOut: access({ cookie: out.cookie }, () => pg`DELETE FROM bauth_session WHERE id = ${out.session}`.execute()),
+  sessionOver: access({ cookie: old.cookie }, () => pg`UPDATE bauth_session SET expires_at = now() WHERE id = ${old.session}`.execute()),
+  keyOfBanned: access(theirKey, () => pg`UPDATE bauth_user SET banned = true WHERE id = ${banned.user}`.execute()),
+}).map(async ([k, v]) => [k, await v]))));
+// An OAuth token: by what stands behind it, and not by its own few minutes.
+const { mayStillOpen, openerOf } = await import('../apps/shellAccess');
+const app2 = await person(), CLIENT = `client_shell_${process.pid}`;
+await pg`INSERT INTO bauth_oauth_client ${pg({ id: CLIENT, client_id: CLIENT, redirect_uris: [] as string[] })}`;
+const token = ['{}', JSON.stringify({ sid: app2.session, azp: CLIENT, exp: 1 }), 'x'].map((x) => Buffer.from(x).toString('base64url')).join('.');
+const o = openerOf({ oauth: true, userId: app2.user, apiKeyId: `oauth:${CLIENT}`, orgId: ORG, role: 'org' }, token), oauth = [await mayStillOpen(o, ORG), await mayStillOpen(o, OTHER)];
+await pg`UPDATE bauth_oauth_client SET disabled = true WHERE id = ${CLIENT}`;
+oauth.push(await mayStillOpen(o, ORG));
+await pg`UPDATE bauth_oauth_client SET disabled = false WHERE id = ${CLIENT}`; await pg`DELETE FROM bauth_session WHERE id = ${app2.session}`;
+say('oauth', [...oauth, await mayStillOpen(o, ORG)]);
+// A look that the database does not answer (it takes no NUL) ends nobody's.
+const { shellClosed, shellOpened } = await import('../apps/shell');
+const heard: string[] = [], ws = { data: { shell: { app: g.id, vm: g.vm, others: 0, deployment: `dpl_${g.id}_12`, release: 12, opener: { by: 'key', key: '\0' } } }, send: (t: string) => heard.push(t), close: () => heard.push('closed') };
+shellOpened(ws as any); await Bun.sleep(5_600); shellClosed(ws.data);
+say('noAnswer', heard.map((t) => (t === 'closed' ? t : JSON.parse(t).type)));
+// An organization that is suspended: as with a command, no new one, and an open one ends.
+say('suspended', [await access(full, () => pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${ORG}, 'test', now() + interval '1 hour')`.execute()), await refused(`/v1/apps/${g.id}/shell`, full)]);
+await pg`DELETE FROM org_suspensions WHERE org_id = ${ORG}`;
+
+await pg`DELETE FROM bauth_oauth_client WHERE id = ${CLIENT}`;
 await pg`DELETE FROM api_keys WHERE org_id IN (${ORG}, ${OTHER})`;
+await pg`DELETE FROM bauth_user WHERE id = ANY(${people})`;
 await pg`DELETE FROM app_deployments WHERE org_id = ${ORG}`;
 await pg`DELETE FROM apps WHERE org_id = ${ORG}`;
 await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`;
