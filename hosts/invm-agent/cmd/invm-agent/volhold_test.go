@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -162,6 +164,87 @@ func TestVolPullHoldKeepsWritesOffTheRootDisk(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(mp); len(ents) != 0 {
 		t.Fatalf("writes reached the root disk under the mount point: %v", ents)
+	}
+}
+
+// A request that found the volume in place is served there, also when a pull
+// starts before it has opened its file: the pull waits for the request, or the
+// request for the pull. Otherwise the file could be written to the bare
+// directory between the unmount and the hold, answered as saved, and be hidden
+// once the volume is back. Plain directories stand in for the mounts.
+func TestVolPullAndARequestUnderWay(t *testing.T) {
+	for _, at := range []int32{1, 2} { // the look at the mount table after which the pull starts
+		mp := filepath.Join(t.TempDir(), "data")
+		away := mp + ".volume"
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		must(os.Mkdir(mp, 0o755))
+		withMountinfo(t, nil)
+		unmounted, answered, back := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		pull := func() {
+			defer close(back)
+			volBeginHold(mp)
+			must(os.Rename(mp, away)) // the unmount bares the directory
+			must(os.Mkdir(mp, 0o755))
+			close(unmounted)
+			select {
+			case <-answered:
+			case <-time.After(200 * time.Millisecond):
+			}
+			must(os.RemoveAll(mp)) // the remount hides what is in it
+			must(os.Rename(away, mp))
+			volMountDone(mp, true)
+		}
+		var looks atomic.Int32
+		volHoldMountinfo = func() ([]mountEntry, error) {
+			if looks.Add(1) == at { // the volume is there, and then the request gets no turn for a while
+				go pull()
+				select {
+				case <-unmounted:
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			return []mountEntry{{mountPoint: mp, fsType: "ext4", source: "/dev/vdb"}}, nil
+		}
+
+		client, agent := net.Pipe()
+		go handleWriteFile(agent, req{Path: filepath.Join(mp, "f"), Size: 5})
+		go client.Write([]byte("hello"))
+		var r resp
+		must(readJSON(client, &r, 5*time.Second))
+		close(answered)
+		if looks.Load() >= at {
+			<-back
+		}
+		if !r.OK {
+			t.Errorf("pull at look %d: the write was refused: %s", at, r.Error)
+		} else if b, err := os.ReadFile(filepath.Join(mp, "f")); string(b) != "hello" {
+			t.Errorf("pull at look %d: the write was answered as saved, and the volume has %q, %v", at, b, err)
+		}
+	}
+}
+
+// A request that never gets to its file does not hold up a pull for good.
+func TestVolPullDoesNotWaitForeverForARequest(t *testing.T) {
+	withMountinfo(t, nil)
+	prev := volUseBound
+	volUseBound = 50 * time.Millisecond
+	t.Cleanup(func() { volUseBound = prev; volEndHold("/data") })
+	leave, refused := volEnter("/data/x")
+	if refused != "" {
+		t.Fatal(refused)
+	}
+	if volBeginHold("/data") {
+		t.Error("the volume counts as free while a request uses it")
+	}
+	volEndHold("/data")
+	leave()
+	if !volBeginHold("/data") {
+		t.Error("the volume counts as used after the request")
 	}
 }
 

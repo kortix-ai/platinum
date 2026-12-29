@@ -890,7 +890,10 @@ func doVolUnmount(r req) resp {
 		// From here until the volume is back, the mount point must not take
 		// writes: file-API requests under it wait for the remount, and the
 		// hold covers the directory as soon as the volume is off it.
-		volBeginHold(r.MountPath)
+		if !volBeginHold(r.MountPath) {
+			volMountDone(r.MountPath, true)
+			return resp{OK: false, Error: volErrBusy, Holders: doVolBusy(r).Holders}
+		}
 		out := doVolUnmountDisk(r)
 		if !out.OK {
 			volMountDone(r.MountPath, true) // still mounted: nothing to hold

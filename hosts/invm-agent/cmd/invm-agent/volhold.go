@@ -48,6 +48,7 @@ var (
 	volHoldMu      sync.Mutex
 	volHoldPending = map[string]bool{}         // mount paths whose unmount is under way with a hold
 	volAway        = map[string]*volAwayWait{} // mount paths file-API requests wait on
+	volUsed        = map[*volUse]struct{}{}    // file-API requests under way (volEnter)
 	// volHoldMaybe is false only once mountinfo showed no hold and none was
 	// made since: the file API then skips the mountinfo read. It starts true,
 	// since an agent_upgrade re-exec inherits the mount table.
@@ -106,12 +107,64 @@ func volMountPathTaken(mounts []mountEntry, mountPoint string) (mountEntry, bool
 }
 
 // volBeginHold marks mountPath as being unmounted for a pull: the file API
-// refuses paths under it until volEndHold.
-func volBeginHold(mountPath string) {
+// refuses paths under it until volEndHold. It returns once no request that came
+// before (volEnter) uses one, or false if one still does after volUseBound.
+func volBeginHold(mountPath string) bool {
 	volHoldMu.Lock()
 	volHoldPending[mountPath] = true
 	volHoldMaybe.Store(true)
+	var before []*volUse
+	for u := range volUsed {
+		if pathWithin(u.path, mountPath) {
+			before = append(before, u)
+		}
+	}
 	volHoldMu.Unlock()
+	bound := time.After(volUseBound)
+	for _, u := range before {
+		select {
+		case <-u.done:
+		case <-bound:
+			return false
+		}
+	}
+	return true
+}
+
+// volUseBound is how long a pull waits for the requests under way. They only
+// have to open their file: an open file makes the unmount fail as busy.
+var volUseBound = time.Second
+
+// volUse is a file-API request using path; done is closed when it no longer is.
+type volUse struct {
+	path string
+	done chan struct{}
+}
+
+// volEnter is the file API's gate for path (volAwaitPath). A request it lets
+// through is known to a pull until it calls leave, so the volume is not
+// unmounted between this check and the request's use of the path.
+func volEnter(path string) (leave func(), refused string) {
+	for {
+		if refused := volAwaitPath(path); refused != "" {
+			return nil, refused
+		}
+		u := &volUse{filepath.Clean(path), make(chan struct{})}
+		volHoldMu.Lock()
+		volUsed[u] = struct{}{}
+		volHoldMu.Unlock()
+		leave := sync.OnceFunc(func() {
+			volHoldMu.Lock()
+			delete(volUsed, u)
+			volHoldMu.Unlock()
+			close(u.done)
+		})
+		// Looked at again now that a pull would wait: one may have begun since.
+		if _, busy := volBusyMount(path); !busy {
+			return leave, ""
+		}
+		leave()
+	}
 }
 
 // volEndHold ends volBeginHold's mark: the volume is back, or a hold

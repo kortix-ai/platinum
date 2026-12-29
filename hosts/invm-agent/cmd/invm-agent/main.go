@@ -1327,11 +1327,13 @@ func handleReadFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
-	if busy := volAwaitPath(r.Path); busy != "" {
+	leave, busy := volEnter(r.Path)
+	if busy != "" {
 		_ = writeJSON(c, resp{OK: false, Error: busy})
 		return
 	}
 	f, err := os.Open(r.Path)
+	leave()
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
@@ -1389,10 +1391,12 @@ func handleWriteFile(c net.Conn, r req) {
 		return
 	}
 	if r.Root == "" {
-		if busy := volAwaitPath(r.Path); busy != "" {
+		leave, busy := volEnter(r.Path)
+		if busy != "" {
 			_ = writeJSON(c, resp{OK: false, Error: busy})
 			return
 		}
+		defer leave()
 	}
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
@@ -1559,10 +1563,12 @@ func handleReplaceFile(c net.Conn, r req) {
 		return
 	}
 	if r.Root == "" {
-		if busy := volAwaitPath(r.Path); busy != "" {
+		leave, busy := volEnter(r.Path)
+		if busy != "" {
 			_ = writeJSON(c, resp{OK: false, Error: busy})
 			return
 		}
+		defer leave()
 	}
 	// A trailing slash and an existing directory are both "the target is a
 	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
@@ -1670,9 +1676,11 @@ func doStatFile(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volAwaitPath(path); busy != "" {
+	leave, busy := volEnter(path)
+	if busy != "" {
 		return resp{OK: false, Error: busy}
 	}
+	defer leave()
 	st, err := os.Stat(path)
 	if err != nil {
 		return resp{OK: false, Error: err.Error()}
@@ -1684,9 +1692,11 @@ func doListDir(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volAwaitPath(path); busy != "" {
+	leave, busy := volEnter(path)
+	if busy != "" {
 		return resp{OK: false, Error: busy}
 	}
+	defer leave()
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return resp{OK: false, Error: err.Error()}
@@ -1711,9 +1721,11 @@ func doDeletePath(path string, recurse bool) resp {
 	if path == "" || path == "/" {
 		return resp{OK: false, Error: "refusing"}
 	}
-	if busy := volAwaitPath(path); busy != "" {
+	leave, busy := volEnter(path)
+	if busy != "" {
 		return resp{OK: false, Error: busy}
 	}
+	defer leave()
 	var err error
 	if recurse {
 		err = os.RemoveAll(path)
@@ -1730,9 +1742,11 @@ func doMkdir(path string, mode uint32) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
 	}
-	if busy := volAwaitPath(path); busy != "" {
+	leave, busy := volEnter(path)
+	if busy != "" {
 		return resp{OK: false, Error: busy}
 	}
+	defer leave()
 	m := os.FileMode(mode)
 	if m == 0 {
 		m = 0755
