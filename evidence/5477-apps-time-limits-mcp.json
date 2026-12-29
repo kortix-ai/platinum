@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits-mcp",
+  "pr": 5477,
+  "commit": "dc111a75293f0522981c3b3ce40c17384f860479",
+  "claim": "Over MCP an app is made with the minutes it may take to start, and its release command to run, and shows them: 3 of 3 steps, where the tools before show neither.",
+  "metrics": [
+    {
+      "name": "steps: an app made with both limits shows them, one made without has the usual ones, too many minutes make no app",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps.mcp_time_limits on a control plane of the API branch (35508c8218) on a build machine, with Postgres and no VM host; before: the same check with the code of the commit before"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_time_limits",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane without this change app_get shows start_timeout_minutes and release_timeout_minutes: 'not shown'"
+    },
+    {
+      "id": "packages/mcp/test/appTimeLimits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTimeLimits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "3 of 3 fail: app_deploy with both fields is an error or leaves them out"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dc111a75293f0522981c3b3ce40c17384f860479",
+      "result": "pass",
+      "detail": "Passed once, in 45.3 s, of which most is switching Apps on and off, on a control plane of this branch.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release on a real VM that these fields let run longer",
+      "why": "the build machine has no VM host; apps.time_limits (#5474) drives both limits on real VMs"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Limits that were set stay on their apps."
+}
