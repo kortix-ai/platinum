@@ -2449,11 +2449,11 @@ async function parkArchivedSandboxMountsHourly(): Promise<void> {
  * A mount left 'unmounting' or 'pulling' by a command that ended without
  * telling it: the command reaper failed it past its visibility timeout (an
  * agent restart, a host that went quiet), and nothing else moves the row.
+ * The row names its detach (a Drive's carries no mountId), but not its pull.
  * It stayed in that state for good, counted toward the sandbox's mount cap,
  * and blocked the volume's delete. The device is still attached as far as
  * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
- * the host's late 'unmounted' report (or the next stop's) still ends it. The
- * row names its detach (a Drive's carries no mountId), but not its pull.
+ * the host's late 'unmounted' report (or the next stop's) still ends it.
  */
 async function settleStuckMountCommands(): Promise<void> {
   const rows = await db.execute(sql`

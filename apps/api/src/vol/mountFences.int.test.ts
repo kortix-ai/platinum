@@ -71,7 +71,7 @@ async function mountOn(state: string, o: { commandId?: string | null; prevGenera
 }
 
 const row = async (id: string) => (await pg`
-  SELECT state, generation, host_id, error, command_id, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0]!;
+  SELECT state, generation, host_id, error, command_id, unmounted_at, dirty_bytes::int, updated_at FROM volume_mounts WHERE id = ${id}`)[0]!;
 
 /** Wait until some statement of this database waits on a row lock. */
 async function lockWaiter(): Promise<void> {
@@ -176,6 +176,39 @@ dbTest('a detach completion ends only the row that detach still owns', async () 
   const kept = await mountOn('unmounting', { commandId: cmd });
   await onVolCommandComplete(unmountCmd(cmd, kept), { status: 'failed', errorMessage: 'final commit failed', result: { code: 'commit_failed' } }, null);
   expect(await row(kept.id)).toMatchObject({ state: 'unflushed', command_id: cmd, unmounted_at: null });
+});
+
+dbTest('a save that lands during a detach leaves the mount to the detach', async () => {
+  const { reportMount, departingWriterIds } = await import('./mounts');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.unmount', status: 'in_progress' });
+  const landed = { state: 'mounted' as const, generation: 3, dirtyBytes: 7 };
+  const m = await mountOn('unmounting', { commandId: cmd });
+  const since = new Date(Date.now() - 60_000);
+  await pg`UPDATE volume_mounts SET updated_at = ${since}, error = 'why it waits' WHERE id = ${m.id}`;
+  await reportMount(hostA, m.id, landed);
+  const waits = await row(m.id);
+  expect(waits).toMatchObject({ state: 'unmounting', command_id: cmd, dirty_bytes: 7, error: 'why it waits' });
+  expect(waits.updated_at).toEqual(since);
+  // A new mount of the volume still waits for its last writes.
+  expect((await departingWriterIds(m.volId)).mounts).toEqual([m.id]);
+  // Refused by the host, the mount is there again and a stop parks it.
+  await onVolCommandComplete(unmountCmd(cmd, m), { status: 'failed', result: { code: 'volume_busy' } }, null);
+  expect(await row(m.id)).toMatchObject({ state: 'mounted', command_id: null });
+  await reportMount(hostA, m.id, { state: 'unmounted', generation: 3 });
+  expect((await row(m.id)).state).toBe('parked');
+
+  // Its save failed for so long that the mount was reported unflushed.
+  const late = await mountOn('unmounting', { commandId: cmd });
+  await reportMount(hostA, late.id, { state: 'unflushed', generation: 3, dirtyBytes: 9, error: 'the store does not answer' });
+  expect((await row(late.id)).state).toBe('unflushed');
+  await reportMount(hostA, late.id, landed);
+  expect(await row(late.id)).toMatchObject({ state: 'unmounting', command_id: cmd, error: null });
+  // Without a detach under way, a save that lands says the mount is fine.
+  const over = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.unmount', status: 'failed' });
+  const kept = await mountOn('unflushed', { commandId: over });
+  await reportMount(hostA, kept.id, landed);
+  expect((await row(kept.id)).state).toBe('mounted');
 });
 
 const pullCmd = (m: { id: string; sandboxId: string }) =>

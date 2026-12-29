@@ -3382,6 +3382,12 @@ async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
   return cmd?.op === 'volume.unmount';
 }
 
+/** Is that detach still under way? */
+async function detachRunning(m: MountRow): Promise<boolean> {
+  const cmds = await db.execute(sql`SELECT 1 FROM host_commands WHERE id = ${m.commandId} AND op = 'volume.unmount' AND status IN ('pending', 'in_progress')`) as any[];
+  return cmds.length > 0;
+}
+
 /**
  * Why markHostMountsLost marked a row lost. Only such a row (or one marked
  * before it said so, error null) comes back to mounted when its host lists
@@ -3607,7 +3613,15 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
   // before that start (markHostMountsLost leaves parked rows for the same
   // reason, volumeMountState.ts HOST_LOSABLE_STATES).
   else if (r.state === 'lost' && row.m.state === 'parked' && VMLESS_SANDBOX_STATES.includes(row.sbxState ?? '')) state = 'parked';
+  // Only the detach that takes a mount out gives it back. A mounted report
+  // meanwhile is an earlier save that has landed at last. Taken to mounted,
+  // the row showed a volume the guest no longer had, a new mount elsewhere
+  // opened without the writes still on their way, and a detach the host then
+  // refused stayed on the row, so the next stop ended the mount.
+  else if (r.state === 'mounted' && (row.m.state === 'unmounting' || (row.m.state === 'unflushed' && await detachRunning(row.m)))) state = 'unmounting';
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
+  // Since when it waits, and for what, is the detach's (gc.ts settleStuckMountCommands).
+  if (state === 'unmounting' && row.m.state === state) { delete set.updatedAt; delete set.error; }
   // An unflushed report is a failed commit: its data is still on the host.
   // One that says 0 (a host-agent close or stop report that does not carry
   // the figure) keeps what the row knows; the heartbeat's volSave or the
