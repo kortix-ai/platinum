@@ -744,6 +744,15 @@ describe('app tools: list, status and lifecycle', () => {
     await close();
   });
 
+  it('app_list has every app of an organization with more than one page of them', async () => {
+    const many = Array.from({ length: 250 }, (_, i) => app({ id: `app_${i}`, slug: `s${i}` }));
+    const { client, close } = await connect([{ method: 'GET', path: '/v1/apps', respond: (c: any) => ({ json: c.query.cursor ? { apps: many.slice(200), next_cursor: null } : { apps: many.slice(0, 200), next_cursor: 'c1' } }) }]);
+    const r = await callTool(client, 'app_list', {});
+    const { apps, truncated } = r.structuredContent as any;
+    expect([apps.length, truncated]).toEqual([250, false]);
+    await close();
+  });
+
   it('app_status reports state, recent releases and the last hour of metrics', async () => {
     const { m, client, close } = await connect([
       { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail() }) },
