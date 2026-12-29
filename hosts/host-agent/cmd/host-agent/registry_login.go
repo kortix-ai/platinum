@@ -136,9 +136,9 @@ var pullFailures = []struct {
 }{
 	{regexp.MustCompile(`(?i)no space left on device|read/write on closed pipe`), func(string) string { return "no space left on device" }}, // buildStore.explain
 	{regexp.MustCompile(`(?i)toomanyrequests|too many requests|` + pullStatus + `429`), func(i string) string { return "the registry allows no more pulls for now: " + i }},
-	{regexp.MustCompile(`(?im)(?:^|: )(?:unauthorized|denied)(?:: |$)|invalid username/password|requested access to the resource is denied|` + pullStatus + `40[13]`), func(i string) string { return pullRefused + i }},
+	{regexp.MustCompile(`(?im)(?:^|: )(?:unauthorized|denied|authentication required)(?:: |$)|invalid username/password|requested access to the resource is denied|` + pullStatus + `40[13]`), func(i string) string { return pullRefused + i }},
 	{regexp.MustCompile(`(?i)no image found in (image index|manifest list)|no matching manifest`), func(i string) string { return pullMissing + i + " for linux/amd64" }},
-	{regexp.MustCompile(`(?im)manifest unknown|name unknown|(?:^|: )not[_ ]found: |: unknown: (?:repository|artifact|resource) \S+ not found|` + pullStatus + `404`), func(i string) string { return pullMissing + i }},
+	{regexp.MustCompile(`(?im)manifest unknown|name unknown|: repository name not known to registry|(?:^|: )not[_ ]found: |: unknown: (?:repository|artifact|resource) \S+ not found|` + pullStatus + `404`), func(i string) string { return pullMissing + i }},
 	{regexp.MustCompile(`(?i)http: server gave HTTP response|proxyconnect|x509: |: tls: `), func(i string) string {
 		return "the registry has no valid https at each address it uses, and a login is sent over nothing else: " + i
 	}},

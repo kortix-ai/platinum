@@ -98,6 +98,10 @@ func TestPullFailureSaysItsOwnWords(t *testing.T) {
 		"reading manifest 1 in r/a: name unknown: repository name not known to registry":                                    pullMissing + "r/a:1",
 		"reading blob sha256:1: unexpected EOF":                                                                             "could not be reached",
 
+		// One with a login of its own and no token address: podman 4.9.3 leaves the word "unauthorized" out.
+		"Error: initializing source docker://r/a:1: reading manifest 1 in r/a: authentication required": pullRefused + "r/a:1",
+		"reading manifest 1 in r/a: repository name not known to registry":                              pullMissing + "r/a:1",
+
 		// What this host says, with the same words: tried again, and nothing the owner could mend.
 		"open /some/path: permission denied":                            "the image could not be pulled",
 		"writing blob: mkdir /pt/overlay: permission denied: unknown":   "the image could not be pulled",
