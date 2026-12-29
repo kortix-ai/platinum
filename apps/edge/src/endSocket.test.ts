@@ -297,7 +297,7 @@ onLinux('a socket that cannot be closed, or an error while the table is read, ke
   bad!.socket.end = fails;
   await until(() => good.every((x) => x.gone));
   expect([bad!, ...good].map((x) => x.gone > 0)).toEqual([true, true, true]);
-  const read = spyOn(files, 'readFile').mockImplementationOnce((async () => ({ matchAll: fails })) as unknown as typeof files.readFile);
+  const read = spyOn(files, 'readFile').mockImplementationOnce((async () => ({ split: fails })) as unknown as typeof files.readFile);
   cleanups.push(() => read.mockRestore());
   const [next] = await ended(1, { stallMs: WAIT });
   await until(() => next!.gone > 0);
@@ -339,26 +339,46 @@ onLinux('the table of the kernel is read only if an end takes long, and the long
   expect([long!.gone > 0, quiet!.gone]).toEqual([true, 0]);
 });
 
-onLinux('a program that has closed while its socket is paused is done with at the next look, and no bytes are reported as lost', async () => {
-  const { by, warn, forward } = await byHand(), [closes] = await ended(1, { by }), [stays] = await ended(1, { by });
-  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => readFileSync(path, 'latin1')) as unknown as typeof files.readFile);
+onLinux('a program that has closed while its socket is paused is done with once two whole tables in a row do not list it, and the log says so', async () => {
+  const { by, warn, forward } = await byHand(), [closes, stays, open] = await Promise.all(['a', 'b', 'c'].map(async (sandbox) => (await ended(1, { by, sandbox }))[0]!));
+  const real = (path: string) => readFileSync(path, 'latin1');
+  let table = real;
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => table(path)) as unknown as typeof files.readFile);
   cleanups.push(() => read.mockRestore());
-  await forward(100);
-  for (const x of [closes!, stays!]) x.e.drop(mib(11));   // paused until 600
+  /** The next look. Two of them are paused all the time until then. */
+  const look = async () => {
+    for (let i = 0; i < 2; i++) { for (const x of [closes!, stays!]) x.e.drop(mib(11)); await forward(250); }
+    await Bun.sleep(20);
+    return [closes!, stays!, open!].map((x) => (x.gone ? 'gone' : 'here'));
+  };
+  // Their own rows are missing in all of these, but none of these tables says that they are over.
+  const none = (path: string) => `${real(path).split('\n')[0]}\n`, row = `   0: 0100007F:1F90 0100007F:B3C2 01 00000000:00000000 00:00000000 00000000  1000        0 7 1 0000000000000000 20 4 30 10 -1`;
+  for (const [what, broken] of Object.entries<typeof real>({
+    'is empty': () => '',
+    'breaks off in its first line': (path) => none(path).slice(0, 20),
+    'breaks off in a row': (path) => none(path) + row.slice(0, 60),
+    'breaks off behind the row that we need': (path) => none(path) + row,
+    'has a line that cannot be read': (path) => `${none(path)}   0: what is this\n${row}\n`,
+    'is there for one kind of address only': (path) => (path.endsWith('6') ? '' : none(path)),
+  })) {
+    table = broken;
+    for (let i = 0; i < 3; i++) expect([what, ...await look()]).toEqual([what, 'here', 'here', 'here']);
+    // One that is whole does not say it either.
+    table = none;
+    expect([what, ...await look()]).toEqual([what, 'here', 'here', 'here']);
+    table = real;
+    expect([what, ...await look()]).toEqual([what, 'here', 'here', 'here']);
+  }
+  expect(warn).not.toHaveBeenCalled();
   closes!.programs[0]!.end();
   await Bun.sleep(50);
-  expect(closes!.gone).toBe(0);
-  await forward(400);
-  await Bun.sleep(20);
-  expect([closes!.gone > 0, stays!.gone]).toEqual([true, 0]);
-  // One that has ended while the table was read is not judged by it.
-  let answer!: (rows: string) => void;
-  read.mockImplementation((() => new Promise<string>((r) => { answer = r; })) as unknown as typeof files.readFile);
-  await forward(500);
-  const [next] = await ended(1, { by });
-  for (const half of ['tcp', 'tcp6']) { answer(`${half} without a row`); await Bun.sleep(20); }
-  expect([stays!.gone > 0, next!.gone]).toEqual([true, 0]);
-  expect(warn).not.toHaveBeenCalled();
+  expect(await look()).toEqual(['here', 'here', 'here']);
+  expect(await look()).toEqual(['gone', 'here', 'here']);
+  expect(warn.mock.calls.flat().join()).toMatch(/^\[end-socket\] sandbox a, reader: closed as the kernel does not list the connection any more, \d+ s after its end$/);
+  // Nor does one that is read do so, whatever the table says: its close event comes.
+  table = none;
+  await look();
+  expect(await look()).toEqual(['gone', 'gone', 'here']);
 });
 
 onLinux('a table that never comes: the limits hold without it', async () => {

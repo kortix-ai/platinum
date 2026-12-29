@@ -47,12 +47,10 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 
 /** What a sandbox has here: how many sockets, and its part of `readAll`. */
 type Share = { sandbox: string; waiting: number; read: number };
-/** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `sent`: what was read for
- *  nobody since the end, `run`: what of it has not faded yet, `at`: when the last of it came. */
-type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; stallMs: number; maxMs: number; sent: number; run: number; at: number };
-/** `left` of a socket that is not in the kernel's table any more: the other side has closed and has everything, or has reset.
- *  A paused socket does not say so itself. */
-const OVER = -1;
+/** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `missed`: how many times in a
+ *  row its table did not list the paused socket. `sent`: what was read for nobody since the end, `run`: what of it has not
+ *  faded yet, `at`: when the last of it came. */
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; missed: number; stallMs: number; maxMs: number; sent: number; run: number; at: number };
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -90,16 +88,21 @@ async function ask() {
   const began = clock.now(), table = new Map<string, number>();
   let whole = true;
   for (const half of ['tcp', 'tcp6']) {
-    const rows = await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '');   // not Linux
-    whole &&= rows !== '';
-    // ` 0: 0100007F:1F90 0100007F:B3C2 04 0027BD07:00000000 01:00000014 00000000  1000        0 48213 ...`: state, to deliver:to read, ..., inode.
-    for (const [, bytes, inode] of rows.matchAll(/ (?!06)[0-9A-F]{2} ([0-9A-F]{8}):\S+ \S+ \S+ +\d+ +\d+ (\d+) /g)) table.set(inode!, parseInt(bytes!, 16));   // 06: closed long ago
+    const [header, ...rows] = (await files.readFile(`/proc/self/net/${half}`, 'latin1').catch(() => '')).split('\n');   // not Linux: no rows
+    if (!header || rows.pop() !== '') whole = false;   // it breaks off
+    for (const line of rows) {
+      // ` 0: 0100007F:1F90 0100007F:B3C2 04 0027BD07:00000000 01:00000014 00000000  1000        0 48213 ...`: to deliver:to read, ..., inode.
+      const row = /^ *\d+: \S+ \S+ \S+ ([0-9A-F]{8}):\S+ \S+ \S+ +\d+ +\d+ (\d+) /.exec(line);
+      if (row) table.set(row[2]!, parseInt(row[1]!, 16)); else whole = false;
+    }
   }
   const now = clock.now();
   askAt = now + Math.min(END_STALL_MS, 20 * (now - began));   // about 2 ms for every 1,000 connections of the machine, most of it in another thread
-  for (const w of waiting.values()) {
-    const left = table.get(w.inode) ?? (whole && w.began < began ? OVER : Infinity);
-    if (left < w.left) { w.left = left; w.movedAt = now; }
+  for (const [socket, w] of waiting) {
+    const left = table.get(w.inode);
+    // Not listed any more: the other side has closed and has everything, or has reset. A paused socket does not say so itself.
+    w.missed = left === undefined && whole && paused.has(socket) ? w.missed + 1 : 0;
+    if (left !== undefined && left < w.left) { w.left = left; w.movedAt = now; }
   }
 }
 
@@ -107,8 +110,9 @@ async function ask() {
 function letGo(stalled: boolean) {
   const now = clock.now(), secs = (since: number) => `${Math.round((now - since) / 1000)} s`;
   for (const [socket, w] of waiting) {
-    if (w.left !== OVER && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
-    if (w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress, ${secs(w.began)} after its end`);
+    const over = w.missed > 1;   // once can be a row that was skipped, as others went while the table was read
+    if (!over && now - w.began < w.maxMs && !(stalled && now - w.movedAt >= w.stallMs)) continue;
+    if (over || w.left > 1) console.warn(`[end-socket] sandbox ${w.of.sandbox}, ${w.who}: closed ${over ? 'as the kernel does not list the connection any more' : `with ${w.left === Infinity ? 'an unknown number of' : w.left} bytes not delivered yet, ${secs(w.movedAt)} after the last progress`}, ${secs(w.began)} after its end`);
     close(socket);
   }
 }
@@ -152,7 +156,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
     close(socket);
   } else try {
     const { fd = -1 } = socket as Socket<any> & { fd?: number };   // not in Bun's types
-    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, stallMs, maxMs, sent: 0, run: 0, at: began });
+    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, missed: 0, stallMs, maxMs, sent: 0, run: 0, at: began });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
