@@ -18,7 +18,7 @@ import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { inGlobalHalf } from '../db/global';
-import { appDeployments, appVms, gitConnections } from './schema';
+import { appDeployments, appVms, gitConnections, isSite } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, agentInfo, execInvm, isUnknownOpError, pingInvm } from '../invmAgent';
@@ -251,6 +251,8 @@ export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, a
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
   async startBuild(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    // Built without its folder's name it would come back as an image, and the app get a VM.
+    if (d.source.kind === 'git' && isSite(d.source)) throw new Refused('build_failed', 'a static site cannot be built from a repository here yet', 'Deploy again later.');
     // Said before the build, not after it: the VM would be refused.
     const small = tooSmall(vmSize(cfg));
     if (small) throw new Refused('build_failed', small.error, sizeHint(small));

@@ -50,7 +50,7 @@ import { platformLine, type Why } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
-import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
+import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
 import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
@@ -268,8 +268,8 @@ const startable = sql`d.run_at IS NOT NULL AND (d.status <> 'queued' OR NOT EXIS
  * already is not of that kind.
  */
 type Lane = 'deploys' | 'sites';
-const siteWork = sql`(COALESCE(d.source->>'kind', '') = 'static'
-  AND ((d.status = 'building' AND d.site_id IS NULL) OR d.status IN ('superseded', 'failed', 'cancelled')))`;
+const siteWork = sql`((COALESCE(d.source->>'kind', '') = 'static' AND d.status = 'building' AND d.site_id IS NULL)
+  OR ((COALESCE(d.source->>'kind', '') = 'static' OR d.source ? 'static_dir') AND d.status IN ('superseded', 'failed', 'cancelled')))`;
 /** Organizations whose site this process is working on. */
 const busy = new Set<string>();
 /** Test seam: work goes on as another control plane's would, which knows nothing of what this one holds. */
@@ -324,7 +324,7 @@ async function step(c: Claim): Promise<Next> {
   }
   switch (c.d.status) {
     case 'queued': return begin(c, app);
-    case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
+    case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
     case 'booting': return bringUpInTurn(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUpInTurn(c, app);
     case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
@@ -334,7 +334,7 @@ async function step(c: Claim): Promise<Next> {
 
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
-  const site = c.d.source.kind === 'static';
+  const site = isSite(c.d.source);
   const ready = site ? null : await reusableTemplate(c.d, app);
   // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
   if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
@@ -477,9 +477,9 @@ const closeBuild = (d: DeploymentRow, templateId: string, logs: string, secrets:
 };
 
 /** A static release's one step: a site from its upload, unless it was queued with one, then the switch. */
-async function unpack(c: Claim, app: AppRow, src: Extract<AppSource, { kind: 'static' }>): Promise<Next> {
+async function unpack(c: Claim, app: AppRow, src: AppSource): Promise<Next> {
   let made: string | null = null;
-  if (!c.d.siteId) {
+  if (!c.d.siteId && src.kind === 'static') {
     try { made = await unpackSite({ orgId: c.d.orgId, appId: app.id, key: src.bundle_s3_key }, () => c.held()); }
     catch (e) {
       if (e instanceof ReleaseLost) throw new NotOurs();
@@ -800,7 +800,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     if (now && !now.deletedAt) await vmsOf(tx, now, TUNING.drainMs);
     const mine = await tx.select().from(appVms).where(and(eq(appVms.deploymentId, c.d.id), inArray(appVms.state, ['ready', 'serving']))).orderBy(asc(appVms.createdAt), asc(appVms.id));
     const [first] = mine;
-    if (!first && c.d.source.kind !== 'static') return { ok: false as const, reason: 'gone' as const };
+    if (!first && !isSite(c.d.source)) return { ok: false as const, reason: 'gone' as const };
     const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: first?.sandboxId ?? null, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
     if (!r.ok) return r;
     await pause('switch:moved', c.d);
@@ -1034,7 +1034,7 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
-  if (d.source.kind === 'static') return giveBackSite(c, app);
+  if (isSite(d.source)) return giveBackSite(c, app);
   if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
   // A create that was cut off can finish while this looks (Claim.made). What it
   // wrote is then not what was looked at: nothing is written off, the release is
@@ -1346,7 +1346,7 @@ function run(lane: Lane): void {
         if (!c) break;
         try { await drive(c); } finally { if (lane === 'sites') busy.delete(c.d.orgId); }
         // Its next step may be the other lane's, which could be asleep.
-        if (c.d.source.kind === 'static') setTimeout(kickApps, 0);
+        if (isSite(c.d.source)) setTimeout(kickApps, 0);
       }
       await sleepUntilDue(lane);
     } catch (e: any) {
