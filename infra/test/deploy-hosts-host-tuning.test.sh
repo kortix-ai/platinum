@@ -68,9 +68,21 @@ pass "the committed infra/host-tuning.tsv validates"
 # us-node1 carries exactly the parity settings the OVH host runs; nothing else
 # (its CPU governor stays the kernel's: the direction is unmeasured on Zen 2).
 node1=$(sed 's/#.*//' "$TSV" | awk '$1 == "23.29.127.142" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
-[ "$node1" = "PT_CH_ZERO_PUNCH=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
+[ "$node1" = "PT_CH_PREFAULT_THREADS=4 PT_CH_ZERO_PUNCH=1 PT_PREFAULT_SCHED_IDLE=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
   || fail "us-node1's committed rows are '$node1'"
-pass "us-node1 carries exactly the OVH parity rows"
+pass "us-node1 carries exactly the OVH parity rows and the prefault threads"
+# The OVH us-east host is named only for the prefault rows; its other settings stay its own host.env lines.
+ovh=$(sed 's/#.*//' "$TSV" | awk '$1 == "40.160.19.203" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
+[ "$ovh" = "PT_CH_PREFAULT_THREADS=4 PT_PREFAULT_SCHED_IDLE=1 " ] || fail "the OVH host's committed rows are '$ovh'"
+pass "the OVH us-east host carries exactly the prefault rows"
+# More than one prefault thread only where the prefault runs at SCHED_IDLE: the pairing the A/B measured, so the
+# extra threads take idle CPU only and a restore storm's vCPUs keep theirs.
+unpaired=$(sed 's/#.*//' "$TSV" | awk '
+  $2 == "PT_CH_PREFAULT_THREADS" && $3 + 0 >= 2 { threads[$1] = 1 }
+  $2 == "PT_PREFAULT_SCHED_IDLE" && $3 == "1"   { idle[$1] = 1 }
+  END { for (h in threads) if (!(h in idle)) print h }')
+[ -z "$unpaired" ] || fail "prefault threads without PT_PREFAULT_SCHED_IDLE=1 on: $unpaired"
+pass "every host with prefault threads runs its prefault at SCHED_IDLE"
 
 # ── a host the file does not name is not touched ─────────────────────────────
 reset_host
