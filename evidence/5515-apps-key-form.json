@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-key-form",
   "pr": 5515,
-  "commit": "6e6c8be5872c03877f4e655ee916f27239498469",
+  "commit": "6424bc999e62db396f40253a652b2ce0e5c079ec",
   "claim": "The form for a new API key offers One app: pick the app, then Deploy and change or Read; it says what the key can read and raise before it is made.",
   "metrics": [
     {
@@ -18,7 +18,7 @@
   "tests": [
     {
       "id": "verify/giga/checks_web_apps.py::web.apps_pages",
-      "without_change": "on a build without the form: the dashboard lacks the sentence that it can read the secret variables too",
+      "without_change": "on a build without the form: the dashboard lacks the sentence that the key can read the secret variables and the disks too",
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
       "result": "pass",
       "fails_without_change": true,
@@ -36,9 +36,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "6e6c8be5872c03877f4e655ee916f27239498469",
+      "commit": "6424bc999e62db396f40253a652b2ce0e5c079ec",
       "result": "pass",
-      "detail": "web.apps_pages passed once, in 71.5 s, on a build of this head served next to a control plane with a real Postgres.",
+      "detail": "web.apps_pages passed once, in 120.3 s, on a build of this head served next to a control plane with a real Postgres.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
     }
   ],
