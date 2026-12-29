@@ -101,7 +101,7 @@ function build(now: number): MockApp[] {
   const add = (a: Parameters<typeof seed>[2], past: Past[]) => seed(i++, now, a, past);
   return [
     add({
-      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1, pulls: pulls({ env: { NEXT_PUBLIC_SITE_URL: plain('https://preview.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1') }, build: { NODE_ENV: plain('production') } }),
+      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1, ports: { search: 7700 }, pulls: pulls({ env: { NEXT_PUBLIC_SITE_URL: plain('https://preview.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1') }, build: { NODE_ENV: plain('production') } }),
       build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
       volumes: { '/data': { volume: 'vol_01DEV000000000000000000001' }, '/models': { volume: 'vol_01DEV000000000000000000004', read_only: true, subdir: '/v2' } },   // by id, as the API stores them
@@ -475,7 +475,7 @@ const PULLS: Record<string, Array<[number, string | null, string, number, Became
 /** The app that is the preview of a pull request. */
 const previewApp = (i: number, now: number, a: MockApp, p: Pull, past: Past[], asleep = false) => seed(i, now, {
   slug: `${a.slug}-pr-${p.number}-${shaOf(p.number).slice(0, 8)}`, of: { app: a.id, number: p.number }, source: { ...a.source, ref: p.branch } as Source, age: now - p.at, autoDeploy: false,
-  port: a.port, healthPath: a.healthPath, cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, env: a.pulls!.env, access: a.access, accessSecret: a.accessSecret, sleepAfter: 15, asleep,
+  port: a.port, healthPath: a.healthPath, cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, env: a.pulls!.env, access: a.access, accessSecret: a.accessSecret, ports: a.ports, sleepAfter: 15, asleep,
 }, past);
 function withPulls(list: MockApp[], now: number): MockApp[] {
   const all = [...list];

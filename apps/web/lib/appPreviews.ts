@@ -2,7 +2,7 @@
 // reads it (app/dashboard/_apps/previews-page.tsx). No React, no fetch, like lib/apps.ts (test/app-previews.test.tsx).
 
 import {
-  appsHref, deploymentState, envChanged, ERROR_TITLE, errorOf, fmtMem, isActive, isAsleep, repoName, runtimePatch, runtimeRows, shortSha,
+  appsHref, deploymentState, envChanged, ERROR_TITLE, errorOf, extraUrls, fmtMem, isActive, isAsleep, portNameProblem, portUrl, repoName, runtimePatch, runtimeRows, shortSha,
   type AccessMode, type App, type Deployment, type EnvMask, type EnvRow, type StepStatus, type Tone,
 } from './apps';
 
@@ -68,6 +68,8 @@ export const pullTitle = (p: PullRequest) => p.title || `Pull request ${p.number
 export const pullAbout = ({ branch, sha, author }: PullRequest) => [branch && sha ? `${branch} at ${shortSha(sha)}` : branch, author].filter(Boolean).join(', ');
 /** The pull request that an app is a preview of, on GitHub. */
 export const pullUrl = (a: App): string | null => (a.preview_of && repoOf(a) ? `https://github.com/${repoOf(a)}/pull/${a.preview_of.pull_request}` : null);
+/** The other addresses of a preview (lib/apps.ts extraUrls): it has the ports of its app, but for one whose name does not fit behind its own longer one. */
+export const previewUrls = (of: App, p: NonNullable<PullRequest['preview']>): ReturnType<typeof extraUrls> => extraUrls(of).filter(([name]) => !portNameProblem(name, p.slug)).map(([name]) => [name, portUrl(p, name)]);
 /** The number as people type it, `#` and all. */
 export const pullNumber = (v: string): number | null => (/^#?[1-9]\d{0,8}$/.test(v.trim()) ? Number(v.trim().replace('#', '')) : null);
 /** The list with what became of one of its pull requests. One it lacks comes with the next read, at its place. */

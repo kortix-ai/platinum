@@ -15,6 +15,7 @@ MARKERS = (
     '"aria-label":"Access"',  # an app's settings; the word alone is in many places
     'label:"Access",hint:',  # and the form for a new app
     "The app stops answering on it.",
+    '"ap-urls"',  # the address of an extra port beside the app's own: it has no words of its own
     "Folder in the volume",
     "Release command",
     "Start command",
