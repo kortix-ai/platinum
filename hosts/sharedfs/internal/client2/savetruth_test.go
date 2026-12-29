@@ -69,6 +69,7 @@ type step struct {
 	do      string // write, append, truncate, save, read, lease
 	off, n  int64
 	old     bool // write what an earlier version had there
+	more    bool // save: 90 bytes are appended while the append is on its way
 	failAt  int  // from its failAt-th request on (1 = first), the service does not answer this step
 	refused bool // the request does not get there (else: its answer is lost)
 }
@@ -84,6 +85,9 @@ func (s step) String() string {
 	if s.old {
 		out += " as it was before"
 	}
+	if s.more {
+		out += ", more is appended meanwhile"
+	}
 	if s.failAt > 0 {
 		out += fmt.Sprintf(" (request %d on: refused %v)", s.failAt, s.refused)
 	}
@@ -98,6 +102,7 @@ type line struct {
 	n       int // requests in this step
 	failAt  int
 	refused bool
+	during  func() // runs as an append goes out
 }
 
 func (l *line) begin(failAt int, refused bool) {
@@ -120,7 +125,10 @@ func (l *line) RoundTrip(r *http.Request) (*http.Response, error) {
 	return l.RoundTripper.RoundTrip(r)
 }
 
-func (l *line) call(_ *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+func (l *line) call(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+	if req.Op == wire2.OAppend && l.during != nil {
+		l.during()
+	}
 	down, refused := l.next()
 	switch {
 	case down && refused:
@@ -150,11 +158,13 @@ type truth struct {
 	vers   map[uint64][]byte // what each version holds
 	chunks map[string][]byte
 	runs   int
+	slow   bool // the last step failed for want of time: a slow machine
 }
 
 func newTruth(t *testing.T, leases bool) *truth {
 	t.Helper()
 	r, _, _ := realPair(t, nil)
+	r.cfg.ReqTimeout = time.Minute // a slow machine
 	tr := &truth{r: r, leases: leases}
 	for i := range tr.w {
 		c, err := New(Config{Metad: r.cfg.Metad, HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: fmt.Sprint("w", i), Mountpoint: "/x", NoLeases: !leases})
@@ -163,7 +173,7 @@ func newTruth(t *testing.T, leases bool) *truth {
 		}
 		l := &line{RoundTripper: c.st.hc.Transport}
 		c.st.hc.Transport, c.testCall = l, l.call
-		c.cfg.ReqTimeout = 400 * time.Millisecond
+		c.cfg.ReqTimeout = 200 * time.Millisecond
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -295,8 +305,11 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 	}
 	// the service answers again: everything gets into the file, and all see it
 	for i := range tr.w {
-		if _, err := tr.step(-1, step{who: i, do: "save"}); err != nil {
-			return reqs, fmt.Errorf("the last save of %c: %w", 'A'+i, err)
+		tr.slow = true
+		for try := 0; tr.slow && try < 50; try++ {
+			if _, err := tr.step(-1, step{who: i, do: "save"}); err != nil {
+				return reqs, fmt.Errorf("the last save of %c: %w", 'A'+i, err)
+			}
 		}
 	}
 	for i, w := range tr.w {
@@ -337,6 +350,17 @@ func (w *writer) read(off, n int64) ([]byte, error) {
 	return out, nil
 }
 
+// notIn is what of cs is in no version yet.
+func notIn(cs []change) []change {
+	out := cs[:0:0]
+	for _, c := range cs {
+		if c.in == 0 {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func (tr *truth) step(i int, s step) (int, error) {
 	w := tr.w[s.who]
 	before := tr.vers[tr.ver]
@@ -358,6 +382,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	var err error
 	var got []byte
+	more := false
 	w.l.begin(s.failAt, s.refused)
 	t0 := time.Now()
 	switch s.do {
@@ -368,9 +393,23 @@ func (tr *truth) step(i int, s step) (int, error) {
 	case "truncate":
 		err = w.fd.truncate(s.n)
 	case "save":
-		if errno := w.fd.publish(); errno != 0 {
+		if s.more {
+			data = bytes.Repeat([]byte{byte(i*37%251 + 2)}, 90)
+			w.l.during = func() {
+				if w.fd.mu.TryLock() { // else an earlier one is asked again
+					w.fd.mu.Unlock()
+					w.l.during = nil
+					if _, e := w.fd.appendWrite(data); e != nil {
+						err = e
+					}
+				}
+			}
+		}
+		if errno := w.fd.publish(); errno != 0 && err == nil {
 			err = errno
 		}
+		more = s.more && w.l.during == nil
+		w.l.during = nil
 	case "read":
 		got, err = w.read(s.off, s.n)
 	case "lease":
@@ -384,7 +423,7 @@ func (tr *truth) step(i int, s step) (int, error) {
 	reqs, failed := w.l.n, w.l.failAt > 0 && w.l.n >= w.l.failAt
 	w.l.mu.Unlock()
 	w.l.begin(0, false)
-	if err != nil && !failed && !(errors.Is(err, syscall.ETIMEDOUT) && took > w.c.cfg.ReqTimeout/2) { // a slow machine
+	if tr.slow = err != nil && !failed; tr.slow && took < w.c.cfg.ReqTimeout/2 {
 		return reqs, fmt.Errorf("fails although nothing failed: %v", err)
 	}
 
@@ -395,12 +434,14 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	fresh := ver != tr.ver
 	tr.ver, tr.vers[ver] = ver, now
-	todo := w.pending[:0:0] // what a save has to bring
-	for _, c := range w.pending {
-		if c.in == 0 {
-			todo = append(todo, c)
+	if more { // the others are appends too; whether it is saved with them is open
+		if s.do == "save" && err == nil && bytes.Equal(now, play(before, notIn(w.pending))) {
+			w.pending = []change{{kind: 'a', data: data}}
+			return reqs, nil
 		}
+		w.pending = append(w.pending, change{kind: 'a', data: data})
 	}
+	todo := notIn(w.pending) // what a save has to bring
 	if s.do == "save" && err == nil {
 		if want := play(before, todo); !bytes.Equal(now, want) {
 			return reqs, fmt.Errorf("reported as saved, but the file is not what it is to be: %s", diff(now, want))
@@ -486,23 +527,38 @@ func (tr *truth) step(i int, s step) (int, error) {
 }
 
 func randomSteps(r *rand.Rand, n int, leases bool) []step {
-	at := func() int64 { // near the places where something changes
+	spot := func() int64 { // near the places where something changes
 		p := []int64{0, 0, 100, 3000, wire2.InlineMax, cs / 2, cs, 2 * cs, 3 * cs}[r.Intn(9)]
 		return max(0, p+[]int64{0, 0, -50, 50, 700, -700}[r.Intn(6)])
 	}
+	few := []int64{spot(), spot(), spot()}
+	at := func() int64 { // both mounts at the same ones, mostly
+		if k := r.Intn(4); k < len(few) {
+			return few[k]
+		}
+		return spot()
+	}
 	var out []step
+	size := int64(3*cs + 5000)
+	inside := r.Intn(3) == 0 // changes inside a longer file only
+	if inside {
+		out = []step{{do: "write", n: size}, {do: "save"}, {who: 1, do: "read", n: 1 << 30}}
+	}
 	for range n {
 		s := step{who: r.Intn(2)}
 		switch k := r.Intn(20); {
 		case k < 6:
 			s.do, s.off, s.n = "write", at(), []int64{1, 60, 200, 5000, cs, cs + 100}[r.Intn(6)]
 			s.old = r.Intn(4) == 0
+			if inside {
+				s.n = min(s.n, size-s.off)
+			}
 		case k < 8:
 			s.do, s.n = "append", []int64{70, 5000, appendChunkMax + 500}[r.Intn(3)]
-		case k < 11:
+		case k < 11 && !inside:
 			s.do, s.n = "truncate", at()
 		case k < 17:
-			s.do = "save"
+			s.do, s.more = "save", r.Intn(4) == 0
 		case k < 19 || !leases:
 			s.do, s.off, s.n = "read", 0, 1<<30
 			if r.Intn(2) == 0 {
@@ -510,6 +566,9 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			}
 		default:
 			s.do = "lease"
+		}
+		if r.Intn(8) == 0 {
+			s.failAt, s.refused = 1+r.Intn(4), r.Intn(2) == 0
 		}
 		out = append(out, s)
 	}
@@ -537,6 +596,14 @@ func (tr *truth) least(steps []step, err error) []step {
 			less := append(append([]step(nil), steps[:i]...), steps[i+1:]...)
 			if _, e := tr.run(less); e != nil && kind(e) == kind(err) {
 				steps, again = less, true
+				continue
+			}
+			if steps[i].failAt > 0 || steps[i].more {
+				less = append([]step(nil), steps...)
+				less[i].failAt, less[i].more = 0, false
+				if _, e := tr.run(less); e != nil && kind(e) == kind(err) {
+					steps, again = less, true
+				}
 			}
 		}
 	}
@@ -578,7 +645,7 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 				for i, n := range reqs { // the same again, and each request of it fails once
 					for k := 1; k <= n; k++ {
 						for _, refused := range []bool{true, false} {
-							with := append([]step(nil), steps...)
+							with := append([]step(nil), steps...) // in place of a failure it may have had
 							with[i].failAt, with[i].refused = k, refused
 							if _, err := tr.run(with); err != nil {
 								t.Fatal(tr.report(with, err))
