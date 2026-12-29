@@ -1,4 +1,4 @@
-// An app whose image needs a login, over the real routes and a real Postgres. No route takes one yet, so it is written
+// An app whose image needs a login, over the real routes and a real Postgres. The login is written
 // into the app's row. Run: bun test src/apps/imageLogin.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';

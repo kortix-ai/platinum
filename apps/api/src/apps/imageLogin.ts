@@ -7,7 +7,7 @@ import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { namedImage } from '../imageRef';
-import { decrypt } from '../secrets';
+import { decrypt, encrypt } from '../secrets';
 import { apps, type AppSource } from './schema';
 
 /** Whether two images are certain to be in one repository, however they are written. */
@@ -20,6 +20,34 @@ const sameRepository = (a: string, b: string): boolean => {
 export function keepLogin(source: AppSource, had: AppSource | null | undefined): AppSource {
   if (source.kind !== 'image' || had?.kind !== 'image' || !had.token_enc || !sameRepository(source.image, had.image)) return source;
   return { ...source, username: had.username, token_enc: had.token_enc };
+}
+
+/** What a request can say of the login. A key file with its line breaks is a password too. */
+export const loginFields = {
+  username: z.string().min(1).max(256).regex(/^[^:\p{Cc}]+$/u, 'a registry user name has no colon and no control characters').optional(),
+  token: z.string().min(1).max(4096, 'a registry password or token has at most 4096 characters').regex(/^[^\0]+$/, 'a registry password or token has no NUL').nullish(),
+};
+type ImageIn = { kind: 'image'; image: string; username?: string; token?: string | null };
+
+/** A login that cannot be stored: the request is wrong, and `hint` says what to send. */
+export class LoginRefused extends Error {
+  constructor(message: string, public hint: string) { super(message); }
+}
+
+/**
+ * An image as an app is to have it. A new password is sealed; without one the login the app `had` is kept for the same
+ * repository, as `username` with nothing else is what a client that read the app sends back. `token: null` takes it away.
+ */
+export function sealLogin({ token, username, ...source }: ImageIn, had?: AppSource): AppSource {
+  if (token === null) return source;
+  if (token === undefined) {
+    const kept = keepLogin(source, had);
+    if (username === undefined || (kept.kind === 'image' && kept.token_enc && kept.username === username)) return kept;
+    throw new LoginRefused('source.username needs source.token, the password or access token that goes with it', 'A login is kept only for the repository and the user name it was given for.');
+  }
+  if (username === undefined) throw new LoginRefused('source.token needs source.username', 'Some registries take any user name with an access token; send the one they document.');
+  if (!namedImage(source.image)) throw new LoginRefused(`"${source.image}" does not say for certain which repository it is in, so no login is stored for it`, 'Write the image out as registry/name:tag, in lower case.');
+  return { ...source, username, token_enc: encrypt(token) };
 }
 
 /** The source without the password: what a release and a deleted app keep. */

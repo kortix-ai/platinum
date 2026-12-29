@@ -1,5 +1,5 @@
 // The build of an image that needs a login: which host gets it, who is told the login, and that nothing keeps it.
-// Over the real routes, the real claim of a host's commands and a real Postgres. No route takes a login yet, so it is
+// Over the real routes, the real claim of a host's commands and a real Postgres. The login is
 // written into the app's row. Run: bun test src/apps/imageLoginBuild.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { Hono } from 'hono';
