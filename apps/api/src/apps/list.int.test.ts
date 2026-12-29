@@ -1,15 +1,15 @@
-// An organization with more apps than one answer of GET /v1/apps holds sees all of them, a page at a time.
+// An organization with more apps than one answer of GET /v1/apps holds sees all of them, a page at a time, and all of their releases.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { APPS_PAGE_MAX } from './list';
+import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX } from './list';
 
 const pg = intPg(2), api = new Hono<{ Variables: { auth: any } }>();
 const APPS = APPS_PAGE_MAX + 60;
-let ORG = '', OTHER = '', made: string[] = [];
+let ORG = '', OTHER = '', made: string[] = [], notMine: string[] = [];
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -29,10 +29,8 @@ beforeAll(async () => {
   // Three to a microsecond, and all of them within one millisecond.
   made = await put(ORG, Array.from({ length: APPS }, (_, i) => 500_000 + Math.floor(i / 3)));
   // None of these is one of its apps: another organization's, a deleted one, a preview.
-  await put(OTHER, [500_001]);
-  await put(ORG, [500_001], { deleted_at: new Date() });
-  await put(ORG, [500_001], { preview_of: made[0], preview_repository: 1, preview_number: 7 });
-});
+  notMine = [...await put(OTHER, [500_001]), ...await put(ORG, [500_001], { deleted_at: new Date() }), ...await put(ORG, [500_001], { preview_of: made[0], preview_repository: 1, preview_number: 7 })];
+}, 30_000);
 afterAll(async () => {
   if (DB_READY) {
     await pg`DELETE FROM apps WHERE org_id IN (${ORG}, ${OTHER})`;
@@ -43,11 +41,11 @@ afterAll(async () => {
   await pg.end();
 });
 const get = async (query: string, org = ORG) => { const r = await api.request(`/v1/apps${query}`, { headers: { 'x-org': org } }); return { status: r.status, body: (await r.json()) as any }; };
-async function walk(limit: number): Promise<{ ids: string[]; pages: number }> {
+async function walk(limit: number, path = '', of = 'apps'): Promise<{ ids: string[]; pages: number }> {
   const ids: string[] = [];
   for (let pages = 1, cursor = ''; ; pages++) {
-    const { body } = await get(`?limit=${limit}${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
-    ids.push(...body.apps.map((a: any) => a.id));
+    const { body } = await get(`${path}?limit=${limit}${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
+    ids.push(...body[of].map((a: any) => a.id));
     if (!body.next_cursor) return { ids, pages };
     cursor = body.next_cursor;
   }
@@ -79,4 +77,17 @@ dbTest('who asks for no page gets a list as before; a page is of the caller\'s o
   const { next_cursor: cursor } = (await get('?limit=1')).body;
   expect((await get(`?cursor=${cursor}`, OTHER)).body).toEqual({ apps: [expect.objectContaining({ id: expect.any(String) })], next_cursor: null });
   for (const bad of ['x', '2026-12-01~app_1', `2026-13-45T10:00:00.000000Z~app_1`, `${cursor}'`]) expect([bad, (await get(`?cursor=${encodeURIComponent(bad)}`)).status]).toEqual([bad, 400]);
+});
+
+dbTest('the releases of all apps are on one page each, newest first, with their app', async () => {
+  // Two of each app, again with several to a microsecond, and one of each app that is not among the organization's.
+  const rows = [...made, ...made, ...notMine].map((app_id, i) => ({ id: `dpl_${ulid()}`, app_id, org_id: app_id === notMine[0] ? OTHER : ORG, seq: i < APPS ? 1 : 2, status: 'superseded', source: pg.json({ kind: 'image', image: 'web:1' }) as any }));
+  await pg`INSERT INTO app_deployments ${pg(rows)}`;
+  await pg`UPDATE app_deployments d SET created_at = '2026-12-02T10:00:00Z'::timestamptz + (d.seq * 1000 + v.n / 7) * interval '1 microsecond' FROM unnest(${rows.map((r) => r.id)}::text[]) WITH ORDINALITY v(id, n) WHERE d.id = v.id`;
+  const all = (await pg`SELECT id FROM app_deployments WHERE app_id IN ${pg(made)} ORDER BY created_at DESC, id DESC`).map((r) => r.id);
+  expect(await walk(DEPLOYMENTS_PAGE_MAX, '/deployments', 'deployments')).toEqual({ ids: all, pages: Math.ceil(2 * APPS / DEPLOYMENTS_PAGE_MAX) });
+  const plain = (await get('/deployments')).body, of = Object.fromEntries(rows.map((r) => [r.id, r.app_id]));
+  expect(plain.map((d: any) => d.id)).toEqual(all.slice(0, DEPLOYMENTS_PAGE_MAX));
+  expect(plain[0].app).toEqual({ id: of[all[0]!], slug: expect.any(String), name: null, state: 'created' });
+  expect((await get('/deployments?cursor=x')).status).toBe(400);
 });
