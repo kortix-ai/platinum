@@ -389,7 +389,7 @@ func (f *file) fresh(h *hostFile, asked uint64, by time.Time) bool {
 		return false
 	}
 	now := f.sole(h)
-	if n.lock.stay(asked, now) {
+	if n.lock.stay(now) {
 		return true
 	}
 	if !n.s.dropPages(by, n.EmbeddedInode()) {
