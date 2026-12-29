@@ -7,7 +7,7 @@ import { ENDING_MAX_EACH, endsWaiting } from './endSocket';
 import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { PREVIEW_WS_BACKPRESSURE_BYTES, PREVIEW_WS_SERVE_LIMITS, prepareGuestWebSocket } from './guestWebSocket';
 import { ciReceiveBuffer, slowLinkSendBuffer } from './receiveBuffer.fixture';
-import { makeWsProxyHandlers, type ClientSocket } from './wsProxy';
+import { makeWsProxyHandlers, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -376,15 +376,16 @@ describe('a link slower than the guest: every byte arrives before the close, and
   test('48 MiB through a real WebSocket, served as the edge serves it, to the control plane\'s end of the tunnel', async () => {
     const guest = sends(48 << 20), prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
     const handlers = makeWsProxyHandlers({ pendingBufferBytes: 1 << 20, log: () => {} });
-    let ws: ServerWebSocket<any> | undefined, most = 0;
-    const edge = Bun.serve<any>({
+    let ws: ServerWebSocket<WsProxyData> | undefined, most = 0;
+    const edge = Bun.serve<WsProxyData>({
       hostname: '127.0.0.1', port: 0,
-      fetch: (req, srv) => srv.upgrade(req, { data: { prepared } }) ? undefined : new Response('not a WebSocket', { status: 400 }),
-      websocket: { ...handlers, ...PREVIEW_WS_SERVE_LIMITS, open(s) { ws = s; handlers.open(s as any); } },
+      fetch: (req, srv) => srv.upgrade(req, { data: { upstreamUrl: '', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } }) ? undefined : new Response('not a WebSocket', { status: 400 }),
+      websocket: { ...handlers, ...PREVIEW_WS_SERVE_LIMITS, open(s) { ws = s; handlers.open(s); } },
     });
     cleanups.push(() => edge.stop(true));
     slowLinkSendBuffer(edge.port!);
-    const leg = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: edge.port!, pathAndQs: '/', headers: {} }, { maxMessageBytes: 8 << 20, pendingBufferBytes: 1 << 20 }, { log: () => {} });
+    const limits = { maxMessageBytes: 8 << 20, pendingBufferBytes: 1 << 20 };
+    const leg = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: edge.port!, pathAndQs: '/', headers: {} }, limits, { log: () => {} });
     const player = slowPlayer(Infinity);
     leg.attach(player as any);
     await player.takes(() => { most = Math.max(most, ws!.getBufferedAmount()); if (!player.held) leg.drain(); });
