@@ -397,20 +397,34 @@ func TestTheRecordOfAnEarlierStopGivesNothingBack(t *testing.T) {
 	}
 }
 
-// The look at the agent's start did not see this VM, so its address was given to
-// another sandbox. Found and ended, it takes neither that address away nor a TAP
-// of the same name.
+// A VM that this agent did not know names an address that another sandbox has by
+// now. Found and ended, it takes neither that address away nor a TAP of the same
+// name.
 func TestAVMFoundLateGivesBackOnlyWhatIsItsOwn(t *testing.T) {
-	v := newUntrackedVM(t, "sbx_untrackedlate", false)
-	ipMu.Lock()
-	delete(liveHeldIP, 1<<8|7)
-	ipMu.Unlock()
-	watchTAP(t, "tap0", func() { t.Error("the other sandbox's TAP was taken down") })
-	if done, why := deleteAnswer(t, v.id); !done {
-		t.Fatalf("not deleted: %s", why)
-	}
-	if !v.ended() || !isReserved(untrackedIP) {
-		t.Fatalf("ended=%v, address still reserved=%v", v.ended(), isReserved(untrackedIP))
+	for name, givenOn := range map[string]func(){
+		"an address this agent never saw a VM on": func() {
+			ipMu.Lock()
+			delete(liveHeldIP, 1<<8|7)
+			ipMu.Unlock()
+		},
+		"one given back since this agent's start": func() {
+			releaseIP(1<<8 | 7)
+			ipMu.Lock()
+			usedIPs[1<<8|7] = true
+			ipMu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newUntrackedVM(t, "sbx_untrackedlate", false)
+			givenOn()
+			watchTAP(t, "tap0", func() { t.Error("the other sandbox's TAP was taken down") })
+			if done, why := deleteAnswer(t, v.id); !done {
+				t.Fatalf("not deleted: %s", why)
+			}
+			if !v.ended() || !isReserved(untrackedIP) {
+				t.Fatalf("ended=%v, address still reserved=%v", v.ended(), isReserved(untrackedIP))
+			}
+		})
 	}
 }
 
@@ -572,6 +586,26 @@ func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
 			v.wantGone(t)
 		})
 	}
+}
+
+// leftover makes its hypervisor answer as one that an earlier stop has paused
+// and saved, and did not end.
+func (v untrackedVM) leftover(t *testing.T) {
+	t.Helper()
+	answeringCH(t, v, "Paused")
+	launched := time.Now().Add(-time.Hour) // its stop-meta is newer
+	if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopEndsTheLeftoverOfAnEarlierOne(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedleftover", true)
+	v.leftover(t)
+	if err := pauseAndSave(v.id, "tok"); !errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("stop: %v", err)
+	}
+	v.wantGone(t)
 }
 
 // A kill that has not worked yet: none of these may say that the VM has ended.
@@ -1136,13 +1170,7 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 			answeringCH(t, v, "Running")
 			endLater(v.id, dropPending(v.id))
 		},
-		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
-			answeringCH(t, v, "Paused")
-			launched := time.Now().Add(-time.Hour) // its stop-meta is newer
-			if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
-				t.Fatal(err)
-			}
-		},
+		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) { v.leftover(t) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackeddetach", true)

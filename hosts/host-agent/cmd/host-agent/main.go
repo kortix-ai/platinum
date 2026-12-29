@@ -7713,6 +7713,7 @@ func holdStoppedIP(sandboxID string, idx int) {
 	defer ipMu.Unlock()
 	recordStopClaimLocked(sandboxID, idx)
 	usedIPs[idx] = true
+	delete(liveHeldIP, idx)
 	if stoppedIPOwner[idx] == nil {
 		stoppedIPOwner[idx] = map[string]struct{}{}
 	}
@@ -7891,7 +7892,9 @@ func dropStoppedIPClaim(sandboxID string) {
 
 // liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
 // filled by reserveIPsFromLiveCH (which runs first) and read by
-// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu.
+// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu. An index
+// leaves it with that hypervisor (releaseIP, holdStoppedIP): unheldVM reads it
+// for as long as this agent runs.
 //
 // usedIPs alone cannot answer the question that matters here. It says "taken";
 // it does not say "taken by something that is running right now". Both
