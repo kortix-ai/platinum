@@ -479,6 +479,26 @@ func TestStopEndsAVMWhoseSocketIsGone(t *testing.T) {
 	}
 }
 
+// leftover makes its hypervisor answer as one that an earlier stop has paused
+// and saved, and did not end.
+func (v untrackedVM) leftover(t *testing.T) {
+	t.Helper()
+	answeringCH(t, v, "Paused")
+	launched := time.Now().Add(-time.Hour) // its stop-meta is newer
+	if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopEndsTheLeftoverOfAnEarlierOne(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedleftover", true)
+	v.leftover(t)
+	if err := pauseAndSave(v.id, "tok"); !errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("stop: %v", err)
+	}
+	v.wantGone(t)
+}
+
 // A kill that has not worked yet: none of these may say that the VM has ended.
 // The host's next pass ends it.
 func TestAVMThatOutlivesTheKillIsNotReportedGone(t *testing.T) {
@@ -823,13 +843,7 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 			answeringCH(t, v, "Running")
 			endLater(v.id, dropPending(v.id))
 		},
-		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
-			answeringCH(t, v, "Paused")
-			launched := time.Now().Add(-time.Hour) // its stop-meta is newer
-			if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
-				t.Fatal(err)
-			}
-		},
+		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) { v.leftover(t) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newUntrackedVM(t, "sbx_untrackeddetach", true)
