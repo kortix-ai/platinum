@@ -226,7 +226,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '');
+  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));

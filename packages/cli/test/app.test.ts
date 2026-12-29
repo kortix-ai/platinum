@@ -758,7 +758,7 @@ describe('pt app deploy <folder>', () => {
   }, 30_000);
 
   test('--extra-port: a first deploy sends its source only once the answer shows it, a later one changes it with the folder; an API that would ignore it gets nothing', async () => {
-    const dir = folder('ep', APP), ports = { admin: 9000 }, source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
+    const dir = folder('ep', { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 8080/tcp\nEXPOSE 9000\n' }), ports = { admin: 9000 }, source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
     const made = { method: 'POST', path: '/v1/apps', body: { slug: 'ep', port: 8080, ports } }, no = 'does not support an extra port, so nothing was deployed', there = (has: object) => [{ id: 'app_9', slug: 'ep', source: { kind: 'source' }, ...has }];
     for (const [api, apps, wrote, says] of [
       ['new', [], [made, { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source } }], 'admin: https://shop--admin.apps.test/'],
@@ -1085,6 +1085,8 @@ describe('pt app deploy <folder>', () => {
     expect(['app_01ABC', 'shop'].some(isFolder)).toBe(false);
     expect(slugOf('/x/My App (2)')).toBe('my-app-2');
     expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
+    // One the app has beside its main port is not that.
+    expect([exposedPort('EXPOSE 8080\nEXPOSE 9000', [9000]), exposedPort('EXPOSE 9000', [9000])]).toEqual([8080, undefined]);
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
     expect(exposedPort('EXPOSE 1e2')).toBeUndefined();   // not port 1
     expect([exposedPort('EXPOSE 8000-8010/tcp'), exposedPort('EXPOSE 99999')]).toEqual([8000, 99999]);
