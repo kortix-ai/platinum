@@ -8,6 +8,8 @@
 - `apps.logs` answers `truncated`: the app printed more than the lines returned.
 - `apps.previews`: list the pull requests that have a preview of an app or wait for one (`list`), and deploy one by its
   number (`deploy`). `apps.get` of a preview says which app and pull request it is of (`preview_of`).
+- `apps.domains.update(id, domainId, { redirect_to })` sends visitors of one hostname of an app to another, `null` ends it;
+  `apps.domains.list` shows it.
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 
