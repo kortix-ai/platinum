@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "apps-image-login",
  "pr": 5485,
- "commit": "f84861796eb867dc99903ecf52749118369338a7",
+ "commit": "008f860adec5364080425799f975a796018a355e",
  "claim": "An app stores 1 login for its image's registry when it is created with one, where the control plane before it stores none, and 0 answers say the password.",
  "metrics": [
   {
@@ -52,10 +52,10 @@
  "eval": [
   {
    "kind": "giga",
-   "commit": "f84861796eb867dc99903ecf52749118369338a7",
+   "commit": "008f860adec5364080425799f975a796018a355e",
    "result": "pass",
-   "detail": "apps.image_login passed in 45.4 s against a local control plane on Postgres with a stand-in host: a login was taken by a create, an edit and a deploy, kept for another tag, dropped for another repository, removed when asked, and 4 that cannot be used were refused.",
-   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login, run 20261229T125902-7a5f00"
+   "detail": "apps.image_login passed in 45.9 s against a local control plane on Postgres with a stand-in host: a login was taken by a create, an edit and a deploy, kept for another tag, dropped for another repository, removed when asked, and 4 that cannot be used were refused.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login, run 20261229T132755-a45199"
   }
  ],
  "not_measured": [
