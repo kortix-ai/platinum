@@ -1,19 +1,20 @@
 // API keys bound to an app, so that a CI job holds one that can deploy one app and do nothing else.
 //
 // The scope token is `app:<id>` (singular, like `sandbox:<id>`): read the app and change it. `app:<id>:read` only reads
-// it. A key may name several apps, and holds no other token.
+// it. A key names one app, and holds no other token.
 //
 // Such a key is held to OPEN below and to nothing else: the /v1 scope gate (server.ts) asks this file instead of grading
-// the route, and scopeAllows (scopes.ts) knows no such token, so what else asks it refuses the key. A new route is
-// closed to these keys until it is added here on purpose. appScope.full.int.test.ts asks it of every route there is.
+// the route, the compatible APIs beside /v1 do not know the key (compat/core/auth.ts), and scopeAllows (scopes.ts) knows
+// no such token, so what else asks it refuses the key. A new route is closed to these keys until it is added here on
+// purpose. appScope.full.int.test.ts asks it of every route there is.
 import { requiredScope } from './scopes';
 
-/** What a key may do with an app that it names. `write` includes `read`. */
+/** What a key may do with the app that it names. `write` includes `read`. */
 export type AppGrant = 'read' | 'write';
 
 /** The routes that are open to a key bound to an app, written as the router has them. `:id` is the app. */
 export const OPEN: readonly (readonly [method: 'GET' | 'POST' | 'PATCH', path: string, needs: AppGrant])[] = [
-  // The apps that the key names, and no other (api/apps.ts).
+  // The app that the key names, and no other (api/apps.ts).
   ['GET', '/v1/apps', 'read'],
   ['GET', '/v1/apps/:id', 'read'],
   ['GET', '/v1/apps/:id/deployments', 'read'],
@@ -46,28 +47,25 @@ export const OPEN: readonly (readonly [method: 'GET' | 'POST' | 'PATCH', path: s
   ['POST', '/v1/templates/from-build/presign', 'write'],
 ];
 
-/** The apps that a scope set binds its key to, by id, or null: it is no such key. */
-export function scopedApps(scopes: unknown): ReadonlyMap<string, AppGrant> | null {
-  if (!Array.isArray(scopes) || scopes.includes('*')) return null;
-  const tokens = scopes.map(String).filter((s) => s.startsWith('app:'));
-  if (!tokens.length) return null;
-  const out = new Map<string, AppGrant>();
-  for (const t of tokens) {
-    // One that names no app opens nothing, and the key stays one that is bound.
-    const [, id, read] = /^app:([A-Za-z0-9_-]+)(:read)?$/.exec(t) ?? [];
-    if (id && (!read || !out.has(id))) out.set(id, read ? 'read' : 'write');
-  }
-  return out;
+/**
+ * The app that a scope set binds its key to, or null: it is no such key. A set with an app scope is always such a key,
+ * whatever else is in it; when it does not name exactly one app, `id` is empty and opens none.
+ */
+export function boundApp(scopes: unknown): { id: string; may: AppGrant } | null {
+  const named = Array.isArray(scopes) ? scopes.map(String).filter((s) => s.startsWith('app:')) : [];
+  if (!named.length) return null;
+  const [, id = '', read] = (named.length === 1 && /^app:([A-Za-z0-9_-]+)(:read)?$/.exec(named[0]!)) || [];
+  return { id, may: id && !read ? 'write' : 'read' };
 }
 
 const segments = (path: string) => path.split('/');
 const ROUTES = OPEN.map(([method, path, needs]) => ({ method, parts: segments(path), needs }));
 
 /**
- * Why a key bound to `apps` may not make this request, or null when it may. The answer is the same whether the app that
+ * Why a key bound to `app` may not make this request, or null when it may. The answer is the same whether the app that
  * is asked for exists or not.
  */
-export function appKeyRefusal(apps: ReadonlyMap<string, AppGrant>, method: string, path: string): { error: string; code: string; required?: string } | null {
+export function appKeyRefusal(app: { id: string; may: AppGrant }, method: string, path: string): { error: string; code: string; required?: string } | null {
   const asked = segments(path), verb = method === 'HEAD' ? 'GET' : method;
   const route = ROUTES.find((r) => r.method === verb && r.parts.length === asked.length && r.parts.every((p, i) => (p.startsWith(':') ? asked[i] !== '' : p === asked[i]))
     // '/v1/apps/deployments' is not the app 'deployments'.
@@ -76,9 +74,8 @@ export function appKeyRefusal(apps: ReadonlyMap<string, AppGrant>, method: strin
     const { resource, action } = requiredScope(method, path);
     return { error: 'this API key is bound to an app, and this is not open to such a key', code: 'insufficient_scope', required: resource ? `${resource}:${action}` : '*' };
   }
-  const at = route.parts.indexOf(':id'), id = at < 0 ? null : asked[at]!;
-  if (id !== null && !apps.has(id)) return { error: 'this API key is not bound to this app', code: 'app_out_of_scope' };
-  if (route.needs === 'read') return null;
-  const may = id === null ? [...apps.values()].includes('write') : apps.get(id) === 'write';
-  return may ? null : { error: 'this API key may only read the app it is bound to', code: 'insufficient_scope', required: `app:${id ?? '<id>'}` };
+  const at = route.parts.indexOf(':id');
+  if (at >= 0 && asked[at] !== app.id) return { error: 'this API key is not bound to this app', code: 'app_out_of_scope' };
+  if (route.needs === 'read' || app.may === 'write') return null;
+  return { error: 'this API key may only read the app it is bound to', code: 'insufficient_scope', required: `app:${app.id || '<id>'}` };
 }
