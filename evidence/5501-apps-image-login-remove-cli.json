@@ -1,0 +1,55 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login-remove-cli",
+ "pr": 5501,
+ "commit": "3b8135348b16db7076ed2a605a9ea508e3237c99",
+ "claim": "pt app set --clear-image-login removes the login of an app's image: 6 of 6 steps of a login with pt on a running control plane, 4 with the pt before it.",
+ "metrics": [
+  {
+   "name": "steps of an image's login with pt app: create, a deploy that keeps it, another user name refused, a new one, its removal, a second removal refused",
+   "unit": "steps",
+   "before": 4,
+   "after": 6,
+   "n": 6,
+   "where": "local",
+   "source": "apps.cli_image_login on a control plane of this branch with Postgres and no VM host; before: the same check with the app.ts of the change below it, which failed at the fifth step"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_image_login_cli.py::apps.cli_image_login",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_image_login",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "pt app set exited 1, want 0"
+  },
+  {
+   "id": "packages/cli/test/app.test.ts",
+   "kind": "unit",
+   "command": "cd packages/cli && bun test test/app.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "3b8135348b16db7076ed2a605a9ea508e3237c99",
+   "result": "pass",
+   "detail": "apps.cli_image_login passed in 72.4 s. After the removal the app has no user name and no password, and a second removal is refused.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_image_login, run 20261229T165400-e6d17d"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  },
+  {
+   "what": "the package as published",
+   "why": "it is published with a release"
+  }
+ ],
+ "rollback": "Revert the commit. Apps keep the login they have, and the API, the SDK and the dashboard still remove one."
+}
