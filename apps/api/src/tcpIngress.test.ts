@@ -13,7 +13,7 @@ import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationSt
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { createWsBudget, type WsBudget } from '../../edge/src/wsBudget';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
-import { endsWaiting } from '../../edge/src/endSocket';
+import { ENDING_MAX_EACH, endsWaiting } from '../../edge/src/endSocket';
 import { ciReceiveBuffer } from '../../edge/src/receiveBuffer.fixture';
 
 const cleanups: Array<() => void> = [];
@@ -345,13 +345,24 @@ test('a client that has not read the end of a download yet holds no place on the
   const client = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
     open(s) { s.pause(); }, data(_s, b) { cs.push(b.slice()); }, close(_s, err: any) { end = err ? err.code : 'normal end'; },
   } });
-  await until(() => endsWaiting() > 0);
-  expect([endsWaiting() > 0, ing.stats().connections, cs.length]).toEqual([true, 0, 0]);
+  await until('the end waits for the client', () => endsWaiting() > 0);
+  expect([ing.stats().connections, cs.length]).toEqual([0, 0]);
   client.resume();
-  await until(() => end !== '');
+  await until('the client sees an end', () => end !== '');
   expect([Bun.hash(concat(cs)), end]).toEqual([Bun.hash(body), 'normal end']);
-  await until(() => endsWaiting() === 0, 3000);   // not only when the wait is over
-  expect(endsWaiting()).toBe(0);
+  await until('the wait is over because the client closed', () => endsWaiting() === 0, 3000);
+}, 20_000);
+
+test.skipIf(process.platform !== 'linux')('players on two ports of a sandbox share its places among those that wait for their end', async () => {
+  const e = edge(burstGuest(pattern(1000)).port), ports = [await freePort(), await freePort()];
+  await ingress(ports.map((publicPort) => ({ sbxId: 'sbx_a', port: 80, publicPort })), `ws://127.0.0.1:${e.port}/`, 1000, 1000).refresh();
+  let over = 0;
+  const players = await Promise.all(Array.from({ length: ENDING_MAX_EACH + 20 }, (_, i) => Bun.connect({
+    hostname: '127.0.0.1', port: ports[i % 2]!, allowHalfOpen: true, socket: { data() {}, end() { over++; } },
+  })));
+  cleanups.push(() => players.forEach((p) => p.terminate()));
+  await until('every player has seen the end', () => over === players.length);
+  expect(endsWaiting()).toBe(ENDING_MAX_EACH);
 }, 20_000);
 
 test('a client that never closes its side and sends for ever: it holds no place on the port, is not read at full speed, and is let go after the wait', async () => {
@@ -364,11 +375,10 @@ test('a client that never closes its side and sends for ever: it holds no place 
   await Bun.connect({ hostname: '127.0.0.1', port: publicPort, allowHalfOpen: true, socket: {
     data() {}, end(s) { over = true; pour(s); }, drain(s) { if (over) pour(s); }, close() { gone = true; },
   } });
-  await until(() => over);
-  expect([over, ing.stats().connections]).toEqual([true, 0]);
+  await until('the download is over', () => over);
+  expect(ing.stats().connections).toBe(0);
   const t0 = performance.now();
-  await until(() => gone, 14_000);
-  expect(gone).toBe(true);
+  await until('the client is let go', () => gone, 14_000);
   expect(sent / (performance.now() - t0)).toBeLessThan(100_000);   // bytes per ms
 }, 20_000);
 

@@ -98,7 +98,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (c.socket.data.closed) return;
     if (c.socket.data.queue.length) { c.socket.data.ending = true; return; }
     // The kernel still has up to 4 MB of it: a plain end() loses them if the player says something now.
-    c.socket.data.end = endAfterDelivery(c.socket, `player on :${c.binding.publicPort}`);
+    c.socket.data.end = endAfterDelivery(c.socket, c.binding.sbxId, `player on :${c.binding.publicPort}`);
     close(c, why);
   };
 
