@@ -285,16 +285,13 @@ func TestABuildEndsInTheMiddleOfAnyStep(t *testing.T) {
 				}
 				var mu sync.Mutex
 				var did []string
-				var returned bool
+				busy := "" // the job's function that runs
 				hang := make(chan struct{})
 				// at is called in every step. In the one of this test the build ends, and
 				// the step goes on: until its context is over, if it has one.
 				at := func(name string, ctx context.Context) {
 					mu.Lock()
 					did = append(did, name)
-					if returned && (name == "disks" || name == "stdin" || name == "collect") {
-						t.Errorf("%s ran after runBuildVM returned", name)
-					}
 					mu.Unlock()
 					if name != step {
 						return
@@ -306,7 +303,9 @@ func TestABuildEndsInTheMiddleOfAnyStep(t *testing.T) {
 					}
 					if ctx != nil {
 						<-ctx.Done()
-						time.Sleep(2 * buildVMLetGo) // and what it has to put away
+						if why == "cancel" {
+							time.Sleep(3 * buildVMLetGo) // it has something to put away
+						}
 					} else {
 						<-hang
 					}
@@ -333,23 +332,39 @@ func TestABuildEndsInTheMiddleOfAnyStep(t *testing.T) {
 				} else {
 					time.AfterFunc(3*buildVMLetGo, func() { close(hang) })
 				}
+				ask := func(name string, ctx context.Context) error {
+					mu.Lock()
+					busy = name
+					mu.Unlock()
+					at(name, ctx)
+					mu.Lock()
+					defer mu.Unlock()
+					busy = ""
+					if ctx.Err() != nil {
+						return errors.New("signal: killed") // as a tool says that the context ended
+					}
+					return nil
+				}
 				t0 := time.Now()
 				err := runBuildVM(ctx, buildVMJob{
 					Disks: func(ctx context.Context, jail string) error {
-						at("disks", ctx)
+						if err := ask("disks", ctx); err != nil {
+							return err
+						}
 						return os.WriteFile(filepath.Join(jail, "build-ctx.ro.raw"), nil, 0o600)
 					},
-					Stdin: func(ctx context.Context) ([]byte, error) { at("stdin", ctx); return nil, nil },
-					Collect: func(ctx context.Context, _ string, _ []byte) error {
-						at("collect", ctx)
-						if ctx.Err() != nil {
-							return errors.New("signal: killed") // as a tool says that the context ended
+					Stdin: func(ctx context.Context) ([]byte, error) {
+						if err := ask("stdin", ctx); err != nil && why != "disk" { // which it does not say
+							return nil, err
 						}
-						return nil
+						return nil, nil
 					},
+					Collect: func(ctx context.Context, _ string, _ []byte) error { return ask("collect", ctx) },
 				})
 				mu.Lock()
-				returned = true
+				if busy != "" {
+					t.Errorf("it returned while %s ran", busy)
+				}
 				mu.Unlock()
 				if took := time.Since(t0); !errors.Is(err, want) || took > 2*time.Second {
 					t.Errorf("err = %v after %s", err, took)
