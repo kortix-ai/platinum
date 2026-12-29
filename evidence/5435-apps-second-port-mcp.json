@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-second-port-mcp",
+  "pr": 5435,
+  "commit": "962ecf2e1417cd0a83a070ca3439b145213e2142",
+  "claim": "An app gets a second port over MCP and shows its address: 3 of 3 steps, where main's tools do not pass the port on, 0 steps.",
+  "metrics": [
+    {
+      "name": "steps of an app's second port over MCP: made with one, made without, one that is the main port refused",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps_mcp_ports_steps of apps.mcp_ports on a control plane with the change of #5433 on a build machine, with Postgres and no VM host, and packages/mcp of this commit in it; before: the same with packages/mcp of main 011ec326ce0a, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_ports",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_ports",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's packages/mcp: app_get shows None at None and the API has {}, want {'admin': 9000}"
+    },
+    {
+      "id": "packages/mcp/test/appPorts.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appPorts.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's packages/mcp: 0 pass, 3 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "962ecf2e1417cd0a83a070ca3439b145213e2142",
+      "result": "pass",
+      "detail": "apps.mcp_ports passed once, in 46.1 s. The port and its address were the same in app_get and in the API.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_ports, on a control plane with the change of #5433 on a build machine, with Postgres and no VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app answering on a port set this way",
+      "why": "the build machine has no VM host; apps.second_port of #5433 visits one on a real VM"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the port they have, and the API still takes one."
+}
