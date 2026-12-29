@@ -3809,6 +3809,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
     watch_paths: { type: 'array', items: { type: 'string' }, description: 'The folders and files of its repository that a push has to touch to be deployed. Empty: every push is.' },
+    deploy_hook: { type: ['object', 'null'], description: 'Whether the app has a deploy hook. Its address is shown once, when it is made.', properties: { created_at: { type: 'string', format: 'date-time' } }, required: ['created_at'] },
     skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
       sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
     }, required: ['sha', 'message', 'author', 'files', 'at'] },
@@ -3816,6 +3817,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
   }, required: ['id', 'slug'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/deploy-hook': { '201': { type: 'object', description: 'The hook, and the end of the one before it.', properties: {
+    path: { type: 'string', description: 'Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address.' }, created_at: { type: 'string', format: 'date-time' },
+  }, required: ['path', 'created_at'] }, '404': ref('ApiError') },
+  'DELETE /v1/apps/{id}/deploy-hook': { '200': { type: 'object', description: 'The app has no deploy hook now. The same when it had none.', properties: { deploy_hook: { type: 'null' } }, required: ['deploy_hook'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/deploy-hook/run': { '202': { type: 'object', properties: { queued: { type: 'boolean' }, deployment: { type: 'object', additionalProperties: true } }, required: ['queued', 'deployment'] },
+    '402': ref('ApiError'), '404': { ...ref('ApiError'), description: 'There is no such app, it has no deploy hook, or the key is not its key.' } as JSON, '409': { ...ref('ApiError'), description: '`app_stopped`, `rolled_back`, `volumes_changed` or `no_source`: the app is not deployed by its hook as it is now.' } as JSON, '429': ref('ApiError') },
   'GET /v1/apps/{id}/previews': { '200': ref('AppPreviews'), '404': ref('ApiError'), '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet.' } as JSON },
   'POST /v1/apps/{id}/previews/{number}/deploy': {
     '202': { ...ref('AppPullRequest'), description: 'It is in line, and is deployed as soon as there is room. It counts as a message of the pull request: an app of the same repository whose previews were turned on after the last one begins with it too.' } as JSON,
@@ -4472,6 +4479,7 @@ const LOG_FILTERS: JSON[] = [
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/apps/{id}/deploy-hook/run': [q('key', 'string', false, { description: 'The key of the hook. Or send it as `Authorization: Bearer`, which counts alone when both are there.' })],
   'GET /v1/deploy/plan': [
     q('repo', 'string', true, { description: 'A public GitHub repository, `owner/name` or its github.com URL.' }),
     q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
@@ -4624,6 +4632,15 @@ export const HEADER_PARAMS: Record<string, JSON[]> = {
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
+};
+
+/** Operations under /v1 that take no API key: what they ask for instead is in their own description. */
+const NO_API_KEY: ReadonlySet<string> = new Set(['POST /v1/apps/{id}/deploy-hook/run']);
+/** What the spec says of an operation's API key. */
+export const apiKeyOf = (op: string): { security?: JSON[]; asks: boolean } => {
+  const path = op.slice(op.indexOf(' ') + 1);
+  if (NO_API_KEY.has(op)) return { security: [], asks: false };
+  return path.startsWith('/v1') || path.startsWith('/internal') ? { security: [{ bearerAuth: [] }], asks: true } : { asks: false };
 };
 
 // Operations served by a wildcard handler (`router.all('/*')`), which the live

@@ -106,7 +106,7 @@ export interface AppDeployment {
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
   /** What queued it: a create, a deploy by hand, a push, an edit, or a rollback. */
-  trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback';
+  trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback' | 'hook';
   commit: DeployCommit | null;
   rollback_of: string | null;
   steps: AppDeploymentStep[];
