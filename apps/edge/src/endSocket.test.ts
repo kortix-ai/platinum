@@ -32,11 +32,12 @@ async function sender(port: number, size: number, end: (s: Socket<any>) => Endin
 /** `n` sockets of a sandbox that have ended, each to a program that says nothing and never closes. `e` is what its handlers
  *  would call, `log` how it was paused and resumed since. `before`: what is done to it before its end. */
 async function ended(n: number, { sandbox = 'a', before, by = endAfterDelivery, stallMs = 60_000, maxMs }: { sandbox?: string; before?: (s: Socket<any>) => void; by?: typeof endAfterDelivery; stallMs?: number; maxMs?: number } = {}) {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } });
+  const programs: Socket<any>[] = [];
+  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, allowHalfOpen: true, socket: { open(s) { programs.push(s); }, data() {}, end() {} } });
   cleanups.push(() => l.stop(true));
   return Promise.all(Array.from({ length: n }, async () => {
     let e!: Ending;
-    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); return (e = by(s, sandbox, 'reader', { stallMs, maxMs })); }), { e, log: '' });
+    const me = Object.assign(await sender(l.port, 10, (s) => { before?.(s); return (e = by(s, sandbox, 'reader', { stallMs, maxMs })); }), { e, log: '', programs });
     for (const what of ['pause', 'resume'] as const) { const plain = me.socket[what]; me.socket[what] = () => { me.log += what[0]; return plain.call(me.socket); }; }
     return me;
   }));
@@ -347,6 +348,28 @@ onLinux('the table of the kernel is read only if an end takes long, and the long
   expect(read).toHaveBeenCalledTimes(4);
   await Bun.sleep(20);
   expect([long!.gone > 0, quiet!.gone]).toEqual([true, 0]);
+});
+
+onLinux('a program that has closed while its socket is paused is done with at the next look, and no bytes are reported as lost', async () => {
+  const { by, warn, forward } = await byHand(), [closes] = await ended(1, { by }), [stays] = await ended(1, { by });
+  const read = spyOn(files, 'readFile').mockImplementation((async (path: string) => readFileSync(path, 'latin1')) as unknown as typeof files.readFile);
+  cleanups.push(() => read.mockRestore());
+  await forward(100);
+  for (const x of [closes!, stays!]) x.e.drop(mib(11));   // paused until 600
+  closes!.programs[0]!.end();
+  await Bun.sleep(50);
+  expect(closes!.gone).toBe(0);
+  await forward(400);
+  await Bun.sleep(20);
+  expect([closes!.gone > 0, stays!.gone]).toEqual([true, 0]);
+  // One that has ended while the table was read is not judged by it.
+  let answer!: (rows: string) => void;
+  read.mockImplementation((() => new Promise<string>((r) => { answer = r; })) as unknown as typeof files.readFile);
+  await forward(500);
+  const [next] = await ended(1, { by });
+  for (const half of ['tcp', 'tcp6']) { answer(`${half} without a row`); await Bun.sleep(20); }
+  expect([stays!.gone > 0, next!.gone]).toEqual([true, 0]);
+  expect(warn).not.toHaveBeenCalled();
 });
 
 onLinux('a table that never comes: the limits hold without it', async () => {
