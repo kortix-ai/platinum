@@ -83,7 +83,7 @@ function List({ app, d, blocked, change }: { app: App; d: Previews; blocked: Blo
           return rows.length > 0 && (
             <section key={group}>
               <div className="ap-hrow"><h2 className="ap-h">{group} <span className="ap-muted tabular-nums">{rows.length}</span></h2></div>
-              <ul className="ap-rows">{rows.map((p) => <Row key={p.number} of={app} p={p} off={!!blocked} deploy={deploy} change={change} />)}</ul>
+              <ul className="ap-rows">{rows.map((p) => <Row key={p.number} p={p} off={!!blocked} deploy={deploy} change={change} />)}</ul>
               {group === 'Waiting' && rows.some((p) => p.waits?.until) && <p className="ap-foot">One that gets no room within a day leaves the line until its next push.</p>}
             </section>
           );
@@ -104,7 +104,7 @@ function StateIcon({ of }: { of: PreviewState['icon'] }) {
 }
 
 /** `off`: nothing is deployed now. */
-function Row({ of, p, off, deploy, change }: { of: App; p: PullRequest; off: boolean; deploy: (n: number) => Promise<void>; change: ChangeAll }) {
+function Row({ p, off, deploy, change }: { p: PullRequest; off: boolean; deploy: (n: number) => Promise<void>; change: ChangeAll }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
   const { number: n, preview } = p, s = previewState(p), d = preview?.deployment;
@@ -133,7 +133,7 @@ function Row({ of, p, off, deploy, change }: { of: App; p: PullRequest; off: boo
           <MenuContent align="end">
             {release && <MenuItem icon={<ListChecks size={15} />} onSelect={() => go(release)}>View deployment</MenuItem>}
             {serves && button !== 'open' && <MenuItem icon={<ArrowSquareOut size={15} />} onSelect={newTab(preview!.url)}>Open {shortSha(preview!.live_sha)}</MenuItem>}
-            {serves && previewUrls(of, preview!).map(([name, url]) => <MenuItem key={name} icon={<ArrowSquareOut size={15} />} onSelect={newTab(url)}>Open {name}</MenuItem>)}
+            {previewUrls(p).map(([name, url]) => <MenuItem key={name} icon={<ArrowSquareOut size={15} />} onSelect={newTab(url)}>Open {name}</MenuItem>)}
             {idle && button !== 'deploy' && <MenuItem icon={<Rocket size={15} />} disabled={off || busy} onSelect={again}>Deploy again</MenuItem>}
             {d && canCancel(d) && <MenuItem icon={<X size={15} />} disabled={busy} onSelect={() => run(() => change(() => cancelDeploy({ api, ui }, preview!.id, d)))}>Cancel deployment</MenuItem>}
             <MenuItem icon={<GithubMark size={15} />} onSelect={newTab(p.url)}>Open on GitHub</MenuItem>
