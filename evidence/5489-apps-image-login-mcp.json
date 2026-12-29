@@ -1,0 +1,56 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "apps-image-login-mcp",
+ "pr": 5489,
+ "commit": "2d3f5607bf907eba5542e3a2a1bb219f7ddfc584",
+ "claim": "Over MCP an agent gives an app the login of its image's registry and sees who it signs in as: 4 of 4 steps on the hosted endpoint, and 0 answers say the password.",
+ "metrics": [
+  {
+   "name": "steps of an image's login over MCP: shown after a create, no user name refused, removed, gone",
+   "unit": "steps",
+   "before": 0,
+   "after": 4,
+   "n": 4,
+   "where": "local",
+   "source": "apps.mcp_image_login on a control plane of this commit with Postgres and no VM host; before: the same on a control plane of the API's change, which failed at the first"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_mcp.py::apps.mcp_image_login",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_image_login",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on a control plane of the API's change: app_get does not say who the app signs in as"
+  },
+  {
+   "id": "packages/mcp/test/appImageLogin.test.ts",
+   "kind": "unit",
+   "command": "cd packages/mcp && bun test test/appImageLogin.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "app_deploy drops the user name and the password from the source"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "2d3f5607bf907eba5542e3a2a1bb219f7ddfc584",
+   "result": "pass",
+   "detail": "apps.mcp_image_login passed in 45.5 s, of which most is switching Apps on and off.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_image_login, run 20261229T143542-c85d4d"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "an image really pulled with a login given this way",
+   "why": "the check runs without a VM host; the run of the host's change pulled one from a registry with a login, given over the API"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "it runs on the release, not on this branch"
+  }
+ ],
+ "rollback": "Revert the commit. Apps keep the login they have, and the API still takes one."
+}
