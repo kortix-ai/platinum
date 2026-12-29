@@ -1299,7 +1299,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- containerfile_refused). Matched on the "[build failed] <error>"
           -- line the control plane appends last (buildLogsForCompletion), so a
           -- tenant's step printing the phrase cannot silence a real failure.
-          AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`],
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'
+          -- …and a build that needed more disk than its own store has (host-agent
+          -- build_store.go; buildRetry.ts own_store_full), matched the same way.
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
     // customer: Kortix CI probes its one-host `fast` pool that way and
