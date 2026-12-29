@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -28,10 +27,9 @@ func TestBuildVMImageVersion(t *testing.T) {
 type fakeBuildVM struct {
 	mu             sync.Mutex
 	booted, killed []string
-	alive          bool
+	alive, torn    bool
 	immortal       bool
 	short          atomic.Bool // of disk
-	cids           map[uint32]bool
 	stdin          string
 	boot           func() error
 	ready          func() bool
@@ -69,7 +67,7 @@ func newFakeBuildVM(t *testing.T) *fakeBuildVM {
 	dataRoot, buildVMPoll, buildVMDiskLook, buildVMEndAgain = t.TempDir(), time.Millisecond, time.Millisecond, time.Millisecond
 	f := &fakeBuildVM{ready: func() bool { return true }, boot: func() error { return nil }}
 	buildVMDiskShort = f.short.Load
-	buildVMOps.cids = func() map[uint32]bool { return f.cids }
+	buildVMOps.proc = func(string) buildVMProc { return buildVMProc{} }
 	buildVMOps.boot = func(id string, cid uint32, ipIdx, _ int) error {
 		if _, err := os.Stat(filepath.Join(dataRoot, "vms", id, "build-ctx.ro.raw")); err != nil {
 			t.Errorf("booted before its disks were there: %v", err)
@@ -82,18 +80,23 @@ func newFakeBuildVM(t *testing.T) *fakeBuildVM {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.booted, f.alive = append(f.booted, id), true
+		f.booted, f.alive, f.torn = append(f.booted, id), true, false
 		return nil
 	}
 	buildVMOps.ready = func(string) bool { return f.ready() }
 	buildVMOps.alive = func(string) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.alive }
-	buildVMOps.kill = func(id string) bool {
+	buildVMOps.kill = func(id string, _ buildVMProc) bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.alive && !f.immortal { // as teardownVM does
+		if f.alive && !f.torn { // as teardownVM does, which has one try
+			f.torn = true
 			ipMu.Lock()
 			for n := buildVMFirstIP; n <= buildVMLastIP; n++ {
-				delete(usedIPs, n)
+				if usedIPs[n] && f.immortal {
+					liveHeldIP[n] = struct{}{}
+				} else {
+					delete(usedIPs, n)
+				}
 			}
 			ipMu.Unlock()
 		}
@@ -168,7 +171,10 @@ func TestABuildVMEndsWithItsBuild(t *testing.T) {
 		{"a guest that never answers", func(f *fakeBuildVM, _ func()) { f.ready = func() bool { return false } },
 			func(err error) bool { return err != nil }, true},
 		{"a VM that dies", func(f *fakeBuildVM, _ func()) {
-			f.logs = func(buildVMReq) (buildVMResp, error) { _ = buildVMOps.kill("itself"); return buildVMResp{}, died }
+			f.logs = func(buildVMReq) (buildVMResp, error) {
+				_ = buildVMOps.kill("itself", buildVMProc{})
+				return buildVMResp{}, died
+			}
 		}, func(err error) bool { return errors.Is(err, errBuildVMDied) }, true},
 		{"a cancel while it boots", func(f *fakeBuildVM, cancel func()) {
 			f.ready = func() bool { cancel(); select {} }
@@ -318,14 +324,14 @@ func TestABuildEndsInTheMiddleOfAnyStep(t *testing.T) {
 					return call(ctx, id, r)
 				}
 				killed := false
-				buildVMOps.kill = func(id string) bool {
+				buildVMOps.kill = func(id string, p buildVMProc) bool {
 					if !killed {
 						killed = true
 						if i >= 7 {
 							at("kill", nil)
 						}
 					}
-					return kill(id)
+					return kill(id, p)
 				}
 				if i > 0 && i < 7 {
 					time.AfterFunc(5*buildVMLetGo, func() { close(hang) })
@@ -359,7 +365,12 @@ func TestABuildEndsInTheMiddleOfAnyStep(t *testing.T) {
 						}
 						return nil, nil
 					},
-					Collect: func(ctx context.Context, _ string, _ []byte) error { return ask("collect", ctx) },
+					Collect: func(ctx context.Context, _ string, _ []byte) error {
+						if err := ask("collect", ctx); err != nil && why != "deadline" { // the same
+							return err
+						}
+						return nil
+					},
 				})
 				mu.Lock()
 				if busy != "" {
@@ -413,31 +424,73 @@ func TestALateVMKeepsItsPlace(t *testing.T) {
 	}
 }
 
+// Before there is a VM the host may hang too.
+func TestABuildEndsWhileTheHostHangs(t *testing.T) {
+	newFakeBuildVM(t)
+	buildVMLetGo = time.Millisecond
+	hang := make(chan struct{})
+	buildVMDiskShort = func() bool { <-hang; return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	time.AfterFunc(2*time.Second, func() { close(hang) })
+	var log strings.Builder
+	t0 := time.Now()
+	if err := runBuildVM(ctx, aBuild(&log, nil)); !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > time.Second {
+		t.Errorf("err = %v after %s", err, time.Since(t0))
+	}
+	noBuildVMLeft(t)
+}
+
+func TestACancelAfterCollectIsTooLate(t *testing.T) {
+	f := newFakeBuildVM(t)
+	f.logs = guestOutput("", "", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kill, collected := buildVMOps.kill, false
+	buildVMOps.kill = func(id string, p buildVMProc) bool {
+		if collected {
+			cancel()
+		}
+		return kill(id, p)
+	}
+	var log strings.Builder
+	if err := runBuildVM(ctx, aBuild(&log, func(string, []byte) error { collected = true; return nil })); err != nil || ctx.Err() == nil {
+		t.Errorf("err = %v, ctx %v", err, ctx.Err())
+	}
+}
+
 func TestABuildVMTakesNoJailAndNoCidOfAnother(t *testing.T) {
 	f := newFakeBuildVM(t)
 	f.logs = guestOutput("", "", 0)
 	n := buildVMSeq.Load()
-	theirs := filepath.Join(dataRoot, "vms", fmt.Sprintf("%s%08x-%06d", buildVMPrefix, buildVMAgent, (n+1)%buildVMCids), "disk")
-	if err := os.MkdirAll(theirs, 0o700); err != nil {
-		t.Fatal(err)
+	theirs := func(n uint32) string { // an earlier agent's
+		return filepath.Join(dataRoot, "vms", fmt.Sprintf("%s%08x-%06d", buildVMPrefix, buildVMAgent+1, n%buildVMCids))
 	}
-	var log strings.Builder
-	collect := func(string, []byte) error { return nil }
-	if err := runBuildVM(context.Background(), aBuild(&log, collect)); !errors.Is(err, os.ErrExist) {
-		t.Errorf("err = %v", err)
+	for i := uint32(1); i <= 2; i++ {
+		if err := os.MkdirAll(filepath.Join(theirs(n+i), "disk"), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(theirs); err != nil {
-		t.Errorf("it removed a jail that is not its own: %v", err)
-	}
-	_ = os.RemoveAll(filepath.Dir(theirs))
-
-	f.cids = map[uint32]bool{buildVMFirstCid + (n+2)%buildVMCids: true, buildVMFirstCid + (n+3)%buildVMCids: true}
 	var cid uint32
 	boot := buildVMOps.boot
 	buildVMOps.boot = func(id string, c uint32, ip, gb int) error { cid = c; return boot(id, c, ip, gb) }
-	if err := runBuildVM(context.Background(), aBuild(&log, collect)); err != nil || cid == 0 || f.cids[cid] {
-		t.Errorf("cid %d, taken %v, err = %v", cid, f.cids, err)
+	var log strings.Builder
+	if err := runBuildVM(context.Background(), aBuild(&log, func(string, []byte) error { return nil })); err != nil || cid != buildVMFirstCid+(n+3)%buildVMCids {
+		t.Errorf("cid %d after %d, err = %v", cid, buildVMFirstCid+n, err)
 	}
+	v := &buildVMRun{id: filepath.Base(theirs(n + 1)), jail: theirs(n + 1)}
+	if !v.end() || !isThere(filepath.Join(theirs(n+1), "disk")) {
+		t.Error("it removed a jail that it did not make")
+	}
+	_ = os.RemoveAll(filepath.Join(dataRoot, "vms"))
+
+	if err := os.WriteFile(filepath.Join(dataRoot, "vms"), nil, 0o600); err != nil { // cannot be listed
+		t.Fatal(err)
+	}
+	if err := runBuildVM(context.Background(), aBuild(&log, nil)); err == nil || !strings.Contains(err.Error(), "CIDs") {
+		t.Errorf("without knowing which are taken: err = %v", err)
+	}
+	_ = os.Remove(filepath.Join(dataRoot, "vms"))
 }
 
 func TestABuildVMThatDoesNotEndKeepsItsDisks(t *testing.T) {
@@ -463,36 +516,69 @@ func TestABuildVMThatDoesNotEndKeepsItsDisks(t *testing.T) {
 	noBuildVMLeft(t)
 }
 
-// Real processes: that a VM is not in vms, or was sent SIGKILL, does not make it gone.
+// Real processes. A VM's own exit can hang, and then no scan shows it any more: it is there
+// until its pid is gone, however often it is asked, and so is its address.
 func TestABuildVMIsGoneWhenItsProcessIs(t *testing.T) {
-	old := buildVMKillWait
-	t.Cleanup(func() { buildVMKillWait = old })
-	buildVMKillWait = 200 * time.Millisecond
-	id, cid := newBuildVMID()
-	onSurvivingDecoy(t, id, func(root, _ string, pid int) string {
+	oldWait, oldStatus, oldExists := buildVMKillWait, procStatusOf, procExists
+	t.Cleanup(func() { buildVMKillWait, procStatusOf, procExists = oldWait, oldStatus, oldExists })
+	buildVMKillWait = 100 * time.Millisecond
+	id, _ := newBuildVMID()
+	t.Cleanup(func() { wedgedVMMs.Delete(id) })
+	onSurvivingDecoy(t, id, func(root, jail string, pid int) string {
 		withPool(t, root)
-		if killBuildVM(id) && !decoyKilledByOthers(pid) {
-			return "a hypervisor that runs, and is in no map, counts as gone"
+		trackFakeVM(id, encodeIP(buildVMFirstIP))
+		vmsMu.Lock()
+		vms[id].jailDir = jail
+		vmsMu.Unlock()
+		ipMu.Lock()
+		usedIPs[buildVMFirstIP] = true
+		ipMu.Unlock()
+		v := &buildVMRun{id: id, jail: jail, ipIdx: buildVMFirstIP, made: true, booted: true, tracked: true, proc: buildVMProcOf(id)}
+		defer func() { procStatusOf, procExists = oldStatus, oldExists }()
+		if v.proc.pid != pid || !v.proc.lives() {
+			return fmt.Sprintf("its process is %+v, want pid %d", v.proc, pid)
+		}
+		if (buildVMProc{pid: pid, start: v.proc.start + 1}).lives() {
+			return "another process with its pid counts as the VM"
+		}
+		for _, try := range []string{"that runs, and is in no map after this", "that no scan shows"} {
+			gone := v.end()
+			// Not decoyKilledByOthers, which would believe the stand-in below.
+			if state, flags, ok := oldStatus(itoa(pid)); !ok || state == 'Z' || flags&pfExiting != 0 {
+				return ""
+			}
+			if gone || !isThere(jail) || !usedIP(buildVMFirstIP) {
+				return fmt.Sprintf("a hypervisor %s: gone %v, jail there %v, address held %v", try, gone, isThere(jail), usedIP(buildVMFirstIP))
+			}
+			if try != "that no scan shows" && killBuildVM(id, buildVMProc{}) {
+				return "a hypervisor that runs, and whose pid was never known, counts as gone"
+			}
+			procStatusOf = func(p string) (byte, uint64, bool) {
+				if p == itoa(pid) {
+					return 'D', pfExiting, true
+				}
+				return oldStatus(p)
+			}
+		}
+		procExists = func(p string) bool { return p != itoa(pid) && oldExists(p) }
+		if !v.end() || isThere(jail) || usedIP(buildVMFirstIP) {
+			return fmt.Sprintf("it is gone, and its jail is there: %v, its address held: %v", isThere(jail), usedIP(buildVMFirstIP))
 		}
 		return ""
 	})
+}
+
+func TestABuildVMIsKilled(t *testing.T) {
 	root := t.TempDir()
 	withPool(t, root)
-	jail := filepath.Join(root, "vms", id)
-	if err := os.MkdirAll(jail, 0o755); err != nil {
-		t.Fatal(err)
+	id, _ := newBuildVMID()
+	if p, err := os.FindProcess(startJailCH(t, vmJail(t, id))); err == nil {
+		go func() { _, _ = p.Wait() }() // as watchCHExit does
 	}
-	old2 := killPid
-	killPid = func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
-	defer func() { killPid = old2 }()
-	startJailCH(t, jail, "--vsock", fmt.Sprintf("cid=%d,socket=%s/vsock.sock", cid, jail))
-	if !liveCHCids()[cid] {
-		t.Errorf("cid %d of a live hypervisor is not seen", cid)
-	}
-	if !killBuildVM(id) {
+	if !killBuildVM(id, buildVMProcOf(id)) {
 		t.Error("it does not end")
 	}
-	if procs, ok := scanCHProcs(); !ok || procs[filepath.Join(jail, "api.sock")] != 0 {
+	if procs, ok := scanCHProcs(); !ok || procs[filepath.Join(root, "vms", id, "api.sock")] != 0 {
 		t.Errorf("it said gone, but it runs: %v", procs)
 	}
 }

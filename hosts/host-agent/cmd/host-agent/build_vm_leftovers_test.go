@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -117,6 +118,11 @@ func TestLeftBuildVMIsFoundByItsSocket(t *testing.T) {
 func TestLeftBuildVMsThatDoNotEndKeepTheirJails(t *testing.T) {
 	withLeftWait(t, time.Second)
 	taps := leftTAPs(t)
+	oldOps, oldAgain := buildVMOps, buildVMEndAgain
+	t.Cleanup(func() { buildVMOps, buildVMEndAgain = oldOps, oldAgain })
+	buildVMEndAgain = time.Millisecond
+	var ended atomic.Bool
+	buildVMOps.kill = func(string, buildVMProc) bool { return ended.Load() }
 	onSurvivingDecoy(t, buildVMPrefix+"wedged", func(root, jail string, pid int) string {
 		withDataRoot(t, root)
 		*taps = nil
@@ -128,11 +134,18 @@ func TestLeftBuildVMsThatDoNotEndKeepTheirJails(t *testing.T) {
 		done := endLeftBuildVMs()
 		took := time.Since(start)
 		<-done
+		held := len(buildVMPlaces)
+		ended.Store(true)
+		buildVMPlaces <- struct{}{} // free again when they are gone
+		<-buildVMPlaces
+		ended.Store(false)
 		switch {
 		case decoyKilledByOthers(pid):
 			return ""
 		case !isThere(jail):
 			return "the jail of a hypervisor that still runs is gone"
+		case held != 1:
+			return "the next build would have a VM beside it"
 		case len(*taps) != 0:
 			return fmt.Sprintf("its TAP is gone: %v", *taps)
 		case isThere(gone):

@@ -17,8 +17,8 @@ const tokens = async (keys = KEYS.settled) => (await rows()).map((r) => r.payloa
 dbTest('the token of a build that waits, runs or has just ended opens under the new key alone after a run, and nothing else changes', async () => {
   const build = (token: string) => ({ templateId: 'tpl_x', repo: 'https://git.test/r', ...tokenPayload(token, true) });
   await add(1, build('one')); await add(2, build('two'), 'in_progress'); await add(3, { ...build('three'), appId: 'app_x' }, 'failed');
-  // As a host that was given it leaves the row (buildToken.ts), to the microsecond.
-  await pg`UPDATE host_commands SET payload = payload || jsonb_build_object('tokenGiven', extract(epoch FROM picked_at)::text, 'givenAt', extract(epoch FROM clock_timestamp())) WHERE id = ${id(2)}`;
+  // As a host that was given it leaves the row (buildToken.ts), to the microsecond. Without a 0 at the end, which JSON does not keep.
+  await pg`UPDATE host_commands SET payload = payload || jsonb_build_object('tokenGiven', extract(epoch FROM picked_at)::text, 'givenAt', trim_scale(extract(epoch FROM clock_timestamp()))) WHERE id = ${id(2)}`;
   // A public repository, a token that is not sealed, and another command that happens to have such a field.
   await add(4, { templateId: 'tpl_x', token: '' }); await add(5, { templateId: 'tpl_x', token: 'as it is' }); await add(6, { tokenSealed: 'x' }, 'pending', 'sandbox.exec');
   const was = await rows(), text = () => pg`SELECT (payload - 'tokenSealed')::text AS t FROM host_commands WHERE host_id = ${host} ORDER BY id`, beside = await text();

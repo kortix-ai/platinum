@@ -3703,6 +3703,12 @@ func handle(ctx context.Context, c hostCommand) {
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// restoreVM asks this too, but by then the volumes are closed.
+		if err := refuseBuildVMAddress(p.SandboxID, p.SnapshotID); err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
+			break
+		}
 		// THE THIRD DOOR. restoreVM overwrites the live rootfs, so it must not run
 		// while the stop's staging clone is still reading it.
 		//

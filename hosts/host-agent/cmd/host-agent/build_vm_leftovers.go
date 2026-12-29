@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,7 +26,8 @@ var leftBuildVMsWait = 15 * time.Second
 //
 // What cannot be proven gone stays: a hypervisor that outlives SIGKILL keeps its jail,
 // its TAP and, through reserveIPsFromLiveCH, its address, and sweepOrphanCH goes on
-// after it every minute. The next start of the agent tries the jail again.
+// after it every minute. It also keeps the place of a build VM, so this host builds
+// nothing in one until it is gone. The next start of the agent tries the jail again.
 //
 // The jails go in the background, as freeing their disks can take long. The channel
 // closes when that is done.
@@ -38,6 +40,7 @@ func endLeftBuildVMs() <-chan struct{} {
 	}
 	deadline := time.Now().Add(leftBuildVMsWait)
 	gone, taps := killLeftBuildVMs(jails, deadline)
+	holdPlaceForLeft(jails, gone)
 	for _, tap := range taps {
 		if time.Now().After(deadline) {
 			break // sweepOrphanTaps has them
@@ -52,6 +55,30 @@ func endLeftBuildVMs() <-chan struct{} {
 		}
 	}()
 	return done
+}
+
+// holdPlaceForLeft takes the place of a build VM (build_vm_run.go) until none of the jails
+// that are not gone has a hypervisor.
+func holdPlaceForLeft(jails, gone []string) {
+	left := map[string]buildVMProc{}
+	for _, jail := range jails {
+		if id := filepath.Base(jail); !slices.Contains(gone, jail) {
+			left[id] = buildVMOps.proc(id)
+		}
+	}
+	if len(left) == 0 {
+		return
+	}
+	buildVMPlaces <- struct{}{} // the agent starts: all are free
+	go func() {
+		defer guard("build_vm_left")
+		for id, proc := range left {
+			for !buildVMOps.kill(id, proc) {
+				time.Sleep(buildVMEndAgain)
+			}
+		}
+		<-buildVMPlaces
+	}()
 }
 
 var teardownLeftTAP = teardownTAP // a seam for the tests

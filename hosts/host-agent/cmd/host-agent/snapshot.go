@@ -257,6 +257,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     recorded the guest's burst RAM, and a cold boot's kernel initialises all of
 //     it. A memory image's RAM is fixed in it, so it restores as it was.
 func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
+	if !clone { // while the sandbox still runs
+		if err := refuseBuildVMAddress(sandboxID, snapshotID); err != nil {
+			return "", err
+		}
+	}
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
@@ -438,11 +443,6 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// didn't respond within 1m30s" until the sandbox flipped to
 		// failed-start. Now: write a patched config.json into a per-sandbox
 		// snap dir, point CH at that, drop --kernel + --net.
-		if len(cfg.Net) > 0 {
-			if bakedIP, idx, ok := l2iso.MACToIP(cfg.Net[0].Mac); ok && isBuildVMAddress(idx) {
-				return "", fmt.Errorf("restore %s: guest IP %s of this snapshot is kept for template builds: restore it as a new sandbox, which gets an address of its own", sandboxID, bakedIP)
-			}
-		}
 		if len(cfg.Disks) > 0 {
 			dst := cfg.Disks[0].Path
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {

@@ -59,4 +59,6 @@ test('each kind names places that are there and nobody else does, and writes whe
     expect(k.places.filter((p) => SEALED[p] !== null)).toEqual([]);
     expect([k.name, k.scope]).toEqual([k.name, ownerOf(table)]);
   }
+  // And every place that is this command's to do has one: a run says of none that it cannot do it.
+  expect(Object.keys(SEALED).filter((p) => SEALED[p] === null && !places.includes(p))).toEqual([]);
 });
