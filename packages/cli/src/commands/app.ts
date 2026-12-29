@@ -95,32 +95,37 @@ const RUNTIME_ARGS = {
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   'release-cmd': { type: 'string', description: 'Command run with sh -c before each release serves, e.g. "npm run migrate"; a failure stops the release' },
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
+  'extra-port': { type: 'string', description: 'Also answer on another port, at an address of its own: NAME=PORT, e.g. admin=9000. One at most' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
   ...SLEEP_ARG, ...VOLUME_ARG,
   access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 
-/** The commands of an app, and what an API that has not got one does not support. */
-const COMMANDS = [['release_cmd', 'release commands'], ['start_cmd', 'start commands']] as const;
+/** Settings that came later, and what an API from before one does not support. */
+const LATER = [['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port']] as const;
+/** The address of each port beside the main one. */
+const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null | undefined): void => {
+  for (const [name, url] of Object.entries(app?.port_urls ?? {})) note(ctx, `  ${name}: ${url}`);
+};
 
 /**
  * Create an app and queue its first release from what `source` makes.
  *
- * An app with an access rule, a release command or a start command is created empty,
- * and `source` is not even called before the answer shows it: an API from before one
- * ignores it, and would put the app online for anyone, without its migration, or
- * running something else. An app whose first release could not be queued is deleted
+ * An app with an access rule or a setting of LATER is created empty, and `source`
+ * is not even called before the answer shows it: an API from before one ignores it,
+ * and would put the app online for anyone, without its migration, running something
+ * else, or without its other address. An app whose first release could not be queued is deleted
  * again; it never ran.
  */
 async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.access_secret === undefined && COMMANDS.every(([k]) => settings[k] === undefined)) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  if (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined)) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
       throw new CliError('this server does not support --access, so nothing was deployed', 'update the server, or leave --access out for an app anyone can open');
     }
-    for (const [k, what] of COMMANDS) {
+    for (const [k, what] of LATER) {
       if (settings[k] !== undefined && !isDeepStrictEqual(app[k], settings[k])) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
@@ -149,11 +154,12 @@ const create = defineCommand({
     const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
+    sayPorts(ctx, r);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -171,7 +177,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -210,8 +216,8 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
     // An API from before access rules would put the new code online for anyone, one from before release
-    // commands without its migration, one from before start commands running something else, and none says that it left a setting out.
-    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(COMMANDS) })) {
+    // commands without its migration, one from before start commands running something else, one from before extra ports without the address, and none says that it left a setting out.
+    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app', ...Object.fromEntries(LATER) })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
@@ -226,7 +232,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', ports: 'extra-port', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
@@ -260,6 +266,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const now = app ?? r;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url) note(ctx, `  ${now.url}`);
+  sayPorts(ctx, r.port_urls ? r : now);
   render(r, ctx.output);
 }
 
@@ -331,29 +338,33 @@ const SET_ARGS = {
   'clear-release-cmd': { type: 'boolean', description: 'Run no command before a release' },
   'start-cmd': RUNTIME_ARGS['start-cmd'],
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
+  'extra-port': RUNTIME_ARGS['extra-port'],
+  'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
   access: { type: 'string', description: 'Who may open the URL: public, password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command or start command deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes, release command, start command or extra port deploy again; a name, --sleep-after or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
+    if (args['extra-port'] !== undefined && args['clear-extra-port']) throw new CliError('--extra-port and --clear-extra-port: give one');
     const body: Record<string, unknown> = checkSettings({
-      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}),
+      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
     });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
-    // Asked first: one from before a command would save the rest of the edit, and deploy it without that command.
-    const commands = COMMANDS.filter(([k]) => k in body), app = commands.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
-    for (const [k, what] of commands) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
+    // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
+    const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
+    for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
     // these are new ones: the same mounts again keep the secret.
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
+    if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
     const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
