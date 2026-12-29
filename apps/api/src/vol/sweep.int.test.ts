@@ -103,6 +103,8 @@ beforeAll(async () => {
 afterAll(async () => {
   server.stop(true);
   if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${org})`;
+  await pg`DELETE FROM volume_mounts WHERE org_id = ${org}`;
   await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
   await pg`DELETE FROM volumes WHERE org_id = ${org}`;
   await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
@@ -222,3 +224,63 @@ dbTest('what an fsync-class mount acknowledged and no commit holds survives the 
     await pg`DELETE FROM volumes WHERE id = ${volId(v)}`;
   }
 }, 60_000);
+
+// A one-writer disk goes from sandbox to sandbox, and the next one can save every few seconds: an hour later what the one
+// before left was neither among the newest 50 nor the newest of its ten minutes, and there was no way back to it.
+dbTest('what a one-writer mount left can be restored after the expiry, the purge and the sweep, whatever the next one wrote', async () => {
+  const { retainVolume, runRetention, sweepOrg } = await import('./gc');
+  const { restoreVolume, resolveRef, resolveVolume } = await import('./service');
+  const { submitCommit } = await import('./commits');
+  const H = 3_600_000, v = 90, vol = volId(v), save = (c: number) => commitId(v, c);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, head_commit_id, commit_seq)
+           VALUES (${vol}, ${org}, 'handed-over', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${save(60)}, 61)`;
+  for (let c = 0; c <= 60; c++) await addCommit(v, c);
+  // One a second from the start of ten minutes.
+  await pg`UPDATE volume_commits SET created_at = to_timestamp(floor(${OLD / 1000}::float8 / 600) * 600 + seq) WHERE volume_id = ${vol}`;
+  // Each restarted since it was given the disk, so its row no longer names what the one before left.
+  const mount = async (id: string, began: number, left: number, endedAgo: string) => pg`
+    INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, mounted_commit_id, base_commit_id, state, exclusive, created_at, unmounted_at)
+    VALUES (${id}, ${vol}, ${org}, ${`sbx_${id}`}, '/data', 1, ${save(began)}, ${save(left)}, 'unmounted', true, now() - ${endedAgo}::interval - interval '1 minute', now() - ${endedAgo}::interval)`;
+  await mount('vm_1st', 0, 5, '99 hours');
+  await mount('vm_2nd', 7, 8, '98 hours');
+  await mount('vm_3rd', 55, 60, '97 hours');
+  // A save of the second that comes too late is kept aside: it is not what that one left the disk at.
+  const late = await submitCommit({ volumeId: vol, commitId: commitId(v, 99), baseCommitId: save(8), mountId: 'vm_2nd', generation: 1, hostId: null, imageSha: sha('late'), indexSha: sha('late-x'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
+  expect(late.outcome).toBe('queued');
+  for (const f of ['image.json', 'index.bin']) store.set(`${P()}${vol}/commits/${commitId(v, 99)}/${f}`, store.get(`${P()}${vol}/commits/${save(8)}/${f}`)!);
+
+  // This volume only: the tests above expired saves by hand, and the pass would take that back.
+  for (const at of [0, 49 * H]) await runRetention(Date.now() + at, async (id, now, d) => (id === vol ? retainVolume(id, now, d) : 0));
+  // Later than any sweep above.
+  for (const at of [60 * H, 120 * H]) expect((await sweepOrg(org, { now: Date.now() + at })).reason).toBeUndefined();
+  // They did run: the saves around those two are gone.
+  for (const c of [4, 6, 9]) expect(store.has(ok('blocks', sha(`own-${v}-${c}-0`)))).toBe(false);
+
+  for (const c of [5, 8]) {
+    const disk = (await resolveVolume(org, vol))!, way = await resolveRef(disk, save(c));
+    expect(way?.id).toBe(save(c));
+    const back = await restoreVolume(disk, way!, { kind: 'user', id: 'u' } as any);
+    expect((await resolveVolume(org, vol))!.headCommitId).toBe(back.id);
+    expect(store.has(`${P()}${vol}/commits/${back.id}/image.json`)).toBe(true);
+  }
+  assertLive([[v, 5], [v, 8]]);
+}, 60_000);
+
+dbTest('that is for 7 days, for the last 20 such saves of a volume, and for one-writer mounts only', async () => {
+  const { pinnedCommitIds } = await import('./gc');
+  const v = 91, vol = volId(v);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format) VALUES (${vol}, ${org}, 'many-hands', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1)`;
+  let n = 0;
+  const ended = (left: string, hoursAgo: number, exclusive = true) => pg`
+    INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, state, exclusive, unmounted_at)
+    VALUES (${`vm_${v}_${n}`}, ${vol}, ${org}, ${`sbx_${v}_${n++}`}, '/data', 1, ${left}, 'unmounted', ${exclusive}, now() - make_interval(hours => ${hoursAgo}))`;
+  await ended('plain', 1, false);
+  await ended('week-old', 7 * 24 + 1);
+  expect(await pinnedCommitIds(vol)).toEqual(new Set());
+  await ended('almost', 7 * 24 - 1);
+  expect(await pinnedCommitIds(vol)).toEqual(new Set(['almost']));
+  // Two that left the same save count once.
+  for (let h = 1; h <= 21; h++) for (const _ of [0, 1]) await ended(`left-${h}`, h);
+  expect(await pinnedCommitIds(vol)).toEqual(new Set(Array.from({ length: 20 }, (_, i) => `left-${i + 1}`)));
+});

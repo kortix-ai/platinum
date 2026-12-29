@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -139,8 +140,9 @@ func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, err
 		}
 		return nil, fmt.Errorf("guest agent_info: %s", r.Error)
 	}
-	if r.Caps == nil {
-		return []string{}, nil
+	if len(r.Caps) == 0 {
+		// Every agent that has agent_info names some.
+		return nil, errors.New("guest agent_info: no capabilities in the answer")
 	}
 	return r.Caps, nil
 }

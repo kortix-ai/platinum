@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-trace-drawer",
+  "pr": 5095,
+  "commit": "ed4214e1968310a62354d04c78284ee3d129c152",
+  "claim": "A request in the dashboard opens step by step: 41 of 41 stored steps are shown, where before a request could not be opened.",
+  "metrics": [
+    {
+      "name": "steps shown of a stored request with 41 steps",
+      "unit": "steps",
+      "before": 0,
+      "after": 41,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces/:trace (f4f7f7a4c, merged since as #5081) and its store: a trace of 41 spans was inserted, its row was opened and the drawer's count was read; before: the parent's rows do not open"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['Its first step has not arrived. These are the steps so far.']"
+    },
+    {
+      "id": "apps/web/test/app-traces.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-traces.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent has no trace-drawer.tsx, and lib/appTraces.ts has no stepRows or wholeTrace"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ed4214e1968310a62354d04c78284ee3d129c152",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 85.7 s (run 20261227T095009-647de5) on a production build of this commit's pages.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that sends its own traces",
+      "why": "no app is given an address and a key to send traces with yet; the rows were put into the store by the script"
+    },
+    {
+      "what": "a busy app of which only some traces are kept, by the process that decides it",
+      "why": "the rows that say when and how many were kept were put into the store by a script, and the notes were read from the real answer of the API"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. It only reads: there is no setting and no migration."
+}

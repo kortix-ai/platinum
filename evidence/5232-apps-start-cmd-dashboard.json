@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd-dashboard",
+  "pr": 5232,
+  "commit": "35b1611026acfc2995a30b5ae300ea6bc8878046",
+  "claim": "The owner of an app can set the command it starts with in the dashboard's settings: 1 field, where main's page has none.",
+  "metrics": [
+    {
+      "name": "fields for the start command in the settings of an app",
+      "unit": "fields",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "web.apps_pages on production builds of this commit and of main 978c51f8699c, and the page of this commit in a browser with sample data, where a command typed and saved was read back as typed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main: the dashboard lacks ['Start command']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's settings page: the start command is not in Settings, the test fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "35b1611026acfc2995a30b5ae300ea6bc8878046",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 40.9 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "saving the command from the browser against a real API",
+      "why": "the browser had sample data; the unit test covers what is sent, and the API's own tests what it does with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the command they have; PATCH /v1/apps/:id with start_cmd null takes it off."
+}

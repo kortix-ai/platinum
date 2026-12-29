@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cli-traces",
+  "pr": 5097,
+  "commit": "b2522f66d9989f00385d9149a9d45606dfe9b09a",
+  "claim": "pt app traces and pt app trace show an app's requests and their steps: 2 of 2 stored steps are printed, where the CLI before has neither command.",
+  "metrics": [
+    {
+      "name": "steps of a stored request that pt app trace prints (apps_cli_trace_steps)",
+      "unit": "steps",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces, on a control plane of f4f7f7a4c (merged since as #5081) with its store, the spans put in by the check; before: the same check with packages/cli/src of the base f4f7f7a4c"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_traces_cli.py::apps.cli_traces",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the base f4f7f7a4c: unknown command \"traces\" for \"pt app\""
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b2522f66d9989f00385d9149a9d45606dfe9b09a",
+      "result": "pass",
+      "detail": "apps.cli_traces passed in 46.9 s (run 20261227T090632-b50e8c) with this commit's CLI against a control plane of main (ead916898) with both trace routes and a real store.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_traces"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that sends its own traces",
+      "why": "no app is given an address and a key to send traces with yet; the check put the spans into the store itself and says so in its result"
+    },
+    {
+      "what": "a busy app of which only some traces are kept, by the process that decides it",
+      "why": "the rows that say when and how many were kept were put into the store by a script, and the notes were read from the real answer of the API"
+    },
+    {
+      "what": "the packed npm release of the CLI",
+      "why": "the check runs the CLI from its source; the release workflow builds and publishes it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The commands only read."
+}

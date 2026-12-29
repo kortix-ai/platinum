@@ -87,8 +87,10 @@ PW=$(envv PT_ADMIN_PASSWORD "$CREDS"); K1=$(envv PT_TOKEN "$CREDS")
 [ "$(mode "$CREDS")" = 600 ] && [ "$(mode "$ENVF")" = 600 ] && pass "admin.env and .env are mode 600" || fail "modes $(mode "$CREDS") $(mode "$ENVF")"
 printf '%s' "$OUT" | grep -q "sudo bash -s -- htok_1 https://api.test.example eu-west" \
   && pass "it prints the host enrollment command" || fail "no host command"
+[ "$(envv COMPOSE_PROFILES "$ENVF")" = s3,drives ] && [ -n "$(envv PT_SHAREDFS_FILES_TOKEN "$ENVF")" ] \
+  && pass "Drives come with the bundled store" || fail "profiles $(envv COMPOSE_PROFILES "$ENVF")"
 leak=""
-for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRETS_KEY PT_S3_SECRET_KEY PT_VSOCK_PROXY_TOKEN; do
+for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRETS_KEY PT_S3_SECRET_KEY PT_VSOCK_PROXY_TOKEN PT_SHAREDFS_FILES_TOKEN; do
   v=$(envv "$k" "$ENVF"); [ -n "$v" ] && printf '%s' "$OUT" | grep -qF "$v" && leak="$leak $k"
 done
 [ -z "$leak" ] && pass "no .env secret appears in the output" || fail "printed:$leak"
@@ -158,6 +160,25 @@ NG2="$T/other"; mkdir -p "$NG2"; echo x > "$NG2/file"
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$NG2" --yes --domain api.test.example --email me@corp.test </dev/null 2>&1); RC=$?
 [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q "not a Platinum checkout or source tree" && pass "any other non-empty directory is refused" || fail "exit $RC: $OUT"
 
+# ── Where it goes with no --dir ───────────────────────────────────────────
+# /opt/platinum is a sandbox host's: a new control plane is beside it, an older one is found in it.
+O="$T/none"; NEW="$O/platinum-control-plane"; OLD="$O/platinum"
+orun() { PATH="$BIN:$PATH" PT_INSTALL_OPT="$O" bash "$HERE/compose/install.sh" --yes "$@" </dev/null 2>&1; }
+first() { orun --domain api.test.example --email me@corp.test --private-ip 10.0.0.5; }
+OUT=$(first); RC=$?
+[ $RC -eq 0 ] && [ -f "$NEW/infra/compose/.env" ] && [ ! -e "$OLD" ] \
+  && pass "a new control plane goes to platinum-control-plane, and /opt/platinum stays free" || fail "exit $RC: $OUT"
+mkdir -p "$OLD/infra/scripts" "$OLD/bin"; SUM=$(cksum < "$NEW/infra/compose/.env")
+OUT=$(orun); RC=$?
+[ $RC -eq 0 ] && [ "$(cksum < "$NEW/infra/compose/.env")" = "$SUM" ] && [ ! -e "$OLD/infra/compose" ] \
+  && pass "a re-run beside a sandbox host's files finds it there again" || fail "exit $RC: $OUT"
+O="$T/older"; NEW="$O/platinum-control-plane"; OLD="$O/platinum"; mkdir -p "$O"
+OUT=$(first); mv "$NEW" "$OLD"; cp "$OLD/infra/compose/.env" "$T/env.before"
+OUT=$(orun --version edge); RC=$?
+[ $RC -eq 0 ] && [ ! -e "$NEW" ] && [ "$(git -C "$OLD" rev-parse HEAD)" = "$(git -C "$SRC" rev-parse main)" ] && [ -n "$(envv ADMIN_TOKEN "$OLD/infra/compose/.env")" ] \
+  && [ "$(sed '/^PLATINUM_VERSION=/d' "$OLD/infra/compose/.env" | cksum)" = "$(sed '/^PLATINUM_VERSION=/d' "$T/env.before" | cksum)" ] \
+  && pass "a control plane in /opt/platinum is updated there, with every secret kept and no second one made" || fail "exit $RC: $OUT"
+
 # ── A console on plain HTTP ──────────────────────────────────────────────
 CS="$T/console"; mkdir -p "$CS"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$CS/"
 con() { PATH="$BIN:$PATH" bash "$CS/setup.sh" --version edge --domain http://10.0.0.5 --private-ip 10.0.0.5 --console-domain "$1" </dev/null >"$T/con.out" 2>&1 || cat "$T/con.out"; printf '%s|%s' "$(envv PT_CONSOLE_DOMAIN "$CS/.env")" "$(envv PT_PUBLIC_APP_ORIGIN "$CS/.env")"; }
@@ -165,6 +186,18 @@ GOT=$(con http://app.corp.test/)
 [ "$GOT" = "http://app.corp.test|http://app.corp.test" ] && pass "an http:// console writes its own origin" || fail "got $GOT"
 GOT=$(con https://app.corp.test)
 [ "$GOT" = "app.corp.test|" ] && pass "moving the console to https drops the http origin" || fail "got $GOT"
+# ── The private address of an http:// install ─────────────────────────────
+PI="$T/privip"; mkdir -p "$PI"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$PI/"
+priv() { rm -f "$PI/.env"; ( ip() { echo "1.1.1.1 via 10.0.2.2 dev ens3 src 10.0.2.15 uid 0"; }; export -f ip; bash "$PI/setup.sh" --version edge "$@" </dev/null >/dev/null 2>&1 ); envv PT_PRIVATE_IP "$PI/.env"; }
+[ "$(priv --domain http://10.77.0.1)" = 10.77.0.1 ] && pass "an address in --domain is the private address, not the default route's" || fail "got $(priv --domain http://10.77.0.1)"
+[ "$(priv --domain api.corp.test)|$(priv --domain http://203.0.113.9)|$(priv --domain http://10.77.0.1 --private-ip 10.9.9.9)" = "10.0.2.15|10.0.2.15|10.9.9.9" ] && pass "a name or a public address falls back to the default route; --private-ip wins" || fail "fallback"
+# ── Previews on plain HTTP ───────────────────────────────────────────────
+HP="$T/httpprev"; mkdir -p "$HP"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$HP/"
+sbx() { bash "$HP/setup.sh" --version edge --domain http://10.0.0.5 --private-ip 10.0.0.5 --sbx-domain "$1" </dev/null >"$T/sbx.out" 2>&1 || cat "$T/sbx.out"; printf '%s|%s|%s' "$(envv PT_SBX_DOMAIN "$HP/.env")" "$(envv PT_SBX_PUBLIC_PORT "$HP/.env")" "$(envv PT_SBX_HTTP_SITE "$HP/.env")"; }
+GOT=$(sbx http://10.0.0.5.nip.io)
+[ "$GOT" = "10.0.0.5.nip.io|80|http://*.10.0.0.5.nip.io" ] && pass "an http:// preview domain turns on the plain-HTTP site" || fail "got $GOT"
+GOT=$(sbx sbx.corp.test)
+[ "$GOT" = "sbx.corp.test||" ] && pass "moving previews to a real domain turns it off" || fail "got $GOT"
 
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?

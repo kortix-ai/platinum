@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -35,9 +37,9 @@ import (
 //     only what it already holds), and without them as well.
 //  2. Its -wal and -journal go. Removing a hot journal before step 1 would
 //     have committed the transaction it undoes.
-//  3. Head's committed content is renamed over the database. A database
-//     head removed goes first instead, then its sidecars: SQLite discards
-//     the sidecars of a database that is not there.
+//  3. Head's committed content is renamed over the database, or, when head
+//     removed the database, it goes. It goes last: a database that a program
+//     finds missing and puts there again would have the old one's -wal.
 //
 // "-shm" is never written: SQLite rebuilds it when the first connection
 // opens the database (none is open: see below). It is removed with the
@@ -58,7 +60,10 @@ import (
 // the sync does not report the mount at head and syncs it again soon
 // (volSyncFollowUp). Renaming over a database only readers hold is no safer
 // in WAL mode: they share the -shm index of the old WAL with whoever opens
-// the new file.
+// the new file. An agent that has swap_sqlite (swapSets) also keeps programs
+// from opening a member while the set runs; the script of an older one
+// cannot. Only with the first is a database that has no -wal and no -journal
+// on either side a set too (volSQLiteAlone).
 //
 // Head's content is recorded with vold (Adopt) under volimg.SQLiteCanonVid:
 // the next commit of the mount does not send it as its own write, and the
@@ -83,10 +88,11 @@ func (f volSQLiteFams) has(p string) bool {
 }
 
 // volSQLiteFamilies finds the databases among changes (M to head): a changed
-// sidecar, or a changed file with a -wal or -journal beside it in M or head.
-// The database file must exist on one side and every member present on
-// either side must be a regular file; anything else syncs per file.
-func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []volimg.Change) (volSQLiteFams, error) {
+// sidecar, or a changed file with a -wal or -journal beside it in M or head,
+// or one of alone (volSQLiteAlone). The database file must exist on one side
+// and every member present on either side must be a regular file; anything
+// else syncs per file.
+func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []volimg.Change, alone map[string]bool) (volSQLiteFams, error) {
 	cand := map[string]bool{}
 	for _, ch := range changes {
 		if db, ok := volimg.SQLiteSidecar(ch.Path); ok {
@@ -98,6 +104,10 @@ func volSQLiteFamilies(ctx context.Context, mIdx, hIdx *volimg.Index, changes []
 			e = ch.B
 		}
 		if e == nil || e.Type != volimg.TypeFile || cand[ch.Path] {
+			continue
+		}
+		if alone[ch.Path] {
+			cand[ch.Path] = true
 			continue
 		}
 		for _, s := range []string{"-wal", "-journal"} {
@@ -153,6 +163,60 @@ next:
 	return out, nil
 }
 
+// volSQLiteAlone finds the databases among changes that the guest has, by their
+// name or first bytes, whether they have a sidecar or not. Most have none while
+// no transaction runs. As an ordinary file, one that a program keeps open got
+// the new version all the same after volSwapBusyFor, and SQLite then refuses
+// that program every write (its file was moved); and a -wal the guest made
+// since its commit stayed beside a database it does not belong to. It is one
+// when either side is: m and h are the images of the guest's commit and of head.
+//
+// One that is new to the guest is an ordinary file. It only goes in place where
+// no file is (RENAME_NOREPLACE): a program that made one first keeps that one,
+// and no program can have an older one open. With a sidecar it is a set anyway.
+func volSQLiteAlone(ctx context.Context, gw *volgw.Gateway, org string, changes []volimg.Change, m, h func() (*volimg.ImageMap, error)) (map[string]bool, error) {
+	out := map[string]bool{}
+	var mu sync.Mutex
+	found := func(p string) {
+		mu.Lock()
+		out[p] = true
+		mu.Unlock()
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	sem := make(chan struct{}, 16)
+	for _, ch := range changes {
+		if ch.B == nil || ch.B.Type != volimg.TypeFile || ch.M != nil && ch.M.Type != volimg.TypeFile {
+			continue
+		}
+		if volSQLiteName(ch.Path) {
+			found(ch.Path)
+			continue
+		}
+		for _, side := range []struct {
+			e     *volimg.Entry
+			image func() (*volimg.ImageMap, error)
+		}{{ch.B, m}, {ch.M, h}} {
+			if side.e == nil || side.e.Size == 0 || side.e.Size%512 != 0 { // whole pages, of 512 bytes at least
+				continue
+			}
+			img, err := side.image()
+			if err != nil {
+				return nil, err
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				if volLogIsSQLite(ctx, gw, org, img, side.e) {
+					found(ch.Path)
+				}
+			}()
+		}
+	}
+	return out, nil
+}
+
 // paths lists every member the sync must stat.
 func (f volSQLiteFams) paths() []string {
 	var out []string
@@ -202,6 +266,7 @@ type volSQLiteSet struct {
 	key    string
 	held   []string    // members a process holding open keeps the set back
 	guards [][2]string // path, expected stat line (MISSING: absent)
+	locals [4]volLocal // the members as the sync saw them
 	acts   []volSQLiteAct
 	fam    [3][16]byte // head's member vids (volSyncedFile.fam)
 }
@@ -212,6 +277,7 @@ type volSQLiteAct struct {
 	// expect is the path's stat line right before the act (MISSING:
 	// absent); "@" is whatever the set's previous rename put there.
 	expect string
+	id     string   // the staged copy's stat line (statStaged)
 	vid    [16]byte // adopted with this vid once in place (zero: not)
 }
 
@@ -248,12 +314,13 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 	shm := locals[mem[3]]
 	shm.exists = shm.exists && shm.raw != "" // removed only when guardable
 	fam, hv := volSQLiteFamVids(f.h), volimg.SQLiteCanonVid(f.h)
+	all := [4]volLocal{l[0], l[1], l[2], locals[mem[3]]}
 	// atHead: head's content and no sidecar; a stale -shm only goes.
 	atHead := func() (*volSQLiteSet, bool, error) {
 		if !shm.exists {
 			return nil, false, nil
 		}
-		return &volSQLiteSet{key: f.key, fam: fam, held: mem[:],
+		return &volSQLiteSet{key: f.key, fam: fam, held: mem[:], locals: all,
 			guards: [][2]string{{mem[0], l[0].raw}, {mem[1], "MISSING"}, {mem[2], "MISSING"}},
 			acts:   []volSQLiteAct{{rm: true, path: mem[3], expect: shm.raw}}}, false, nil
 	}
@@ -268,7 +335,7 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 	if f.h[0] != nil && f.m[0] != nil && f.m[0].Vid == hv && !sidecars {
 		return atHead() // the guest's commit holds head's content
 	}
-	set = &volSQLiteSet{key: f.key, fam: fam}
+	set = &volSQLiteSet{key: f.key, fam: fam, locals: all}
 	defer func() {
 		if err != nil || set == nil || len(set.acts) == 0 {
 			if set != nil {
@@ -295,13 +362,6 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
 		}
 	}
-	if f.h[0] == nil {
-		// Head removed the database: it goes first, then its sidecars.
-		rm(0)
-		rm(1)
-		rm(2)
-		return set, false, nil
-	}
 	var oImg *volimg.SQLiteImage
 	if sidecars && l[0].exists {
 		oImg, err = volSQLiteImage(src.m, f.m)
@@ -310,7 +370,7 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		} else if err != nil {
 			return set, false, err
 		}
-		if oImg.Alone && f.m[0].Vid == hv {
+		if oImg.Alone && f.h[0] != nil && f.m[0].Vid == hv {
 			// Head's content already, beside sidecars that add nothing to
 			// it (an empty or zeroed journal): they only go.
 			rm(1)
@@ -318,11 +378,14 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 			return set, false, nil
 		}
 	}
-	hImg, err := volSQLiteImage(src.h, f.h)
-	if errors.Is(err, volimg.ErrNotSQLite) {
-		return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
-	} else if err != nil {
-		return set, false, err
+	var hImg *volimg.SQLiteImage
+	if f.h[0] != nil {
+		hImg, err = volSQLiteImage(src.h, f.h)
+		if errors.Is(err, volimg.ErrNotSQLite) {
+			return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
+		} else if err != nil {
+			return set, false, err
+		}
 	}
 	dbExpect := expect[0]
 	if sidecars {
@@ -338,6 +401,12 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		rm(2)
 	} else {
 		rm(1) // no -wal: only a stale -shm, if any
+	}
+	if f.h[0] == nil {
+		if l[0].exists {
+			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0], expect: dbExpect})
+		}
+		return set, false, nil
 	}
 	var mtime int64
 	for _, e := range f.h {
@@ -357,6 +426,8 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 // SQLite (an encrypted one, or files that only look like one's): head's
 // members exactly, and every sidecar changed while the database file is
 // absent, so no state pairs one version's database with another's sidecar.
+// One that both have is replaced by one rename, so a program that makes a new
+// database meanwhile finds the one or the other, and SQLite then deletes it.
 func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l [3]volLocal, expect [3]string, src volSQLiteSrc) error {
 	mem := volimg.SQLiteMembers(f.key)
 	set.acts = nil
@@ -393,16 +464,19 @@ func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l 
 		set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0], expect: expect[0]})
 	}
 	for i := 1; i < 3; i++ {
-		if l[i].exists && !same(i) {
+		if l[i].exists && f.h[i] == nil {
 			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
 		}
 	}
 	for i := 1; i < 3; i++ {
 		if f.h[i] != nil && !same(i) {
-			if err := stage(i, "MISSING"); err != nil {
+			if err := stage(i, expect[i]); err != nil {
 				return err
 			}
 		}
+	}
+	if f.h[0] == nil {
+		return nil
 	}
 	return stage(0, "MISSING")
 }
@@ -433,6 +507,13 @@ func volSQLiteImage(read func(*volimg.Entry) (volimg.SQLiteFile, error), es [3]*
 // applySQLite brings each database to head's version as one guarded set.
 func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, locals map[string]volLocal,
 	done map[string]volSyncedFile, src volSQLiteSrc) (applied, kept int, adopt []vold.AdoptEntry, err error) {
+	if len(fams) == 0 {
+		return
+	}
+	swap := g.guardedSets
+	if g.sqlite {
+		swap = g.swapSets
+	}
 	var sets []*volSQLiteSet
 	for _, f := range fams {
 		set, k, err := planSQLite(ctx, f, locals, done, src)
@@ -461,21 +542,18 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		}
 		defer release()
 	}
-	recorded := false
-	if src.record != nil {
-		entries, err := g.stagedAdoptions(ctx, sets)
-		if err == nil && len(entries) > 0 {
-			err = src.record(ctx, entries)
-		}
-		if err != nil {
-			for _, s := range sets {
-				_ = src.drop(ctx, s.tmps())
-			}
-			return applied, kept, adopt, err
-		}
-		recorded = true
+	entries, err := g.statStaged(ctx, sets)
+	if err == nil && src.record != nil && len(entries) > 0 {
+		err = src.record(ctx, entries)
 	}
-	res, err := g.guardedSets(ctx, sets)
+	if err != nil {
+		for _, s := range sets {
+			_ = src.drop(ctx, s.tmps())
+		}
+		return applied, kept, adopt, err
+	}
+	recorded := src.record != nil
+	res, err := swap(ctx, sets)
 	if err != nil {
 		return applied, kept, adopt, err
 	}
@@ -490,10 +568,12 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		all := true
 		for j, a := range set.acts {
 			r := res[i][j]
-			if r.tag == "HELD" && j == 0 {
-				log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version until a later sync", g.sandboxID, set.key)
-			}
 			if !r.done {
+				if all && r.tag == "HELD" {
+					log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version until a later sync", g.sandboxID, set.key)
+				} else if all && r.tag != "KEPT" {
+					log.Printf("[host-agent] %s: sync: %s stays at the guest's version until a later sync: %s", g.sandboxID, set.key, r.tag)
+				}
 				all = false
 				continue
 			}
@@ -517,14 +597,14 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 	return applied, kept, adopt, nil
 }
 
-// stagedAdoptions stats the staged copies of head's files the sets will
-// rename into place, as the adoption records of those copies.
-func (g volGuestFS) stagedAdoptions(ctx context.Context, sets []*volSQLiteSet) ([]vold.AdoptEntry, error) {
+// statStaged stats the staged copies the sets will put in place (their act's
+// id), and returns the adoption records of those that are head's files.
+func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vold.AdoptEntry, error) {
 	var abs []string
-	byAbs := map[string]volSQLiteAct{}
+	byAbs := map[string]*volSQLiteAct{}
 	for _, s := range sets {
-		for _, a := range s.acts {
-			if !a.rm && a.vid != ([16]byte{}) {
+		for k := range s.acts {
+			if a := &s.acts[k]; !a.rm {
 				abs = append(abs, g.abs(a.tmp))
 				byAbs[g.abs(a.tmp)] = a
 			}
@@ -544,17 +624,24 @@ func (g volGuestFS) stagedAdoptions(ctx context.Context, sets []*volSQLiteSet) (
 		if len(f) != 5 || !ok {
 			continue // not staged after all: its set stops before it
 		}
-		size, mtimeMs, ino, ok := volParseStatLine(strings.Join(f[:4], "|"))
+		id := strings.Join(f[:4], "|")
+		size, mtimeMs, ino, ok := volParseStatLine(id)
 		if !ok {
 			continue
 		}
-		out = append(out, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+		if a.id = id; a.vid != ([16]byte{}) {
+			out = append(out, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+		}
 	}
 	return out, nil
 }
 
-// volSQLiteScript runs guarded sets. Each is "<nheld> <nguards> <nacts>",
-// the member paths to check for holders, the guards as "path expect" pairs,
+// volSQLiteScript runs guarded sets where the guest's agent has no
+// swap_sqlite (swapSets). A program that opens a database after the look for
+// holders and commits before the rename loses that commit, or gets one
+// version's -wal beside another's database.
+//
+// Each set is "<nheld> <nguards> <nacts>", the member paths to check for holders, the guards as "path expect" pairs,
 // then the acts as "R path - expect" or "M path tmp expect" (expect "@": the
 // stat line of what this set's previous rename put at path). A set runs
 // only if no process holds a member open and every guard holds; then its
@@ -734,6 +821,78 @@ func (g volGuestFS) guardedSets(ctx context.Context, sets []*volSQLiteSet) ([][]
 			return nil, fmt.Errorf("guest sync sqlite batch: %v: %s", err, strings.TrimSpace(r.Stderr))
 		}
 		out = append(out, res...)
+	}
+	return out, nil
+}
+
+// volGuestSQLiteCap: the guest agent has swap_sqlite (its swapsqlite.go),
+// which runs a set while no program can have the database open.
+const volGuestSQLiteCap = "vol1.sqlite"
+
+const volSQLiteSetsPerCall = 32
+
+type volSwapSet struct {
+	Files []volSwapSetFile `json:"files"` // the database first, then its sidecars
+	Acts  []volSwapSetAct  `json:"acts"`
+}
+
+type volSwapSetFile struct {
+	Path string        `json:"path"`
+	Was  *volSwapStamp `json:"was,omitempty"` // nil: there is none
+}
+
+type volSwapSetAct struct {
+	Path   string        `json:"path"`
+	Tmp    string        `json:"tmp,omitempty"` // "": Path goes
+	Staged *volSwapStamp `json:"staged,omitempty"`
+}
+
+// swapSets is guardedSets through swap_sqlite. What the agent cannot do is
+// left for a later sync, never done by the script.
+func (g volGuestFS) swapSets(ctx context.Context, sets []*volSQLiteSet) ([][]volGuardResult, error) {
+	out := make([][]volGuardResult, 0, len(sets))
+	for i := 0; i < len(sets); i += volSQLiteSetsPerCall {
+		part := sets[i:min(i+volSQLiteSetsPerCall, len(sets))]
+		req, acts, tmps := make([]volSwapSet, len(part)), 0, []string(nil)
+		for k, s := range part {
+			for j, p := range volimg.SQLiteMembers(s.key) {
+				line := "MISSING"
+				if s.locals[j].exists {
+					line = s.locals[j].guard()
+				}
+				req[k].Files = append(req[k].Files, volSwapSetFile{Path: g.abs(p), Was: volSwapExpect(line)})
+			}
+			for _, a := range s.acts {
+				act := volSwapSetAct{Path: g.abs(a.path)}
+				if !a.rm {
+					act.Tmp, act.Staged = g.abs(a.tmp), volSwapExpect(a.id)
+				}
+				req[k].Acts = append(req[k].Acts, act)
+			}
+			acts, tmps = acts+len(s.acts), append(tmps, s.tmps()...)
+		}
+		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_sqlite", Sets: req, Label: volSwapLabel()})
+		if err != nil {
+			return nil, err
+		}
+		if !r.OK {
+			_ = g.rmPaths(ctx, tmps)
+			r.Results = slices.Repeat([]string{"ERR " + r.Error}, acts)
+		} else if len(r.Results) != acts {
+			return nil, fmt.Errorf("guest swap: %d answers for %d", len(r.Results), acts)
+		}
+		for _, s := range part {
+			res := make([]volGuardResult, len(s.acts))
+			for j, a := range s.acts {
+				x := &res[j]
+				x.tag, r.Results = r.Results[0], r.Results[1:]
+				if x.done = x.tag == "DEL" || x.tag == "OK"; x.done && !a.rm {
+					x.raw = a.id
+					x.size, x.mtimeMs, _, _ = volParseStatLine(a.id)
+				}
+			}
+			out = append(out, res)
+		}
 	}
 	return out, nil
 }

@@ -45,6 +45,7 @@ interface Group {
  */
 const RULES: Array<{ match: (eventType: string, cls: string) => boolean; group: Group }> = [
   { match: (e, c) => e === 'sandbox.uptime' && c === 'cpu', group: { label: 'Compute', per: HOUR, unit: 'vCPU-hours' } },
+  { match: (e, c) => e === 'sandbox.uptime' && c === 'gpu', group: { label: 'GPU compute', per: HOUR, unit: 'GPU-hours' } },
   { match: (e, c) => e === 'sandbox.uptime' && c === 'ram_gib', group: { label: 'Memory', per: HOUR, unit: 'GiB-hours' } },
   { match: (e, c) => e === 'sandbox.uptime' && c === 'storage', group: { label: 'Sandbox disk', per: HOUR * MONTH_HOURS, unit: 'GiB-months' } },
   // Volume receipts report GiB-hours already (volumeMeteringUsage.ts).

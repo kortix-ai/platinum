@@ -36,6 +36,8 @@ type AuditStatus = 'ok' | 'denied' | 'error';
 type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
 
 export type AuditRow = {
+  /** Of an event that is seen again and again: written once under this id, when it commits before the response (sync). */
+  id?: string;
   orgId: string | null;
   apiKeyId?: string | null;
   action: string;
@@ -163,7 +165,7 @@ function enqueue(row: PendingRow) {
 
 function toInsert(r: AuditRow): PendingRow {
   return {
-    id: `aud_${ulid()}`,
+    id: r.id ?? `aud_${ulid()}`,
     orgId: r.orgId,
     apiKeyId: r.apiKeyId ?? null,
     action: stripNul(r.action),
@@ -197,7 +199,7 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
     // idempotent and the event can be neither lost nor duplicated.
     if (GLOBAL_DB_IS_SEPARATE) {
       try {
-        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> });
+        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> }).onConflictDoNothing({ target: auditOutbox.id });
         nudgeAuditShipper();
         return;
       } catch (e: any) {
@@ -333,6 +335,8 @@ export function ctxActor(c: any): {
 }
 
 type AuditOpts = {
+  /** See AuditRow. */
+  id?: string;
   /** Owner-org override for internal admin operations on another org's resource. */
   orgId?: string;
   resourceType?: string;
@@ -368,6 +372,7 @@ export async function auditAs(auth: AuthCtx, headers: Headers, action: string, o
     const metadata = { ...(opts.metadata ?? {}) };
     if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
+      id: opts.id,
       orgId: opts.orgId ?? auth.orgId,
       apiKeyId: auth.apiKeyId,
       action,

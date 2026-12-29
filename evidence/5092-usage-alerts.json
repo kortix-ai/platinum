@@ -1,0 +1,100 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "usage-alerts",
+ "pr": 5092,
+ "commit": "9b50329153ee31df75ce22ca630f5672918cd605",
+ "claim": "A real VM that burned its CPU got one alert 118.6 s after it started, with a limit of 50% for 1 minute, and the alert ended by itself once the CPU rested.",
+ "metrics": [
+  {
+   "name": "time from the CPU going to full to the alert, limit 50% for 1 minute",
+   "unit": "s",
+   "after": 118.6,
+   "n": 1,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_usage --cost heavy, metric cpu_fired_after_s; run 20261227T025049-c0db90 on a single-server install with real VMs. No before: there was no alert"
+  },
+  {
+   "name": "CPU the alert names",
+   "unit": "%",
+   "after": 100,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric cpu_pct"
+  },
+  {
+   "name": "disk use the disk alert names, limit 1%",
+   "unit": "%",
+   "after": 9,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric disk_pct"
+  },
+  {
+   "name": "time from the CPU at rest and the disk limit raised to both alerts over",
+   "unit": "s",
+   "after": 181.0,
+   "n": 1,
+   "where": "local",
+   "source": "the same run, metric over_after_s"
+  },
+  {
+   "name": "alerts an app's owner can set",
+   "unit": "alerts",
+   "before": 2,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "before: run 20261226T235700-f8ddd7 on the parent commit, which refuses cpu and names app_down and deploy_failed; after: cpu and disk are taken in the same run, and the first two in run 20261227T025650-9308d4 of apps.alert_settings"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_usage",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_usage --cost heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit: fail, \"PUT /v1/apps/:id/alerts/cpu -> HTTP 404: no such alert; there are app_down, deploy_failed\" (run 20261226T235700-f8ddd7)"
+  },
+  {
+   "id": "apps/api/src/apps/alerts.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/alerts.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on this branch's source as it was pushed before the second review 2 of its 6 tests of CPU and disk fail: \"a minute is a minute between two measurements\" and \"of two VMs one says nothing: over the limit by the other alone counts\""
+  },
+  {
+   "id": "apps/api/src/email/templates/layout.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/email/templates/layout.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on this branch's source as it was pushed before the second review 1 of its 221 tests fails: \"usage with a VM that said nothing is told as the least it can be\""
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "9b50329153ee31df75ce22ca630f5672918cd605",
+   "result": "pass",
+   "detail": "apps.alert_usage passed in 357.0 s against a single-server install of this commit with real VMs (run 20261227T025049-c0db90).",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_usage --cost heavy"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "a disk that really fills to 80%",
+   "why": "the check sets the limit to 1% instead of filling a disk; the default limit runs in alerts.int.test.ts"
+  },
+  {
+   "what": "an app on more than one VM",
+   "why": "the install has one host with little memory left; the average, the fullest and a silent one of two VMs run in alerts.int.test.ts"
+  }
+ ],
+ "rollback": "Revert the commit. The settings stay in the app's row and are not read."
+}

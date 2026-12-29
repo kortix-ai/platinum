@@ -93,7 +93,7 @@ def judge(per_host, sids):
     return out
 
 
-@check("hosts.scope_bus_open_at_start", "hosts", kind="correctness", cost="heavy", serial=True)
+@check("hosts.scope_bus_open_at_start", "hosts", kind="correctness", cost="light", serial=True)
 def hosts_scope_bus_open_at_start(ctx):
     """8 creates at once all run. With host access, on a host whose agent runs with PT_SCOPE_BUS_PREWARM=1 the agent
     opened its PID 1 connection before its first admission and none of the burst fell back to systemd-run; a host
