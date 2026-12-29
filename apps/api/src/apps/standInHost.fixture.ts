@@ -62,8 +62,9 @@ const vms = new Map<string, Vm>();
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
 let asked = 0;
 // As nginx: a line for each request, and one more for a file it has not got.
+// It answers 503 once a command has made the file /var/log/pt-app.log.down (checks_apps_vm_detail.py).
 rig.answer = (id, req) => {
-  const path = new URL(req.url).pathname, status = path === '/' ? 200 : 404, log = vms.get(id)?.log;
+  const path = new URL(req.url).pathname, log = vms.get(id)?.log, status = log && existsSync(`${log}.down`) ? 503 : path === '/' ? 200 : 404;
   if (log && existsSync(log)) appendFileSync(log, (status === 404 ? `${stamp()} [error] 29#29: *${++asked} open() "/usr/share/nginx/html${path}" failed (2: No such file or directory), request: "GET ${path} HTTP/1.1"\n` : '')
     + `10.0.0.1 - - "GET ${path} HTTP/1.1" ${status} 153 "-" "${req.headers.get('user-agent') ?? '-'}"\n`);
   return status;

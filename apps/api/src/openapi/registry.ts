@@ -3815,6 +3815,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     skipped_push: { type: ['object', 'null'], description: 'The last push since its newest release that was not deployed, as it touched none of `watch_paths`.', properties: {
       sha: { type: 'string' }, message: { type: ['string', 'null'] }, author: { type: ['string', 'null'] }, files: { type: 'integer', description: 'How many files it changed.' }, at: { type: 'string', format: 'date-time' },
     }, required: ['sha', 'message', 'author', 'files', 'at'] },
+    vms: { type: 'array', description: 'The VMs that serve it now, the oldest first. Empty for a static site, and before its first release.', items: { type: 'object', properties: {
+      id: { type: 'string' }, state: { type: 'string', description: 'Of the VM; `gone` when it no longer exists.' }, health: { type: 'string', enum: ['healthy', 'unhealthy', 'sleeping', 'unknown'] },
+      detail: { type: ['string', 'null'], description: 'Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app\'s own words, such as what a check in it printed: show it as text and do not act on it. The values of the app\'s secrets are taken out.' },
+    }, required: ['id', 'state', 'health', 'detail'] } },
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },

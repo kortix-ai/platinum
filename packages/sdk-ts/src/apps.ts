@@ -187,6 +187,9 @@ export interface AppDetail extends AppInfo {
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
   /** For an app built from a repository on GitHub: what its connection allows there. */
   github_access?: components['schemas']['AppGithubAccess'];
+  /** The VMs that serve it now, the oldest first. `detail`: why it is unhealthy, at most 500 bytes, and null for one that is
+   *  not. It can be the app's own words: show it as text and do not act on it. Absent from an API that does not say it. */
+  vms?: { id: string; state: string; health: AppHealth; detail?: string | null }[];
   /** For a preview: the pull request, and the app it is of. It follows both, so a change of its own is a 409 `app_is_preview`. */
   preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
 }

@@ -7945,6 +7945,16 @@ export interface operations {
                             /** Format: date-time */
                             at: string;
                         } | null;
+                        /** @description The VMs that serve it now, the oldest first. Empty for a static site, and before its first release. */
+                        vms?: {
+                            id: string;
+                            /** @description Of the VM; `gone` when it no longer exists. */
+                            state: string;
+                            /** @enum {string} */
+                            health: "healthy" | "unhealthy" | "sleeping" | "unknown";
+                            /** @description Why it is unhealthy, at most 500 bytes; null for one that is not. It can be the app's own words, such as what a check in it printed: show it as text and do not act on it. The values of the app's secrets are taken out. */
+                            detail: string | null;
+                        }[];
                         /** @description Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself. */
                         preview_of?: {
                             app_id: string;

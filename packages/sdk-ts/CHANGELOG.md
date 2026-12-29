@@ -18,6 +18,7 @@
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
 - `replicas` on `apps.create` and `apps.update`: how many VMs run an app, 1 to 10. `apps.get` shows it.
 - `size` in an app's answer: the CPU, memory and disk each of its VMs gets, also where its owner set none.
+- `apps.get` types `vms`, the VMs that serve an app. Each says why it is unhealthy (`detail`).
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
