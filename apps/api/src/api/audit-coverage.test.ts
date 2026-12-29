@@ -167,6 +167,7 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/previews/:number/deploy': 'deployPreview() audits app.preview_deploy (sync), naming the pull request',
   'apps.ts:POST:/:id/domains': 'domainAudit() audits app.domain.create (sync), naming the domain',
   'apps.ts:POST:/:id/domains/:did/verify': 'domainAudit() audits app.domain.verify (sync), once the domain is verified',
+  'apps.ts:PATCH:/:id/domains/:did': 'domainAudit() audits app.domain.update (sync), naming the domain and where it redirects to',
   'apps.ts:DELETE:/:id/domains/:did': 'domainAudit() audits app.domain.delete (sync), naming the domain',
   'sandboxes.ts:POST:/:id/exec': 'runExecUnderBudget → audit(sandbox.exec) on the direct and the queued path, as the handler did before; a streamed run writes its own row',
   'sandboxes.ts:POST:/:id/clone': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',

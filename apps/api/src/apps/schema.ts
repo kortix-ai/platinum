@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, doublePrecision, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 import type { AppRepo } from './github';
@@ -508,6 +508,9 @@ export const appCustomDomains = pgTable('app_custom_domains', {
   failures: integer('failures').notNull().default(0),
   checkCode: text('check_code'),                      // why it is failing, or was suspended
   checkError: text('check_error'),
+  // Another domain of this app that visitors of this one are sent to. Only while that one serves and sends nobody on
+  // itself, which is asked at every read (routeSql.ts): else this domain serves the app.
+  redirectTo: text('redirect_to').references((): AnyPgColumn => appCustomDomains.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Hostname first: it is also how a hostname's rows are found, whatever their status.

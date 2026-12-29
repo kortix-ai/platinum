@@ -30,9 +30,9 @@ const ARCHIVED = 'EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = c.or
  *
  * OFFSET 0 has Postgres work `serves` out once, not at each place that names it.
  */
-const claimants = (from: string, named: string): string => `
+const claimants = (from: string, named: string, also = ''): string => `
   SELECT * FROM (
-    SELECT c.*, ${BY_ROWS} AS by_rows,
+    SELECT c.*${also}, ${BY_ROWS} AS by_rows,
            (EXISTS (SELECT 1 FROM sandboxes x WHERE x.org_id = c.org_id AND x.deleted_at IS NULL
               AND x.id = ANY(CASE WHEN ${BY_ROWS} THEN ARRAY(SELECT y.sandbox_id FROM app_vms y WHERE y.app_id = c.id AND y.state = 'serving' AND y.deployment_id = c.current_deployment_id) ELSE ARRAY[c.current_sandbox_id] END))
             OR (c.current_sandbox_id IS NULL AND EXISTS (SELECT 1 FROM app_deployments z WHERE z.id = c.current_deployment_id AND z.site_id IS NOT NULL)
@@ -44,10 +44,13 @@ const claimants = (from: string, named: string): string => `
    WHERE c.serves OR (c.current_deployment_id IS NOT NULL AND c.stopped_at IS NULL AND NOT ${ARCHIVED})
    ORDER BY c.serves DESC, c.id LIMIT 2`;
 const BY_SLUG = claimants('apps c', 'lower(c.slug) = lower($name)');
-const BY_HOSTNAME = claimants('app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id', "cd.hostname = $name AND cd.status IN ('verified', 'active')");
+const BY_HOSTNAME = claimants('app_custom_domains cd JOIN apps c ON c.id = cd.app_id AND c.org_id = cd.org_id', "cd.hostname = $name AND cd.status IN ('verified', 'active')", `,
+           -- Where the domain sends its visitors: a domain of the same app that serves, and sends them no further.
+           (SELECT t.hostname FROM app_custom_domains t WHERE t.id = cd.redirect_to AND t.app_id = cd.app_id AND t.id <> cd.id
+              AND t.status IN ('verified', 'active') AND t.redirect_to IS NULL) AS redirect_to`);
 
 /** One row for each VM of them that serves, or for the static site; without either, sbx_id and site_id are null. */
-const vmsOf = (apps: string): TemplateStringsArray => template(`
+const vmsOf = (apps: string, also = ''): TemplateStringsArray => template(`
   SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
          s.internal_ip AS internal_ip, a.org_id AS org_id, s.created_by AS user_id,
          (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
@@ -57,7 +60,7 @@ const vmsOf = (apps: string): TemplateStringsArray => template(`
          (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
          a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
          h.metadata->'edgeTls' AS edge_tls,
-         CASE WHEN s.id IS NULL THEN d.site_id END AS site_id, COALESCE((d.source->>'spa')::boolean, false) AS spa,
+         CASE WHEN s.id IS NULL THEN d.site_id END AS site_id, COALESCE((d.source->>'spa')::boolean, false) AS spa${also},
          -- A VM that waits for its turn to restart serves as before until it comes.
          COALESCE(v.unhealthy_since IS NULL AND (v.health = 'healthy' OR v.restart = 'cold'), false) AS well
     FROM (${apps}) a
@@ -69,6 +72,6 @@ const vmsOf = (apps: string): TemplateStringsArray => template(`
    WHERE s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL) OR NOT a.serves`);
 
 export const ROUTES_BY_SLUG = vmsOf(BY_SLUG);
-export const ROUTES_BY_HOSTNAME = vmsOf(BY_HOSTNAME);
+export const ROUTES_BY_HOSTNAME = vmsOf(BY_HOSTNAME, ', a.redirect_to');
 /** The org whose app answers on a custom domain: the one a certificate for it would be for. */
 export const ORG_BY_HOSTNAME = template(`SELECT a.org_id FROM (${BY_HOSTNAME}) a WHERE a.serves LIMIT 1`);

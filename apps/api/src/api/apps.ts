@@ -1347,7 +1347,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Where they are written: a region's copy may not have the one just added.
     const rows = await dbGlobal.select().from(appCustomDomains).where(eq(appCustomDomains.appId, app.id))
       .orderBy(asc(appCustomDomains.createdAt), asc(appCustomDomains.id)).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
-    return c.json(rows.map((d) => domainView(d, app.slug)));
+    return c.json(rows.map((d) => domainView(d, app.slug, rows.find((t) => t.id === d.redirectTo)?.hostname)));
   })
 
   // Always looks at DNS now, whatever the domain's status. Right: it serves, taken
@@ -1365,7 +1365,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const seen = await checkDns(d, app.slug);
     if (isServing(d)) {
       const row = await recordCheck(d, seen);
-      if (seen.ok) return c.json(domainView(row, app.slug));
+      if (seen.ok) return c.json(domainView(row, app.slug, await targetOf(row)));
     }
     if (!seen.ok) {
       const again = seen.code === 'dns_timeout';
@@ -1410,7 +1410,35 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (out.lost) await announceSuspended(out.lost);
       await domainAudit(c, 'app.domain.verify', app.id, out.row);
     }
-    return c.json(domainView(out.row, app.slug));
+    return c.json(domainView(out.row, app.slug, await targetOf(out.row)));
+  })
+
+  // Where the domain sends its visitors: `redirect_to`, another domain of the app, or null to serve the app itself.
+  // Its own address, not a field of the POST: a control plane that knows no redirects refuses it, where it would pass
+  // over a field. No route is dropped for it: every control plane reads it again within a second (ROUTE_CACHE_TTL_MS).
+  .patch('/:id/domains/:did', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = await c.req.json().catch(() => null) as { redirect_to?: unknown } | null;
+    const to = body?.redirect_to === null ? null : normalizeCustomDomain(body?.redirect_to);
+    if (to && !to.ok) return c.json({ error: `redirect_to: ${to.error}`, code: 'invalid_redirect' }, 400);
+    const out = await dbGlobal.transaction(async (tx) => {
+      // The app's row, so that two of these cannot each point a domain at the other's.
+      await tx.select({ id: apps.id }).from(apps).where(eq(apps.id, app.id)).for('update').limit(1);
+      const all = await tx.select().from(appCustomDomains).where(and(eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId))).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
+      const d = all.find((x) => x.id === c.req.param('did'));
+      if (!d) return null;
+      const t = to && all.find((x) => x.hostname === to.hostname);
+      const no = to && redirectRefusal(d, to.hostname, t || undefined, all);
+      if (no) return no;
+      const [row] = await tx.update(appCustomDomains).set({ redirectTo: t?.id ?? null }).where(eq(appCustomDomains.id, d.id)).returning();
+      return { row: row!, to: t?.hostname };
+    });
+    if (!out) return c.json({ error: 'domain not found' }, 404);
+    if ('error' in out) return c.json(out, 409);
+    await domainAudit(c, 'app.domain.update', app.id, out.row, { redirect_to: out.to ?? null });
+    return c.json(domainView(out.row, app.slug, out.to));
   })
 
   .delete('/:id/domains/:did', async (c) => {
@@ -1563,9 +1591,11 @@ async function appExec(c: any, named?: string): Promise<Response> {
 
 /** One writer at a time on a hostname's rows, across apps, orgs and control planes. */
 const lockHostname = (hostname: string) => sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`app-domain:${hostname}`}))`;
-function domainView(d: DomainRow, slug: string) {
+function domainView(d: DomainRow, slug: string, redirectTo?: string) {
   return {
     id: d.id, app_id: d.appId, hostname: d.hostname, status: d.status, verified_at: d.verifiedAt, created_at: d.createdAt,
+    // The app's domain its visitors are sent to, while that one serves; null: it serves the app itself.
+    redirect_to: redirectTo ?? null,
     // Its DNS as last answered: failing since when and why, for a domain that still serves or was suspended.
     checked_at: d.checkedAt, failing_since: d.failingSince,
     reason: d.checkCode ? { code: d.checkCode, message: d.checkError } : null,
@@ -1587,8 +1617,19 @@ async function loadDomain(app: AppRow, did: string): Promise<DomainRow | undefin
   )).limit(1);
   return d;
 }
-const domainAudit = (c: any, action: string, appId: string, d: DomainRow) =>
-  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname } });
+/** The hostname a domain sends its visitors to. */
+const targetOf = async (d: DomainRow): Promise<string | undefined> => d.redirectTo
+  ? (await dbGlobal.select({ hostname: appCustomDomains.hostname }).from(appCustomDomains).where(eq(appCustomDomains.id, d.redirectTo)).limit(1))[0]?.hostname : undefined;
+/** Why `d` cannot send its visitors to `hostname`: only to a domain of the same app that serves, and in one step. */
+function redirectRefusal(d: DomainRow, hostname: string, t: DomainRow | undefined, all: DomainRow[]): { error: string; code: string } | null {
+  if (hostname === d.hostname) return { error: `${hostname} cannot redirect to itself`, code: 'redirect_loop' };
+  if (!t || !isServing(t)) return { error: t ? `${hostname} is ${t.status}: verify it first` : `${hostname} is not a domain of this app: add and verify it first`, code: 'redirect_not_serving' };
+  const on = all.find((x) => x.id === t.redirectTo), from = all.find((x) => x.redirectTo === d.id);
+  if (on) return { error: `${hostname} redirects to ${on.hostname} itself: redirect to ${on.hostname === d.hostname ? 'a domain that does not' : on.hostname}`, code: 'redirect_chain' };
+  return from ? { error: `${from.hostname} redirects to ${d.hostname}: change that one first`, code: 'redirect_chain' } : null;
+}
+const domainAudit = (c: any, action: string, appId: string, d: DomainRow, more = {}) =>
+  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname, ...more } });
 
 function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
   return {
