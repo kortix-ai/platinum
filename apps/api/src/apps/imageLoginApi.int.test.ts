@@ -63,6 +63,28 @@ dbTest('a login is stored with a create, changed or kept by an edit and a deploy
   await remove(id);
 });
 
+dbTest('an image with a login is as long as a build takes, written out: one more is refused when the login is stored or kept', async () => {
+  // Written out it starts with docker.io/library/, 18 characters more.
+  const long = (n: number) => `web:${'t'.repeat(100)}`.padStart(n - 18, 'w');
+  const bad = [400, 'bad_source', 'the image is 257 characters written out as docker.io/…, and at most 256 are taken'];
+  const no = await create(src({ username: 'robot', token: 'one' }, long(257)));
+  expect([no.status, no.body.code, no.body.error]).toEqual(bad);
+  const r = await create(src({ username: 'robot', token: 'one' }, long(256)));
+  expect(r.status).toBe(201);
+  const id = r.body.id as string;
+  expect((await rig.ended(r.body.deployment.id)).status).toBe('live');
+  // The same repository with a longer tag, and the login that is kept.
+  const longer = long(256).replace(':', ':t');
+  for (const source of [src({}, longer), src({ username: 'robot' }, longer)]) {
+    const e = await patch(id, source);
+    expect([e.status, e.body.code, e.body.error]).toEqual(bad);
+  }
+  expect(await held(id)).toEqual(['robot', 'one']);
+  // Without a login it is sent as it was typed, so it is no longer than that.
+  expect((await patch(id, src({ token: null }, longer))).status).toBe(200);
+  await remove(id);
+});
+
 dbTest('nothing says the password again: no answer, refusal, line of the log or row, and what cannot be used is refused', async () => {
   const mark = `mark${crypto.randomUUID().replaceAll('-', '')}`, basic = btoa(`robot:${mark}`);
   const answers: unknown[] = [], said: string[] = [];
