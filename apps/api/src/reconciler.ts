@@ -67,6 +67,7 @@ import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
@@ -6886,7 +6887,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
              error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id
