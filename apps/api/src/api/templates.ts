@@ -27,7 +27,7 @@ import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { COUNTS_IN_TEMPLATE_LIMIT, REBUILD_BACKOFF_MS, markRebuilt, rebuildOf, rebuildRefused, rebuildWaits, type Rebuild } from '../contractRebuild';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, ENDED_PAYLOAD_SQL, HOST_BUILD_SLOTS_SQL, RUN_BEGAN_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE_AGAINST_DELETE } from '../templatePins';
@@ -49,6 +49,7 @@ export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
 import { gitTokenField } from '../gitToken';
+import { tokenPayload } from '../buildToken';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
@@ -153,6 +154,8 @@ const HOST_HAS_RAILPACK_SQL = hostHas('railpackV');
 const HOST_HAS_OWN_STORE_SQL = hostHas('ownStoreV');
 /** It can pull an image with a login (host-agent registry_login.go). */
 const HOST_HAS_LOGIN_SQL = hostHas('registryLoginV');
+/** It asks for a repository's token when the build starts (host-agent repo_token.go). */
+const HOST_ASKS_TOKEN_SQL = hostHas('repoTokenV');
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -169,9 +172,10 @@ export async function pickHealthyBuildHost(
   // says Railpack already: it runs on no other host.
   // `ownStore`: a build that must have a store of its own. A host without such
   // stores is never the answer, not at the first pick either. `login`, an image
-  // that is pulled with one, is the same.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean } = {},
-): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; stale: boolean } | null> {
+  // that is pulled with one, is the same, and so is `asksToken`: a queued build whose
+  // command does not say its token.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; asksToken: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
@@ -236,7 +240,7 @@ export async function pickHealthyBuildHost(
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
              (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned,
-             ${HOST_HAS_RAILPACK_SQL} AS railpack
+             ${HOST_HAS_RAILPACK_SQL} AS railpack, ${HOST_ASKS_TOKEN_SQL} AS "asksToken"
         FROM hosts
         CROSS JOIN LATERAL (
           SELECT count(*)::int AS open FROM host_commands hc
@@ -251,6 +255,7 @@ export async function pickHealthyBuildHost(
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
+         ${opts.asksToken ? sqlExpr`AND ${HOST_ASKS_TOKEN_SQL}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
@@ -363,7 +368,7 @@ async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean; login?: boolean },
   c?: Context,
-): Promise<{ id: string; region: string | null; railpack: boolean } | Response> {
+): Promise<{ id: string; region: string | null; railpack: boolean; asksToken: boolean } | Response> {
   if (c) {
     const regional = await regionalCreate(c, args.region, true);
     if (regional) return regional;
@@ -1113,12 +1118,12 @@ export const railpackRetry = (op: string, payload: { store?: unknown }): Record<
 export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 'id' | 'hostId' | 'orgId' | 'createdBy'>): Promise<number> {
   const ended = await db.execute(sqlExpr`
     UPDATE host_commands
-       SET status = 'failed', finished_at = NOW(),
+       SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
            error_message = 'cancelled by user'
      WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
        AND payload->>'templateId' = ${tpl.id}
        AND status IN ('pending', 'in_progress') AND finished_at IS NULL
-     RETURNING id, op, host_id, picked_at`) as any[];
+     RETURNING id, op, host_id, ${RUN_BEGAN_SQL} AS began`) as any[];
   for (const cmd of ended) {
     const hostId = cmd.host_id ?? tpl.hostId;
     if (hostId) await enqueueHostCommand({ hostId, sandboxId: null, op: 'template.build_cancel', payload: { templateId: tpl.id } });
@@ -1127,16 +1132,17 @@ export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 
     // the /commands/complete ratify path (hosts.ts) only meters ready /
     // tenant-fault builds, and the finished_at we just set makes a late
     // completion a no-op there. Only a build that was picked up (a never-claimed
-    // 'pending' one burned nothing). Wall-clock picked_at→now; no host-reported
+    // 'pending' one, or one that still waits for its token, burned nothing:
+    // RUN_BEGAN_SQL). Wall-clock from there to now; no host-reported
     // active window survives the kill, so wall-clock stands, exactly as it does
     // for an agent too old to report one. Idempotent on the command id, so a
     // concurrent ratify/stall meter never double-bills. Fired off the response
     // path (like ratify): a metering slip must not fail a cancel the user asked for.
-    if (cmd.picked_at) {
+    if (cmd.began) {
       void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
         commandId: cmd.id, op: cmd.op, templateId: tpl.id,
         orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
-        pickedAt: new Date(cmd.picked_at), finishedAt: new Date(), outcome: 'cancelled',
+        pickedAt: new Date(cmd.began), finishedAt: new Date(), outcome: 'cancelled',
       })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
     }
   }
@@ -1842,7 +1848,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       payload: inOwnStore(c.get('appBuild'), {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
-        token: body.token ?? '',
+        ...tokenPayload(body.token, host.asksToken),
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
