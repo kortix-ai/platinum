@@ -313,6 +313,7 @@ type Session struct {
 	// notes counts the notifications sent to the guest's relay queue,
 	// notesDone those known to be in its kernel (confirm_linux.go).
 	notes, notesDone atomic.Uint64
+	noting           atomic.Int32 // those being sent, not counted yet
 	// silent counts the connections cut since the guest last answered a
 	// question about them; silentConn is the last one.
 	silent     atomic.Int32

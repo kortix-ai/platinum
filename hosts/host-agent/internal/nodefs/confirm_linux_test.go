@@ -125,6 +125,33 @@ func TestLockGrantWaitsForTheDrop(t *testing.T) {
 	l.reads(t, 'B')
 }
 
+// While a grant waits for the guest to drop its pages, the answer to another
+// lock request must not stand in the way of the READ that the drop waits for.
+func TestLockAnswerHoldsUpNoRead(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	l := newSharedFile(t, Config{})
+	release := l.holdRead(t)
+	defer release()
+	l.write(t, 'B')
+	c := l.lock()
+	time.Sleep(50 * time.Millisecond) // the drop waits for the READ
+	other := make(chan error, 1)
+	go func() {
+		other <- unix.FcntlFlock(uintptr(l.fd2), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_UNLCK, Start: 5, Len: 1})
+	}()
+	time.Sleep(50 * time.Millisecond) // it is answered on the host
+	t0 := time.Now()
+	release()
+	if d := time.Since(t0); d > 250*time.Millisecond {
+		t.Errorf("the READ took %v more", d)
+	}
+	granted(t, c)
+	granted(t, other)
+	l.reads(t, 'B')
+}
+
 // A guest away while its lock is granted has the grant once it is back, and its
 // pages must be gone then too, though what was sent meanwhile is lost.
 func TestLockGrantedWhileTheGuestIsAway(t *testing.T) {

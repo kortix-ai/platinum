@@ -71,8 +71,10 @@ func (s *Session) dropNote(n *fs.Inode) {
 // note sends a notification that drops something the guest caches, and only
 // then counts it: whoever asks for the count (notesIn) asks behind it.
 func (s *Session) note(send func()) {
+	s.noting.Add(1)
 	send()
 	s.notes.Add(1)
+	s.noting.Add(-1)
 }
 
 // notesIn returns true once every notification counted so far (Session.notes)
@@ -118,6 +120,33 @@ func (s *Session) notesIn(n *fs.Inode) bool {
 			}
 		}
 	}
+}
+
+// emitLock sends the answer to a lock request (an unlock too) once no
+// notification that drops something is on its way. The guest's relay holds such
+// an answer until the notifications sent before it are in its kernel, and with
+// it every answer behind it, for up to 500 ms: one of the notifications may wait
+// for a page whose READ is answered there. Here nothing else waits. If new
+// ones keep coming the answer goes out beside them, as any other.
+func (s *Session) emitLock(msg []byte) {
+	// Asked while nothing can be sent: one that is not counted by now goes out
+	// behind this answer.
+	quiet := func() bool { return s.noting.Load() == 0 && s.notesDone.Load() >= s.notes.Load() }
+	if s.emitIf(msg, quiet) {
+		return
+	}
+	go func() {
+		for range 8 {
+			if !s.notesIn(s.root.EmbeddedInode()) {
+				break
+			}
+			if s.emitIf(msg, quiet) {
+				return
+			}
+			time.Sleep(100 * time.Microsecond) // one is being sent
+		}
+		s.emit(msg)
+	}()
 }
 
 func raise(a *atomic.Uint64, to uint64) {
