@@ -24,6 +24,7 @@ import type { WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
 import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
+import { endAfterDelivery, type Ending } from '../../edge/src/endSocket';
 import { TCP_EXPOSURE_JSONPATH } from './tcpExpose';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
@@ -60,7 +61,8 @@ const MAX_QUEUED = 16 * 1024 * 1024;
 const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
-type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean };
+/** `closed`: this connection holds nothing here any more. `end`: its socket still waits for the player to close (endSocket.ts). */
+type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean; end?: Ending };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
 const plainIp = (a: string) => a.replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, '$1');
@@ -87,14 +89,17 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     conns.delete(c);
     const code = lost ? 1011 : 1000;
     try { c.leg ? c.leg.close(code, why.slice(0, 120)) : c.ws?.close(code, why.slice(0, 120)); } catch {}
-    try { if (lost) c.socket.terminate(); else c.socket.end(); } catch {}
+    try { if (lost) c.socket.terminate(); else if (!c.socket.data.end) c.socket.end(); } catch {}
   };
   // The guest finished: deliver what is still queued for the client, then end.
   // Ending at once dropped the tail of a response the guest sent right before
   // closing (tcpIngress.test.ts: "a guest that writes and closes").
   const endAfterFlush = (c: Conn, why: string) => {
-    if (c.socket.data.queue.length === 0) return close(c, why);
-    c.socket.data.ending = true;
+    if (c.socket.data.closed) return;
+    if (c.socket.data.queue.length) { c.socket.data.ending = true; return; }
+    // The kernel still has up to 4 MB of it: a plain end() loses them if the player says something now.
+    c.socket.data.end = endAfterDelivery(c.socket, `player on :${c.binding.publicPort}`);
+    close(c, why);
   };
 
   // Guest → client bytes. A short write keeps the tail; drain() resumes it.
@@ -117,7 +122,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
       st.queue.shift(); st.queued -= head.byteLength;
     }
-    if (st.ending) return close(c, 'guest closed');
+    if (st.ending) return endAfterFlush(c, 'guest closed');
     // The player caught up: let the edge leg read again.
     c.leg?.drain();
   };
@@ -246,13 +251,14 @@ export function createTcpIngress(deps: TcpIngressDeps) {
         },
         data(socket, bytes) {
           const c = socket.data.conn;
+          if (socket.data.end) return socket.data.end.drop(bytes);
           if (!c?.ws || c.ws.readyState !== WebSocket.OPEN) return;
           c.ws.send(bytes);
           if (c.ws.bufferedAmount > HIGH_WATER) watchBackpressure(c);
         },
         drain(socket) { const c = socket.data.conn; if (c) flushToClient(c); },
         // No error: the player closed, and all it sent was read.
-        close(socket, err) { const c = socket.data.conn; if (c) close(c, err ? 'client reset' : 'client closed', !!err); },
+        close(socket, err) { socket.data.end?.closed(); const c = socket.data.conn; if (c) close(c, err ? 'client reset' : 'client closed', !!err); },
         error(socket) { const c = socket.data.conn; if (c) close(c, 'client error', true); },
       },
     } as Bun.TCPSocketListenOptions<ConnState>);
