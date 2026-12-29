@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "image-own-store",
+  "pr": 5469,
+  "commit": "c21801fb5f10c2a43c48230f0e9eb3bfd32a6c15",
+  "claim": "A build from an image that asks for it gets a store of its own, and 0 of its files, images, cgroups or processes stay after success, cancel or an agent restart.",
+  "metrics": [
+    {
+      "name": "files, images, volumes, containers, cgroups, processes and mounts left by an image build with its own store",
+      "unit": "items",
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v, case 'an image': 2 builds at once succeed, 1 is cancelled in the export, 1 loses its agent there"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_store_e2e_test.go: TestOwnStoreE2E, case 'an image' (real podman 4.9.3, rootless)",
+      "kind": "e2e",
+      "command": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_store_test.go: TestImageBuildHasItsStore, TestStoreInACommand",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Store'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the build script not told of the store (builderRootlessArgs(nil)), TestImageBuildHasItsStore finds the export run with --rootless alone, in the shared store"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "c21801fb5f10c2a43c48230f0e9eb3bfd32a6c15",
+      "result": "pass",
+      "detail": "Not a timing run: real pulls to rootfs.ext4 in a privileged Ubuntu 24.04 container on a cloud box, 4 image builds beside the cases of the base PR.",
+      "source": "cd hosts/host-agent && PT_STORE_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestOwnStoreE2E -v"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval",
+      "why": "no host was rolled for this PR, and nothing sends the field until the control plane part ships"
+    },
+    {
+      "what": "dynamic test (giga) of an image build with its own store",
+      "why": "no API call reaches the field before the control plane part; the check comes with it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not started: the PR waits for its review first"
+    },
+    {
+      "what": "a full-size store (64 GiB)",
+      "why": "the box's disk is too small for it: the image builds ran with 5 GiB"
+    }
+  ],
+  "rollback": "Revert the PR and roll the hosts. Nothing sends the field, so no build changes.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/build_store.go"
+  ]
+}
