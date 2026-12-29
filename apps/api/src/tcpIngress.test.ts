@@ -407,6 +407,7 @@ test('a client that writes 8 MiB and closes at once: the guest still receives ev
 }, 40_000);
 
 test('an upload that is cut off reaches the guest as a reset; only one the player finished ends normally', async () => {
+  const upload = pattern(12 << 20);
   // Cut off once the edge holds bytes the guest has not taken, or while the tunnel still opens. The guest reads only after that.
   const cutOff = async (cut: (player: any, unexpose: () => Promise<void>) => void, whileOpening = false) => {
     const cutDone = Promise.withResolvers<void>(), budget = createWsBudget({ maxBytes: 1 << 30, maxPerSandboxBytes: 1 << 30 });
@@ -417,9 +418,10 @@ test('an upload that is cut off reaches the guest as a reset; only one the playe
     const bindings: TcpBinding[] = [{ sbxId: 'sbx_a', port: 5432, publicPort }];
     const ing = ingress(bindings, `ws://127.0.0.1:${e.port}/`);
     await ing.refresh();
-    let end = '';
+    let end = '', sent = 0;
+    const send = (s: any) => { sent += Math.max(0, s.write(upload.subarray(sent))); };   // on every drain: one write can be too little for the edge to hold any
     const player = await Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
-      open(s) { s.write(pattern(12 << 20)); }, data() {}, close(_s, err: any) { end = err ? err.code : 'normal end'; },
+      open: send, drain: send, data() {}, close(_s, err: any) { end = err ? err.code : 'normal end'; },
     } });
     await until(() => (whileOpening ? opening : budget.diagnostics().heldBytes > 0));
     const queued = budget.diagnostics().heldBytes > 0;
