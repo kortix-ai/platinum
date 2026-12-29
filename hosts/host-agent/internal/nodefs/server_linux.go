@@ -94,7 +94,8 @@ type Config struct {
 	DormantTTL time.Duration
 	// MaxInFlight bounds the requests of one session being served at once,
 	// so one guest cannot take every server thread from the others on the
-	// same root. Zero means 64.
+	// same root. Zero means 64. Requests waiting for a lock never leave the
+	// others less than a quarter of it.
 	MaxInFlight int
 	// MaxQueued bounds the bytes of requests a session holds beyond
 	// MaxInFlight; past it the server stops reading that guest. Zero means
