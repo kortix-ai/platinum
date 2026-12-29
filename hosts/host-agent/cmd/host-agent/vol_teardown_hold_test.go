@@ -20,17 +20,22 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
+// voldLists says whether recordingVold's daemon lists its mounts (func() bool).
+var voldLists atomic.Value
+
 // recordingVold answers the calls a teardown makes for one read/write mount
 // and records them in order: "commit" (or "commit without a freeze"), "hold",
 // "close". onCommit, if any, runs while the commit is on its way.
 func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) func() []string {
 	t.Helper()
+	voldLists.Store(func() bool { return true })
 	var mu sync.Mutex
 	var calls []string
 	closed := false
@@ -46,6 +51,10 @@ func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) 
 		defer mu.Unlock()
 		switch {
 		case p == "mounts":
+			if !voldLists.Load().(func() bool)() {
+				http.Error(w, `{"error":"busy"}`, http.StatusInternalServerError)
+				return
+			}
 			out := []vold.MountInfo{}
 			if !closed {
 				var mi vold.MountInfo

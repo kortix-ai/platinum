@@ -300,6 +300,9 @@ func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
 		return nil
 	}
 	if current == nil {
+		if vmRunsUntracked(sandboxID) {
+			return fmt.Errorf("sandbox %s: the stop this one waited for has not ended the VM; this host goes on ending it", sandboxID)
+		}
 		return fmt.Errorf("%w: %s stop completed while this command waited", errAlreadyStopped, sandboxID)
 	}
 	return fmt.Errorf("%w: %s", errStopSuperseded, sandboxID)
@@ -1197,10 +1200,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			// row to 'stopped' and free capacity for a VM that is still running.
 			// Report the failure instead and let the CP's stop retry escalate.
 			log.Printf("[host-agent] sandbox %s: CH wedged (ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
+			held := pendingCopy(sandboxID)
 			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
 				return killErr
 			}
-			if stampErr := stampForceTerminatedStop(filepath.Join(dataRoot, "vms", sandboxID), token); stampErr != nil {
+			stamp := func() error { return stampForceTerminatedStop(jailDir, token) }
+			if held != nil && held.saved {
+				// The stop before this one gave up on the kill with its whole
+				// memory image there: this one completes it.
+				stamp = func() error { return writeLocalStopCapture(filepath.Join(jailDir, "stop-snap"), token) }
+			}
+			if stampErr := stamp(); stampErr != nil {
 				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
 			}
 			return nil
@@ -1554,13 +1564,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 
 	timing.begin("teardown")
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
-	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
-	//
-	// A hypervisor that outlives the kill does not undo this stop: the VM has
-	// been paused since before its image was taken and nothing resumes it, so it
-	// writes nothing any more and the image is complete. The host goes on ending
-	// it (endLater).
-	_ = stopVMKeepDisk(sandboxID)
+	// loadAndResume can find it. The IP slot is held for that start.
+	if err := endSavedVM(sandboxID); err != nil {
+		return err
+	}
 	timing.begin("volume_finish")
 	// The final commit of every frozen volume epoch, vol-meta.json for the
 	// resume, and the devices closed. Before the stop-snap upload below, which
@@ -1617,6 +1624,35 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 	return nil
 }
+
+// endSavedVM ends a VM whose memory image is complete. Paused as it is, it can
+// still have a write of the guest on its way to a disk, and that is what keeps a
+// hypervisor alive after a kill. So the stop goes on once it has ended, not
+// before, and waits for that while the command has time. Past that the stop
+// fails with its image, its address and its volumes kept, and the host goes on
+// ending the VM (endLater).
+func endSavedVM(sandboxID string) error {
+	err := stopVMKeepDisk(sandboxID)
+	if err == nil {
+		return nil
+	}
+	noteSaved(sandboxID)
+	for wait := time.Now().Add(savedKillWait); jailMayHaveCH(jailDirFor(sandboxID)); time.Sleep(200 * time.Millisecond) {
+		by := wait
+		if until, ok := firstHoldEnds(sandboxID); ok {
+			by = until.Add(-savedKillReserve)
+		}
+		if !time.Now().Before(by) {
+			return err
+		}
+	}
+	return stopVMKeepDisk(sandboxID) // what it ran on goes back
+}
+
+// savedKillReserve is what endSavedVM leaves of the command's time for the
+// volumes' last commits, and savedKillWait how long it waits when no command is
+// running (the end of a hot pause).
+var savedKillReserve, savedKillWait = 15 * time.Second, 30 * time.Second
 
 // Test seam; production callers use the *WithLifecycleFence forms (pauseAndSave,
 // and startSnapPushForCapture for retries and control-plane re-pushes).

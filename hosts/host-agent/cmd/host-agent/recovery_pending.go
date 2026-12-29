@@ -71,6 +71,8 @@ type pendingVM struct {
 	firstSeen time.Time
 	attempts  int
 	ending    bool // endLater
+	keepDisk  bool // a stop is ending it: its address is settled for the next start
+	saved     bool // that stop has its whole memory image (noteSaved)
 }
 
 var (
@@ -132,6 +134,17 @@ func endLater(sandboxID string, p *pendingVM) {
 	addPending(sandboxID, p)
 }
 
+// noteSaved marks a held VM whose stop has its whole memory image. The guest did
+// not run since, so a stop that ends the VM later leaves that image to the next
+// start.
+func noteSaved(sandboxID string) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	if p := pendingVMs[sandboxID]; p != nil {
+		p.saved = true
+	}
+}
+
 // release gives back what a held VM had, once its hypervisor is gone. Only the
 // one that took the entry out of pendingVMs may call it: a second release would
 // free an address that belongs to a new sandbox by then. The TAP before the
@@ -143,7 +156,7 @@ func (p *pendingVM) release() {
 		teardownTAP(p.tap)
 	}
 	if p.ipOct != 0 {
-		releaseIP(p.ipOct)
+		settleStoppedIP(filepath.Base(p.jailDir), p.jailDir, p.ip, p.keepDisk)
 	}
 	_ = os.Remove(p.apiSock)
 }
@@ -869,6 +882,18 @@ func bootHold(id string, now time.Time) (held, expired bool) {
 		}
 	}
 	return true, true
+}
+
+// firstHoldEnds is when the first of the holds on id ends (false: there is none).
+func firstHoldEnds(id string) (first time.Time, ok bool) {
+	sbxBootingMu.Lock()
+	defer sbxBootingMu.Unlock()
+	for _, until := range sbxBooting[id] {
+		if !ok || until.Before(first) {
+			first, ok = until, true
+		}
+	}
+	return first, ok
 }
 
 // sandboxBooting reports whether a live (unexpired) boot hold covers id.

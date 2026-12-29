@@ -3714,7 +3714,14 @@ func handle(ctx context.Context, c hostCommand) {
 		// sandbox waits for them, and one that cannot be prepared again costs the
 		// sandbox no disk as long as restoreVM has not run. A guest that outlives
 		// the kill fails the restore.
-		if len(volSandboxMounts(p.SandboxID)) > 0 {
+		open, lerr := volSandboxMountsErr(p.SandboxID)
+		if lerr != nil {
+			// Not a sandbox without volumes: nothing is ended.
+			errMsg = fmt.Sprintf("restore: its volumes could not be listed: %v", lerr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		if len(open) > 0 {
 			volFinalCommitAndClose(p.SandboxID, true, false)
 		}
 		volShareFromBoot(p.SandboxID, p.VolMounts)
@@ -4807,7 +4814,15 @@ func handle(ctx context.Context, c hostCommand) {
 		// IT instead of the template's pristine image.
 		// A copy still running here commits its volumes before it goes away, and
 		// they close once it has.
-		volumes := len(volSandboxMounts(p.SandboxID)) > 0
+		open, lerr := volSandboxMountsErr(p.SandboxID)
+		if lerr != nil {
+			// Not a sandbox without volumes: nothing is ended.
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: its volumes could not be listed: %v", lerr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		volumes := len(open) > 0
 		if volumes {
 			volFinalCommit(p.SandboxID, true)
 			volHoldForTeardown(p.SandboxID)
@@ -8153,6 +8168,9 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 	held := dropPending(sandboxID)
 	adoptMu.Unlock()
 	if !ok {
+		if held != nil {
+			held.keepDisk = keepDisk
+		}
 		return endUntrackedVM(sandboxID, held)
 	}
 	t.tracked = true
@@ -8203,6 +8221,7 @@ func teardownVM(sandboxID string, keepDisk bool) error {
 			return nil // one stuck in its own exit: no vCPU of it runs
 		}
 		held := heldFrom(v)
+		held.keepDisk = keepDisk
 		if tapGone != nil {
 			held.tap = "" // gone above
 		}
