@@ -18,11 +18,13 @@ import (
 type away struct {
 	http.RoundTripper
 	on   atomic.Bool
+	only atomic.Pointer[string] // this chunk alone (nil: all)
 	hits atomic.Int64
 }
 
 func (a *away) RoundTrip(r *http.Request) (*http.Response, error) {
-	if a.on.Load() && strings.HasPrefix(r.URL.Path, "/chunk/") && r.Method == "GET" {
+	sha, get := strings.CutPrefix(r.URL.Path, "/chunk/")
+	if only := a.only.Load(); a.on.Load() && get && r.Method == "GET" && (only == nil || *only == sha) {
 		a.hits.Add(1)
 		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Request: r, Header: http.Header{}}, nil
 	}

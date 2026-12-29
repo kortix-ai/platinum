@@ -36,6 +36,7 @@ package client2
 // uses the classic publish for good.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sort"
@@ -172,37 +173,48 @@ func (fd *fileData) fill(idx []int) error {
 	if first != nil {
 		return first
 	}
-	f := fd.fhFor(fd.size)
 	for k, i := range todo {
-		off := int64(i) * cs
-		l := min(cs, fd.size-off)
-		if l <= 0 {
-			delete(fd.unfilled, i)
-			continue
-		}
-		buf := make([]byte, l)
-		copy(buf, base[k])
-		ours := [][]span{fd.spans[i]}
-		for _, fl := range fd.flights {
-			ours = append(ours, fl.spans[i])
-		}
-		for _, ss := range ours {
-			for _, s := range ss {
-				if s.a >= l {
-					continue
-				}
-				if _, err := f.ReadAt(buf[s.a:min(s.b, l)], off+s.a); err != nil && err != io.EOF {
-					return err
-				}
-			}
-		}
-		if _, err := f.WriteAt(buf, off); err != nil {
+		if err := fd.lay(i, base[k]); err != nil {
 			return err
 		}
-		delete(fd.unfilled, i)
 		fd.c.stats.chunkFetch.Add(1)
 		fd.c.stats.fills.Add(1)
 	}
+	return nil
+}
+
+// lay makes chunk i in the cache base (nil: zeros) with every range this
+// mount wrote (in flight or not) over it. fd.mu held.
+func (fd *fileData) lay(i int, base []byte) error {
+	off := int64(i) * cs
+	l := min(cs, fd.size-off)
+	if l <= 0 {
+		delete(fd.unfilled, i)
+		return nil
+	}
+	f := fd.fhFor(fd.size)
+	old, buf := make([]byte, l), make([]byte, l)
+	if _, err := f.ReadAt(old, off); err != nil && err != io.EOF {
+		return err
+	}
+	copy(buf, base)
+	ours := [][]span{fd.spans[i]}
+	for _, fl := range fd.flights {
+		ours = append(ours, fl.spans[i])
+	}
+	for _, ss := range ours {
+		for _, s := range ss {
+			if s.a < l {
+				copy(buf[s.a:min(s.b, l)], old[s.a:])
+			}
+		}
+	}
+	if !bytes.Equal(buf, old) { // zeros past the end of the file take no room
+		if _, err := f.WriteAt(buf, off); err != nil {
+			return err
+		}
+	}
+	delete(fd.unfilled, i)
 	return nil
 }
 
