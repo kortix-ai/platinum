@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "deploy-webhooks",
+ "pr": 5547,
+ "commit": "3f83c2e5cf1b034008fd00737c34219df2a5bdbf",
+ "claim": "A webhook gets one signed call for each deploy that went live or failed: 2 calls for the 2 of them in 3 of 3 runs on real VMs, and none for the cancelled one.",
+ "metrics": [
+  {
+   "name": "calls for one deploy that went live, one that failed and one that was cancelled",
+   "unit": "calls",
+   "before": 0,
+   "after": 2,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.deploy_webhook --cost heavy, metric calls; runs 20261229T201542-c63256, 20261229T201748-f2bacd and 20261229T201953-0f8091 on a single-server install with real VMs. Before: run 20261229T201205-793dfd with the control plane of the parent commit, which refuses the webhook"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_deploy_webhooks.py::apps.deploy_webhook",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.deploy_webhook --cost heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the control plane of the parent commit: fail, \"POST /v1/webhooks ['app.deploy_succeeded', 'app.deploy_failed'] -> HTTP 400 (wanted 201): events.0: Invalid option\" (run 20261229T201205-793dfd)"
+  },
+  {
+   "id": "apps/api/src/apps/deployWebhooks.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/apps/deployWebhooks.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the call right after the switch taken out, 2 of its 3 tests fail: a rollback that went live is not told, and one that could not be written down is not tried again"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "3f83c2e5cf1b034008fd00737c34219df2a5bdbf",
+   "result": "pass",
+   "detail": "apps.deploy_webhook passed in 125.3 s, three times in a row, against a single-server install of this commit with real VMs: both calls signed, with the app's address and the error that the API shows, and nothing at the webhook for other events.",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.deploy_webhook --cost heavy, runs 20261229T201542-c63256, 20261229T201748-f2bacd, 20261229T201953-0f8091"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "the time from the end of a deploy to its call",
+   "why": "the call was there before the check saw that the deploy had ended, so its clock shows 0.0 s"
+  },
+  {
+   "what": "a control plane that dies between the switch and the call, on a live install",
+   "why": "the moment cannot be hit from outside; the integration test has the worker look at each ended release a second time, and finds one delivery"
+  }
+ ],
+ "rollback": "Revert the commit. Deliveries already written are still tried again, and new deploys call no webhook."
+}
