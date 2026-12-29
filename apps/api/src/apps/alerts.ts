@@ -258,18 +258,25 @@ async function appsDown(now: Date): Promise<void> {
   }
 }
 
-// ── CPU and disk ──────────────────────────────────────────────────────────
+// ── CPU, memory and disk ──────────────────────────────────────────────────
 
-type Level = 'cpu' | 'disk';
+type Level = 'cpu' | 'memory' | 'disk';
+
+/** Where each is in what a VM last reported, and what it says in percent. Memory is what programs cannot have any more, as the VM's own kernel counts it: file cache is not in it. */
+const REPORTED: Record<Level, { key: string; pct: (said: any) => unknown }> = {
+  cpu: { key: 'res', pct: (said) => said?.cpuPct },
+  memory: { key: 'vmMem', pct: (said) => (said?.totalBytes > 0 && said.availBytes >= 0 && said.availBytes <= said.totalBytes ? (1 - said.availBytes / said.totalBytes) * 100 : null) },
+  disk: { key: 'vmDisk', pct: guestDiskUsedPct },
+};
 
 type Sample = { value: number; at: number };
 /** What each VM last reported, in percent and when, if that is of now: nothing is measured for this. The charts' points are older than what is in them. */
 async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<string, Sample>> {
-  const out = new Map<string, Sample>(), ids = vms.map((s) => s.v.sandboxId!);
+  const out = new Map<string, Sample>(), ids = vms.map((s) => s.v.sandboxId!), { key, pct } = REPORTED[kind];
   for (let i = 0; i < ids.length; i += 500) {
-    const from = kind === 'cpu' ? sql<any>`${sandboxes.metadata} -> 'res'` : sql<any>`${sandboxes.metadata} -> 'vmDisk'`;
+    const from = sql<any>`${sandboxes.metadata} -> ${key}::text`;
     for (const { id, said } of await db.select({ id: sandboxes.id, said: from }).from(sandboxes).where(and(inArray(sandboxes.id, ids.slice(i, i + 500)), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt)))) {
-      const at = Date.parse(said?.at), age = now.getTime() - at, value = kind === 'cpu' ? said?.cpuPct : guestDiskUsedPct(said);
+      const at = Date.parse(said?.at), age = now.getTime() - at, value = pct(said);
       if (age <= ALERTS.measuredMs && age >= -ALERTS.aheadMs && typeof value === 'number') out.set(id, { value, at });
     }
   }
@@ -277,7 +284,7 @@ async function reported(kind: Level, vms: Served[], now: Date): Promise<Map<stri
 }
 
 /**
- * One number for the app: of CPU the average over its VMs, of disk the fullest,
+ * One number for the app: of CPU the average over its VMs, of memory and disk the fullest,
  * as an average would hide the one that is about to fail. `least`: with a VM that
  * said nothing, it is at least that much. So it can be over the limit then, and
  * never under it. `first` and `last`: the oldest and the newest sample in it.
@@ -406,7 +413,7 @@ export async function pruneAlerts(now = new Date()): Promise<number> {
 let passing: Promise<void> | null = null;
 /** One look at every app. Asked for while one runs, it is that one. Neither kind waits on the other, or fails with it. */
 export const alertsPass = (now = new Date()): Promise<void> => (passing ??= (async () => {
-  const failed = (await Promise.allSettled([appsDown(now), deploysFailed(now), levels('cpu', now), levels('disk', now)])).find((r) => r.status === 'rejected');
+  const failed = (await Promise.allSettled([appsDown(now), deploysFailed(now), levels('cpu', now), levels('memory', now), levels('disk', now)])).find((r) => r.status === 'rejected');
   if (failed) throw failed.reason;
 })().finally(() => { passing = null; }));
 

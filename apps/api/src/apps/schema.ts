@@ -97,7 +97,7 @@ export type AppAccessMode = 'public' | 'password' | 'token';
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
-export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'disk';
+export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'memory' | 'disk';
 /**
  * What the owner chose for one alert; a field that is absent is the default's. `on_since`: when it was last turned on,
  * so that what failed while it was off stays untold.

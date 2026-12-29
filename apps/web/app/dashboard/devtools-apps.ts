@@ -425,7 +425,7 @@ function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: 
 type Alert = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
 const alertOf = (on: boolean, for_minutes: number | null = null, threshold: number | null = null): Alert => ({ on, threshold, for_minutes, email: true, webhook: true });
 const ALERTS: Record<string, Alert & { unit?: string }> = {
-  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
+  app_down: alertOf(true, 2), deploy_failed: alertOf(true), cpu: { ...alertOf(false, 10, 90), unit: '%' }, memory: { ...alertOf(false, 10, 90), unit: '%' }, disk: { ...alertOf(false, 10, 80), unit: '%' },
 };
 const told = (at: number, email: number, webhook: number, of = 'fired') => [['email', email, 'no_mail'], ['webhook', webhook, 'nobody']].map(([channel, sent, skipped]) => ({ channel, of, at: iso(at), to: sent, sent, skipped: sent ? null : skipped }));
 function alertEvents(a: MockApp, now: number) {

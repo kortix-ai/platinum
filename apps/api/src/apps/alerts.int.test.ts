@@ -418,7 +418,7 @@ describe('a deploy failed', () => {
   });
 });
 
-describe('CPU and disk', () => {
+describe('CPU, memory and disk', () => {
   /** What the VMs reported at `ms`, in the order they were made: null, nothing. */
   const measured = async (id: string, ms: number, cpu: number | (number | null)[], disk: (number | null)[] = [10, 10]) => {
     const vms = await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${id} AND state = 'serving' ORDER BY id`, when = at(ms).toISOString();
@@ -435,7 +435,7 @@ describe('CPU and disk', () => {
     await during(a.id, 0, 12 * MIN, 99, [95]);
     expect(await told(a.id)).toEqual([]);
     expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts.slice(2)).toMatchObject([
-      { kind: 'cpu', on: false, threshold: 90, unit: '%', for_minutes: 10, state: 'off' }, { kind: 'disk', on: false, threshold: 80, unit: '%', for_minutes: 10, state: 'off' }]);
+      { kind: 'cpu', on: false, threshold: 90, unit: '%', for_minutes: 10, state: 'off' }, { kind: 'memory', on: false, threshold: 90, unit: '%', for_minutes: 10, state: 'off' }, { kind: 'disk', on: false, threshold: 80, unit: '%', for_minutes: 10, state: 'off' }]);
 
     expect((await rig.call('PUT', `/${a.id}/alerts/cpu`, { on: true, threshold: 50, for_minutes: 5 })).body).toMatchObject({ on: true, threshold: 50, for_minutes: 5, state: 'no_data' });
     // One look under the limit, and the five minutes start again.
@@ -536,6 +536,29 @@ describe('CPU and disk', () => {
     expect((await told(a.id)).map((e) => e.resolution)).toEqual([null, null]);
     await during(a.id, 12 * MIN + 30 * S, 14 * MIN + 30 * S, 1, [5, 5]);
     expect((await told(a.id)).map((e) => e.resolution)).toEqual(['recovered', 'recovered']);
+    await remove(a.id);
+  });
+
+  dbTest('memory is its fullest VM\'s, by what programs can still have; a VM that reports none is no data, never a number', async () => {
+    const a = await live('roomy', { replicas: 2 }), vms = (await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${a.id} AND state = 'serving' ORDER BY id`).map((v) => v.sandbox_id as string);
+    const left = async (from: number, to: number, avail: (number | null)[]) => {
+      for (let t = from; t <= to; t += 30 * S) {
+        for (const [i, n] of avail.entries()) await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ res: { cpuPct: 1, memCurrentBytes: 1000, memLimitBytes: 1000, at: at(t).toISOString() }, ...(n !== null && { vmMem: { totalBytes: 1000, availBytes: n, at: at(t).toISOString() } }) })} WHERE id = ${vms[i]!}`;
+        await alerts.alertsPass(at(t));
+      }
+    };
+    const memory = async () => (await rig.call('GET', `/${a.id}/alerts`)).body.alerts.find((x: any) => x.kind === 'memory');
+    await rig.call('PUT', `/${a.id}/alerts/memory`, { on: true, for_minutes: 1 });
+    // The host sees every page in use, and an agent from before says nothing of its own.
+    await left(0, 3 * MIN, [null, null]);
+    expect(await told(a.id)).toEqual([]);
+    expect(await memory()).toMatchObject({ state: 'no_data', value: null });
+    await left(3 * MIN + 30 * S, 5 * MIN, [500, 100]);   // 90 % is not over 90
+    expect(await memory()).toMatchObject({ state: 'ok' });
+    await left(5 * MIN + 30 * S, 7 * MIN, [500, 45]);
+    expect(await told(a.id)).toEqual([{ kind: 'memory', value: 95.5, threshold: 90, resolution: null }]);
+    await left(7 * MIN + 30 * S, 10 * MIN, [500, 600]);
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
     await remove(a.id);
   });
 
