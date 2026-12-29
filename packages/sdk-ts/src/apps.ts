@@ -530,8 +530,18 @@ export class AppsClient {
     );
   }
 
-  /** GET /v1/apps — the org's apps, newest first. */
-  async list(): Promise<AppInfo[]> { return this.read('/v1/apps'); }
+  /** GET /v1/apps — all of the org's apps, newest first: one request for each 200 of them. */
+  async list(): Promise<AppInfo[]> {
+    const all: AppInfo[] = [];
+    for (let cursor: string | undefined; ;) {
+      const page = await this.read('/v1/apps', { limit: 200, cursor });
+      // An API from before it had pages answers with the newest 200, and does not say whether there are more.
+      if (Array.isArray(page)) return page;
+      all.push(...page.apps);
+      if (!page.next_cursor) return all;
+      cursor = page.next_cursor;
+    }
+  }
 
   /** GET /v1/apps/:id — the app, its latest releases and a git app's push webhook. */
   async get(id: string): Promise<AppDetail> { return this.read(this.base(id)); }
