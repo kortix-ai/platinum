@@ -258,8 +258,9 @@ dbTest('a key that only reads gets no value of a variable, and neither key a cre
   }
   expect(shown).toEqual(['/v1/apps', '/v1/apps/:id', '/v1/apps/:id/deployments', '/v1/apps/:id/deployments/:d', '/v1/apps/:id/previews']);
   expect(((await (await call(reads, 'GET', `/v1/apps/${id}`)).json()) as any).runtime_env).toEqual({ PLAIN: { secret: false }, SECRET: { secret: true } });
-  expect(await (await call(writes, 'GET', '/v1/auth/me')).json()).toMatchObject({ orgId: ORG, activeOrg: { id: ORG }, userId: null, user: null, orgs: [], orgRole: null, orgLimit: null });
+  expect(await (await call(writes, 'GET', '/v1/auth/me')).json()).toMatchObject({ orgId: ORG, activeOrg: { id: ORG }, userId: null, user: null, orgs: [], orgRole: null, orgLimit: null, app: { id, may: 'write' } });
   expect(await (await call(full, 'GET', '/v1/auth/me')).json()).toMatchObject({ userId: MAKER.id, user: { email: MAKER.email }, orgRole: 'owner' });
+  expect(await (await call(full, 'GET', '/v1/auth/me')).json()).not.toHaveProperty('app');
 }, 60_000);
 
 dbTest('what it may change of its app, and what not', async () => {
