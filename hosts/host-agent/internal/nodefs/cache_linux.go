@@ -2,8 +2,10 @@ package nodefs
 
 import (
 	"sync"
+	"sync/atomic"
 	"syscall"
 
+	"github.com/hanwen/go-fuse/v2/fs"
 	"golang.org/x/sys/unix"
 )
 
@@ -202,39 +204,103 @@ func (h *cacheHold) release() {
 // write it back, under one lock) never reopens it, so the open-time check
 // above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
 // change may come late or, for a change made on another host, not at all.
-// So the host compares the object's stamp when the lock is granted with the
-// stamp when this guest last unlocked it (its own writes under the lock are
-// on the host by then: no writeback cache), and drops the guest's pages
-// before the grant is answered when they differ. The relay delivers that
-// invalidation before the reply (nodefsrelay lockReply).
+// So the host drops the guest's pages before it answers a grant, unless they
+// are known to be the file's. The relay delivers that invalidation before the
+// reply (nodefsrelay lockReply). They are known to be if
+//
+//   - nobody but the guest can have changed the file since: it holds the same
+//     lease on the directory as at the last grant (soleLease). Its own changes
+//     are in its pages;
+//   - or nobody at all has: the file's stamp is still the one they are of.
+//
+// Neither says so at the grant that first finds it. The volume client on this
+// host learns of another host's change in steps: for a moment it may answer
+// the new times and still the old bytes. But a lock is only granted once it has
+// every change made before the lock was asked for (client2 lockBarrier). So
+// pages dropped at a grant are of a stamp, or the file's under a lease, if that
+// was found before this lock was asked for (lockAsk) and still is.
+//
+// A local file system's lock is no such barrier, and a write there sets the
+// file's times before its bytes are in: its stamps count for nothing here.
+//
+// Nor would a stamp taken when the guest unlocks do, though it would keep the
+// pages over the guest's own changes without a lease: another writer that
+// holds a lock on another part of the file may have changed it meanwhile, and
+// then that change is in the stamp and not in the guest's pages.
 type lockCache struct {
 	mu    sync.Mutex
-	stamp stamp
-	valid bool
+	stamp stamp         // the file's at the last grant that looked
+	nth   atomic.Uint64 // counts the stamps found
+	kept  bool          // the guest's pages are of stamp
+	sole  uint64        // they are the file's under this lease; 0 = none
 }
 
-// unlocking records the object's stamp as this guest lets go of a lock.
-func (l *lockCache) unlocking(fd int) {
-	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil {
-		return
-	}
-	l.mu.Lock()
-	l.stamp, l.valid = stampOf(&st), settled(&st)
-	l.mu.Unlock()
+// lockAsk is what is known of a file as a lock on it is asked for.
+type lockAsk struct {
+	sole uint64 // the lease held on its directory
+	nth  uint64 // the last stamp found (lockCache.nth)
 }
 
-// granted says whether the guest's pages may be stale now that it holds a
-// lock: the object changed since this guest last unlocked it.
-func (l *lockCache) granted(fd int) bool {
-	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil {
-		return true
-	}
-	now := stampOf(&st)
+func (l *lockCache) asking(sole uint64) lockAsk { return lockAsk{sole, l.nth.Load()} }
+
+// granted calls drop if the guest's pages may be stale now that it holds the
+// lock asked for at a. sole is the lease held now, read before the file is
+// looked at. A second grant waits here meanwhile: it finds the new stamp only
+// once the pages from before it are on their way out.
+func (l *lockCache) granted(a lockAsk, sole uint64, f lockedFile, drop func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	stale := !l.valid || l.stamp != now
-	l.stamp, l.valid = now, settled(&st)
-	return stale
+	if sole != a.sole {
+		sole = 0
+	}
+	if sole != 0 && sole == l.sole {
+		if st, errno := f.stat(); errno == 0 && st.Nlink == 1 {
+			return
+		}
+	}
+	st, errno := f.statNow()
+	if errno != 0 || st.Nlink != 1 {
+		sole = 0 // another name is under another directory's lease
+	}
+	now := stampOf(&st)
+	same := errno == 0 && l.stamp == now && f.isVolume()
+	if !same || !l.kept {
+		drop()
+		l.kept = same && a.nth == l.nth.Load()
+	}
+	if !same {
+		l.stamp = now
+		l.nth.Add(1)
+	}
+	l.sole = sole
+}
+
+// lockedFile is the host's file, as lockCache looks at it.
+type lockedFile interface {
+	stat() (syscall.Stat_t, syscall.Errno)
+	statNow() (syscall.Stat_t, syscall.Errno)
+	isVolume() bool // it is on a volume client's mount
+}
+
+func (h *hostFile) isVolume() bool { return h.onVolume() }
+
+func (h *hostFile) stat() (st syscall.Stat_t, errno syscall.Errno) {
+	errno = h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(syscall.Fstat(fd, &st)) })
+	return st, errno
+}
+
+// statNow is fstat, but never from the host kernel's cache: on a shared volume
+// that kernel may still hold the attributes from before another host's change.
+func (h *hostFile) statNow() (st syscall.Stat_t, errno syscall.Errno) {
+	errno = h.withHostFd(func(fd int) syscall.Errno {
+		var x unix.Statx_t
+		err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_FORCE_SYNC, unix.STATX_BASIC_STATS, &x)
+		st = syscall.Stat_t{
+			Size: int64(x.Size), Nlink: uint64(x.Nlink),
+			Mtim: syscall.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
+			Ctim: syscall.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
+		}
+		return fs.ToErrno(err)
+	})
+	return st, errno
 }

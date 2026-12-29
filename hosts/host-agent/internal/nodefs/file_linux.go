@@ -67,11 +67,19 @@ type hostFile struct {
 	// found by path on the new one). Under file.mu.
 	root *rootRef
 	kept bool
+	// onVolume: the fd is on a volume client's mount, not on a local file
+	// system. Asked of the client the first time.
+	onVolume func() bool
 }
 
 func newHostFile(fd int, root *rootRef) *hostFile {
 	f := os.NewFile(uintptr(fd), "")
-	return &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
+	h := &hostFile{f: f, lf: fs.NewLoopbackFileFromOS(f), root: root}
+	h.onVolume = sync.OnceValue(func() bool {
+		var st unix.Statfs_t
+		return h.withHostFd(func(fd int) syscall.Errno { return fs.ToErrno(unix.Fstatfs(fd, &st)) }) == 0 && st.Type == unix.FUSE_SUPER_MAGIC
+	})
+	return h
 }
 
 func newFile(n *node, fd int, root *rootRef, flags uint32) *file {
@@ -317,19 +325,19 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 }
 
 // locked runs a lock request on the host fd and makes a grant a cache
-// barrier for the guest (lockCache): its pages of a file another writer
-// changed since it last unlocked are dropped before the grant is answered.
+// barrier for the guest (lockCache): its pages of a file another writer may
+// have changed since they were read are dropped before the grant is answered.
 func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
-	fd := int(h.f.Fd())
 	if lk.Typ == syscall.F_UNLCK {
-		f.n.lock.unlocking(fd)
 		return op()
 	}
-	errno := op()
-	if errno == 0 && f.n.lock.granted(fd) {
-		f.n.NotifyContent(0, 0)
+	lease := func() uint64 { return f.n.s.soleLease(parentOf(f.n.volPath())) }
+	a := f.n.lock.asking(lease())
+	if errno := op(); errno != 0 {
+		return errno
 	}
-	return errno
+	f.n.lock.granted(a, lease(), h, func() { f.n.NotifyContent(0, 0) })
+	return 0
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
