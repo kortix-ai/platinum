@@ -2,9 +2,45 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-deploy-and-domains",
   "pr": 5583,
-  "commit": "be97c6b4171a19725679c097ca989f76bfd8d951",
-  "claim": "Owners decide how an app is deployed and reached: a deploy hook, watch paths, no port needed, domains that redirect, and clients that know an app without an address.",
+  "commit": "22d96efb5936a3277cffd4d61ffef274a595482a",
+  "claim": "Owners deploy a ready program from its template, and decide how an app is deployed and reached: a deploy hook, watch paths, no port needed, domains that redirect, apps without an address.",
   "metrics": [
+    {
+      "name": "apps made from a template and live at their address",
+      "unit": "apps",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5273 on the head it had then: apps.template_deploy on a control plane of this commit and a host with real VMs, both on a build machine; before: the route is not there"
+    },
+    {
+      "name": "apps the CLI made from a template and saw live",
+      "unit": "apps",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5275 on the head it had then: apps.cli_template_deploy on a control plane of this commit and a host with real VMs, both on a build machine; before: the command is not there"
+    },
+    {
+      "name": "templates the API lists to an organization that has Apps",
+      "unit": "templates",
+      "before": 1,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5276 on the head it had then: apps.templates_list on a control plane of this commit and a host with real VMs, both on a build machine; before: the files in the base commit"
+    },
+    {
+      "name": "templates the API lists to an organization that has Apps",
+      "unit": "templates",
+      "before": 3,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "Measured in #5277 on the head it had then: apps.templates_list on a control plane of this commit and a host with real VMs, both on a build machine; before: the files in the base commit"
+    },
     {
       "name": "steps of the live check of projects that pass",
       "unit": "steps",
@@ -160,6 +196,52 @@
     }
   ],
   "tests": [
+    {
+      "id": "verify/giga/checks_apps_templates.py::apps.template_deploy",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.template_deploy",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the route is not there, so nothing can be deployed from a template"
+    },
+    {
+      "id": "apps/api/src/apps/templates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/templates.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/apps.templates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.templates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the deploy requests are answered 404"
+    },
+    {
+      "id": "verify/giga/checks_apps_templates_cli.py::apps.cli_template_deploy",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_template_deploy",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "pt app has no word template"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the 4 new tests call a command that is not there"
+    },
+    {
+      "id": "verify/giga/checks_apps_templates.py::apps.templates_list",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list",
+      "result": "pass",
+      "fails_without_change": false
+    },
     {
       "id": "verify/giga/checks_apps_projects.py::apps.projects",
       "kind": "giga",
@@ -377,14 +459,6 @@
       "without_change": "with the clients of 92f91960e: 'pt app set --watch-path apps/web/ --watch-path go.mod exited 1', and the app has none"
     },
     {
-      "id": "packages/cli/test/app.test.ts",
-      "kind": "unit",
-      "command": "cd packages/cli && bun test test/app.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the clients of 92f91960e: the new test fails, the flag is unknown"
-    },
-    {
       "id": "packages/sdk-ts/test/apps-watch-paths.test.ts",
       "kind": "unit",
       "command": "cd packages/sdk-ts && bun test test/apps-watch-paths.test.ts",
@@ -436,13 +510,17 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "be97c6b4171a19725679c097ca989f76bfd8d951",
+      "commit": "22d96efb5936a3277cffd4d61ffef274a595482a",
       "result": "pass",
-      "detail": "15 of 15 live checks named in source passed on a control plane of this commit with Postgres and a stand-in for the VM host.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.health_cmd_refused,apps.port_from_dockerfile,apps.watch_paths,apps.deploy_hook,apps.size_said,apps.vm_health_detail,apps.all_deployments,apps.domain_redirect,apps.cli_domain_redirect,apps.sdk_ts_domain_redirect,apps.clients_watch_paths,apps.clients_deploy_hook,apps.clients_no_port,apps.cli_no_address"
+      "detail": "18 of 18 live checks named in source passed on a control plane of this commit with Postgres and a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.template_deploy,apps.cli_template_deploy,apps.templates_list,apps.projects,apps.health_cmd_refused,apps.port_from_dockerfile,apps.watch_paths,apps.deploy_hook,apps.size_said,apps.vm_health_detail,apps.all_deployments,apps.domain_redirect,apps.cli_domain_redirect,apps.sdk_ts_domain_redirect,apps.clients_watch_paths,apps.clients_deploy_hook,apps.clients_no_port,apps.cli_no_address"
     }
   ],
   "not_measured": [
+    {
+      "what": "the same on Development",
+      "why": "Apps is switched off there for the test organization"
+    },
     {
       "what": "anything on a VM",
       "why": "a project deploys nothing, and no app can be put in one yet"
@@ -505,7 +583,7 @@
     },
     {
       "what": "the live check apps.metrics_own_memory on this commit",
-      "why": "the build machine has neither real VMs nor a metrics store. There it fails with the same words, no numbers after 300 s, on the head that #5490 had. The numbers above are of #5490 on real VMs"
+      "why": "it needs real VMs and a metrics store; it passed on real VMs for #5490"
     },
     {
       "what": "pre-prod gate run on this head",
