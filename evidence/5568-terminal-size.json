@@ -39,7 +39,7 @@
       "kind": "giga",
       "commit": "f8de5702947ebaf0c4c8ab6791c380fe58c8d427",
       "result": "pass",
-      "detail": "pty.terminal_size passed on a control plane with one VM host that runs this host agent and the guest agent of the PR that this one names, in 25.6 s. It is skipped, with the reason, where the guest or the host is older.",
+      "detail": "pty.terminal_size passed on a control plane with one VM host that runs this host agent and the guest agent of the PR that this one names, in 25.6 s. That run was on the state just before this commit, which differs from it in one more unit test and in the order of two fields of an object. It is skipped, with the reason, where the guest or the host is older.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match pty.terminal_size"
     }
   ],
