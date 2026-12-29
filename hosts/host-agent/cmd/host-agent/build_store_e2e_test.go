@@ -68,7 +68,7 @@ func TestOwnStoreE2E(t *testing.T) {
 		}
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
 		_ = os.RemoveAll(filepath.Dir(rootfs))
-		logs, err := buildTemplateFromImage(id, id, image, "", "", s, 0, 0, rootfs)
+		logs, err := buildTemplateFromImage(context.Background(), id, id, image, "", "", s, 0, 0, rootfs)
 		return logs, s.explain(err, logs)
 	}
 	if image := os.Getenv("PT_STORE_E2E_CHILD_IMAGE"); image != "" {

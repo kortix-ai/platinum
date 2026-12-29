@@ -46,9 +46,9 @@ func TestRepoTokenReachesGit(t *testing.T) {
 	var asked []any
 	status, answer := 200, ""
 	unknown := 0 // so many asks first get a control plane that does not know the question
-	every, wait := repoTokenEvery, repoTokenWait
-	t.Cleanup(func() { repoTokenEvery, repoTokenWait = every, wait })
-	repoTokenEvery, repoTokenWait = 100*time.Millisecond, 2*time.Second
+	every, wait := buildAskEvery, buildAskWait
+	t.Cleanup(func() { buildAskEvery, buildAskWait = every, wait })
+	buildAskEvery, buildAskWait = 100*time.Millisecond, 2*time.Second
 	completions := make(chan map[string]any, 8)
 	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -89,7 +89,7 @@ func TestRepoTokenReachesGit(t *testing.T) {
 		{"asked of an older control plane first", "", sealed, 200, `{"token":"made-up-asked"}`, 3, "x-access-token:made-up-asked", cloneFailed},
 		{"older ones only", "", sealed, 404, `{"error":"no such build"}`, again, "nothing", notAsked},
 		{"no longer to be read", "", sealed, 409, `{"error":"the token cannot be read any more"}`, 1, "nothing", "the token cannot be read any more"},
-		{"an answer without one", "", sealed, 200, `{}`, again, "nothing", notAsked},
+		{"an answer without one", "", sealed, 200, `{}`, 1, "nothing", notAsked},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			signedIn, asked, status, answer, unknown = nil, nil, c.status, c.answer, 0

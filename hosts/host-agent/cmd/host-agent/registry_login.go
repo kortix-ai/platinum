@@ -19,6 +19,7 @@ package main
 //     below.
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,6 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"time"
 )
 
 // registryLoginWireVersion is metadata.registryLoginV: this agent can pull an image with
@@ -51,22 +51,9 @@ type registryLogin struct {
 }
 
 // askRegistryLogin is a seam for tests.
-var askRegistryLogin = func(commandID string) (l registryLogin, err error) {
-	err = postJSONTimeout("/internal/hosts/"+hostID+"/build-login", map[string]any{"commandId": commandID}, &l, 15*time.Second)
-	var refused *httpStatusError
-	if errors.As(err, &refused) && refused.status == 409 {
-		// The owner took it away, or the like: the control plane's own sentence.
-		var why struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal([]byte(refused.body), &why) == nil && why.Error != "" {
-			return l, errors.New(why.Error)
-		}
-	}
-	if err != nil {
-		return l, fmt.Errorf("the login of the registry could not be asked for: %w", err)
-	}
-	return l, nil
+var askRegistryLogin = func(ctx context.Context, templateID, commandID string) (l registryLogin, err error) {
+	err = askForBuild(ctx, templateID, commandID, "the login of the registry", &l)
+	return l, err
 }
 
 // covers says whether image is in the login's repository, whatever its tag or digest.
@@ -84,7 +71,7 @@ func (l registryLogin) authFile() []byte {
 }
 
 // pullWithLogin pulls image into the build's store with the login of the command.
-func pullWithLogin(templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
+func pullWithLogin(ctx context.Context, templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
 	if store == nil || registryLoginCapability() == 0 {
 		return errors.New(noRegistryLogin)
 	}
@@ -92,7 +79,7 @@ func pullWithLogin(templateID, commandID, image string, store *buildStore, sink 
 	if err != nil {
 		return err
 	}
-	login, err := askRegistryLogin(commandID)
+	login, err := askRegistryLogin(ctx, templateID, commandID)
 	if err != nil {
 		return err
 	}

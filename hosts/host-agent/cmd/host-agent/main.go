@@ -5757,7 +5757,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		var res string
 		if err == nil {
-			res, err = buildTemplateFromImage(p.TemplateID, p.TemplateName, image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			res, err = buildTemplateFromImage(ctx, p.TemplateID, p.TemplateName, image, p.Entrypoint, loginOf, store, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, res)
 		}
 		if err != nil {
