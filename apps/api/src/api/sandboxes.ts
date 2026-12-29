@@ -31,6 +31,7 @@ import { checkResidentialExit, type SandboxExit } from '../residentialExit';
 import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
+import { acquireDeleteSlot, noteGatedDelete } from '../deletePoolShare';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { hotResumeClaimSql, prepareHotResidentTerminal, prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
@@ -123,7 +124,7 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { forgetBoot, noteBoot } from '../bootOrgHint';
 import { noteStopCommand } from '../stopCompletionHint';
 import { completePipelinedStopEnabled } from '../config';
-import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, restoreOneTripPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, createReserveSetwiseEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor, hotPauseStopSecondsFor } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, restoreOneTripPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, createReserveSetwiseEnabled, deletePoolShareEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor, hotPauseStopSecondsFor } from '../config';
 import { HOT_PAUSE_HOLD_MAX_S, hotPauseHeld } from '../hotPause';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
@@ -15486,6 +15487,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
     // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
     const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
+    // flags.delete_pool_share (deletePoolShare.ts): this delete's transaction, and its host's report of it, hold slots.
+    // The report's is noted after the commit (noteGatedDelete), only for a delete that committed, on a host.
+    const deletePoolShare = deletePoolShareEnabled(auth.orgId);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -15550,7 +15554,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      }, { answerAtCommit: settleLater });
+      }, { answerAtCommit: settleLater, ...(deletePoolShare ? { slot: acquireDeleteSlot } : {}) });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -15569,6 +15573,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         'the sandbox lifetime changed after the expiry sweep read it; nothing was deleted');
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
+      if (hostId && deletePoolShare) noteGatedDelete(id);
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
       // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged

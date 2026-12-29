@@ -1991,9 +1991,16 @@
       "breakpoints": true
     },
     {
+      "idx": 296,
+      "version": "7",
+      "when": 1798470985403,
+      "tag": "0296_host_capacity_givebacks",
+      "breakpoints": true
+    },
+    {
       "idx": 297,
       "version": "7",
-      "when": 1798435394064,
+      "when": 1798557000000,
       "tag": "0297_app_crons",
       "breakpoints": true
     }

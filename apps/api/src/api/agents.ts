@@ -470,7 +470,8 @@ type WorkerEnv = { Variables: { session: SessionRow } };
 
 export const agentWorkerRoute = new Hono<WorkerEnv>()
   .use('*', async (c, next) => {
-    const token = c.req.header('authorization')?.replace(/^Bearer /i, '') ?? '';
+    // Its own header first: `authorization` may carry a bound secret instead (pi-worker journal.ts tokenHeaders).
+    const token = c.req.header('x-agent-token') ?? c.req.header('authorization')?.replace(/^Bearer /i, '') ?? '';
     const s = await sessionForToken(token);
     // One answer for every refusal: a probe learns nothing about which sessions exist.
     if (!s || !agentsEnabled(s.orgId, false)) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
