@@ -23,7 +23,7 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostLacksRailpack, NO_RAILPACK_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -2440,13 +2440,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
-    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM) and railpackV (host-agent
-    // build_railpack.go) are capabilities that have to be able to fall: an agent rolled back below one registers
-    // without it, and a merged key never falls. Dropped here, so only the registering agent's own body sets them
-    // (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam, templates.ts pickHealthyBuildHost).
+    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
+    // build_railpack.go) and ownStoreV (host-agent build_store.go) are capabilities that have to be able to fall:
+    // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
+    // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
+    // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -4708,11 +4709,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
     // Said in our words before anything judges, bills or keeps it (buildRetry.ts).
-    const lacksRailpack = isBuild && body.status === 'failed' && hostLacksRailpack(origCmd!.payload, body.errorMessage);
-    if (lacksRailpack) {
+    const refusal = isBuild && body.status === 'failed' ? hostRefusal(origCmd!.payload, body.errorMessage) : null;
+    if (refusal) {
       const said = body.errorMessage!, r = (body.result ?? {}) as { buildLogs?: unknown };
-      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, NO_RAILPACK_HOST);
-      body.errorMessage = NO_RAILPACK_HOST;
+      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, refusal);
+      body.errorMessage = refusal;
     }
     // An app's build can print what it was given. All of it, plain variables too,
     // stays out of what is told on from here (events, alerts, this log): nothing
@@ -4737,7 +4738,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs || restoreColdPayload ? 2
       : (origCmd?.maxAttempts ?? 1);
-    const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
+    // A host without room did not try the build. Each is asked once (afterRefusal).
+    const attemptsAfter = (origCmd?.attempts ?? 0) + (refusal === NO_ROOM_HOST ? 0 : 1);
     // A benign failure means the command's subject is already gone (box
     // stopped/deleted between enqueue and execution) — there is nothing a
     // retry can do except send the host another no-op and log another failure.
@@ -4746,15 +4748,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cmd_failed noise the benign classifier exists to suppress.
     const benignFailure = body.status === 'failed'
       && isBenignCommandFailure(origCmd?.op, body.errorMessage);
-    // Such a build is only worth another attempt on a host that has it: this one, if
-    // it was rolled since. It waits there for a slot, as on any host it is given.
-    const railpackHost = lacksRailpack && attemptsAfter < effMaxAttempts
-      ? await import('../buildScheduler').then((m) => m.railpackHostFor((origCmd!.payload as any)?.templateId, hostId)).catch((e: any) => {
-        console.warn(`[hosts] build ${body.commandId}: no host with Railpack picked (${e?.message ?? e})`);
+    // A build its host refused is only worth another attempt on a host that can take it.
+    // It waits there for a slot, as on any host it is given.
+    const taker = refusal && attemptsAfter < effMaxAttempts
+      ? await import('../buildScheduler').then((m) => m.afterRefusal(origCmd!, hostId, refusal)).catch((e: any) => {
+        console.warn(`[hosts] build ${body.commandId}: no host picked after a refusal (${e?.message ?? e})`);
         return null;
       }) : null;
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!lacksRailpack || !!railpackHost);
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!refusal || !!taker);
     let staleSnapshotStartCompletion = false;
     // The restore's sandbox was deleted, re-placed or otherwise moved on: no
     // cold boot. The completion then finalizes like any other failure.
@@ -4783,9 +4785,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // middle attempt stays to reuse this host's layer cache. Safe to move: the
       // host reported 'failed', so its build has exited, and the payload names no
       // host. A failed pick keeps the retry here.
-      let movedTo: string | null = railpackHost && railpackHost !== hostId ? railpackHost : null;
+      let movedTo: string | null = taker && taker.hostId !== hostId ? taker.hostId : null;
       const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
-      if (isBuild && !lacksRailpack && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+      if (isBuild && !refusal && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
         try {
           const [t] = await db.execute(sql`
             SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
@@ -4794,13 +4796,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any[];
           if (t) {
             const { buildMoveTarget } = await import('../buildScheduler');
-            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, builder: (origCmd!.payload as any)?.builder }, hostId, { sourceCanRun: true });
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, payload: origCmd!.payload }, hostId, { sourceCanRun: true });
           }
         } catch (e: any) {
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
         }
       }
-      const asRailpack = railpackHost ? (await import('./templates')).railpackRetry(origCmd!.op) : null;
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -4874,9 +4875,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
           // The row now ends on the target, so lineage health (buildScheduler.ts)
           // reads the source's failure from here. The host ignores the field.
-          ...(railpackHost ? {
-            hostId: railpackHost,
-            payload: sql`${hostCommands.payload} || ${JSON.stringify(asRailpack)}::jsonb`,
+          ...(taker ? {
+            hostId: taker.hostId,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify(taker.payload)}::jsonb`,
           } : movedTo ? {
             hostId: movedTo,
             payload: sql`${hostCommands.payload} || ${JSON.stringify({

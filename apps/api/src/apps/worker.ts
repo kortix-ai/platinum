@@ -35,13 +35,13 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_RAILPACK_HOST } from '../buildRetry';
+import { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, startsEarly } from './deploys';
+import { DRAIN_MS, RestoreRefused, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { platformLine, type Why } from './platformLines';
@@ -369,6 +369,22 @@ const afterBuild = (d: DeploymentRow, app: AppRow) =>
     ? { release: 'running' as const } : { release: 'skipped' as const, boot: 'running' as const };
 
 /**
+ * The images that this app still has and `d` could run, newest first, each with what it was built from. One row for an
+ * image, however many releases share it: one that only changed a variable keeps the image it was given, so there can be
+ * thousands of them, while the images are those of the few releases to go back to.
+ */
+export async function builtImages(d: DeploymentRow, app: AppRow) {
+  const size = vmSize(d.config ?? {});
+  const newest = db.selectDistinctOn([appDeployments.templateId], { id: appDeployments.id }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
+    eq(appDeployments.appId, d.appId), isNotNull(appDeployments.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
+    lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
+    hasVolumes(d, app) ? WAITS_FOR_VOLUMES : undefined,
+  )).orderBy(appDeployments.templateId, desc(appDeployments.seq));
+  return db.select({ templateId: appDeployments.templateId, source: appDeployments.source, commit: appDeployments.commit, buildEnv: appDeployments.buildEnv })
+    .from(appDeployments).where(inArray(appDeployments.id, newest)).orderBy(desc(appDeployments.seq));
+}
+
+/**
  * A template this release can run without building: the one it restores, or,
  * when only the environment changed, the one an earlier release built from the
  * same things, unless its template takes only bigger VMs than this release's, or
@@ -379,13 +395,7 @@ async function reusableTemplate(d: DeploymentRow, app: AppRow): Promise<string |
   const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
   if (d.templateId) return usable(d.templateId);
   if (d.trigger !== 'env' || !d.buildKey) return null;
-  const size = vmSize(d.config ?? {});
-  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
-    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
-    lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
-    hasVolumes(d, app) ? WAITS_FOR_VOLUMES : undefined,
-  )).orderBy(desc(appDeployments.seq)).limit(5);
-  for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
+  for (const r of await builtImages(d, app)) { const id = sameBuild(r, d) ? await usable(r.templateId) : null; if (id) return id; }
   return null;
 }
 
@@ -429,6 +439,10 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const why = secrets && b.state !== 'gone' ? buildFailure(endedLog(b.logs, secrets)) : null;
   if (why?.startsWith(NO_RAILPACK_HOST)) {
     return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
+  }
+  const noHost = why?.startsWith(NO_ROOM_HOST) ? 'has room for' : why?.startsWith(NO_OWN_STORE_HOST) ? 'can take' : null;
+  if (noHost) {
+    return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
   }
   return end(c, 'failed', {
     code: 'build_failed',
