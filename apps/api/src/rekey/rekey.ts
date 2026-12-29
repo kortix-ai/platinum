@@ -32,6 +32,8 @@ export type Kind<R extends Record<string, unknown> = any> = {
   sealed: (keyof R & string)[];
   /** What is to be written, with each secret given to `again`. One that cannot be read keeps none of the others from being done. */
   again(row: R, again: Again): Partial<R>;
+  /** Those rows are read too, as `again` says which of them may be so. */
+  all?: true;
 };
 export const kind = <R extends Record<string, unknown>>(k: Kind<R>): Kind => k;
 
@@ -75,7 +77,7 @@ const json = (col: PgColumn): boolean => col.getSQLType() === 'jsonb';
 /** One walk over all rows. Without `write` it only looks, and names what neither key opens. Says ids, never what is in a row. */
 async function walk(k: Kind, write: boolean, say: (line: string) => void, page: number): Promise<Did> {
   const on = k.scope === 'global' ? dbGlobal : db, did: Did = { current: 0, previous: 0, unreadable: 0, sealed: 0, raced: 0, failed: 0 };
-  const some = or(...k.sealed.map((c) => isNotNull(k.columns[c]!))), columns = Object.entries(k.columns) as [string, PgColumn][];
+  const some = k.all ? undefined : or(...k.sealed.map((c) => isNotNull(k.columns[c]!))), columns = Object.entries(k.columns) as [string, PgColumn][];
   // As text, because NULL and a JSON null are both null once they are read.
   const select = Object.fromEntries(columns.map(([c, col]) => [c, json(col) ? sql<string | null>`${col}::text` : col]));
   let rows: Record<string, any>[], after: string | null = null;
