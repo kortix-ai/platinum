@@ -345,7 +345,10 @@ func TestOwnStoreE2E(t *testing.T) {
 			default:
 			}
 		}
-		if least < ownStoreBytes || least > ownStoreBytes+1<<30 { // others write to this disk too
+		// Others write to this disk too. The disk under a data dir that is itself a file
+		// sees only what was written, so there the store looks smaller than it is.
+		_, loop := sysDiskProbe.backing(dataRoot)
+		if least > ownStoreBytes+1<<30 || !loop && least < ownStoreBytes {
 			t.Errorf("the build took %d MiB of the data disk", least>>20)
 		}
 		unchanged(t)
