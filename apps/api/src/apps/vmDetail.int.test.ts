@@ -47,7 +47,9 @@ dbTest('one VM: nothing while it is well, or has failed for less than a minute; 
     expect(now).toMatchObject({ id: vm!.id, health: 'unhealthy' });
     expect(now!.detail).toStartWith('/up?key=[REDACTED] answered 503');
   });
-  await rig.until('it to be well', async () => { await monitorPass(at(62_000)); return (await vms(id))[0]!.health === 'healthy'; });
+  // Its program was asked to end before the restart that was refused: it is well again once it was restarted, when that is due.
+  let later = 62_000;
+  await rig.until('it to be well', async () => { await monitorPass(at(later += 60_000)); return (await vms(id))[0]!.health === 'healthy'; });
   expect((await vms(id))[0]!.detail).toBeNull();
   await remove(id);
 });
