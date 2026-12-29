@@ -369,8 +369,8 @@ export function cmdWords(line: string): string[] | null {
 export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
 /** Each time limit in minutes: its field in the API, the usual one and the most there is (LIMITS in the API's apps/limits.ts). */
 export const TIME_LIMITS = [
-  { field: 'start_timeout_minutes', label: 'Start', usual: 3, max: 15 },
-  { field: 'release_timeout_minutes', label: 'Release command', usual: 5, max: 30 },
+  { field: 'start_timeout_minutes', label: 'Minutes to start', usual: 3, max: 15 },
+  { field: 'release_timeout_minutes', label: 'Minutes for the release command', usual: 5, max: 30 },
 ] as const;
 export type TimeLimit = (typeof TIME_LIMITS)[number];
 /** Held as typed; empty is the usual one. */

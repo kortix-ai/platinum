@@ -108,7 +108,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
       {hasVm && app.start_timeout_minutes !== undefined && <section><h2 className="ap-h">Time limits</h2>
-        <div className="ap-two ap-two-even">{TIME_LIMITS.map((l) => <Field key={l.field} label={`${l.label} (minutes)`} error={limitProblem(d.limits[l.field], l) ?? undefined}>
+        <div className="ap-two ap-two-even">{TIME_LIMITS.map((l) => <Field key={l.field} label={l.label} error={limitProblem(d.limits[l.field], l) ?? undefined}>
           <Input value={d.limits[l.field]} placeholder={String(l.usual)} inputMode="numeric" onChange={(e) => change({ limits: { ...d.limits, [l.field]: e.target.value } })} /></Field>)}</div></section>}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />

@@ -434,9 +434,9 @@ test('time limits are saved from Settings, empty as the usual one, with no redep
   let app: App = { ...APP, start_timeout_minutes: null, release_timeout_minutes: 20 }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, redeploy_queued: false }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
-    await type('Start (minutes)', '16'); assert.match(text(), /Enter whole minutes from 1 to 15, or nothing for 3\./);
+    await type('Minutes to start', '16'); assert.match(text(), /Enter whole minutes from 1 to 15, or nothing for 3\./);
     await press(/^Save/); assert.deepEqual(sent, []);
-    await type('Start (minutes)', '10'); await type('Release command (minutes)', '');
+    await type('Minutes to start', '10'); await type('Minutes for the release command', '');
     assert.match(text(), /A new time limit counts from the next deploy\./);
     await press(/^Save/);
   });
