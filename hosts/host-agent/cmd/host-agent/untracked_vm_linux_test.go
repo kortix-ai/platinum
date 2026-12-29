@@ -858,6 +858,23 @@ func TestAStopWithAMemoryImageWhoseVMOutlivesItsTimeFails(t *testing.T) {
 	}
 }
 
+// Whoever ends it last says whether the sandbox comes back to its address: a
+// restore in place after a stop that failed boots with a new one.
+func TestTheLastOneToEndAVMSettlesItsAddress(t *testing.T) {
+	v := newUntrackedVM(t, "sbx_untrackedlast", false)
+	v.track(t)
+	kill := killPid
+	quickDeafKill(t)
+	if err := stopVMKeepDisk(v.id); err == nil {
+		t.Fatal("the kill worked")
+	}
+	killPid = kill
+	if err := stopVM(v.id); err != nil {
+		t.Fatal(err)
+	}
+	v.wantGone(t)
+}
+
 // A stop that waited for another one, whose kill did not work.
 func TestAStopBehindOneThatDidNotEndTheVMSaysSo(t *testing.T) {
 	v := newUntrackedVM(t, "sbx_untrackedsecond", false)
