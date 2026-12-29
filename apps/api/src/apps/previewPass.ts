@@ -28,7 +28,7 @@ import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type T
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
 import { writeComments } from './previewComment';
 import {
-  addRows, admission, at, claimed, disconnected, dropPreview, erasePreviews, given, heard, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
+  addRows, admission, at, claimed, disconnected, dropPreview, erasePreviews, given, heard, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf, withFreePorts,
   type Claim, type Key, type NoPreview, type NoRoom, type OfApp, type PullRequest,
 } from './previews';
 import { appDeployments, appPullRequests, apps, gitConnections, type PullRequestApp, type PullRequestFacts } from './schema';
@@ -284,11 +284,11 @@ async function start(w: InLine, refused: string | null): Promise<string | null> 
   try {
     const d = await act(id, async (x) => {
       const { of, pr, entry } = await go(x.tx), { sha, branch, title, author } = pr.said!;
-      if (w.preview) await x.save(given(of, pr.number));
+      if (w.preview) await x.save(given(await withFreePorts(x.tx, of, pr.number), pr.number));
       const d = await x.queue({ by: null, trigger: entry!.asked ? 'manual' : 'push', createdBy: x.app.createdBy, commit: { sha, branch, message: title, author, repo: { repositoryId: pr.repositoryId, installationId: pr.installationId } } });
       await say(x.tx, pr, w.of, { preview: id });
       return d;
-    }, { preview: true, ...(!w.preview && { make: async (g: Tx) => { const { of, pr } = await go(g); await g.insert(apps).values(previewRow(of, pr, id)); } }) });
+    }, { preview: true, ...(!w.preview && { make: async (g: Tx) => { const { of, pr } = await go(g); await g.insert(apps).values(previewRow(await withFreePorts(g, of, pr.number), pr, id)); } }) });
     console.log(`[apps] preview ${id} of pull request ${w.number}: ${d.commit!.sha.slice(0, 7)} is queued`);
     if (!w.preview) void auditRaw({ orgId: w.orgId, action: 'app.preview_create', resourceType: 'app', resourceId: id, actorType: 'system', status: 'ok', metadata: { app: w.of, pull_request: w.number } });
     return null;

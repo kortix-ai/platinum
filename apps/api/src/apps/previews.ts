@@ -159,6 +159,16 @@ export function given(of: AppRow, number: number) {
   };
 }
 
+/**
+ * App `of` as its preview is made from it: without its other port where the address of that is the name of an app from
+ * before "--" was kept free (api/apps.ts). The proxy would send that app's visitors to the preview.
+ */
+export async function withFreePorts(tx: Pick<Tx, 'select'>, of: AppRow, number: number): Promise<AppRow> {
+  const names = Object.keys(of.ports ?? {}).map((name) => `${previewSlug(of, number)}--${name}`);
+  const held = names.length > 0 && await tx.select({ id: apps.id }).from(apps).where(and(inArray(sql`lower(${apps.slug})`, names), isNull(apps.deletedAt))).limit(1);
+  return held && held[0] ? { ...of, ports: null } : of;
+}
+
 /** After how many idle minutes the previews of an app sleep: as soon as it does itself, and none is always on. */
 export const sleepsAfter = (of: Pick<AppRow, 'sleepAfterMinutes'>): number => Math.min(of.sleepAfterMinutes || PREVIEWS.sleepMinutes, PREVIEWS.sleepMinutes);
 

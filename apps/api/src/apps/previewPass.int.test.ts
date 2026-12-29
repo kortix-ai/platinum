@@ -375,6 +375,23 @@ dbTest('a stopped app, an organization without money, Apps turned off, a name th
   expect([await previews(web, 2), await entry(web, 2)]).toEqual([['gone: a superseded'], null]);
 });
 
+dbTest("a preview has its app's other port, but not at an address that is an older app's", async () => {
+  const web = await app({ ports: pg.json({ admin: 9000 }) }), older = `${web.id}_name`;
+  const ports = async (n: number) => (await pg`SELECT p.ports, d.config->'ports' AS released FROM apps p JOIN app_deployments d ON d.app_id = p.id WHERE p.preview_of = ${web.id} AND p.preview_number = ${n} ORDER BY d.seq DESC LIMIT 1`)[0];
+  const named = (n: number) => pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${older}, ${other}, ${`${previewSlug(web, n)}--ADMIN`}, '{}', 80)`, has = { ports: { admin: 9000 }, released: { admin: 9000 } };
+  await named(1); await then(1); await work(); await then(2);
+  expect([await ports(1), await ports(2)]).toEqual([{ ports: null, released: null }, has]);
+  await work();
+  // Asked again at each deploy: the name is free now, and then it is not.
+  await pg`UPDATE apps SET deleted_at = now() WHERE id = ${older}`;
+  await then(1, { sha: B });
+  expect(await ports(1)).toEqual(has);
+  await work();
+  await pg`UPDATE apps SET deleted_at = NULL WHERE id = ${older}`;
+  await then(1, { sha: C });
+  expect([await ports(1), await ports(2)]).toEqual([{ ports: null, released: null }, has]);
+});
+
 dbTest('an app that has previews no more makes room for the next in the row', async () => {
   PREVIEWS.rowApps = 2;
   const apps3 = [await app(), await app(), await app({}, { on_since: null })], [one, two, three] = apps3 as [App, App, App];
