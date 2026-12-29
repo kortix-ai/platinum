@@ -213,9 +213,18 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     const silent = answer.kind === 'no_answer' && (answer.asked === false || !await meanwhile(() => on.vmAnswers(id))), now = clock();
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!ok && (await on.vmState(id)).state !== 'running') return;
-    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt) }); return; }
+    // A release that says how long its VMs take to start is given that at every start, not only at its first: until the
+    // first good answer of that start. What was written tells of one: `good`, or that it was well, or sick, since then.
+    const started = startMs(cfg, 0) ? vm.startedAt : null;
+    const sinceStart = (at: Date | null) => !!at && (!started || at >= started);
+    const good = sinceStart(rt.healthySince) || rt.health === 'sleeping'
+      || (sinceStart(rt.unhealthySince) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+    if (answer.kind === 'unreachable') {
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt), ...(started && good ? { healthySince: rt.healthySince ?? started } : {}) });
+      return;
+    }
     if (ok) {
-      const since = rt.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
+      const since = rt.health === 'healthy' && rt.healthySince && sinceStart(rt.healthySince) ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
@@ -225,11 +234,12 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     }
     const detail = silent ? NOTHING_ANSWERS : storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
     const since = rt.unhealthySince ?? now;
-    // A release that says how long its VMs take to start is given that at every start, not only at its first.
-    const starting = vm.startedAt && now.getTime() - vm.startedAt.getTime() < startMs(cfg, 0);
+    const starting = started && !good && now.getTime() - started.getTime() < startMs(cfg, 0);
     const sick = !starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
-    // One bad answer is not an outage: it reads unhealthy once it has lasted.
-    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt.health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: null })) return;
+    // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
+    const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
+    const wasGood = started && good && health === 'unknown' ? rt.healthySince : null;
+    if (!await conclude(seen, { health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: wasGood })) return;
     if (sick) await recover(seen, d, now, async () => {
       if (await wanted(app.id, d) !== 'up') return NOT_OURS;
       const r = await on.stopVm(d, id);

@@ -22,10 +22,10 @@
 // The release command runs at most once per release: in a VM of its own, made
 // under the release's name, and only after the run is taken
 // (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
-// It goes on in its VM by itself, and its name there is written down: a control
-// plane that dies leaves the next one to wait for the same run. Only where that
-// was not written yet, or the VM is gone, the outcome is unknown; the release
-// then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
+// It goes on in its VM by itself, and is started there under the release's name: a
+// control plane that dies leaves the next one to find that same run and wait for
+// it. Only where the VM does not have it, or is gone, the outcome is unknown; the
+// release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
 //
@@ -530,7 +530,7 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
   // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
-  if (c.d.releaseSentAt) return c.d.releaseProcess && c.d.releaseSandboxId ? outcome(c, cfg) : concluded(c, cfg, LOST);
+  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cfg, true) : concluded(c, cfg, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -562,12 +562,12 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   return outcome(c, cfg);
 }
 
-/** Send the command, or wait for the one that was sent, and go on from how it ended. */
-async function outcome(c: Claim, cfg: ReleaseConfig): Promise<Next> {
+/** Send the command, or wait for the one that was sent `before`, and go on from how it ended. */
+async function outcome(c: Claim, cfg: ReleaseConfig, before = false): Promise<Next> {
   const cmd = cfg.release_cmd!;
   c.onlyWaits();
   const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, releaseCmdMs(cfg, TUNING.releaseCmdMaxMs), {
-    sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
+    name: `pt-release-${c.d.id}`, before, sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
   }));
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
@@ -590,7 +590,7 @@ async function concluded(c: Claim, cfg: ReleaseConfig, a: Answer): Promise<Next>
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: `It may have run. Check what it changes before you deploy again: that runs it again.${a.tooLong ? moreTime('release', cfg) : ''}`,
+    hint: `It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.${a.tooLong ? moreTime('release', cfg) : ''}`,
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
@@ -641,8 +641,13 @@ export function platformSaid(printed: string): string | null {
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
 type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
-/** One VM after a look at it: what it came to, or why it will not serve. */
-type Look = { v: VmRow } | { v: VmRow; failed: Failure };
+/** One VM after a look at it: what it came to, with the time it has `left` to pass its health check, or why it will not serve. */
+type Look = { v: VmRow; left?: number } | { v: VmRow; failed: Failure };
+/**
+ * How long until these VMs are asked again: not past the end of their time. What was asked by then is waited for, and a
+ * good answer counts; nothing is asked after it, but once where no control plane was there to ask at the end.
+ */
+const nextLook = (looks: Look[]): number => Math.min(TUNING.pollMs, ...looks.map((l) => ('left' in l && l.left !== undefined ? l.left : TUNING.pollMs)));
 
 /**
  * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
@@ -706,7 +711,8 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (spent() < startMs(cfg, TUNING.healthMaxMs)) return { v };
+  const left = startMs(cfg, TUNING.healthMaxMs) - spent();
+  if (left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
   return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, cfg)].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
@@ -774,7 +780,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
     await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
     return 0;
   }
-  if (done.some((l) => l.v.state !== 'ready')) return TUNING.pollMs;
+  if (done.some((l) => l.v.state !== 'ready')) return nextLook(done);
   // From here a cancel is refused: the URL is about to move.
   await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
   return switchOver(c, app);
@@ -880,7 +886,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     }
     if ('failed' in look) { wait.push(await again(c, look.v, look.failed)); return; }
     if (look.v.state === 'ready') came = await serve(c, look.v) || came;
-    wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
+    wait.push(look.v.state === 'ready' ? 0 : nextLook([look]));
   }));
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;
