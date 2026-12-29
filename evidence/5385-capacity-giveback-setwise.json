@@ -1,0 +1,138 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "capacity-giveback-setwise",
+ "pr": 5385,
+ "commit": "5ab9deaf9506fee00294bff0105b9b93d324a03b",
+ "claim": "Opted-in delete reports give their host's room back as a row folded per host: local burst lock waits 53% -> 0% of busy sessions, delete p50 200 -> 157 ms.",
+ "metrics": [
+  {
+   "name": "Prod NYC CP, board c100 through NYC: busy request connections spent on delete reports waiting for the host row",
+   "unit": "% samples",
+   "before": 40,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-12-28T14:42Z/PT7M",
+   "source": "runs np1 14:42Z and np2 14:48Z (release 9b7b341c0): read-only pg_stat_activity of NYC's request sessions every 25 ms for 10 s (activity_probe.mjs on the Ashburn CP): delete reports waiting on their host row (the give-back UPDATE) 37% and 43% of busy session samples"
+  },
+  {
+   "name": "Local burst (1 CP, pool 16, 7 ms, hosts report deletes): busy session-samples waiting for a lock (median)",
+   "unit": "% samples",
+   "before": 53,
+   "after": 0,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && CPB_TRACE=1 CPB_ACTIVITY=1 CPB_COMPLETE=1 CPB_AFTER=delete CPB_HOST_DELETES=1 CPB_N=100 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_HOST_RUN_MS=150-350 CPB_ARMS=w,off,on,off,on,off,on bash scripts/cp-burst.sh, on 7a396668f (the code of this PR before the fold queue's requeue), arms hosts.capacity_giveback_setwise false/true, flags.delete_pool_share false in every arm, warm burst dropped: waiting for a lock off 54 53 51 (all on the give-back UPDATE, 58-61% of busy samples, 88-89% of them waiting), on 0 0 0; busy sessions p50 off 10 10 11 of 16, on 8 8 9"
+  },
+  {
+   "name": "The same bursts: a delete's answer (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 200,
+   "after": 157,
+   "n": 3,
+   "where": "local",
+   "source": "the same runs: off 229 187 200, on 189 140 157; p95 off 259 276 266, on 219 165 266"
+  },
+  {
+   "name": "The same bursts: a host's delete report answered (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 328,
+   "after": 198,
+   "n": 3,
+   "where": "local",
+   "source": "the same runs: off 328 300 331, on 198 156 223; its transaction's own time p50 off 77 67 77, on 33 32 34 ms (CPB_TRACE delreport-tx)"
+  },
+  {
+   "name": "The same bursts: pool wait of a create report's transaction (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 37,
+   "after": 35,
+   "n": 3,
+   "where": "local",
+   "source": "the same runs (CPB_TRACE complete-tx): p50 off 37 21 50, on 35 27 38; p90 off 95 90 95, on 69 59 72; host report -> create answered p50 off 52 32 63, on 61 37 48, p95 off 108 103 107, on 96 70 86"
+  },
+  {
+   "name": "Local bursts as above with flags.delete_pool_share on in every arm: busy session-samples waiting for a lock (median)",
+   "unit": "% samples",
+   "before": 15,
+   "after": 0,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && CPB_TRACE=1 CPB_ACTIVITY=1 CPB_COMPLETE=1 CPB_AFTER=delete CPB_HOST_DELETES=1 CPB_N=100 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_HOST_RUN_MS=150-350 CPB_ARMS=w,off,on,off,on,off,on bash scripts/cp-burst.sh, on 7a396668f (the code of this PR before the fold queue's requeue), arms hosts.capacity_giveback_setwise false/true, flags.delete_pool_share true in every arm, warm burst dropped: off 16 13 15, on 0 0 0; delete report answered p50 off 349 384 371, on 264 255 288; delete p50 off 137 149 151, on 151 149 152; create report pool wait p50 off 17 10 8, on 18 12 11"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/hosts.capacity-giveback.int.test.ts: setting ON, 5 delete reports commit while another session holds their host's row; two folds give the room back after it",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh copy of a migrated PG16 template) bun test ./src/api/hosts.capacity-giveback.int.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the report path's new branch disabled (the old UPDATE for every org) the case fails: answered 0 of 5 while the host row is held, pending 0 (Expected answered 5, pending 5)"
+  },
+  {
+   "id": "apps/api/src/api/hosts.capacity-giveback.int.test.ts: rows a dead process left are taken by both recomputes once, and random sequential rounds with recomputes keep the identity after every step",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh copy of a migrated PG16 template) bun test ./src/api/hosts.capacity-giveback.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the recomputes not taking the rows, both cases fail: a host with 2 running keeps 4 booked and 2 rows pending; with the idle recompute not taking a zeroed host's rows the drift step fails"
+  },
+  {
+   "id": "apps/api/src/api/hosts.capacity-giveback.int.test.ts: a recompute takes the rows off before it clamps (reservations already running); DELETE -> recompute -> report -> reserve -> fold ends where the old UPDATE did",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh copy of a migrated PG16 template) bun test ./src/api/hosts.capacity-giveback.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the recompute ignoring the rows it takes, the first case keeps 7 booked for 5 running; with the row holding the full room, the emptied host ends at 0 where the old path ends at 1"
+  },
+  {
+   "id": "apps/api/src/api/hosts.capacity-giveback.int.test.ts: random concurrent rounds (reports with and without the setting, reservations, crashes, resends, folds; and reports, resends, folds and both recomputes) keep the identity at every sampled moment; a report sent twice gives back once",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(fresh copy of a migrated PG16 template) bun test ./src/api/hosts.capacity-giveback.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/capacityGivebackFlag.test.ts: off by default, only orgs with createGateBatch, per-org override both ways, patchable boolean; every recompute takes the rows in its statements",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/capacityGivebackFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with config.ts reverted the file does not load (capacityGivebackSetwiseEnabled missing)"
+  },
+  {
+   "id": "verify/giga/checks_capacity_giveback.py::delete.capacity_giveback_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check delete.capacity_giveback_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "569dd1e922fb",
+   "result": "pass",
+   "detail": "delete.capacity_giveback_burst on Development main, as-is mode (no operator key; no such setting before this merges): 16 creates at once, each used and deleted as it came up; delete p50 81 ms, max 169 ms; run 20261228T154252-3787ba",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check delete.capacity_giveback_burst --cost heavy"
+  },
+  {
+   "kind": "load",
+   "commit": "7a396668f10c37a5cebee897e64458a43da6c064",
+   "result": "pass",
+   "detail": "cp-burst as in metrics: 1400 waited creates, 1400 deletes and 1400 host delete reports over 14 bursts, every create running, every delete answered, and both hosts' counters back to 0 with 0 rows pending after every burst in both arms",
+   "source": "apps/api/scripts/cp-burst.sh CPB_COMPLETE=1 CPB_AFTER=delete CPB_HOST_DELETES=1 CPB_TRACE=1 CPB_ACTIVITY=1, Postgres 16 behind netem 7 ms"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "off by default, so the gate's lane runs the unchanged path; the giga check turns it on there for its own org"
+  },
+  {
+   "what": "prod effect",
+   "why": "off by default; after release bench-lab opts in and runs c100 through NYC with it off and on, outside the client windows"
+  }
+ ],
+ "rollback": "Unset capacityGivebackSetwise on the org (PATCH /internal/admin/org-overrides/{org id}) or keep the setting off, live within a config refresh. Before reverting the code, turn it off and wait for host_capacity_givebacks to be empty. The migration only adds a table."
+}

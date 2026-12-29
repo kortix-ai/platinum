@@ -382,12 +382,17 @@ var requireBuildEgressGuard = func() error {
 	return nil
 }
 
-// spareRailpack drops the processes of running Railpack builds from an orphan
-// kill list. After a restart there are none, and all of them go.
+// spareRailpack drops the processes of running Railpack builds, and of builds with a
+// store of their own (its pause process), from an orphan kill list. After a restart
+// there are none, and all of them go.
 func spareRailpack(pids []int, ps []procInfo) []int {
 	live := map[string]bool{}
 	railpackBuilds.Range(func(_, b any) bool {
 		live["0::"+strings.TrimPrefix(b.(*railpackBuild).leaf, buildCgroupRoot)] = true
+		return true
+	})
+	buildStores.Range(func(name, _ any) bool {
+		live["0::"+strings.TrimPrefix(buildStoreLeaf(name.(string)), buildCgroupRoot)] = true
 		return true
 	})
 	if len(live) == 0 {
@@ -422,12 +427,17 @@ type railpackRun struct {
 	templateID string
 	launcher   string
 	name       string // of the containers and the volume
+	store      *buildStore
 	sink       func([]byte)
 }
 
 // podman is the launcher's argv for a podman command in the build's leaf.
 func (r railpackRun) podman(args ...string) []string {
-	return maybeSudo(append([]string{"bash", r.launcher, "--cgroup", r.leaf}, args...))
+	where := []string{"--cgroup", r.leaf}
+	if r.store != nil {
+		where = r.store.args() // whose leaf it is
+	}
+	return maybeSudo(slices.Concat([]string{"bash", r.launcher}, where, args))
 }
 
 // run runs one of the two containers, which are on the host's network.
@@ -526,7 +536,7 @@ func railpackBuildArgs(name, repoDir, planDir, envDir, outDir, app string, vars 
 
 // buildWithRailpack builds the app at repoDir/subdir into the image tag of
 // pt-builder's store. work is the build's own directory.
-func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, env buildEnv, sink func([]byte)) (logs string, err error) {
+func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, env buildEnv, store *buildStore, sink func([]byte)) (logs string, err error) {
 	if why := railpackRefusal(filepath.Join(repoDir, subdir), env); why != "" {
 		return "", fmt.Errorf("%s: %s", railpackFailedPrefix, why)
 	}
@@ -555,7 +565,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	if err := chownForRootlessBuild(work); err != nil {
 		return logs, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
 	}
-	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), sink}
+	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), store, sink}
 	defer r.end()
 	app := path.Join("/src", filepath.ToSlash(subdir))
 	log.Printf("[host-agent] railpack build of %s (%s)", templateID, r.name)
@@ -614,23 +624,25 @@ func (r railpackRun) podmanQuiet(args ...string) ([]byte, error) {
 
 // kill ends every process of the build, and is nil only when the kernel says
 // there is none.
-func (b *railpackBuild) kill() error {
-	if err := os.WriteFile(filepath.Join(b.leaf, "cgroup.kill"), []byte("1"), 0); err != nil {
+func (b *railpackBuild) kill() error { return killBuildLeaf(b.leaf) }
+
+func killBuildLeaf(leaf string) error {
+	if err := os.WriteFile(filepath.Join(leaf, "cgroup.kill"), []byte("1"), 0); err != nil {
 		if os.IsNotExist(err) {
 			return nil // no cgroup: nothing ran, or it was removed, which takes an empty one
 		}
-		return fmt.Errorf("kill %s: %w", b.leaf, err)
+		return fmt.Errorf("kill %s: %w", leaf, err)
 	}
 	for end := time.Now().Add(railpackKillWait); ; time.Sleep(50 * time.Millisecond) {
-		ev, err := os.ReadFile(filepath.Join(b.leaf, "cgroup.events"))
+		ev, err := os.ReadFile(filepath.Join(leaf, "cgroup.events"))
 		if err != nil {
-			return fmt.Errorf("kill %s: %w", b.leaf, err)
+			return fmt.Errorf("kill %s: %w", leaf, err)
 		}
 		if slices.Contains(strings.Split(string(ev), "\n"), "populated 0") {
 			return nil
 		}
 		if time.Now().After(end) {
-			return fmt.Errorf("%s still runs %s after a kill", b.leaf, railpackKillWait)
+			return fmt.Errorf("%s still runs %s after a kill", leaf, railpackKillWait)
 		}
 	}
 }
@@ -643,6 +655,9 @@ var railpackKillWait = 10 * time.Second
 func (r railpackRun) end() {
 	if err := r.kill(); err != nil {
 		log.Printf("[host-agent] railpack: %v", err)
+	}
+	if r.store != nil {
+		return // all of it is in there, and goes with it
 	}
 	for _, args := range [][]string{{"rm", "-f", "--ignore", r.name}, {"volume", "rm", "-f", r.name}} {
 		if out, err := railpackPodman(r.launcher, args...); err != nil && !strings.Contains(out, "no such volume") {
