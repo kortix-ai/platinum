@@ -679,6 +679,10 @@ func TestDetachFromAVMThatIsNotTrackedChangesNothing(t *testing.T) {
 		},
 		"the leftover of a stop, and its hypervisor answers": func(t *testing.T, v untrackedVM) {
 			answeringCH(t, v, "Paused")
+			launched := time.Now().Add(-time.Hour) // its stop-meta is newer
+			if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
+				t.Fatal(err)
+			}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
