@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-memory-chart",
+  "pr": 5490,
+  "commit": "2b8d673bfb2081a076674d12b0bda74459997548",
+  "claim": "An app's memory chart shows what its own programs hold: after a 900 MB file was read, 187 MB in place of the 2237 MB the VM's host sees, on a real VM.",
+  "metrics": [
+    {
+      "name": "memory shown for an app of 1 GB that wrote and read a file of 900 MB",
+      "unit": "MB",
+      "before": 2237,
+      "after": 187,
+      "n": 1,
+      "source": "apps.metrics_own_memory on a single-machine install with real VMs whose guest agent reports its memory: mem_mb and mem_own_mb of one point",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_observe.py::apps.metrics_own_memory",
+      "fails_without_change": false,
+      "without_change": "skips: the point has no mem_own_mb, which is also what it does until VMs report their memory",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.metrics_own_memory",
+      "result": "pass",
+      "kind": "giga"
+    },
+    {
+      "id": "apps/api/src/apps/vmChoice.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/apps/vmChoice.int.test.ts",
+      "without_change": "1 of 6 fails: the point has no mem_own_mb and no mem_own_limit_mb",
+      "result": "pass",
+      "fails_without_change": true
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/apps-pages.test.tsx test/app-observe.test.tsx",
+      "without_change": "8 of 133 fail: the chart is called Memory and draws the VM's number, file cache included",
+      "result": "pass",
+      "fails_without_change": true
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2b8d673bfb2081a076674d12b0bda74459997548",
+      "result": "pass",
+      "detail": "Passed in 117.6 s on a single-machine install with real VMs, with this change and the report of the VM's memory in place. On an install without that report it skips and says so.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.metrics_own_memory"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live check on an install whose VMs do not report their memory yet",
+      "why": "the report is a change of its own that goes first; until then the check skips, and the chart keeps the VM's number under its own name"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit: the chart shows the VM's number again, and the two fields in stored points are gone within a day."
+}
