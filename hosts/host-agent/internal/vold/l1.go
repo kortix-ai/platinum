@@ -323,6 +323,13 @@ func (l *L1) lookup(key string) *l1Entry {
 	return e
 }
 
+// storedLocked reports whether a block that lookup did not find is there now:
+// a fetch that ended since then stored it before it left l.flight.
+func (l *L1) storedLocked(key string) bool {
+	e := l.entries[key]
+	return e != nil && !e.unchecked
+}
+
 // find is lookup for a block that may still have to be checked.
 func (l *L1) find(key string) (e *l1Entry, unchecked bool) {
 	l.mu.Lock()
@@ -558,6 +565,10 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+		}
+		if l.storedLocked(key) {
+			l.mu.Unlock()
+			return nil, nil
 		}
 		c = &l1Call{done: make(chan struct{})}
 		l.flight[key] = c

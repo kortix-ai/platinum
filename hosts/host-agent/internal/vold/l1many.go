@@ -43,6 +43,8 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 		l.mu.Lock()
 		if o := l.flight[key]; o != nil {
 			others[i] = o
+		} else if l.storedLocked(key) {
+			res[i].Local = true
 		} else {
 			c := &l1Call{done: make(chan struct{}), batch: true, since: time.Now()}
 			l.flight[key] = c
