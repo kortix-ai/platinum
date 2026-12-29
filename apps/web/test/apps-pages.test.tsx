@@ -459,6 +459,18 @@ test('Settings of a static site: where it came from, who can open it, its name a
   assert.deepEqual(sent, [{ access_mode: 'password', access_secret: 'open-sesame' }]);
 });
 
+test('a static site that kept a port from before it was one can give it up in Settings; one without has nothing of it', async () => {
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, ports: { admin: 9000 }, port_urls: {} }; const sent: any[] = [];
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ports: {} }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, text }) => {
+    assert.match(text(), /Extra portadmin :9000/);
+    await press(/^Remove$/); assert.doesNotMatch(text(), /Extra port/); assert.deepEqual(sent, []);
+    await press(/^Discard$/); assert.match(text(), /Extra port/);
+    await press(/^Remove$/); await press(/^Save/);
+    assert.deepEqual(sent, [{ ports: null }]); assert.doesNotMatch(text(), /Extra port/);
+  });
+});
+
 test('a static site\'s pages show nothing that needs a VM, and offer to roll it back', async () => {
   const source = { kind: 'static' as const, bundle_s3_key: 'k' }, was = { source, templateId: null, sandboxId: null, steps: [{ name: 'switch' as const, status: 'done' as const }] };
   const app: App = { ...APP, source, health: 'healthy', ramMb: 512, currentDeploymentId: 'dpl_2', deployments: [{ id: 'dpl_2', seq: 2, status: 'live', ...was }, { id: 'dpl_1', seq: 1, status: 'superseded', can_rollback: true, ...was }] };

@@ -151,7 +151,7 @@ function build(now: number): MockApp[] {
     // A release command: it failed on the newest deploy, so the one before it still serves.
     add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], ports: { admin: 9000 } },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
-    add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
+    add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY, ports: { admin: 9000 } }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown', pulls: pulls() }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
   ];
 }

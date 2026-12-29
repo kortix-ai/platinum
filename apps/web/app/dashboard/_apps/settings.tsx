@@ -4,7 +4,7 @@
 // delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
+import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket, Trash } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
@@ -105,6 +105,9 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
       {hasVm && app.ports !== undefined && <section><h2 className="ap-h">Extra port</h2>
         <PortFields app={app} value={d.extra} onChange={(extra) => change({ extra })} /></section>}
+      {/* A static site answers at one address, so one that kept a port from before it was one is not deployed until that is gone. */}
+      {!hasVm && d.extra.name && <section><h2 className="ap-h">Extra port</h2>
+        <div className="ap-header"><code>{d.extra.name} :{d.extra.port}</code><Button size="sm" onClick={() => change({ extra: portForm() })}><Trash aria-hidden />Remove</Button></div></section>}
       {hasVm && app.start_cmd !== undefined && <CommandField label="Start command" value={d.start} placeholder="The image’s own command" onChange={(start) => change({ start })} />}
       {hasVm && app.release_cmd !== undefined && <CommandField label="Release command" value={d.release} placeholder="npm run migrate" onChange={(release) => change({ release })} />}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
