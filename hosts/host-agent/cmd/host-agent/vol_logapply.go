@@ -251,10 +251,6 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			deferred = true
 			return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), "commit_in_flight", total, err), nil
 		}
-		if errors.Is(err, errVolLogGuestBusy) {
-			deferred = true
-			return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), "guest_busy", total, err), nil
-		}
 		if err != nil {
 			deferred = true
 			return nil, volLogFailRun(p.SandboxID, p.MountID, p.plain(), err)
@@ -270,10 +266,6 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 // inside volLogHoldWait: a hold waits out the commit in flight, and a
 // control plane whose database stalled keeps that commit in flight.
 var errVolLogHoldBusy = &vold.CodedError{Code: "unavailable", Msg: "logapply: a commit in flight outlasted the batch's hold wait; retrying", Retryable: true}
-
-// errVolLogGuestBusy is a run whose guest agent did not say what it can do:
-// nothing was applied.
-var errVolLogGuestBusy = &vold.CodedError{Code: "unavailable", Msg: "logapply: the guest's agent does not say what it can do; retrying", Retryable: true}
 
 // volLogHoldWait bounds how long a batch waits for its commit hold (a
 // variable for tests).
@@ -893,8 +885,9 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
 		if err != nil {
 			// Never the scripts of an old agent because a newer one did not
-			// say: a write between their look and their rename is lost.
-			return effs, n, fmt.Errorf("%w (%v)", errVolLogGuestBusy, err)
+			// say: a write between their look and their rename is lost. The
+			// host runs a failed run again (volLogFailRun).
+			return effs, n, err
 		}
 		a.g.noReplace, a.g.batchStage, a.g.swap, a.g.move = volStageCaps(caps)
 		a.g.swap, a.g.move = a.g.swap && !view, a.g.move && !view // nothing in the guest writes to a view

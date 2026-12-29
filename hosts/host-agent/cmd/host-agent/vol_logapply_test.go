@@ -328,6 +328,7 @@ func TestVolLogApplyAsksAgainWhatTheAgentCanDo(t *testing.T) {
 		volLogFollowUp(mount, nil, nil)
 		volLogRetryRun, volLogRetryMin = prevRun, prevMin
 		volLogSettle(sbx, mount, false)
+		volLogCursorDrop(mount)
 	})
 
 	e := volLogEntry{Seq: 1, Path: "f", Op: "put", Vid: volimg.VidString([16]byte{2}), BaseVid: volimg.VidString([16]byte{1}), Size: 4, Inline: true, Mode: 0o100644, MtimeNs: 5, Data: []byte("head")}
@@ -336,14 +337,11 @@ func TestVolLogApplyAsksAgainWhatTheAgentCanDo(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := volCmdLogApply(context.Background(), p)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if b, _ := os.ReadFile(f); string(b) != "old" {
 		t.Fatalf("f holds %q after a run whose agent did not say what it can do (%v): what the program wrote is gone", b, res)
 	}
-	if res.(map[string]any)["deferred"] != "guest_busy" {
-		t.Fatalf("the run ended with %v", res)
+	if err == nil || !strings.Contains(err.Error(), "try again") {
+		t.Fatalf("the run ended with %v, %v", res, err)
 	}
 	select {
 	case p = <-next:
