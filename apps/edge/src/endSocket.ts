@@ -27,15 +27,17 @@ export const ENDING_MAX = 1_000, ENDING_MAX_EACH = ENDING_MAX / 4;
  *  twentieth of the time at most. Most ends are over before the first time: then it is not asked. */
 const LOOK_MS = 500;
 /** A program that cannot get rid of its answers may not read either, so they are read for nobody. But it may also send for
- *  ever, so there are turns of half a second. In each a socket may take what its kernel and ours can hold together (4 and
- *  6 MB): a program that has closed by then is done with. All of them together may take `ALL_AT_ONCE`, as many can end at
- *  the same moment, and from there on `TURN_ALL` in each turn. A socket that is past its own limit is paused until the next
- *  turn. Past the limit of all, so is one of a sandbox that had more than an equal part of it: no sandbox pays for another. */
-const TURN_MS = 500;
-export const TURN_EACH = 10 << 20, TURN_ALL = 160 << 20, ALL_AT_ONCE = 1280 << 20;
+ *  ever, so a socket may take `EACH_AT_ONCE`, what its kernel and ours can hold together (4 and 6 MB): a program that has
+ *  closed by then is done with. And as much again in every `PAUSE_MS`; for more it is paused. All of them together may take
+ *  `ALL_AT_ONCE`, as many can end at the same moment. Past that a socket is paused after every read, if its sandbox had more
+ *  than an equal part of it: no sandbox pays for another. */
+export const EACH_AT_ONCE = 10 << 20, ALL_AT_ONCE = 1280 << 20, PAUSE_MS = 500;
 /** So many may be paused at a time, as the kernel keeps up to 6 MB for each. For one more, the sandbox that had most pays:
  *  of its sockets the one that has sent most is closed. */
 export const PAUSED_MAX = 64;
+/** They go on one by one, so that this process is never busy with all of them in one go: after `PAUSE_MS`, and as many in
+ *  that time as may be paused. With each of them fades as much of what was read as Bun reads at a time. */
+export const STEP_MS = PAUSE_MS / PAUSED_MAX, READ_MAX = 512 << 10;
 
 /** Tests put their own here. */
 export const clock = { now: () => performance.now(), later: (run: () => void, ms: number): unknown => setTimeout(run, ms) };
@@ -46,8 +48,8 @@ export type Ending = { drop(bytes: Uint8Array): void; closed(): void };
 /** What a sandbox has here: how many sockets, and its part of `readAll`. */
 type Share = { sandbox: string; waiting: number; read: number };
 /** `left`: what the kernel still had to deliver when it was asked last, our end counts as a byte. `sent`: what was read for
- *  nobody since the end, `turn`: in this turn. */
-type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; stallMs: number; maxMs: number; sent: number; turn: number };
+ *  nobody since the end, `run`: what of it has not faded yet, `at`: when the last of it came. */
+type Waiting = { who: string; of: Share; inode: string; began: number; movedAt: number; left: number; stallMs: number; maxMs: number; sent: number; run: number; at: number };
 const waiting = new Map<Socket<any>, Waiting>(), paused = new Set<Socket<any>>(), shares = new Map<string, Share>();
 /** How many wait now. */
 export const endsWaiting = () => waiting.size;
@@ -108,17 +110,18 @@ function letGo(stalled: boolean) {
   }
 }
 
-let turn: unknown, readAll = 0;
+let step: unknown, readAll = 0;
 
-function nextTurn() {
-  const rest = Math.max(0, 1 - TURN_ALL / readAll);
+/** Some of what was read for nobody fades, and the socket that has been paused longest goes on. */
+function goOn() {
+  const rest = Math.max(0, 1 - READ_MAX / readAll);
   readAll *= rest;
-  turn = readAll ? clock.later(nextTurn, TURN_MS) : undefined;
   for (const s of shares.values()) { s.read = Math.floor(s.read * rest); tidy(s); }
-  for (const w of waiting.values()) w.turn = 0;
-  const all = [...paused];
-  paused.clear();
-  for (const socket of all) try { socket.resume(); } catch { close(socket); }
+  const [socket] = paused;
+  step = readAll || socket ? clock.later(goOn, STEP_MS) : undefined;
+  if (!socket || clock.now() - waiting.get(socket)!.at < PAUSE_MS) return;
+  paused.delete(socket);
+  try { socket.resume(); } catch { close(socket); }
 }
 
 /** All together are past their limit, and this sandbox had more than an equal part of it. */
@@ -146,7 +149,7 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
     close(socket);
   } else try {
     const { fd = -1 } = socket as Socket<any> & { fd?: number };   // not in Bun's types
-    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, stallMs, maxMs, sent: 0, turn: 0 });
+    waiting.set(socket, { who, of, inode: String(fstatSync(fd).ino), began, movedAt: began, left: Infinity, stallMs, maxMs, sent: 0, run: 0, at: began });
     of.waiting++;
     shares.set(sandbox, of);
     timer ??= clock.later(look, LOOK_MS);
@@ -155,11 +158,14 @@ export function endAfterDelivery(socket: Socket<any>, sandbox: string, who: stri
   } catch { close(socket); }
   return {
     drop({ byteLength }) {
-      const w = waiting.get(socket);
+      const w = waiting.get(socket), now = clock.now();
       if (!w) return;   // closed, and that is final
-      turn ??= clock.later(nextTurn, TURN_MS);
-      readAll += byteLength; w.of.read += byteLength; w.turn += byteLength; w.sent += byteLength;
-      if (w.turn <= TURN_EACH && !pays(w.of)) return;
+      step ??= clock.later(goOn, STEP_MS);
+      const over = pays(w.of);
+      if (!over) { readAll += byteLength; w.of.read += byteLength; }   // or it would take the longer to fade, for the others as well
+      w.run = Math.max(0, w.run - EACH_AT_ONCE * (now - w.at) / PAUSE_MS) + byteLength;
+      w.at = now; w.sent += byteLength;
+      if (w.run <= EACH_AT_ONCE && !over) return;
       socket.pause();
       paused.add(socket);
       if (paused.size <= PAUSED_MAX) return;
