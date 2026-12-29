@@ -119,8 +119,8 @@ dbTest('its last health check is asked for as its time ends: a good answer to th
   await rig.ended(a.d);
   const { platform } = await import('./platform');
   const was = worker.TUNING.pollMs;
-  // Asked every 450 ms of the 600: the next would be at 900.
-  worker.TUNING.pollMs = 450;
+  // Asked once, and then not for longer than the 600 ms it has: the next would be at 6 s.
+  worker.TUNING.pollMs = 6_000;
   try {
     for (const [last, status] of [[503, 'failed'], [200, 'live']] as const) {
       const asked: number[] = [];
@@ -135,7 +135,7 @@ dbTest('its last health check is asked for as its time ends: a good answer to th
       } });
       expect([last, (await rig.ended(await rig.deploy(a.id, 'web:last'))).status]).toEqual([last, status]);
       expect(asked.filter((ms) => ms > 550).length).toBe(1);
-      expect(asked.at(-1)!).toBeLessThan(800);
+      expect(asked.at(-1)!).toBeLessThan(5_000);
     }
   } finally { worker.TUNING.pollMs = was; worker.__setAppsPlatformForTests({ probe: platform.probe }); }
   await remove(a.id);
