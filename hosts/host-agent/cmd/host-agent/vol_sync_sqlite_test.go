@@ -484,6 +484,75 @@ exec "$SQLITE_REAL_SCAN_TOOL" "$@"
 	}
 }
 
+// A process with many files open is read with a few calls, not with one for
+// each file, and a database among its files is still found.
+func TestVolSQLiteSetAmongManyOpenFiles(t *testing.T) {
+	needPython3SQLite(t)
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	calls := filepath.Join(shim, "calls")
+	if err := os.WriteFile(filepath.Join(shim, "cat"), []byte(fmt.Sprintf(`#!/bin/sh
+case "$1" in /proc/%d/fdinfo/*) echo $# >>%s ;; esac
+exec %s "$@"
+`, os.Getpid(), calls, realCat)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := newSQLiteRig(t)
+	f := &volSQLiteFam{key: "x.db"}
+	f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+	f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+	f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+	open := func(p string) *os.File {
+		t.Helper()
+		x, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { x.Close() })
+		return x
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const many = 1200
+	first := open(filepath.Join(r.dir, "x.db"))
+	for range many {
+		open(other)
+	}
+	last := open(filepath.Join(r.dir, "x.db"))
+	run := func() (tags []string) {
+		t.Helper()
+		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+		if err != nil || kept || set == nil {
+			t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+		}
+		_ = os.Remove(calls)
+		for _, x := range r.run([]*volSQLiteSet{set}, "PATH="+shim+string(os.PathListSeparator)+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=")[0] {
+			tags = append(tags, x.tag)
+		}
+		b, _ := os.ReadFile(calls)
+		if n := bytes.Count(b, []byte("\n")); n == 0 || n > many/100 {
+			t.Errorf("%d open files were read with %d calls", many, n)
+		}
+		return tags
+	}
+	if tags := run(); !slices.Contains(tags, "HELD") {
+		t.Fatalf("open twice, the database was replaced: %v", tags)
+	}
+	first.Close()
+	if tags := run(); !slices.Contains(tags, "HELD") {
+		t.Fatalf("open as the last of the files, the database was replaced: %v", tags)
+	}
+	last.Close()
+	if tags := run(); slices.Contains(tags, "HELD") || sqliteRows(t, r.dir) != "12" {
+		t.Fatalf("closed again, the database is not replaced: %v", tags)
+	}
+}
+
 // A database a process in the guest holds open, or a member the guest
 // changed after its commit, keeps the guest's version: nothing moves and
 // the staged files go. The guest's commit of head's content is at head.

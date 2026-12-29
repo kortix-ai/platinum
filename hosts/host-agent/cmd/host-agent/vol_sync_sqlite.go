@@ -663,6 +663,8 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // Only absolute file targets can hold a SQLite inode. List the fd symlinks
 // without following them, then skip anonymous/socket/pipe fdinfo payloads:
 // those have descriptor-specific kernel readers unrelated to file holders.
+// One cat reads up to 500 of a process's files: one for each file took longer
+// than the 10s where some 12,000 were open, and so no database was replaced.
 const volSQLiteScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 scan=; open=
@@ -673,16 +675,16 @@ if [ -n "$inventory" ] && command -v timeout >/dev/null 2>&1; then
     timeout -k 1 10 sh -c '
       for d in /proc/[0-9]*; do
         cat "$d/mountinfo" 2>/dev/null
-        for fd in $(ls -l "$d/fd" 2>/dev/null | awk "$1"); do
-          cat "$d/fdinfo/$fd" 2>/dev/null
-        done
+        ls -l "$d/fd" 2>/dev/null | awk -v p="$d/fdinfo/" "$1" |
+          while read -r files; do cat $files 2>/dev/null; done
         echo @@
       done | awk "$2"
     ' sh '
       { for (i = 2; i < NF; i++) if ($i == "->") {
-          if ($(i+1) ~ /^\//) print $(i-1)
+          if ($(i+1) ~ /^\//) printf "%s%s%s", p, $(i-1), ++n % 500 ? " " : "\n"
           break
       } }
+      END { if (n % 500) print "" }
     ' '
       $1 == "@@" { split("", m); f = ""; next }
       $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+:[0-9]+$/ { m[$1] = $3; next }
