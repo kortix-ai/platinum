@@ -31,6 +31,7 @@ import { SANDBOX_STATES } from '../sandboxState';
 import { healthOf } from './health';
 import { RestoreRefused, asItIs, hasVolumes, liveRelease, makeDue, mustNotRestore, pendingRelease, rebuild, releaseConfig, startsEarly, wanted, type Tx } from './deploys';
 import { ASK } from './askToEnd';
+import { guestMemory } from './guestMemory';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { NotYet, platform, refusalOf, sleepPolicy, type Platform, type VmState } from './platform';
@@ -539,19 +540,23 @@ async function sample(app: AppRow, d: DeploymentRow, vms: Vm[], now: Date, sampl
   if (vms.every((v) => v.health === 'sleeping')) return;
   const t = Math.floor(now.getTime() / 1000);
   if (sampledAt !== null && Math.floor(t / MIN) <= Math.floor(sampledAt / MIN)) return;
-  const { liveUtil } = await import('../api/sandboxes');
+  const { liveUtil, LIVE_STALE_MS } = await import('../api/sandboxes');
+  // What a VM's own kernel says it has and can still give. Nothing in its place where it says none: the host's number holds the file cache too.
+  const own = (m: any) => (now.getTime() - Date.parse(m?.vmMem?.at) < LIVE_STALE_MS ? guestMemory(m.vmMem) : null);
   const used = (await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes)
-    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb }] : []; });
+    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb, own: own(s.metadata) }] : []; });
   if (used.length && sampleDue(app.id, now)) offerSamples(app, d.seq, now, used);
   const [rt] = await db.select({ metrics: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   const points = rt?.metrics ?? [];
   const known = (of: (number | null)[]) => of.filter((n): n is number => typeof n === 'number');
   const sum = (of: number[]) => of.reduce((a, b) => a + b, 0), cpus = known(used.map((u) => u.cpu_pct)), mems = used.filter((u) => typeof u.mem_used_mb === 'number');
+  const owns = mems.flatMap((u) => u.own ?? []), mb = (bytes: number[]) => Math.round(sum(bytes) / 2 ** 20);
   // Every point says how much memory its own VMs had: the next one can have more of them, or larger ones.
   const point: AppMetricPoint = {
     t, cpu_pct: cpus.length ? Math.round(sum(cpus) / cpus.length * 100) / 100 : null,
     mem_mb: mems.length ? Math.round(sum(mems.map((u) => u.mem_used_mb!)) * 100) / 100 : null,
     vms: mems.length, mem_limit_mb: mems.length ? sum(mems.map((u) => u.limit)) : null,
+    ...(owns.length && owns.length === mems.length ? { mem_own_mb: mb(owns.map((o) => o.used)), mem_own_limit_mb: mb(owns.map((o) => o.total)) } : {}),
   };
   if (point.cpu_pct === null && point.mem_mb === null) return;
   const metrics = keepPoints([...points, point], t);

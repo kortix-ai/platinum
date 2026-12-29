@@ -100,8 +100,10 @@ export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
  * One sample of the VMs that ran: epoch seconds, CPU % of their allocation, resident MB of all of them together.
  * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
  * what the app has now. A point from before these were kept has neither, and was of one VM.
+ * mem_mb is what their host sees in use, file cache included. mem_own_mb is what their programs hold, as the VMs' own
+ * kernels count it, of mem_own_limit_mb: absent unless each of them reported it.
  */
-export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number };
 
 /** What an app can be alerted about (apps/alertRules.ts). */
 export type AppAlertKind = 'app_down' | 'deploy_failed' | 'cpu' | 'memory' | 'disk';

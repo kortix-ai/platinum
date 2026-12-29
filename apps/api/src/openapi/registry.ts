@@ -3923,9 +3923,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
       t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
       cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
-      mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
+      mem_mb: { type: ['number', 'null'], description: 'Memory in use as their hosts see it, file cache included, added up over the VMs that ran.' },
       vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
       mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
+      mem_own_mb: { type: 'integer', description: 'What the programs in those VMs hold, as the VMs\' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM.' },
+      mem_own_limit_mb: { type: 'integer', description: 'What those VMs have by the same count. Read this point\'s mem_own_mb against it.' },
       disk_used_mb: { type: ['integer', 'null'], description: 'Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`.' },
       disk_limit_mb: { type: ['integer', 'null'], description: 'The size of that disk.' },
     }, required: ['t', 'cpu_pct', 'mem_mb', 'disk_used_mb', 'disk_limit_mb'] } },

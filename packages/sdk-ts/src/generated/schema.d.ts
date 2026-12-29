@@ -8360,12 +8360,16 @@ export interface operations {
                             t: number;
                             /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
                             cpu_pct: number | null;
-                            /** @description Memory in use, added up over the VMs that ran. */
+                            /** @description Memory in use as their hosts see it, file cache included, added up over the VMs that ran. */
                             mem_mb: number | null;
                             /** @description How many VMs the memory is of; absent on points from before this was kept. */
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
+                            /** @description What the programs in those VMs hold, as the VMs' own kernels count it: file cache is not in it. Absent when one of them did not report it, past 24 h, and of one VM. */
+                            mem_own_mb?: number;
+                            /** @description What those VMs have by the same count. Read this point's mem_own_mb against it. */
+                            mem_own_limit_mb?: number;
                             /** @description Of the VM whose disk was fullest in this step. Null: nobody said so in this step, or `disk_unavailable`. */
                             disk_used_mb: number | null;
                             /** @description The size of that disk. */

@@ -407,11 +407,11 @@ test('an app deployed from a folder says so, and its Settings ask for no reposit
 /** The memory chart over `samples` of [used, limit, VMs], a minute apart: its axis, its line, and its caption at each sample, the latest first. */
 async function memoryChart(samples: number[][], now: number) {
   const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 60 * samples.length;
-  const points = samples.map(([mem_mb, mem_limit_mb, vms], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}) }));
-  const seen = { axis: '', line: '', captions: [] as string[] };
+  const points = samples.map(([mem_mb, mem_limit_mb, vms, mem_own_mb], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}), ...(mem_own_mb ? { mem_own_mb, mem_own_limit_mb: 1000 } : {}) }));
+  const seen = { label: '', axis: '', line: '', captions: [] as string[] };
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, health: 'healthy', currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: now } : undefined)) }, page('overview'), async ({ node }) => {
     const chart = node.querySelectorAll('.ap-chart')[1], plot = chart.querySelector('.ap-plot');
-    seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
+    seen.label = chart.querySelector('figcaption span').textContent; seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
     for (const _ of samples) {
       seen.captions.push(chart.querySelector('.ap-chart-v').textContent);
       await act(async () => plot.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
@@ -423,15 +423,21 @@ async function memoryChart(samples: number[][], now: number) {
 test('memory is read against what the app had then: one VM, three, and one again', async () => {
   const c = await memoryChart([[512, 1024, 1], [2048, 3072, 3], [512, 1024, 1]], 1024);
   assert.equal(c.axis, '3 GiB');
-  assert.deepEqual(c.captions, ['512 MiB of 1 GiB', '2 GiB of 3 GiB', '512 MiB of 1 GiB']);
+  assert.deepEqual(c.captions, ['512 MiB', '2 GiB', '512 MiB'].map((m, i) => `${m} of ${i === 1 ? 3 : 1} GiB, with file cache`));
   assert.deepEqual(c.heights, [82.7, 33.7, 82.7]);
 });
 
 test('with one VM throughout, and with an API that gives no limit with a sample, memory reads as it did', async () => {
   const one = await memoryChart([[512, 1024, 1], [768, 1024, 1]], 1024), older = await memoryChart([[512], [768]], 1024);
-  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
+  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB, with file cache', '512 MiB of 1 GiB, with file cache']); assert.deepEqual(c.heights, [50, 25.5]); }
   // Kept from before the API gave limits, next to newer ones: against today's limit.
-  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB, with file cache', '512 MiB of 3 GiB, with file cache']);
+});
+
+test('memory is what the app\'s programs hold where the VMs say it, and only that; else it is called the VM\'s, file cache included', async () => {
+  const c = await memoryChart([[900, 1024, 1], [950, 1024, 1, 250], [980, 1024, 1, 500]], 1024);
+  assert.deepEqual([c.label, c.axis, c.captions, c.heights], ['Memory', '1000 MiB', ['500 MiB of 1000 MiB', '250 MiB of 1000 MiB', 'No sample'], [74.5, 50]]);
+  assert.equal((await memoryChart([[900, 1024, 1], [950, 1024, 1]], 1024)).label, 'VM memory');
 });
 
 test('CPU and memory are read at the same moment, by keyboard, and a finger lifted keeps it', async () => {
@@ -440,16 +446,16 @@ test('CPU and memory are read at the same moment, by keyboard, and a finger lift
   await mount({ get: reads(() => ({ ...APP, ramMb: 1024, currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: 1024 } : undefined)) }, page('overview'), async ({ node }) => {
     const plots = [...node.querySelectorAll('.ap-plot')], shown = () => [...node.querySelectorAll('.ap-chart-v')].map((x: any) => x.textContent);
     const send = (plot: any, type: string, init: any) => act(async () => { plot.dispatchEvent(new (globalThis as any).window[type.startsWith('key') ? 'KeyboardEvent' : 'PointerEvent'](type, { bubbles: true, ...init })); });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
     await send(plots[0], 'keydown', { key: 'Home' });
-    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB']);
-    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB at /);
+    assert.deepEqual(shown(), ['10%', '100 MiB of 1 GiB, with file cache']);
+    assert.match(plots[1].getAttribute('aria-valuetext'), /^100 MiB of 1 GiB, with file cache at /);
     await send(plots[1], 'keydown', { key: 'ArrowRight' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'touch' });
-    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['20%', '200 MiB of 1 GiB, with file cache']);
     await send(plots[1], 'pointerout', { pointerType: 'mouse' });
-    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB']);
+    assert.deepEqual(shown(), ['30%', '300 MiB of 1 GiB, with file cache']);
   });
 });
 
