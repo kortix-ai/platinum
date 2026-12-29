@@ -72,7 +72,7 @@ func limitBuildMemory(leaf string) {
 		{"memory.max", strconv.Itoa(buildMemoryGiB() << 30)},
 	} {
 		if err == nil {
-			err = os.WriteFile(filepath.Join(leaf, limit[0]), []byte(limit[1]), 0)
+			err = os.WriteFile(filepath.Join(leaf, limit[0]), []byte(limit[1]), 0o644)
 		}
 	}
 	if err != nil {
