@@ -1132,7 +1132,7 @@ export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 
     // the /commands/complete ratify path (hosts.ts) only meters ready /
     // tenant-fault builds, and the finished_at we just set makes a late
     // completion a no-op there. Only a build that was picked up (a never-claimed
-    // 'pending' one, or one that still waits for its token, burned nothing:
+    // 'pending' one, or one that still waits for its token or login, burned nothing:
     // RUN_BEGAN_SQL). Wall-clock from there to now; no host-reported
     // active window survives the kill, so wall-clock stands, exactly as it does
     // for an agent too old to report one. Idempotent on the command id, so a

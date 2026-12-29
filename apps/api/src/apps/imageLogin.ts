@@ -5,6 +5,7 @@
 // password is used by every release, and one that was taken away by none.
 import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { refused } from '../buildToken';
 import { db } from '../db/client';
 import { namedImage } from '../imageRef';
 import { decrypt } from '../secrets';
@@ -44,7 +45,6 @@ export function loginOf(source: AppSource | null | undefined, image: string) {
   return { username: source.username, sealed: source.token_enc };
 }
 
-const refused = (error: string, code: string) => ({ status: 409, body: { error, code } });
 const NOT_YOURS = { status: 404, body: { error: 'no such build', code: 'not_found' } } as const;
 const AskZ = z.object({ commandId: z.string().min(1).max(64) }).strict();
 
@@ -63,7 +63,7 @@ export async function buildLogin(hostId: string, asked: unknown): Promise<{ stat
   // can have ended a moment before its build is.
   const its = sql`id = ${ask.data.commandId} AND host_id = ${hostId} AND op = 'template.build_from_image' AND payload->'login' = 'true'::jsonb`;
   const [run] = await db.execute(sql`
-    UPDATE host_commands SET payload = payload || jsonb_build_object('loginGiven', extract(epoch FROM picked_at)::text)
+    UPDATE host_commands SET payload = payload || jsonb_build_object('loginGiven', extract(epoch FROM picked_at)::text, 'givenAt', extract(epoch FROM clock_timestamp()))
      WHERE ${its} AND status = 'in_progress' AND finished_at IS NULL
        AND payload->>'loginGiven' IS DISTINCT FROM extract(epoch FROM picked_at)::text AND picked_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM app_deployments d WHERE d.app_id = payload->>'appId' AND d.template_id = payload->>'templateId' AND d.status IN ('cancelled', 'failed'))
