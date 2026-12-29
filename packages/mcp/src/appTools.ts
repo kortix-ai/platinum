@@ -834,7 +834,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
   if (can('manage')) server.registerTool('app_deploy', {
     title: 'Create or deploy app',
     description:
-      'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
+      'Without app_id: CREATE an app (slug required, and port unless its source is a git repository) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, replicas, "
       + 'sleep_after_minutes, access_mode, access_secret, auto_deploy or watch_paths it is an EDIT: nothing is deployed or started. A '
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
@@ -848,7 +848,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         .describe('New app only: its URL is <slug>.<apps domain>.'),
       name: z.string().max(128).optional(),
       source: sourceSchema.optional(),
-      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on (required for a new app).'),
+      port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on. A new app from a git repository can leave it out: the one its Dockerfile exposes, else 3000.'),
       health_path: z.string().min(1).max(512).optional(),
       health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
       auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),
@@ -883,8 +883,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     try {
       const wait = { waitForLive: a.wait };
       if (!a.app_id) {
-        if (!a.slug || a.port === undefined) throw refuse('a new app needs slug and port (or pass app_id to deploy an existing one)');
-        const spec: AppCreateOptions = { slug: a.slug, port: a.port };
+        if (!a.slug || (a.port === undefined && a.source?.kind !== 'git')) throw refuse('a new app needs slug and port; only one from a git repository can leave port out (or pass app_id to deploy an existing one)');
+        const spec: AppCreateOptions = { slug: a.slug, ...(a.port === undefined ? {} : { port: a.port }) };
         for (const k of ['region', 'build_env', ...SETTINGS] as const) {
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }

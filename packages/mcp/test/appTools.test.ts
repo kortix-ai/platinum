@@ -425,6 +425,15 @@ describe('app tools: deploy', () => {
     await close();
   });
 
+  it('a new app from a git repository needs no port, and none is sent; one from an image does', async () => {
+    const { m, client, close } = await connect([{ method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ deployment: ref }) }) }]);
+    const made = { slug: 'web', source: { kind: 'git', repo: 'https://github.com/me/shop' } };
+    expect((await callTool(client, 'app_deploy', made)).isError).toBeFalsy();
+    expect((await callTool(client, 'app_deploy', { slug: 'web', source: { kind: 'image', image: 'nginx:1.27' } })).text).toContain('needs slug and port');
+    expect(m.calls.map((c) => c.body)).toEqual([made]);
+    await close();
+  });
+
   it('app_deploy_hook answers the key once and says that it is a secret; it ends the hook an app has only when asked to', async () => {
     let deploy_hook: { created_at: string } | null = null;
     const created_at = '2026-12-28T10:00:00Z', at = `/v1/apps/${AID}/deploy-hook`;

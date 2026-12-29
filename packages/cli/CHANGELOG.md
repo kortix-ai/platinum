@@ -26,6 +26,7 @@
   the app. `pt app set --clear-watch-paths` deploys on every push again. `pt app get` shows the last push that was left out.
 - `pt app hook create ID` makes an app's deploy hook, a secret address that deploys it, and prints it once as a `curl` line;
   `--replace` ends the one it has, and `pt app hook rm ID` removes it.
+- `pt app create NAME --repo URL` needs no `--port`: the app takes the one its Dockerfile exposes, else 3000.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

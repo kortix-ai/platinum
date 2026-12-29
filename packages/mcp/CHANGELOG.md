@@ -25,6 +25,7 @@
   `app_get` shows them, and the last push that was left out: its commit, how many files and when.
 - `app_deploy_hook` (manage) makes, replaces or removes an app's deploy hook, a secret address that deploys it. It answers the
   key once and says that it is a secret; `app_get` says only when the hook was made.
+- `app_deploy` of a new app from a git repository needs no `port`: it takes the one its Dockerfile exposes, else 3000.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

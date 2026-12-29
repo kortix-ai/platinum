@@ -150,6 +150,19 @@ describe('pt app', () => {
     expect(r.err).toContain('release 4 (dpl_1)');
   });
 
+  test('create needs a port, except from a repository: that one is made in one request, whatever else is set', async () => {
+    const source = { kind: 'git', repo: 'https://github.com/me/shop' }, repo = ['create', 'shop', '--repo', source.repo];
+    expect((await pt(...repo)).code).toBe(0);
+    expect(calls).toEqual([{ method: 'POST', path: '/v1/apps', body: { slug: 'shop', source } }]);
+    calls = [];
+    // A server that would drop one of these does not take an app without a port either.
+    expect((await pt(...repo, '--access', 'password', '--access-secret', 'open-sesame', '--start-cmd', 'node x.js')).code).toBe(0);
+    expect(calls).toEqual([{ method: 'POST', path: '/v1/apps', body: { slug: 'shop', source, access_mode: 'password', access_secret: 'open-sesame', start_cmd: ['sh', '-c', 'node x.js'] } }]);
+    calls = [];
+    const no = await pt('create', 'shop', '--image', 'nginx:1.27');
+    expect([no.code, no.err.includes('which port'), calls]).toEqual([1, true, []]);
+  });
+
   test('a protected app is created empty, and sent its source once the answer shows the rule', async () => {
     const r = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--access', 'password', '--access-secret', 'open-sesame');
     expect(r.code).toBe(0);

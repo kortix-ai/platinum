@@ -25,6 +25,7 @@
   shows them, and in `skipped_push` the last push that was left out.
 - `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
   (`remove`). `apps.get` says when it was made.
+- `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
