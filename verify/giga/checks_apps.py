@@ -30,7 +30,7 @@ from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from apps_switch import FLAG
 from checks_agents import _operator_key
@@ -766,7 +766,7 @@ def cli_config(ctx):
 
 @check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
 def all_deployments(ctx):
-    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app; in pages as well, each saying where the next begins."""
     with apps_on(ctx) as apps:
         made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
         rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
@@ -774,6 +774,14 @@ def all_deployments(ctx):
         ctx.metric("apps_listed_together", sum(w in rows for w in want))
         if [r for r in rows if r in want] != want:
             raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+        paged, cursor = [], ""
+        while cursor is not None and len(paged) < len(rows):
+            page = apps.call("GET", f"/deployments?limit=1{cursor and '&cursor=' + quote(cursor)}")
+            paged += [(d["app"]["id"], d["id"]) for d in page["deployments"]]
+            cursor = page["next_cursor"]
+        ctx.metric("apps_deployments_pages", len(paged))
+        if paged != rows[:len(paged)] or len(paged) < 2:
+            raise Fail(f"pages of one give {paged[:4]}, the list {rows[:4]}")
 
 
 @check("apps.env_merge", "lifecycle", kind="correctness", cost="light", serial=True)
