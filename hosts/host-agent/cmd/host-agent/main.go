@@ -5736,8 +5736,16 @@ func handle(ctx context.Context, c hostCommand) {
 			MaxSizeMb    int    `json:"maxSizeMb"`
 			RootfsPath   string `json:"rootfsPath"`
 			Store        string `json:"store"` // "own" for a store of its own (build_store.go)
+			Login        bool   `json:"login"` // the image is pulled with a login
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Login {
+			// Said before anything is pulled: without the login the registry would refuse,
+			// and the owner would read that the login is wrong.
+			errMsg = noRegistryLogin
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
 		store, image, err := startBuildStore(p.Store, p.Image, nil)
 		var res string
 		if err == nil {

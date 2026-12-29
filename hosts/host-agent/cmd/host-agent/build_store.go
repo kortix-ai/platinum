@@ -56,6 +56,11 @@ const (
 // takes for no image. A build from a spec carries neither, so it cannot ask.
 var ownStoreFence = strings.Repeat("../", 101) + "this-host-agent-cannot-give-a-build-its-own-store/"
 
+// noRegistryLogin is what an agent says of an image that needs a login, when it cannot
+// pull with one. The control plane knows the words and gives the build to another host
+// (apps/api buildRetry.ts hostRefusal).
+const noRegistryLogin = "this host cannot pull an image with a login"
+
 // ownStoreConf is what ensure-build-rootless.sh writes for it, and what
 // pt-builder-podman.sh --store refuses to go without.
 var ownStoreConf = "/etc/pt-builder/own-store.conf"

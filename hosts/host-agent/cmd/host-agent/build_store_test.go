@@ -434,6 +434,8 @@ func TestStoreInACommand(t *testing.T) {
 	cpURL, hostID = cp.URL, "host_synthetic"
 
 	for _, c := range []struct{ op, store, dockerfile, says string }{
+		{"template.build_from_image login", "own", ownStoreFence, "this host cannot pull an image with a login"},
+		{"template.build_from_image login", "", "", "this host cannot pull an image with a login"},
 		{"template.build_from_git", "own", ownStoreFence, "cannot give a build a store of its own"},
 		{"template.build_from_git", "own", "", "fence"},
 		{"template.build_from_git", "", ownStoreFence, "escapes the build context"},
@@ -448,14 +450,18 @@ func TestStoreInACommand(t *testing.T) {
 		if c.store != "" {
 			payload["store"] = c.store
 		}
+		op, login := strings.CutSuffix(c.op, " login")
+		if login {
+			payload["login"] = true
+		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		handle(context.Background(), hostCommand{ID: "cmd_store", Op: c.op, Payload: raw})
+		handle(context.Background(), hostCommand{ID: "cmd_store", Op: op, Payload: raw})
 		said, _ := (<-completions)["errorMessage"].(string)
 		b, _ := os.ReadFile(ran)
-		if built := strings.Contains(string(b), "build "); !strings.Contains(said, c.says) || built != strings.HasPrefix(c.says, "podman") {
+		if built := strings.Contains(string(b), "build "); !strings.Contains(said, c.says) || built != strings.HasPrefix(c.says, "podman") || login && len(b) > 0 {
 			t.Errorf("%s, store %q, dockerfile %.20q: said %q, podman ran %q", c.op, c.store, c.dockerfile, said, b)
 		}
 	}
