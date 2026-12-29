@@ -617,10 +617,7 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
@@ -778,10 +775,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// 4. Hand the built image to template-from-docker.sh (--skip-pull) — same
@@ -1062,10 +1056,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	return bakeGitImage(store, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
