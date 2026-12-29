@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-key-for-one-app",
   "pr": 5513,
-  "commit": "da5a4ccb7d3f22a7e5a3f985a519f66ac1a1770c",
-  "claim": "An API key can be made for one app: it lists, edits and deploys that app, is refused 13 of 13 requests for anything else, and gets 401 once the app is deleted.",
+  "commit": "9f7a27a330362297201dd69606b80a931d1b8158",
+  "claim": "An API key can be made for one app: it lists and edits that app, deploys it to a live VM and runs a command there, is refused 13 of 13 requests for anything else, and gets 401 once the app is deleted.",
   "metrics": [
     {
       "name": "POST /v1/auth/api-keys with the scope app: and the name of an app",
@@ -11,7 +11,7 @@
       "before": 400,
       "after": 201,
       "n": 1,
-      "source": "apps.key_for_one_app against a control plane with a real Postgres and no VM host, on this head and on the head before it (unknown scope resource \"app\")",
+      "source": "apps.key_for_one_app; after: on this head against a control plane with one VM host; before: against a control plane of the head before it (unknown scope resource \"app\")",
       "where": "local"
     },
     {
@@ -45,17 +45,13 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "da5a4ccb7d3f22a7e5a3f985a519f66ac1a1770c",
+      "commit": "9f7a27a330362297201dd69606b80a931d1b8158",
       "result": "pass",
-      "detail": "apps.key_for_one_app passed once, in 45.4 s, of which most is switching Apps on and off. 13 requests refused with 403; both keys got 401 after the app was deleted.",
+      "detail": "apps.key_for_one_app passed once on a control plane with one VM host, in 86.8 s. The key's deploy went live and answered, and its command read the app's variable. 13 requests refused with 403; both keys got 401 after the app was deleted.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app"
     }
   ],
   "not_measured": [
-    {
-      "what": "a deploy with such a key up to a live app",
-      "why": "the control plane of the check had no VM host, so the deploy was taken and listed and went no further; with hosts the same check deploys onto them"
-    },
     {
       "what": "pre-prod gate run on this head",
       "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
