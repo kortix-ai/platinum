@@ -51,7 +51,9 @@
 // (attr_linux.go); every OPEN reply is preceded by one. So a guest's open()
 // and read() after another guest's write and close always see the new size
 // and bytes (close-to-open, with no notification on the critical path; the
-// first read past the size refreshes it, a short READ shrinks it), and a
+// first read past the size refreshes it, and a short READ shrinks it,
+// because the guest's relay hands the kernel the empty answers of the READs
+// after it later: nodefsrelay/readorder_linux.go), and a
 // stat() without an open sees them within that tick. What a guest caches of a file's pages or a directory's
 // listing (FOPEN_CACHE_DIR) is validated by the host at every open: it is
 // kept only if the object's size, mtime and ctime are what they were when
