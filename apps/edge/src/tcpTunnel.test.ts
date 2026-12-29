@@ -306,54 +306,75 @@ test('bytes queued for a guest that is not reading are charged to the sandbox bu
 // complete one. Bun calls drain on every flush, however small, and the tunnel read
 // the guest again each time: 512 KiB more for the 64 KiB that went out, up to the
 // limit at which send() drops the bytes and says so only with a 0.
-test('a link slower than the guest: every byte arrives, and the edge holds a read or two, not 16 MiB', async () => {
-  const total = 48 << 20, chunk = crypto.getRandomValues(new Uint8Array(64 << 10));
-  const sent = new Bun.CryptoHasher('sha256'), got = new Bun.CryptoHasher('sha256');
-  for (let n = 0; n < total; n += chunk.byteLength) sent.update(chunk);
-  const pump = (s: any) => {
-    while (s.data.off < total) {
-      const rest = chunk.subarray(s.data.off % chunk.byteLength), n = s.write(rest);
-      s.data.off += Math.max(n, 0);
-      if (n < rest.byteLength) return;
+describe('a link slower than the guest: every byte arrives before the close, and the edge holds a read or two', () => {
+  /** The guest writes `total` bytes and closes. The client is attached `late` ms after the guest connected. */
+  const download = async (total: number, late: number) => {
+    const chunk = crypto.getRandomValues(new Uint8Array(64 << 10));
+    const sent = new Bun.CryptoHasher('sha256'), got = new Bun.CryptoHasher('sha256');
+    for (let n = 0; n < total; n += chunk.byteLength) sent.update(chunk);
+    let guestClosed = false;
+    const pump = (s: any) => {
+      while (s.data.off < total) {
+        const rest = chunk.subarray(s.data.off % chunk.byteLength), n = s.write(rest);
+        s.data.off += Math.max(n, 0);
+        if (n < rest.byteLength) return;
+      }
+      s.end(); guestClosed = true;
+    };
+    const guest = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {} } });
+    cleanups.push(() => guest.stop(true));
+    const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
+    if (late) await Bun.sleep(late);
+    const closedBefore = guestClosed;
+    // Bun's ServerWebSocket as measured on 1.4.2: it queues while less than the limit is held, and drops from there on.
+    let held = 0, most = 0, closed: [number, string] | undefined;
+    prepared.attach({
+      data: {}, getBufferedAmount: () => held, close(code: number, reason: string) { closed ??= [code, reason]; },
+      send(b: Uint8Array) { if (closed || held >= PREVIEW_WS_BACKPRESSURE_BYTES) return 0; got.update(b); most = Math.max(most, held += b.byteLength); return -1; },
+    } as any);
+    for (const end = Date.now() + 15_000; !closed && Date.now() < end; await Bun.sleep(0)) {
+      if (held) { held -= Math.min(held, 64 << 10); prepared.drain(); }
     }
-    s.end();
+    return { closed, whole: got.digest('hex') === sent.digest('hex'), most: most <= 2 << 20, closedBefore };
   };
-  const guest = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: { open(s) { s.data = { off: 0 }; pump(s); }, drain(s) { pump(s); }, data() {} } });
-  cleanups.push(() => guest.stop(true));
-  const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
-  // Bun's ServerWebSocket as measured on 1.4.2: it queues while less than the limit is held, and drops from there on.
-  let held = 0, most = 0, closed: [number, string] | undefined;
-  prepared.attach({
-    data: {}, getBufferedAmount: () => held, close(code: number, reason: string) { closed ??= [code, reason]; },
-    send(b: Uint8Array) { if (held >= PREVIEW_WS_BACKPRESSURE_BYTES) return 0; got.update(b); most = Math.max(most, held += b.byteLength); return -1; },
-  } as any);
-  for (const end = Date.now() + 15_000; !closed && Date.now() < end; await Bun.sleep(0)) {
-    if (held) { held -= Math.min(held, 64 << 10); prepared.drain(); }
-  }
-  expect({ closed, whole: got.digest('hex') === sent.digest('hex'), most: most <= 2 << 20 }).toEqual({ closed: [1000, 'guest closed'], whole: true, most: true });
-}, 20_000);
+  const good = { closed: [1000, 'guest closed'], whole: true, most: true };
+
+  test('48 MiB', async () => { expect(await download(48 << 20, 0)).toMatchObject(good); }, 20_000);
+  test('24 MiB, the client attached late', async () => { expect(await download(24 << 20, 100)).toMatchObject(good); }, 20_000);
+  test('640 KiB from a guest that had closed before the client was attached', async () => {
+    expect(await download(640 << 10, 100)).toEqual({ ...good, closedBefore: true } as any);
+  }, 20_000);
+});
 
 test('a tunnel that loses bytes ends with a reset, never like a complete stream', async () => {
-  const tunnel = async (sent: number, reads = true) => {
+  const tunnel = async (sent: number, opts: { reads?: boolean; onOpen?: (s: any) => void } = {}) => {
     const saw: { guest?: string; client?: [number, string] } = {};
     let accepted = false;
     const guest = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
-      open(s) { accepted = true; if (!reads) s.pause(); }, data(s) { if (reads) s.write('answer'); }, close(_s, e: any) { saw.guest = e ? e.code : 'normal end'; },
+      open(s) { accepted = true; opts.onOpen?.(s); if (opts.reads === false) s.pause(); },
+      data(s) { if (opts.reads !== false) s.write('answer'); },
+      close(_s, e: any) { saw.guest = e ? e.code : 'normal end'; },
     } });
     cleanups.push(() => guest.stop(true));
     const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guest.port }, { log: () => {} });
+    while (!accepted) await Bun.sleep(1);
+    if (opts.onOpen) await Bun.sleep(50);   // what the guest did on open comes before the attach
     const ws: any = { data: {}, send: () => sent, close(code: number, reason: string) { saw.client ??= [code, reason]; } };
     prepared.attach(ws);
-    while (!accepted) await Bun.sleep(1);
-    const end = async () => { for (let i = 0; i < 200 && !saw.guest; i++) await Bun.sleep(10); return saw; };
+    const end = async () => { for (let i = 0; i < 200 && !(saw.guest && saw.client); i++) await Bun.sleep(10); return saw; };
     return { saw, prepared, end, toGuest: (b: Uint8Array) => ws.data.upstream.send(b) };
   };
-  // send() drops the guest's answer.
+  // send() drops the guest's answer, or what it said before the client was attached.
   const dropped = await tunnel(0);
   dropped.toGuest(new Uint8Array(1));
   expect(await dropped.end()).toEqual({ guest: 'ECONNRESET', client: [1011, 'client not reading'] });
+  const first = await tunnel(0, { onOpen: (s) => s.write('hello') });
+  expect(await first.end()).toEqual({ guest: 'ECONNRESET', client: [1011, 'client not reading'] });
+  // The guest itself resets before the client is attached.
+  const reset = await tunnel(1, { onOpen: (s) => { s.write('hello'); s.terminate(); } });
+  expect((await reset.end()).client).toEqual([1011, 'guest reset']);
   // The guest does not read, and what is queued for it goes over the cap.
-  const unread = await tunnel(1, false);
+  const unread = await tunnel(1, { reads: false });
   for (let i = 0; i < 128 && !unread.saw.client; i++) { unread.toGuest(new Uint8Array(1 << 20)); await Bun.sleep(1); }
   expect(await unread.end()).toEqual({ guest: 'ECONNRESET', client: [1011, 'guest not reading'] });
   // The control plane is gone without a close frame; then one whose player finished.

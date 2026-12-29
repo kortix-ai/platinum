@@ -241,8 +241,6 @@ export function prepareTcpTunnel(
   const uncharge = (n: number) => { const m = Math.min(n, charged); if (m > 0) { opts.budget?.give(sandboxKey, m); charged -= m; } };
   let client: ClientSocket & { send(d: Uint8Array): number } | undefined;
   let ended: { code: number; reason: string } | undefined;
-  const early: Uint8Array[] = [];
-  let earlyBytes = 0;
   let guestPaused = false;
   let linger: ReturnType<typeof setTimeout> | undefined;
 
@@ -260,6 +258,8 @@ export function prepareTcpTunnel(
       socket: {
         open(guest) {
           settled = true;
+          // Read nothing until the client is attached: the kernel keeps the guest's first bytes.
+          guest.pause();
           if (opts.proxyLine) guest.write(opts.proxyLine);
           // The client finished: hand the guest what is still queued, then end.
           // Only `drain` ends a guest with bytes queued, and the client's
@@ -302,9 +302,7 @@ export function prepareTcpTunnel(
                 send: (m: string | Uint8Array | ArrayBuffer) => writeToGuest(typeof m === 'string' ? new TextEncoder().encode(m) : new Uint8Array(m as ArrayBuffer)),
                 close: endGuest,
               } as unknown as WebSocket;
-              for (const b of early) client!.send(b);
-              early.length = 0; earlyBytes = 0;
-              if (ended) endClient(ended.code, ended.reason);
+              if (ended) endClient(ended.code, ended.reason); else guest.resume();
             },
             // 1000 (or none): the client finished. Any other code: its leg broke.
             close(code) { try { if (code === undefined || code === 1000) endGuest(); else guest.terminate(); } catch {} },
@@ -315,11 +313,8 @@ export function prepareTcpTunnel(
           });
         },
         data(guest, bytes) {
-          if (!client) {
-            if (earlyBytes + bytes.byteLength > MAX_QUEUED) { endClient(1011, 'client not reading'); guest.terminate(); return; }
-            early.push(bytes.slice()); earlyBytes += bytes.byteLength;
-            return;
-          }
+          // Bun reads a socket that was reset to its end, also while it is paused: nobody is there to take these.
+          if (!client) { endClient(1011, 'guest reset'); return; }
           const sent = client.send(bytes);
           // -1: queued under backpressure. Stop reading until the client drains.
           if (sent === -1 && !guestPaused) { guestPaused = true; guest.pause(); }
