@@ -646,12 +646,14 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 					t.Fatal(tr.report(steps, err))
 				}
 				for i, n := range reqs { // the same again, and each request of it fails once
+					seen := map[string]bool{}
 					for k := 1; k <= n; k++ {
 						for _, refused := range []bool{true, false} {
 							with := append([]step(nil), steps...) // in place of a failure it may have had
 							with[i].failAt, with[i].refused = k, refused
-							if _, err := tr.run(with); err != nil {
-								t.Fatal(tr.report(with, err))
+							if _, err := tr.run(with); err != nil && !seen[kind(err)] {
+								seen[kind(err)] = true
+								t.Error(tr.report(with, err))
 							}
 						}
 					}
