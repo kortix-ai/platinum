@@ -54,6 +54,16 @@ const makeOld = (d: any, caps: string[] | null = ['vol1', 'vol1.nodefs']) => pg`
 /** What the host was asked to do with this VM. */
 const askedOf = async (vm: string) => (await pg`SELECT op FROM host_commands WHERE sandbox_id = ${vm} AND op IN ('sandbox.create', 'sandbox.stop', 'sandbox.start') ORDER BY created_at`).map((c) => c.op.slice('sandbox.'.length)).join(' ');
 const onVolume = async () => ({ volumes: { '/data': { volume: await shared() } } });
+const host = async () => (await pg`SELECT state FROM hosts WHERE id = ${rig.host}`)[0]!.state;
+/** A build of this image takes until `end`, however slow the machine. `begun`: the host has the one of this release. */
+function heldBuild(image: string) {
+  const asked = `docker.io/library/${image}`; // what the host is told to build
+  rig.builds.set(asked, { ms: Infinity });
+  return {
+    begun: (d: string) => rig.until('its build', async () => (await rig.release(d)).template_id),
+    end: () => { rig.builds.set(asked, { ms: 0 }); },
+  };
+}
 
 dbTest('every VM of a release is told the paths of its volumes, whatever the app\'s variables say; one without volumes nothing', async () => {
   const [a, b] = [await shared(), await shared()];
@@ -121,11 +131,13 @@ dbTest('an edit, a rollback, a restart and a start build an image again that doe
   await makeOld(six);
   await rig.call('POST', `/${app.id}/stop`);
   await rig.until('the stop', async () => (await pg`SELECT state FROM sandboxes WHERE id = ${six.sandbox_id}`)[0]!.state === 'stopped');
-  rig.builds.set('web:after-old', { ms: 1500 });
+  const build = heldBuild('web:after-old');
   const start = await rig.call('POST', `/${app.id}/start`);
   expect([start.status, start.body.op, start.body.state]).toEqual([202, 'start', 'deploying']);
+  await build.begun(start.body.deployment.id);
   await monitorPass(); await monitorPass();
   expect((await rig.release(start.body.deployment.id)).status).toBe('building');
+  build.end();
   expect((await rig.ended(start.body.deployment.id)).status).toBe('live');
   expect(await askedOf(six.sandbox_id)).toBe('create stop start stop');
   await remove(app.id);
@@ -166,20 +178,23 @@ dbTest('without room for the VM of an image built again, the deploy ends and say
   await makeOld(one);
   try {
     Object.assign(worker.TUNING, { bootMaxMs: 400, roomMs: 100 });
-    rig.builds.set('web:after-full', { ms: 1000 });
     for (const op of ['restart', 'start']) {
       if (op === 'start') {
         await rig.call('POST', `/${app.id}/stop`);
         await rig.until('the stop', async () => (await pg`SELECT state FROM sandboxes WHERE id = ${one.sandbox_id}`)[0]!.state === 'stopped');
       }
+      const build = heldBuild('web:after-full');
       const { body } = await rig.call('POST', `/${app.id}/${op}`);
-      await rig.until('its build', async () => (await rig.release(body.deployment.id)).status === 'building');
+      // The host has the build before it is full: a build that finds no host is another failure (build_failed).
+      await build.begun(body.deployment.id);
       rig.full.add(rig.host);
+      await rig.until('a full host', async () => await host() === 'draining');
+      build.end();
       const d = await rig.ended(body.deployment.id);
       expect([op, d.status, d.error.code, d.error.step]).toEqual([op, 'failed', 'boot_failed', 'boot']);
       expect(d.error.message).toMatch(/capacity|room/i);
       rig.full.clear();
-      await rig.until('room', async () => (await pg`SELECT state FROM hosts WHERE id = ${rig.host}`)[0]!.state === 'ready');
+      await rig.until('room', async () => await host() === 'ready');
     }
     await monitorPass();
     await rig.until('its VM', async () => (await askedOf(one.sandbox_id)).endsWith('stop start'));

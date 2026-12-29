@@ -3017,6 +3017,7 @@ app.get('/metrics', async (c) => {
   };
   // flags.create_reserve_setwise (scheduler.ts reservationSetwise): the reservation batches applied as one statement.
   const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
+  const capacityFolds = (await import('./scheduler')).capacityFoldStats;
   // flags.delete_pool_share (deletePoolShare.ts): deletes holding a slot, waiting for one, and those that waited.
   const dps = await import('./deletePoolShare');
   const lines = [
@@ -3404,6 +3405,15 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds those that waited for a slot waited, in all, per kind.`,
     `# TYPE platinum_delete_pool_share_wait_ms_total counter`,
     ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${Math.round(dps.deletePoolShareStats[k].waitedMs)}`),
+    `# HELP platinum_capacity_giveback_folds_total Folds of delete reports' given-back room into their host's counters, one statement per host per batch (hosts.capacity_giveback_setwise), by process.`,
+    `# TYPE platinum_capacity_giveback_folds_total counter`,
+    `platinum_capacity_giveback_folds_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.folds}`,
+    `# HELP platinum_capacity_giveback_folded_total Given-back rows those folds took, one per delete report, by process.`,
+    `# TYPE platinum_capacity_giveback_folded_total counter`,
+    `platinum_capacity_giveback_folded_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.rows}`,
+    `# HELP platinum_capacity_giveback_fold_failures_total Folds that failed (their rows stay for the next fold or capacity recompute), by process.`,
+    `# TYPE platinum_capacity_giveback_fold_failures_total counter`,
+    `platinum_capacity_giveback_fold_failures_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.failed}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
