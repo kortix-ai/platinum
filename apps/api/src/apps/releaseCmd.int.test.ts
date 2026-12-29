@@ -272,7 +272,7 @@ describe('a release command', () => {
         s.on('error', () => {});
         s.on('data', (more) => {
           if (!shook) { shook = true; s.write('OK 1024\n'); return; }
-          got = Buffer.concat([got, more]);
+          got = Buffer.concat([got, more as Buffer]);
           if (got.length < 4 || got.length < 4 + got.readUInt32BE(0)) return;
           const reply = says(JSON.parse(got.subarray(4).toString()));
           if (reply) s.end(frame(reply)); else s.destroy();
