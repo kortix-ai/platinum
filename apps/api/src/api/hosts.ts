@@ -11,11 +11,11 @@ import { pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline'
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCapacityGivebacks, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql, scheduleCapacityFold } from '../scheduler';
 import { HOT_PAUSE_KEPT_OPS, dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -90,7 +90,8 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
-import { completePipelinedSnapshotEnabled } from '../config';
+import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled, capacityGivebackSetwiseEnabled } from '../config';
+import { takeGatedDelete, withDeleteSlot } from '../deletePoolShare';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -137,6 +138,7 @@ const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
 // prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
 const sandboxesModule = importOnce(() => import('./sandboxes'));
 // The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const dbWakeModule = importOnce(() => import('../dbWake'));
 const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
@@ -149,6 +151,8 @@ const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_ob
   'host_alive', h.last_heartbeat > now() - interval '60 seconds',
   'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
+// hosts.capacity_giveback_setwise: each counter of a host and its column in host_capacity_givebacks.
+const GIVEBACK_COLUMN: Record<string, string> = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' };
 // What the one-trip completion reads of the sandbox row it locks (completeRunningInOneTrip): its org (the
 // audit row, the exec prime), its runtime (a cell resets the peer cache), and its relocation origin and stop
 // epoch. The lock is the same with 4 columns as with 77, and the other 73 were built into the statement,
@@ -1187,12 +1191,14 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * only once: the entry is taken here. Anything else (another op's report, a boot sent elsewhere, a duplicate
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
-function oneTripWanted(sandboxId: string, commandId: string): boolean {
+function oneTripWanted(sandboxId: string, commandId: string): { orgId: string; peer: boolean } | null {
   const hint = takeBootHint(sandboxId, commandId);
-  if (!hint || !completePipelinedEnabled(hint.orgId)) return false;
+  if (!hint || !completePipelinedEnabled(hint.orgId)) return null;
+  // A boot another process noted (flags.complete_cross_process): only while its org still has that setting.
+  if (hint.peer && !completeCrossProcessEnabled(hint.orgId)) return null;
   // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
   // stops the clones already in flight too (hosts.complete_pipelined_clone).
-  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId);
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId) ? { orgId: hint.orgId, peer: !!hint.peer } : null;
 }
 
 /** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
@@ -1235,9 +1241,24 @@ export function oneTripCompletionEligible(body: CompleteBodyT, hotResume = false
  * The one-trip completion (see above). Answers the host's response, or null when the completion must go
  * through the ordinary path (nothing was kept).
  */
-async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT): Promise<Response | null> {
+async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT, peerHintOrgId?: string): Promise<Response | null> {
   const u = body.sandboxStateUpdate!;
   const sbxId = u.sandboxId;
+  // flags.complete_cross_process, a boot ANOTHER process sent (a peer's hint, bootOrgHint.ts): its waiter is there, so
+  // the other processes hear this completion's events from a NOTIFY in its own transaction, delivered at its COMMIT
+  // and only with a transition that landed, instead of a NOTIFY behind it queued on this process's request pool. Only
+  // while this process sends sandbox events at all (flags.sandbox_events_db_wake). A report of a boot this process
+  // sent wakes its waiter in process, and its peers as before: no transaction of it carries a NOTIFY (one that does
+  // holds Postgres's notify lock through its COMMIT, one at a time across the database).
+  // dbWake is loaded only here, on a peer's report: it holds the listener's client (several hosts.ts tests mock db/client).
+  let peerText: string | null = null;
+  let wake: Awaited<ReturnType<typeof dbWakeModule>> | null = null;
+  try {
+    if (peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)) {
+      wake = await dbWakeModule();
+      peerText = wake.peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]);
+    }
+  } catch { peerText = null; }
   // One instant for the finalize, so the transition and the audit row can tell that THIS completion's
   // finalize wrote the command row (as the attach's landedIf does).
   const finishedAt = new Date();
@@ -1326,6 +1347,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(sandboxes).set(upd).where(and(
           eq(sandboxes.id, sbxId),
           eq(sandboxes.hostId, hostId),
+          // A peer's hint names the org it was sent for: only that org's row (the payload is not taken on its word).
+          ...(peerHintOrgId ? [eq(sandboxes.orgId, peerHintOrgId)] : []),
           sql`${sandboxes.deletedAt} IS NULL`,
           inArray(sandboxes.state, hostReportFromStates('running') ?? []),
           landed,
@@ -1348,11 +1371,17 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
               AND current_setting('pt.complete_one_trip', true) = ${marker}`,
         sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_one_trip', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
+        // Behind the refusal, and only when the transition landed (a command with no row reads no row for the
+        // refusal to refuse on): delivered by that COMMIT, never otherwise.
+        ...(peerText && wake ? [sql`SELECT pg_notify(${wake.SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
+                              WHERE current_setting('pt.complete_one_trip', true) = ${marker}`] : []),
       ], { commit: true });
     });
   } catch (e) {
     settlePrime?.(undefined);
-    if (refusalDetail(e) === null) throw e;
+    // A full notify queue refuses the COMMIT of a transaction that notifies (54000): nothing was kept, and the ordinary
+    // path, which notifies after its own commit, takes the report.
+    if (refusalDetail(e) === null && !(peerText && (e as any)?.code === '54000')) throw e;
     oneTripCompletionCounts.fellBack++;
     return null;
   }
@@ -1391,9 +1420,11 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     }
   }
 
-  // After the COMMIT: what the ordinary path does after its own, in its order.
-  notifyCommand(body.commandId, finalizedRow);
-  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) });
+  // After the COMMIT: what the ordinary path does after its own, in its order. The other processes heard both events
+  // at that COMMIT already when its batch carried them (peerText).
+  if (peerText && wake) wake.bootHintStats.eventsInCommit++;
+  notifyCommand(body.commandId, finalizedRow, { peersTold: !!peerText });
+  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) }, { peersTold: !!peerText });
   if (lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
   if (appliedStateRow.pendingPolicy) void import('./secrets').then((m) => m.settlePendingPolicy(sbxId));
   if (hasMounts) void onVolCommandComplete(finalizedRow as any, body, { sandboxId: sbxId, state: appliedStateRow.state });
@@ -4464,8 +4495,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (completeRunningInOneTrip). Null: nothing was kept, and the ordinary path below takes it.
     const hotResume = (body.result as any)?.hotPause === true && !!body.sandboxStateUpdate?.sandboxId
       && bootHintIsHot(body.sandboxStateUpdate.sandboxId, body.commandId);
-    if (oneTripCompletionEligible(body, hotResume) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
-      const answered = await completeRunningInOneTrip(c, hostId, body);
+    const oneTrip = oneTripCompletionEligible(body, hotResume) ? oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId) : null;
+    if (oneTrip) {
+      const answered = await completeRunningInOneTrip(c, hostId, body, oneTrip.peer ? oneTrip.orgId : undefined);
       if (answered) return answered;
     }
     // hosts.complete_pipelined_snapshot: the done report of a user snapshot this control plane enqueued, in one
@@ -5025,6 +5057,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
     let countWriteOff: (() => void) | undefined;
+    // flags.delete_pool_share: the report of a delete this process sent for an org with the setting holds one of the
+    // deletes' slots with its transaction (it waits on its host's row to give the capacity back, deletePoolShare.ts).
+    const deleteSlot = origCmd?.op === 'sandbox.delete' && origCmd.sandboxId && takeGatedDelete(origCmd.sandboxId);
+    // hosts.capacity_giveback_setwise: the host whose given-back row this report's transaction wrote, folded after its commit.
+    let foldHostAfterCommit: string | null = null;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5036,7 +5073,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const finalized = await finalize(db);
       if (finalized.length) finalizedRow = finalized[0];
       else duplicateRace = true;
-    } else await db.transaction(async (tx) => {
+    } else await withDeleteSlot(!!deleteSlot, () => db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
@@ -5555,6 +5592,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // the recomputes from taking it back before then.
           if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
           // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
+          // hosts.capacity_giveback_setwise: a delete's report of an org with the setting writes its give-back as a row,
+          // folded into the host's counters per host after the commit (scheduler.ts foldCapacityGivebacksSql), instead
+          // of an UPDATE of the host's row that every report of a burst waits for in turn. The row holds what that UPDATE
+          // would take off now: the sandbox's room, or less when the host has less booked than it once the rows not
+          // folded yet are counted (GREATEST(... - room, 0) floors there), read without locking the row. No host row,
+          // no row, as the UPDATE would change nothing. The command's finalize above makes this once per command.
+          else if (sbx?.hostId && !freed && origCmd?.op === 'sandbox.delete' && capacityGivebackSetwiseEnabled(sbx.orgId)) {
+            const left = (col: string, own: number) => sql`LEAST(${own}::int, GREATEST(h.${sql.raw(col)}
+              - COALESCE((SELECT sum(g.${sql.raw(GIVEBACK_COLUMN[col]!)}) FROM ${hostCapacityGivebacks} g WHERE g.host_id = h.id), 0), 0))`;
+            await tx.execute(sql`
+              INSERT INTO ${hostCapacityGivebacks} (command_id, host_id, cpu, ram_mb, disk_gb, gpus)
+              SELECT ${origCmd.id}, h.id, ${left('cpu_allocated', sbx.cpu)}, ${left('ram_allocated_mb', sbx.ramMb)},
+                     ${left('disk_allocated_gb', sbx.diskGb)}, ${left('gpu_allocated', sbx.gpus ?? 0)}
+                FROM ${hostsTable} h WHERE h.id = ${sbx.hostId}
+              ON CONFLICT (command_id) DO NOTHING`);
+            foldHostAfterCommit = sbx.hostId;
+          }
           else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
@@ -5678,9 +5732,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // budget of a warm exec, and the same row was just locked and written.
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    }).then(
-      // Committed: the prime may store, what the stop wrote off counts. Rolled back: neither.
-      (v) => { settlePrime?.(primed); countWriteOff?.(); return v; },
+    }), 'report').then(
+      // Committed: the prime may store, what the stop wrote off counts. Rolled back (or no slot came): neither.
+      (v) => { settlePrime?.(primed); countWriteOff?.(); if (foldHostAfterCommit) scheduleCapacityFold(foldHostAfterCommit); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
     );
     // A branch above that never ran the transaction settles with nothing.
