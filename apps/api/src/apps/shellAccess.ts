@@ -15,7 +15,9 @@ export function openerOf(auth: AuthCtx, bearer: string | undefined): Opener {
     return { by: 'oauth', session: sid, user: auth.userId!, client: azp };
   }
   if (auth.apiKeyId) return { by: 'key', key: auth.apiKeyId };
-  return auth.sessionId ? { by: 'session', session: auth.sessionId, user: auth.userId! } : { by: 'operator' };
+  if (auth.sessionId) return { by: 'session', session: auth.sessionId, user: auth.userId! };
+  if (auth.role === 'admin') return { by: 'operator' };
+  throw new Error('a shell cannot be opened by a sign-in that cannot be asked for again');
 }
 
 /** Throws when the database does not answer. */
