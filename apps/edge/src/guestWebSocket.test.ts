@@ -327,21 +327,37 @@ async function lateGuest(tls: boolean, then: { first?: Uint8Array; pour?(s: Raw)
   return { leg, guest, budget, client, p };
 }
 
+/** Client→server frames of whole messages, unmasked: what a guest makes of them. */
+function clientFrames(wire: Uint8Array) {
+  const all: Array<{ opcode: number; payload: Uint8Array }> = [], view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  for (let at = 0; at < wire.byteLength;) {
+    expect([wire[at]! & 0xf0, wire[at + 1]! & 0x80]).toEqual([0x80, 0x80]);   // whole, no extension, masked
+    const short = wire[at + 1]! & 0x7f, n = short < 126 ? short : short === 126 ? view.getUint16(at + 2) : Number(view.getBigUint64(at + 2));
+    const key = at + (short < 126 ? 2 : short === 126 ? 4 : 10), body = wire.slice(key + 4, key + 4 + n);
+    expect(body.byteLength).toBe(n);
+    for (let i = 0; i < n; i++) body[i]! ^= wire[key + (i & 3)]!;
+    all.push({ opcode: wire[at]! & 0x0f, payload: body });
+    at = key + 4 + n;
+  }
+  return all;
+}
+
 // What a client sent just before it left is still on its way when the edge ends the guest's connection. Linux throws it
 // away if the guest says something then, unless the edge reads on.
 for (const tls of [false, true]) test.skipIf(process.platform !== 'linux')(`a client that sends and leaves${tls ? ', over TLS' : ''}: a guest that answers while it reads gets every message, the close, and a normal end`, async () => {
-  const message = new Uint8Array(64 * 1024), N = 64, others = endsWaiting();
-  let got = 0, end = '';
+  const messages = Array.from({ length: 64 }, () => crypto.getRandomValues(new Uint8Array(64 * 1024))), others = endsWaiting(), got: Uint8Array[] = [];
+  let end = '';
   const { leg, guest, budget, client, p } = await lateGuest(tls, {
-    data(s, b) { got += b.byteLength; s.write(frame(1, 'ok')); },
+    data(s, b) { got.push(b.slice()); s.write(frame(1, 'ok')); },
     close(e) { end = e ? e.code ?? e.message : 'normal'; },
   });
   try {
-    for (let i = 0; i < N; i++) (client.data.upstream as WebSocket).send(message);
+    for (const m of messages) (client.data.upstream as WebSocket).send(m);
     p.close(1000, 'client closed');
     await until(() => end !== '' && leg.gone);
-    const want = N * encodeClientFrame(2, message).byteLength + encodeClientFrame(8, closePayload(1000, 'client closed')).byteLength;
-    expect({ got, end, held: budget.diagnostics().heldBytes }).toEqual({ got: want, end: 'normal', held: 0 });
+    const frames = clientFrames(Buffer.concat(got)), said = (o: number, p: Uint8Array) => `${o} ${Bun.hash(p)}`;
+    expect(frames.map((f) => said(f.opcode, f.payload))).toEqual([...messages.map((m) => said(2, m)), said(8, closePayload(1000, 'client closed'))]);
+    expect({ end, held: budget.diagnostics().heldBytes }).toEqual({ end: 'normal', held: 0 });
     expect(endsWaiting()).toBeLessThanOrEqual(others);   // the guest has closed, so nothing waits for it any more
   } finally { guest.stop(true); }
 });
