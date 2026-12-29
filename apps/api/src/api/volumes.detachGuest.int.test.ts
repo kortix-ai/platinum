@@ -111,6 +111,28 @@ afterAll(async () => {
   await pg.end();
 });
 
+// A conversion closes the folder under every running mount
+// (vol/driveToShared.ts seal), and nobody opens it when a Disk comes off.
+dbTest('a Disk that was mounted during a conversion comes off with the command that opens its folder', async () => {
+  const boxes: Record<string, string> = {};
+  const mount = async (path: string) => { boxes[path] = (await mountedSandbox(path)).sbx; };
+  const note = async (path: string) => {
+    const r = await detach(boxes[path]!, path);
+    expect(r.status, await r.clone().text()).toBe(200);
+    return ((await r.json()) as any).note;
+  };
+  for (const path of ['/drives/before', '/drives/during', '/drives/running', '/drives/stopped']) await mount(path);
+  expect(await note('/drives/before')).toBeUndefined();
+  await pg`INSERT INTO volume_convert_runs (volume_id, id, org_id, target, state) VALUES (${volId}, ${`vcr_${volId}`}, ${ORG}, 'shared', 'running')`;
+  expect(await note('/drives/during')).toContain('chattr -i /drives/during');
+  await pg`UPDATE volume_convert_runs SET state = 'done', result = 'busy', finished_at = now() WHERE volume_id = ${volId}`;
+  expect(await note('/drives/running')).toContain('chattr -i /drives/running');
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${boxes['/drives/stopped']!}`;
+  expect(await note('/drives/stopped')).toContain('chattr -i /drives/stopped');
+  await mount('/drives/after');
+  expect(await note('/drives/after')).toBeUndefined();
+}, 30_000);
+
 dbTest('a detach the guest did not answer stays mounted, and the retry sends it again and goes through', async () => {
   const { sbx, mountId } = await mountedSandbox('/drives/me');
   unmountFailure = { code: 'guest_unavailable', message: 'guest unmount: guest vsock unreachable after 3s: EOF; the detach changed nothing' };

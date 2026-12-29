@@ -4398,7 +4398,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
   'POST /v1/sandboxes/{id}/volumes/{mount}': { '201': ref('VolumeMount'), '202': ref('VolumeMount'), '409': ref('ApiError') },
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': {
-    '200': { type: 'object', properties: { commit: { oneOf: [ref('CommitResult'), { type: 'null' }] } }, required: ['commit'] },
+    '200': {
+      type: 'object',
+      properties: {
+        commit: { oneOf: [ref('CommitResult'), { type: 'null' }] },
+        note: { type: 'string', description: 'Present when the folder can still refuse writes (EPERM) now that the volume is off it: names the command that opens it.' },
+      },
+      required: ['commit'],
+    },
     '409': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {

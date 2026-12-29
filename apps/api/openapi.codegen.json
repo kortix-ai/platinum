@@ -10032,6 +10032,10 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "note": {
+                      "type": "string",
+                      "description": "Present when the folder can still refuse writes (EPERM) now that the volume is off it: names the command that opens it."
                     }
                   },
                   "required": [
