@@ -112,6 +112,19 @@ describe('volumes on an app', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a deploy that names volumes is refused, and says what changes them; one that names none mounts what the app has', async () => {
+    const [has, other] = [await volume(rig.org, 'sharedfs'), await volume(rig.org, 'sharedfs')], a = await rig.create('web:vol-deploy', 'deploys', { volumes: { '/data': { volume: has.id } } });
+    await rig.ended(a.d);
+    for (const volumes of [{ '/data': { volume: other.id } }, {}, null]) {
+      const no = await rig.call('POST', `/${a.id}/deploy`, { volumes });
+      expect([no.status, no.body.code, no.body.error]).toEqual([400, 'bad_request', 'volumes: a deploy mounts the volumes it has; change that with PATCH /v1/apps/:id']);
+    }
+    expect((await rig.call('GET', `/${a.id}/deployments`)).body).toHaveLength(1);
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+    expect(d.config.volumes).toEqual({ '/data': { volume: has.id } });
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('any volume mounts read-only, at a subdir, the release holding volumes:read only', async () => {
     const blk = await volume(rig.org, 'sharedfs');
     const a = await rig.create('web:vol-ro', 'ro', { volumes: { '/site': { volume: blk.name, read_only: true, subdir: '/public' } } });
